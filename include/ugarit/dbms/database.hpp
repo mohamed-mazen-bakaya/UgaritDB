@@ -1,0 +1,229 @@
+#pragma once
+
+#include "ugarit/dbms/sql.hpp"
+#include "ugarit/framework/backup_store.hpp"
+#include "ugarit/framework/catalog.hpp"
+#include "ugarit/framework/checkpoint.hpp"
+#include "ugarit/framework/filesystem.hpp"
+#include "ugarit/framework/keystore.hpp"
+#include "ugarit/framework/mvcc.hpp"
+#include "ugarit/framework/status.hpp"
+#include "ugarit/framework/ugarit_abi.h"
+#include "ugarit/framework/wal.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+
+namespace ugarit::framework { struct AuthUserRecord; class PasswordDerivationQueue; }
+
+namespace ugarit::dbms {
+
+class SqlSession {
+public:
+    SqlSession() = default;
+
+private:
+    friend class Database;
+    friend class TlsServer;
+    std::weak_ptr<const int> database_scope_;
+    std::string username_;
+    std::array<std::uint8_t, 16> credential_salt_{};
+};
+
+struct DatabaseConfig {
+    std::string data_dir;
+    framework::WalConfig wal_config{};
+    framework::KeyStoreProtection keystore_protection = framework::KeyStoreProtection::AUTO;
+    framework::FileSystem *filesystem = nullptr; // optional non-owning override; uses HostFileSystem when null
+    bool sweep_orphans_on_open = true;
+    std::size_t mvcc_auto_prune_threshold = 1024U;
+    // Default on for host storage. Custom filesystems must opt in to concurrent callbacks.
+    std::optional<bool> automatic_reclamation;
+    std::size_t provisioning_queue_capacity = 16;
+};
+
+struct DatabaseOpenInfo {
+    ugarit_uuid_t db_uuid{};
+    std::uint64_t generation_id = 0;
+    std::uint64_t checkpoint_lsn = 0;
+    std::uint64_t last_lsn = 0;
+    std::size_t replayed_wal_records = 0;
+    bool clean_prior_shutdown = false;
+    framework::OrphanSweepResult startup_sweep{};
+};
+
+struct CheckpointResult {
+    framework::CheckpointMeta meta{};
+    std::uint64_t snapshot_ts = 0;
+    bool was_noop = false;
+    framework::OrphanSweepResult sweep{};
+};
+
+struct DatabaseStats {
+    bool is_open = false;
+    bool is_poisoned = false;
+    ugarit_uuid_t db_uuid{};
+    std::uint64_t generation_id = 0;
+    std::uint64_t checkpoint_lsn = 0;
+    std::uint64_t last_lsn = 0;
+    std::uint64_t applied_wal_lsn = 0;
+    std::uint32_t active_key_id = 0;
+    std::uint64_t committed_ts = 0;
+    std::size_t active_snapshots = 0;
+    std::size_t total_versions = 0;
+    ugarit_status_t reclamation_status = UGARIT_OK;
+};
+
+class Database {
+public:
+    Database() = default;
+    ~Database();
+
+    Database(const Database &) = delete;
+    Database &operator=(const Database &) = delete;
+    Database(Database &&) = delete;
+    Database &operator=(Database &&) = delete;
+
+    [[nodiscard]] static framework::Status init_fresh(
+        const DatabaseConfig &cfg,
+        ugarit_uuid_t *out_uuid = nullptr,
+        const ugarit_uuid_t *explicit_uuid = nullptr);
+
+    [[nodiscard]] static framework::Status restore_from_backup(
+        framework::FileSystem *fs,
+        const std::string &backup_dir,
+        const std::string &target_data_dir,
+        framework::KeyProvider *kek_provider,
+        const framework::RestoreOptions &opts,
+        framework::RestoreResult *out_result);
+
+    [[nodiscard]] framework::Status open(
+        const DatabaseConfig &cfg,
+        DatabaseOpenInfo *out_info = nullptr,
+        std::uint64_t now_epoch_s = 0);
+
+    [[nodiscard]] framework::Status checkpoint(
+        CheckpointResult *out_result = nullptr,
+        std::uint64_t now_epoch_s = 0,
+        bool sweep_after = true);
+
+    [[nodiscard]] framework::Status sweep_orphans(
+        std::uint64_t now_epoch_s,
+        framework::OrphanSweepResult *out_result);
+
+    [[nodiscard]] framework::Status create_backup(
+        const std::string &backup_dir,
+        framework::KeyProvider *kek_provider,
+        const std::string &kek_id,
+        const framework::BackupOptions &opts,
+        framework::BackupManifest *out_manifest);
+
+    [[nodiscard]] framework::Status rotate_wal_key(std::uint32_t *out_new_key_id = nullptr);
+
+    // Returns WRITE_BUSY while transactions are active. Finish them and retry.
+    [[nodiscard]] framework::Status close();
+
+    // Reclaim retired table and index data in at most max_batches durable WAL transactions.
+    [[nodiscard]] framework::Status reclaim_dropped_tables(std::size_t max_batches,
+                                                           std::size_t *out_batches = nullptr);
+
+    // Local operator API. A database can be bootstrapped once with explicit credentials.
+    [[nodiscard]] framework::Status bootstrap_admin(std::string_view username, std::string_view password);
+
+    [[nodiscard]] framework::Status authenticate(std::string_view username, std::string_view password,
+                                                SqlSession &out);
+
+    // Authenticated, single-statement execution. Account passwords are supplied separately.
+    [[nodiscard]] framework::Status execute_sql(const SqlSession &session, std::string_view input,
+                                               sql::QueryResult &out, std::string_view new_user_password = {});
+
+    // The following transaction primitives are for trusted embedded callers.
+    [[nodiscard]] framework::Status begin_transaction(framework::MvccTransaction &tx);
+    [[nodiscard]] framework::Status commit_transaction(framework::MvccTransaction &tx,
+                                                       std::uint64_t *out_commit_ts = nullptr);
+    void abort_transaction(framework::MvccTransaction &tx);
+
+    // Stages one table, index, or routine DDL statement in tx. A staging failure aborts tx.
+    // The caller commits successful changes with commit_transaction().
+    [[nodiscard]] framework::Status execute_ddl(framework::MvccTransaction &tx,
+                                                std::string_view input);
+
+    // Executes SELECT or stages INSERT, UPDATE, or DELETE in the caller's transaction.
+    // A write execution failure aborts tx. The caller commits successful writes.
+    [[nodiscard]] framework::Status execute_dml(framework::MvccTransaction &tx,
+                                                std::string_view input,
+                                                sql::QueryResult &out);
+
+    // The name uses catalog spelling after SQL identifier normalization.
+    [[nodiscard]] framework::Status get_routine(const framework::MvccTransaction &tx,
+                                                sql::RoutineKind kind,
+                                                std::string_view name,
+                                                sql::RoutineSignature &out) const;
+
+    [[nodiscard]] bool is_open() const;
+    [[nodiscard]] bool is_poisoned() const;
+    [[nodiscard]] DatabaseStats stats() const;
+
+    // Borrowed embedding interfaces. Keep the Database alive and open, and
+    // synchronize these accesses with any concurrent open, close or destruction.
+    [[nodiscard]] framework::MvccStore *store() noexcept { return store_.get(); }
+    [[nodiscard]] const framework::MvccStore *store() const noexcept { return store_.get(); }
+    [[nodiscard]] framework::Catalog *catalog() noexcept { return catalog_.get(); }
+    [[nodiscard]] const framework::Catalog *catalog() const noexcept { return catalog_.get(); }
+    [[nodiscard]] framework::WalEngine *wal() noexcept { return wal_.get(); }
+    [[nodiscard]] const framework::WalEngine *wal() const noexcept { return wal_.get(); }
+    [[nodiscard]] framework::CheckpointLeaseManager &lease_manager() noexcept { return leases_; }
+    [[nodiscard]] const framework::CheckpointLeaseManager &lease_manager() const noexcept { return leases_; }
+    [[nodiscard]] const std::string &data_dir() const noexcept { return data_dir_; }
+
+private:
+    friend class TlsServer;
+    framework::Status authorize_listener(const SqlSession &session, std::array<std::uint8_t, 32> &secret);
+    framework::Status load_scram_verifier(std::string_view username, framework::AuthUserRecord &record,
+                                         SqlSession &pending);
+    framework::Status validate_scram_session(const SqlSession &pending);
+    framework::Status execute_sql_bounded(const SqlSession &session, std::string_view input,
+                                           sql::QueryResult &out, std::string_view new_user_password,
+                                           std::size_t result_budget);
+    void reset_components_locked() noexcept;
+    framework::Status execute_ddl_locked(framework::MvccTransaction &tx, const sql::Statement &statement);
+    framework::Status execute_dml_locked(framework::MvccTransaction &tx, const sql::Statement &statement,
+                                        sql::QueryResult &out,
+                                        std::size_t result_budget = std::numeric_limits<std::size_t>::max());
+    framework::Status stage_drop_table(framework::MvccTransaction &tx, const sql::DropTable &drop);
+    framework::Status stage_create_index(framework::MvccTransaction &tx, const sql::CreateIndex &index);
+    framework::Status stage_drop_index(framework::MvccTransaction &tx, const sql::DropIndex &index);
+
+    framework::Status reclaim_dropped_tables_locked(std::size_t max_batches, std::size_t *out_batches);
+    void run_reclamation(std::stop_token stop);
+
+    mutable std::shared_mutex lifecycle_mu_;
+    framework::WalConfig wal_config_{};
+    std::string data_dir_;
+    framework::CheckpointLeaseManager leases_;
+    bool open_ = false;
+    std::shared_ptr<const int> session_scope_;
+
+    // Destruction order is reverse of declaration:
+    // catalog_ -> store_ -> wal_ -> ks_ -> owned_fs_
+    std::unique_ptr<framework::HostFileSystem> owned_fs_;
+    framework::FileSystem *fs_ = nullptr;
+    std::unique_ptr<framework::LocalKeyStore> ks_;
+    std::unique_ptr<framework::WalEngine> wal_;
+    std::unique_ptr<framework::MvccStore> store_;
+    std::unique_ptr<framework::Catalog> catalog_;
+    ugarit_status_t reclamation_status_ = UGARIT_OK;
+    std::shared_ptr<framework::PasswordDerivationQueue> provisioning_;
+    std::jthread reclamation_worker_;
+};
+
+} // namespace ugarit::dbms

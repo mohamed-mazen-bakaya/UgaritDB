@@ -1,0 +1,24 @@
+# Ugarit-DBMS Server Configuration Example (Windows)
+# Lines starting with '#' are comments. Values are key = value.
+
+data_dir = C:\ProgramData\Ugarit-DBMS\data
+listen = 127.0.0.1
+port = 5433
+
+cert = C:\ProgramData\Ugarit-DBMS\tls\server.crt
+key = C:\ProgramData\Ugarit-DBMS\tls\server.key
+
+# Client mTLS settings (optional: none | optional | required)
+client_cert_mode = none
+# client_ca = C:\ProgramData\Ugarit-DBMS\tls\ca.crt
+
+# Operator account used to authorize the listener and DPAPI-protected secret
+admin_user = operator
+admin_password_dpapi_file = C:\ProgramData\Ugarit-DBMS\config\admin.dpapi
+
+# Keystore protection: auto | dpapi | file0600
+keystore_mode = dpapi
+
+# Connection pool bounds
+workers = 8
+queue = 16

@@ -1,0 +1,134 @@
+name: Ugarit-DBMS CI
+
+on:
+  push:
+    branches: [ main, "dev/**" ]
+  pull_request:
+    branches: [ main, "dev/**" ]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preset: linux-clang-debug
+            cc: clang-18
+            cxx: clang++-18
+          - preset: linux-clang-release
+            cc: clang-18
+            cxx: clang++-18
+          - preset: linux-clang-asan
+            cc: clang-18
+            cxx: clang++-18
+          - preset: linux-clang-tsan
+            cc: clang-18
+            cxx: clang++-18
+          - preset: linux-clang-pkcs11
+            cc: clang-18
+            cxx: clang++-18
+          - preset: linux-gcc-debug
+            cc: gcc-14
+            cxx: g++-14
+          - preset: linux-lite-debug
+            cc: gcc-14
+            cxx: g++-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read pinned Framework revision
+        id: framework
+        shell: bash
+        run: git rev-parse HEAD:third_party/Ugarit-Framwork | sed 's/^/commit=/' >> "$GITHUB_OUTPUT"
+      - name: Check out private Framework dependency
+        uses: actions/checkout@v4
+        with:
+          repository: mohamed-mazen-bakaya/Ugarit-Framwork-
+          path: third_party/Ugarit-Framwork
+          ref: ${{ steps.framework.outputs.commit }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.FRAMEWORK_SUBMODULE_SSH_KEY }}
+          persist-credentials: false
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang-18 libclang-rt-18-dev \
+            gcc-14 g++-14 libssl-dev python3 python3-cffi softhsm2
+      - name: Verify Framework submodule pin
+        run: python3 scripts/verify_framework_pin.py
+      - name: Configure
+        run: >-
+          cmake --preset ${{ matrix.preset }}
+          -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DUGARIT_DBMS_BUILD_FUZZER=${{ matrix.preset == 'linux-clang-asan' }}
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preset: windows-clang-debug
+            msystem: CLANG64
+            cc: clang.exe
+            cxx: clang++.exe
+            pkgs: mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-openssl mingw-w64-clang-x86_64-python mingw-w64-clang-x86_64-python-cffi
+          - preset: windows-gcc-debug
+            msystem: UCRT64
+            cc: gcc.exe
+            cxx: g++.exe
+            pkgs: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-cffi
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read pinned Framework revision
+        id: framework
+        shell: bash
+        run: git rev-parse HEAD:third_party/Ugarit-Framwork | sed 's/^/commit=/' >> "$GITHUB_OUTPUT"
+      - name: Check out private Framework dependency
+        uses: actions/checkout@v4
+        with:
+          repository: mohamed-mazen-bakaya/Ugarit-Framwork-
+          path: third_party/Ugarit-Framwork
+          ref: ${{ steps.framework.outputs.commit }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.FRAMEWORK_SUBMODULE_SSH_KEY }}
+          persist-credentials: false
+      - name: Locate Windows checkout Git
+        shell: pwsh
+        run: |
+          $gitCommand = Get-Command git.exe -ErrorAction Stop
+          "UGARIT_CHECKOUT_GIT_DIR=$(Split-Path -Parent $gitCommand.Source)" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          install: ${{ matrix.pkgs }}
+      - name: Verify Framework submodule pin
+        shell: msys2 {0}
+        run: |
+          export PATH="$(cygpath -u "$UGARIT_CHECKOUT_GIT_DIR"):$PATH"
+          "$MINGW_PREFIX/bin/python.exe" scripts/verify_framework_pin.py
+      - name: Configure, Build & Test
+        shell: msys2 {0}
+        run: |
+          PREFIX_WIN="$(cygpath -m "$MINGW_PREFIX")"
+          export UGARIT_MSYS2_BIN="${PREFIX_WIN}/bin"
+          export PATH="$(cygpath -u "$UGARIT_CHECKOUT_GIT_DIR"):$PATH"
+          cmake --preset ${{ matrix.preset }} \
+            -DCMAKE_C_COMPILER="${PREFIX_WIN}/bin/${{ matrix.cc }}" \
+            -DCMAKE_CXX_COMPILER="${PREFIX_WIN}/bin/${{ matrix.cxx }}" \
+            -DOPENSSL_ROOT_DIR="${PREFIX_WIN}" \
+            -DPython3_EXECUTABLE="${PREFIX_WIN}/bin/python.exe"
+          cmake --build --preset ${{ matrix.preset }}
+          ctest --preset ${{ matrix.preset }} --output-on-failure

@@ -1,0 +1,156 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base-dev",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "UGARIT_WERROR": "ON",
+        "UGARIT_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-clang-base",
+      "hidden": true,
+      "inherits": "base-dev",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "environment": { "PATH": "$penv{UGARIT_MSYS2_BIN};C:/msys64/clang64/bin;$penv{PATH}" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "C:/msys64/clang64/bin/clang.exe",
+        "CMAKE_CXX_COMPILER": "C:/msys64/clang64/bin/clang++.exe",
+        "OPENSSL_ROOT_DIR": "C:/msys64/clang64"
+      }
+    },
+    {
+      "name": "windows-clang-debug",
+      "displayName": "Windows MSYS2 CLANG64 Debug (Enterprise)",
+      "inherits": "windows-clang-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "UGARIT_EDITION": "Enterprise" }
+    },
+    {
+      "name": "windows-clang-lite-debug",
+      "displayName": "Windows MSYS2 CLANG64 Debug (Lite)",
+      "inherits": "windows-clang-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "UGARIT_EDITION": "Lite" }
+    },
+    {
+      "name": "windows-clang-release",
+      "displayName": "Windows MSYS2 CLANG64 Release (Enterprise)",
+      "inherits": "windows-clang-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "UGARIT_EDITION": "Enterprise" }
+    },
+    {
+      "name": "windows-gcc-debug",
+      "displayName": "Windows MSYS2 UCRT64 GCC Debug (Enterprise)",
+      "inherits": "base-dev",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "environment": { "PATH": "$penv{UGARIT_MSYS2_BIN};C:/msys64/ucrt64/bin;$penv{PATH}" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "C:/msys64/ucrt64/bin/gcc.exe",
+        "CMAKE_CXX_COMPILER": "C:/msys64/ucrt64/bin/g++.exe",
+        "OPENSSL_ROOT_DIR": "C:/msys64/ucrt64",
+        "UGARIT_EDITION": "Enterprise"
+      }
+    },
+    {
+      "name": "linux-base",
+      "hidden": true,
+      "inherits": "base-dev",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    {
+      "name": "linux-clang-debug",
+      "displayName": "Linux Clang Debug (Floor)",
+      "inherits": "linux-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++", "UGARIT_EDITION": "Enterprise" }
+    },
+    {
+      "name": "linux-gcc-debug",
+      "displayName": "Linux GCC Debug (Floor)",
+      "inherits": "linux-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_C_COMPILER": "gcc", "CMAKE_CXX_COMPILER": "g++", "UGARIT_EDITION": "Enterprise" }
+    },
+    {
+      "name": "linux-lite-debug",
+      "displayName": "Linux GCC Lite Debug",
+      "inherits": "linux-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_C_COMPILER": "gcc", "CMAKE_CXX_COMPILER": "g++", "UGARIT_EDITION": "Lite" }
+    },
+    {
+      "name": "linux-clang-release",
+      "displayName": "Linux Clang Release (-O3)",
+      "inherits": "linux-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++", "UGARIT_EDITION": "Enterprise" }
+    },
+    {
+      "name": "linux-clang-openssl4",
+      "displayName": "Linux Clang + OpenSSL 4.x",
+      "inherits": "linux-clang-debug",
+      "cacheVariables": { "UGARIT_REQUIRE_OPENSSL4": "ON" }
+    },
+    {
+      "name": "linux-clang-pkcs11",
+      "displayName": "Linux Clang + SoftHSM2 PKCS#11",
+      "inherits": "linux-clang-debug",
+      "cacheVariables": { "UGARIT_ENABLE_PKCS11": "ON" }
+    },
+    {
+      "name": "linux-clang-asan",
+      "displayName": "Linux Clang ASan+UBSan",
+      "inherits": "linux-clang-debug",
+      "cacheVariables": { "UGARIT_ENABLE_ASAN": "ON" }
+    },
+    {
+      "name": "linux-clang-tsan",
+      "displayName": "Linux Clang TSan",
+      "inherits": "linux-clang-debug",
+      "cacheVariables": { "UGARIT_ENABLE_TSAN": "ON" }
+    },
+    {
+      "name": "linux-clang-23",
+      "displayName": "Linux Clang 23.1.6",
+      "inherits": "linux-clang-debug"
+    },
+    {
+      "name": "linux-gcc-16",
+      "displayName": "Linux GCC 16.2.0",
+      "inherits": "linux-gcc-debug"
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-clang-debug", "configurePreset": "windows-clang-debug" },
+    { "name": "windows-clang-lite-debug", "configurePreset": "windows-clang-lite-debug" },
+    { "name": "windows-clang-release", "configurePreset": "windows-clang-release" },
+    { "name": "windows-gcc-debug", "configurePreset": "windows-gcc-debug" },
+    { "name": "linux-clang-debug", "configurePreset": "linux-clang-debug" },
+    { "name": "linux-gcc-debug", "configurePreset": "linux-gcc-debug" },
+    { "name": "linux-lite-debug", "configurePreset": "linux-lite-debug" },
+    { "name": "linux-clang-release", "configurePreset": "linux-clang-release" },
+    { "name": "linux-clang-openssl4", "configurePreset": "linux-clang-openssl4" },
+    { "name": "linux-clang-pkcs11", "configurePreset": "linux-clang-pkcs11" },
+    { "name": "linux-clang-asan", "configurePreset": "linux-clang-asan" },
+    { "name": "linux-clang-tsan", "configurePreset": "linux-clang-tsan" },
+    { "name": "linux-clang-23", "configurePreset": "linux-clang-23" },
+    { "name": "linux-gcc-16", "configurePreset": "linux-gcc-16" }
+  ],
+  "testPresets": [
+    { "name": "windows-clang-debug", "configurePreset": "windows-clang-debug", "output": { "outputOnFailure": true } },
+    { "name": "windows-clang-lite-debug", "configurePreset": "windows-clang-lite-debug", "output": { "outputOnFailure": true } },
+    { "name": "windows-clang-release", "configurePreset": "windows-clang-release", "output": { "outputOnFailure": true } },
+    { "name": "windows-gcc-debug", "configurePreset": "windows-gcc-debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-debug", "configurePreset": "linux-clang-debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-gcc-debug", "configurePreset": "linux-gcc-debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-lite-debug", "configurePreset": "linux-lite-debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-release", "configurePreset": "linux-clang-release", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-openssl4", "configurePreset": "linux-clang-openssl4", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-pkcs11", "configurePreset": "linux-clang-pkcs11", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-asan", "configurePreset": "linux-clang-asan", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-tsan", "configurePreset": "linux-clang-tsan", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-23", "configurePreset": "linux-clang-23", "output": { "outputOnFailure": true } },
+    { "name": "linux-gcc-16", "configurePreset": "linux-gcc-16", "output": { "outputOnFailure": true } }
+  ]
+}

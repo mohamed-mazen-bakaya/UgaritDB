@@ -1,0 +1,1 @@
+SELECT id, label FROM stock WHERE label = 'available' LIMIT 20 OFFSET 40;

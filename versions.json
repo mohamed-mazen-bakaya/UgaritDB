@@ -1,0 +1,15 @@
+{
+  "product": "Ugarit-DBMS",
+  "version": "v1",
+  "phase": "v1",
+  "phase_status": "released",
+  "framework": {
+    "repo": "https://github.com/mohamed-mazen-bakaya/Ugarit-Framwork-.git",
+    "submodule_path": "third_party/Ugarit-Framwork",
+    "tag": "v8",
+    "commit": "905c85bb01057b16c9243ee30d4daa577614e496",
+    "tree_sha256": "def342465a66c033b138ee327bcee0a40e7e73e6215d21e89f8a4f29449733f9",
+    "tree_hash_format": "lf-v2"
+  },
+  "phase_revision": 1
+}

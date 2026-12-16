@@ -1,0 +1,610 @@
+#include "ugarit/dbms/database.hpp"
+#include "ugarit/framework/auth.hpp"
+#include "ugarit/framework/crypto_openssl.h"
+
+#include <algorithm>
+#include <array>
+#include <utility>
+
+namespace ugarit::dbms {
+namespace {
+
+using framework::MvccStore;
+using framework::MvccTransaction;
+using framework::Status;
+using sql::TablePrivilege;
+using Bytes = std::vector<std::uint8_t>;
+
+constexpr std::string_view bootstrap_key = "__sys/auth/bootstrap";
+constexpr std::string_view memberships_root = "__sys/auth/members/";
+constexpr std::string_view grants_root = "__sys/auth/grants/";
+constexpr std::string_view users_root = "__sys/auth/users/";
+constexpr std::uint8_t format_version = 1;
+constexpr std::uint8_t verifier_version = 2;
+// Version 1 records predate an iteration field. This value is part of their format.
+constexpr std::uint32_t legacy_verifier_iterations = 600000U;
+constexpr std::size_t legacy_verifier_size = 82U;
+constexpr std::uint8_t all_table_privileges = 15;
+
+struct UserRecord {
+    bool admin = false;
+    std::uint32_t iterations = framework::UGARIT_SCRAM_DEFAULT_ITERATIONS;
+    std::array<std::uint8_t, 16> salt{};
+    std::array<std::uint8_t, 32> stored_key{};
+    std::array<std::uint8_t, 32> server_key{};
+    ~UserRecord() {
+        ugarit_crypto_cleanse(stored_key.data(), stored_key.size());
+        ugarit_crypto_cleanse(server_key.data(), server_key.size());
+    }
+};
+
+struct VerifierBytes {
+    Bytes data;
+    ~VerifierBytes() { if (!data.empty()) ugarit_crypto_cleanse(data.data(), data.size()); }
+};
+
+struct PasswordDerivation {
+    std::array<std::uint8_t, 32> salted{};
+    std::array<std::uint8_t, 32> client_key{};
+    ~PasswordDerivation() {
+        ugarit_crypto_cleanse(salted.data(), salted.size());
+        ugarit_crypto_cleanse(client_key.data(), client_key.size());
+    }
+};
+
+Status error(ugarit_status_t code, std::string_view message) {
+    return Status::Error(code, framework::StatusDetail::NONE, std::string(message));
+}
+
+bool valid_name(std::string_view name) {
+    return !name.empty() && name.size() <= 128 &&
+           name.find('/') == std::string_view::npos && name.find('\0') == std::string_view::npos;
+}
+
+std::string member_prefix(std::string_view user) {
+    return std::string(memberships_root) + std::string(user) + "/";
+}
+
+std::string privilege_prefix(std::uint64_t table_id) {
+    return std::string(grants_root) + std::to_string(table_id) + "/";
+}
+
+std::string user_key(std::string_view username) {
+    return std::string(users_root) + std::string(username);
+}
+
+Status derive_verifier(std::string_view password, UserRecord &record) {
+    constexpr std::string_view client_label = "Client Key";
+    constexpr std::string_view server_label = "Server Key";
+    PasswordDerivation derived;
+    if (ugarit_crypto_pbkdf2_hmac_sha256(password.data(), password.size(),
+                                        record.salt.data(), record.salt.size(),
+                                        record.iterations,
+                                        derived.salted.data(), derived.salted.size()) != UGARIT_OK ||
+        ugarit_crypto_hmac_sha256(derived.salted.data(), derived.salted.size(),
+                                 reinterpret_cast<const std::uint8_t *>(client_label.data()),
+                                 client_label.size(), derived.client_key.data()) != UGARIT_OK ||
+        ugarit_crypto_sha256(derived.client_key.data(), derived.client_key.size(),
+                             record.stored_key.data()) != UGARIT_OK ||
+        ugarit_crypto_hmac_sha256(derived.salted.data(), derived.salted.size(),
+                                 reinterpret_cast<const std::uint8_t *>(server_label.data()),
+                                 server_label.size(), record.server_key.data()) != UGARIT_OK) {
+        return error(UGARIT_ERR_IO, "Could not derive password verifier");
+    }
+    return Status::Ok();
+}
+
+Status read_user(const MvccStore &store, const MvccTransaction &tx, std::string_view username,
+                 UserRecord &record, bool &found) {
+    VerifierBytes buffer;
+    auto &data = buffer.data;
+    auto status = store.get(tx, user_key(username), &found, &data);
+    if (!status.ok() || !found) return status;
+    const bool legacy = data.size() == legacy_verifier_size && data[0] == format_version;
+    const bool current = data.size() == legacy_verifier_size + sizeof(std::uint32_t) &&
+                         data[0] == verifier_version;
+    if ((!legacy && !current) || data[1] > 1) {
+        return error(UGARIT_ERR_CORRUPTION, "Invalid database user record");
+    }
+    record.iterations = legacy_verifier_iterations;
+    if (current) {
+        record.iterations = 0;
+        for (auto byte = data.begin() + legacy_verifier_size; byte != data.end(); ++byte) {
+            record.iterations = (record.iterations << 8U) | *byte;
+        }
+        if (record.iterations < framework::UGARIT_SCRAM_MIN_ITERATIONS ||
+            record.iterations > framework::UGARIT_SCRAM_CLIENT_MAX_ITERATIONS) {
+            return error(UGARIT_ERR_CORRUPTION, "Invalid database user verifier iteration count");
+        }
+    }
+    record.admin = data[1] == 1;
+    std::copy_n(data.begin() + 2, record.salt.size(), record.salt.begin());
+    const auto stored = data.begin() + 2 + record.salt.size();
+    std::copy_n(stored, record.stored_key.size(), record.stored_key.begin());
+    std::copy_n(stored + record.stored_key.size(), record.server_key.size(), record.server_key.begin());
+    return Status::Ok();
+}
+
+Status read_session_user(const MvccStore &store, const MvccTransaction &tx, std::string_view username,
+                         const std::array<std::uint8_t, 16> &salt, UserRecord &record) {
+    bool found = false;
+    auto status = read_user(store, tx, username, record, found);
+    if (!status.ok()) return status;
+    // Every credential set receives a fresh salt. Do not let an old session
+    // acquire the permissions of a reset or same-named replacement account.
+    return found && record.salt == salt ? Status::Ok() :
+        error(UGARIT_ERR_PERMISSION_DENIED, "Database session expired");
+}
+
+Status prepare_user(framework::PasswordDerivationQueue &queue, std::string_view username, std::string_view password, UserRecord &record) {
+    if (!valid_name(username) || password.size() < 12 || password.size() > 1024) {
+        return error(UGARIT_ERR_INVALID_ARG, "Provide a valid username and a password of 12 to 1024 bytes");
+    }
+    std::future<Status> result;
+    auto status = queue.enqueue([password, &record] {
+        if (ugarit_crypto_random_bytes(record.salt.data(), record.salt.size()) != UGARIT_OK)
+            return error(UGARIT_ERR_IO, "Could not generate password salt");
+        return derive_verifier(password, record);
+    }, &result);
+    return status.ok() ? result.get() : status;
+}
+
+Status write_user(MvccStore &store, MvccTransaction &tx, std::string_view username,
+                  const UserRecord &record, bool admin) {
+    VerifierBytes buffer;
+    auto &data = buffer.data;
+    data.reserve(legacy_verifier_size + sizeof(record.iterations));
+    data.push_back(verifier_version);
+    data.push_back(static_cast<std::uint8_t>(admin));
+    data.insert(data.end(), record.salt.begin(), record.salt.end());
+    data.insert(data.end(), record.stored_key.begin(), record.stored_key.end());
+    data.insert(data.end(), record.server_key.begin(), record.server_key.end());
+    for (const auto shift : {24U, 16U, 8U, 0U}) {
+        data.push_back(static_cast<std::uint8_t>(record.iterations >> shift));
+    }
+    return store.put(tx, user_key(username), data);
+}
+
+Status create_user(MvccStore &store, MvccTransaction &tx, std::string_view username,
+                   const UserRecord &record, bool admin) {
+    UserRecord existing;
+    bool found = false;
+    auto status = read_user(store, tx, username, existing, found);
+    if (!status.ok()) return status;
+    if (found) return error(UGARIT_ERR_ALREADY_EXISTS, "Database user already exists");
+    return write_user(store, tx, username, record, admin);
+}
+
+Status erase_catalog_entries(MvccStore &store, MvccTransaction &tx, std::string_view prefix,
+                             std::string_view suffix = {}) {
+    std::vector<framework::MvccRow> entries;
+    auto status = store.scan_prefix(tx, prefix, &entries);
+    if (!status.ok()) return status;
+    for (const auto &entry : entries) {
+        if (!entry.key.ends_with(suffix)) continue;
+        status = store.del(tx, entry.key);
+        if (!status.ok()) return status;
+    }
+    return Status::Ok();
+}
+
+Status drop_user(MvccStore &store, MvccTransaction &tx, std::string_view username) {
+    if (!valid_name(username)) return error(UGARIT_ERR_INVALID_ARG, "Invalid username");
+    UserRecord user;
+    bool found = false;
+    auto status = read_user(store, tx, username, user, found);
+    if (!status.ok()) return status;
+    if (!found) return error(UGARIT_ERR_NOT_FOUND, "Database user does not exist");
+    if (user.admin) {
+        std::string cursor;
+        bool replacement = false;
+        do {
+            std::vector<framework::MvccRow> page;
+            status = store.scan_prefix_page(tx, users_root, cursor, 32U, &page);
+            if (!status.ok()) return status;
+            if (page.empty()) break;
+            cursor = page.back().key;
+            std::string_view other_admin;
+            for (auto &row : page) {
+                const auto name = std::string_view(row.key).substr(users_root.size());
+                if (name != username && row.value.size() >= 2 && row.value[1] == 1) {
+                    other_admin = name;
+                }
+                ugarit_crypto_cleanse(row.value.data(), row.value.size());
+            }
+            if (!other_admin.empty()) {
+                UserRecord other_user;
+                bool exists = false;
+                status = read_user(store, tx, other_admin, other_user, exists);
+                if (!status.ok()) return status;
+                replacement = exists && other_user.admin;
+            }
+        } while (!replacement);
+        if (!replacement) return error(UGARIT_ERR_PERMISSION_DENIED, "The last administrator cannot be dropped");
+    }
+    status = erase_catalog_entries(store, tx, member_prefix(username));
+    if (!status.ok()) return status;
+    return store.del(tx, user_key(username));
+}
+
+Status read_marker(const MvccStore &store, const MvccTransaction &tx, std::string_view key,
+                   bool &found) {
+    Bytes data;
+    auto status = store.get(tx, key, &found, &data);
+    if (!status.ok()) return status;
+    if (found && data != Bytes{format_version}) {
+        return error(UGARIT_ERR_CORRUPTION, "Invalid security catalog marker");
+    }
+    return Status::Ok();
+}
+
+Status read_privileges(const MvccStore &store, const MvccTransaction &tx,
+                       std::string_view key, std::uint8_t &privileges) {
+    Bytes data;
+    bool found = false;
+    auto status = store.get(tx, key, &found, &data);
+    if (!status.ok()) return status;
+    if (found && (data.size() != 2 || data[0] != format_version ||
+                  data[1] == 0 || data[1] > all_table_privileges)) {
+        return error(UGARIT_ERR_CORRUPTION, "Invalid table privilege record");
+    }
+    privileges = found ? data[1] : 0;
+    return Status::Ok();
+}
+
+Status create_role(MvccStore &store, MvccTransaction &tx, const std::string &role) {
+    if (!valid_name(role)) return error(UGARIT_ERR_INVALID_ARG, "Invalid role name");
+    const auto key = "__sys/auth/roles/" + role;
+    bool found = false;
+    auto status = read_marker(store, tx, key, found);
+    if (!status.ok()) return status;
+    if (found) return error(UGARIT_ERR_ALREADY_EXISTS, "Database role already exists");
+    return store.put(tx, key, {format_version});
+}
+
+Status require_role(const MvccStore &store, const MvccTransaction &tx, const std::string &role) {
+    if (!valid_name(role)) return error(UGARIT_ERR_INVALID_ARG, "Invalid role name");
+    bool found = false;
+    auto status = read_marker(store, tx, "__sys/auth/roles/" + role, found);
+    if (!status.ok()) return status;
+    return found ? Status::Ok() : error(UGARIT_ERR_NOT_FOUND, "Database role does not exist");
+}
+
+Status drop_role(MvccStore &store, MvccTransaction &tx, const std::string &role) {
+    auto status = require_role(store, tx, role);
+    if (!status.ok()) return status;
+    const auto suffix = "/" + role;
+    status = erase_catalog_entries(store, tx, memberships_root, suffix);
+    if (!status.ok()) return status;
+    status = erase_catalog_entries(store, tx, grants_root, suffix);
+    if (!status.ok()) return status;
+    return store.del(tx, "__sys/auth/roles/" + role);
+}
+
+Status change_membership(MvccStore &store, MvccTransaction &tx, const sql::ChangeMembership &change) {
+    if (!valid_name(change.user.text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid username");
+    auto status = require_role(store, tx, change.role.text);
+    if (!status.ok()) return status;
+    UserRecord user;
+    bool found = false;
+    status = read_user(store, tx, change.user.text, user, found);
+    if (!status.ok()) return status;
+    if (!found) return error(UGARIT_ERR_NOT_FOUND, "Database user does not exist");
+    const auto key = member_prefix(change.user.text) + change.role.text;
+    status = read_marker(store, tx, key, found);
+    if (!status.ok()) return status;
+    if (change.revoke) return found ? store.del(tx, key) : Status::Ok();
+    return found ? Status::Ok() : store.put(tx, key, {format_version});
+}
+
+Status change_privileges(MvccStore &store, MvccTransaction &tx, const framework::Catalog &catalog,
+                         const sql::ChangeTablePrivileges &change) {
+    auto status = require_role(store, tx, change.role.text);
+    if (!status.ok()) return status;
+    framework::TableSchema table;
+    status = catalog.get_table(tx, change.table.text, &table);
+    if (!status.ok()) return status;
+    status = store.guard_key(tx, "__sys/tables/" + table.name);
+    if (!status.ok()) return status;
+    const auto key = privilege_prefix(table.table_id) + change.role.text;
+    std::uint8_t previous = 0;
+    status = read_privileges(store, tx, key, previous);
+    if (!status.ok()) return status;
+    const auto next = static_cast<std::uint8_t>(change.revoke ?
+        previous & ~change.privileges : previous | change.privileges);
+    if (next == previous) return Status::Ok();
+    return next == 0 ? store.del(tx, key) : store.put(tx, key, {format_version, next});
+}
+
+struct RowAccess {
+    const sql::Name *table = nullptr;
+    std::uint8_t mask = 0;
+    bool inserting = false;
+};
+
+RowAccess row_access(const sql::Statement &statement) {
+    constexpr auto select = static_cast<std::uint8_t>(TablePrivilege::Select);
+    if (const auto *read = std::get_if<sql::Select>(&statement)) return {&read->table, select};
+    if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
+        return {&insert->table, static_cast<std::uint8_t>(TablePrivilege::Insert), true};
+    }
+    if (const auto *update = std::get_if<sql::Update>(&statement)) {
+        return {&update->table,
+                static_cast<std::uint8_t>(static_cast<std::uint8_t>(TablePrivilege::Update) | (update->where ? select : 0))};
+    }
+    if (const auto *remove = std::get_if<sql::Delete>(&statement)) {
+        return {&remove->table,
+                static_cast<std::uint8_t>(static_cast<std::uint8_t>(TablePrivilege::Delete) | (remove->where ? select : 0))};
+    }
+    return {};
+}
+
+Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
+                      std::string_view username, const RowAccess &access) {
+    framework::TableSchema table;
+    auto status = catalog.get_table(tx, access.table->text, &table);
+    if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_INVALID_ARG) {
+        return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
+    }
+    if (!status.ok()) return status;
+    auto required = access.mask;
+    if (access.inserting &&
+        (std::ranges::any_of(table.columns, &framework::ColumnDef::primary_key) ||
+         std::ranges::any_of(table.indexes, &framework::IndexDef::unique))) {
+        // A uniqueness violation would disclose the existence of a row.
+        required |= static_cast<std::uint8_t>(TablePrivilege::Select);
+    }
+    const auto prefix = member_prefix(username);
+    std::vector<framework::MvccRow> memberships;
+    status = store.scan_prefix(tx, prefix, &memberships);
+    if (!status.ok()) return status;
+    const auto grants = privilege_prefix(table.table_id);
+    std::uint8_t allowed = 0;
+    for (const auto &membership : memberships) {
+        const auto role = std::string_view(membership.key).substr(prefix.size());
+        if (!valid_name(role) || membership.value != Bytes{format_version}) {
+            return error(UGARIT_ERR_CORRUPTION, "Invalid role membership record");
+        }
+        std::uint8_t mask = 0;
+        status = read_privileges(store, tx, grants + std::string(role), mask);
+        if (!status.ok()) return status;
+        allowed = static_cast<std::uint8_t>(allowed | mask);
+    }
+    return (allowed & required) == required ? Status::Ok() :
+        error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
+}
+
+} // namespace
+
+Status Database::bootstrap_admin(std::string_view username, std::string_view password) {
+    std::unique_lock lock(lifecycle_mu_);
+    if (!open_) return error(UGARIT_ERR_INVALID_ARG, "Database is not open");
+    MvccTransaction tx;
+    auto status = store_->begin(&tx);
+    if (!status.ok()) return status;
+    bool initialized = false;
+    status = read_marker(*store_, tx, bootstrap_key, initialized);
+    if (!status.ok()) return status;
+    if (initialized) return error(UGARIT_ERR_ALREADY_EXISTS, "Database administrator already initialized");
+    store_->abort(tx);
+    const auto scope = session_scope_;
+    const auto queue = provisioning_;
+    lock.unlock();
+    UserRecord record;
+    status = prepare_user(*queue, username, password, record);
+    if (!status.ok()) return status;
+    lock.lock();
+    if (session_scope_ != scope) return error(UGARIT_ERR_PERMISSION_DENIED, "Database changed during administrator setup");
+    status = store_->begin(&tx);
+    if (!status.ok()) return status;
+    status = read_marker(*store_, tx, bootstrap_key, initialized);
+    if (!status.ok()) return status;
+    if (initialized) return error(UGARIT_ERR_ALREADY_EXISTS, "Database administrator already initialized");
+    status = create_user(*store_, tx, username, record, true);
+    if (!status.ok()) return status;
+    status = store_->put(tx, bootstrap_key, {format_version});
+    return status.ok() ? store_->commit(tx) : status;
+}
+
+Status Database::authenticate(std::string_view username, std::string_view password, SqlSession &out) {
+    out = {};
+    if (!valid_name(username) || password.empty() || password.size() > 1024) {
+        return error(UGARIT_ERR_PERMISSION_DENIED, "Invalid credentials");
+    }
+    UserRecord record;
+    bool found = false;
+    std::shared_ptr<const int> scope;
+    {
+        std::shared_lock lock(lifecycle_mu_);
+        if (!open_) return error(UGARIT_ERR_INVALID_ARG, "Database is not open");
+        MvccTransaction tx;
+        auto status = store_->begin(&tx);
+        if (!status.ok()) return status;
+        status = read_user(*store_, tx, username, record, found);
+        if (!status.ok()) return status;
+        scope = session_scope_;
+    }
+
+    // Unknown users also take the derivation path. Password verification
+    // doesn't hold the database lifecycle lock during the expensive hash.
+    UserRecord candidate;
+    candidate.salt = record.salt;
+    candidate.iterations = record.iterations;
+    auto status = derive_verifier(password, candidate);
+    if (!status.ok()) return status;
+    const bool match = ugarit_crypto_ct_equal(record.stored_key.data(), candidate.stored_key.data(),
+                                              candidate.stored_key.size()) == 1;
+    if (!found || !match) return error(UGARIT_ERR_PERMISSION_DENIED, "Invalid credentials");
+
+    std::shared_lock lock(lifecycle_mu_);
+    if (scope != session_scope_) return error(UGARIT_ERR_PERMISSION_DENIED, "Database session expired");
+    MvccTransaction tx;
+    status = store_->begin(&tx);
+    if (!status.ok()) return status;
+    status = read_session_user(*store_, tx, username, record.salt, candidate);
+    if (!status.ok()) return status;
+    out.username_ = username;
+    out.credential_salt_ = record.salt;
+    out.database_scope_ = scope;
+    return Status::Ok();
+}
+
+Status Database::authorize_listener(const SqlSession &session, std::array<std::uint8_t, 32> &secret) {
+    std::shared_lock lock(lifecycle_mu_);
+    if (!open_ || session.database_scope_.lock() != session_scope_) {
+        return error(UGARIT_ERR_PERMISSION_DENIED, "A session from this database is required");
+    }
+    MvccTransaction tx;
+    auto status = store_->begin(&tx);
+    if (!status.ok()) return status;
+    UserRecord user;
+    status = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
+    if (!status.ok()) return status;
+    return user.admin ? ks_->get_fake_salt_secret(&secret) :
+        error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+}
+
+Status Database::load_scram_verifier(std::string_view username, framework::AuthUserRecord &verifier,
+                                    SqlSession &pending) {
+    pending = {};
+    if (!valid_name(username)) return error(UGARIT_ERR_NOT_FOUND, "Database user does not exist");
+    std::shared_lock lock(lifecycle_mu_);
+    if (!open_) return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
+    MvccTransaction tx;
+    auto status = store_->begin(&tx);
+    if (!status.ok()) return status;
+    UserRecord record;
+    bool found = false;
+    status = read_user(*store_, tx, username, record, found);
+    if (!status.ok()) return status;
+    if (!found) return error(UGARIT_ERR_NOT_FOUND, "Database user does not exist");
+    verifier.username = username;
+    verifier.salt = record.salt;
+    verifier.iterations = record.iterations;
+    verifier.stored_key = record.stored_key;
+    verifier.server_key = record.server_key;
+    pending.username_ = username;
+    pending.credential_salt_ = record.salt;
+    pending.database_scope_ = session_scope_;
+    return Status::Ok();
+}
+
+Status Database::validate_scram_session(const SqlSession &pending) {
+    std::shared_lock lock(lifecycle_mu_);
+    if (!open_ || pending.database_scope_.lock() != session_scope_) {
+        return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
+    }
+    MvccTransaction tx;
+    auto status = store_->begin(&tx);
+    if (!status.ok()) return status;
+    UserRecord user;
+    return read_session_user(*store_, tx, pending.username_, pending.credential_salt_, user);
+}
+
+Status Database::execute_sql(const SqlSession &session, std::string_view input,
+                             sql::QueryResult &out, std::string_view new_user_password) {
+    return execute_sql_bounded(session, input, out, new_user_password,
+                               std::numeric_limits<std::size_t>::max());
+}
+
+Status Database::execute_sql_bounded(const SqlSession &session, std::string_view input, sql::QueryResult &out,
+                                     std::string_view new_user_password, std::size_t result_budget) {
+    std::shared_lock read_lock(lifecycle_mu_);
+    std::unique_lock write_lock(lifecycle_mu_, std::defer_lock);
+    if (!open_ || session.database_scope_.lock() != session_scope_) {
+        return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
+    }
+    sql::Statement statement;
+    auto status = sql::parse(input, statement);
+    if (!status.ok()) return status;
+    const auto *create = std::get_if<sql::CreateUser>(&statement);
+    const auto *reset = std::get_if<sql::AlterUserPassword>(&statement);
+    const auto *account = create ? &create->user : (reset ? &reset->user : nullptr);
+    if (!new_user_password.empty() && account == nullptr) {
+        return error(UGARIT_ERR_INVALID_ARG, "A password may only accompany CREATE USER or ALTER USER");
+    }
+    const auto access = row_access(statement);
+    if (access.table == nullptr) {
+        read_lock.unlock();
+        write_lock.lock();
+        if (!open_ || session.database_scope_.lock() != session_scope_) {
+            return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
+        }
+    }
+
+    MvccTransaction tx;
+    status = store_->begin(&tx);
+    if (!status.ok()) return status;
+    UserRecord user;
+    status = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
+    if (!status.ok()) return status;
+
+    sql::QueryResult result;
+    if (access.table != nullptr) {
+        if (!user.admin) {
+            status = authorize_rows(*store_, tx, *catalog_, session.username_, access);
+            if (!status.ok()) return status;
+        }
+        status = execute_dml_locked(tx, statement, result, result_budget);
+    } else if (!user.admin) {
+        return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+    } else if (account != nullptr) {
+        UserRecord target;
+        bool found = false;
+        if (reset) {
+            if (!valid_name(account->text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid username");
+            status = read_user(*store_, tx, account->text, target, found);
+            if (!status.ok()) return status;
+            if (!found) return error(UGARIT_ERR_NOT_FOUND, "Database user does not exist");
+        }
+        const auto scope = session_scope_;
+        store_->abort(tx);
+        const auto queue = provisioning_;
+        write_lock.unlock();
+        UserRecord record;
+        status = prepare_user(*queue, account->text, new_user_password, record);
+        if (!status.ok()) return status;
+        write_lock.lock();
+        if (scope != session_scope_) return error(UGARIT_ERR_PERMISSION_DENIED, "Database session expired");
+        status = store_->begin(&tx);
+        if (!status.ok()) return status;
+        status = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
+        if (!status.ok()) return status;
+        if (!user.admin) return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+        if (reset) {
+            UserRecord current;
+            status = read_user(*store_, tx, account->text, current, found);
+            if (!status.ok()) return status;
+            if (!found || current.salt != target.salt) {
+                return error(UGARIT_ERR_STALE_SNAPSHOT, "Account changed during password derivation");
+            }
+            if (record.salt == current.salt) return error(UGARIT_ERR_IO, "New password salt matches the previous salt");
+            status = write_user(*store_, tx, account->text, record, current.admin);
+        } else {
+            status = create_user(*store_, tx, account->text, record, create->admin);
+        }
+    } else if (const auto *drop = std::get_if<sql::DropUser>(&statement)) {
+        status = drop_user(*store_, tx, drop->user.text);
+    } else if (const auto *role = std::get_if<sql::CreateRole>(&statement)) {
+        status = create_role(*store_, tx, role->role.text);
+    } else if (const auto *drop = std::get_if<sql::DropRole>(&statement)) {
+        status = drop_role(*store_, tx, drop->role.text);
+    } else if (const auto *change = std::get_if<sql::ChangeMembership>(&statement)) {
+        status = change_membership(*store_, tx, *change);
+    } else if (const auto *grant = std::get_if<sql::ChangeTablePrivileges>(&statement)) {
+        status = change_privileges(*store_, tx, *catalog_, *grant);
+    } else {
+        status = execute_ddl_locked(tx, statement);
+    }
+    if (!status.ok()) return status;
+    status = store_->commit(tx);
+    if (status.ok()) {
+        out = std::move(result);
+        if (std::holds_alternative<sql::DropTable>(statement) || std::holds_alternative<sql::DropIndex>(statement)) {
+            (void)reclaim_dropped_tables_locked(1U, nullptr);
+        }
+    }
+    return status;
+}
+
+} // namespace ugarit::dbms

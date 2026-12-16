@@ -1,0 +1,296 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(UgaritDBMS VERSION 1.0.0 LANGUAGES C CXX)
+
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS "14.2")
+    message(FATAL_ERROR
+        "Ugarit-DBMS requires GCC >= 14.2 for C23 internals (found ${CMAKE_C_COMPILER_VERSION}). "
+        "On Ubuntu/Debian, configure with -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14.")
+endif()
+if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_COMPILER_VERSION VERSION_LESS "18.1")
+    message(FATAL_ERROR
+        "Ugarit-DBMS requires Clang >= 18.1 (found ${CMAKE_C_COMPILER_VERSION}).")
+endif()
+
+include(CheckCSourceCompiles)
+set(_UGARIT_SAVED_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS}")
+set(CMAKE_REQUIRED_FLAGS "-std=c23")
+check_c_source_compiles("
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202000L
+#error \"C23 (-std=c23) macro floor not met\"
+#endif
+static_assert(1);
+int main(void) {
+    bool ok = true;
+    const void *p = nullptr;
+    return (ok && p == nullptr) ? 0 : 1;
+}
+" UGARIT_HAVE_C23_FEATURES)
+set(CMAKE_REQUIRED_FLAGS "${_UGARIT_SAVED_REQUIRED_FLAGS}")
+if(NOT UGARIT_HAVE_C23_FEATURES)
+    message(FATAL_ERROR
+        "Compiler ${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION} failed the C23 feature probe.")
+endif()
+
+option(UGARIT_WERROR "Treat compiler warnings as errors (ON in dev/CI presets, OFF for packagers)" OFF)
+set(UGARIT_EDITION "Enterprise" CACHE STRING "Ugarit edition: Enterprise or Lite")
+set_property(CACHE UGARIT_EDITION PROPERTY STRINGS "Enterprise" "Lite")
+option(UGARIT_ENABLE_ASAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer (Linux/Clang)" OFF)
+option(UGARIT_ENABLE_TSAN "Enable ThreadSanitizer (Linux/Clang; mutually exclusive with ASan)" OFF)
+option(UGARIT_REQUIRE_OPENSSL4 "Require OpenSSL >= 4.0 at configure time" OFF)
+option(UGARIT_ENABLE_PKCS11 "Enable PKCS#11 KEK wrap/unwrap support" OFF)
+option(UGARIT_DBMS_BUILD_FUZZER "Build the Linux Clang SQL parser fuzzer" OFF)
+option(UGARIT_BUILD_TESTS "Build and register Ugarit-DBMS conformance tests" ON)
+
+if(UGARIT_ENABLE_ASAN AND UGARIT_ENABLE_TSAN)
+    message(FATAL_ERROR "UGARIT_ENABLE_ASAN and UGARIT_ENABLE_TSAN cannot be enabled together")
+endif()
+
+if(NOT UGARIT_EDITION STREQUAL "Enterprise" AND NOT UGARIT_EDITION STREQUAL "Lite")
+    message(FATAL_ERROR "UGARIT_EDITION must be 'Enterprise' or 'Lite', got '${UGARIT_EDITION}'")
+endif()
+
+set(UGARIT_COMMON_WARNING_FLAGS -Wall -Wextra -Wpedantic)
+if(UGARIT_WERROR)
+    list(APPEND UGARIT_COMMON_WARNING_FLAGS -Werror)
+endif()
+
+set(UGARIT_SANITIZER_FLAGS "")
+if(UGARIT_ENABLE_ASAN)
+    set(UGARIT_SANITIZER_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
+elseif(UGARIT_ENABLE_TSAN)
+    set(UGARIT_SANITIZER_FLAGS -fsanitize=thread -fno-omit-frame-pointer)
+endif()
+
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Ugarit-Framwork/CMakeLists.txt")
+    message(FATAL_ERROR
+        "Missing submodule third_party/Ugarit-Framwork. Run: git submodule update --init --recursive")
+endif()
+
+add_subdirectory(third_party/Ugarit-Framwork EXCLUDE_FROM_ALL)
+find_package(OpenSSL 3.0 REQUIRED)
+find_package(Threads REQUIRED)
+
+add_library(ugarit_dbms STATIC
+    src/cpp/database.cpp
+    src/cpp/tls_server.cpp
+    src/cpp/sql_parser.cpp
+    src/cpp/sql_binder.cpp
+    src/cpp/sql_catalog.cpp
+    src/cpp/sql_rows.cpp
+    src/cpp/sql_security.cpp
+    src/cpp/table_reclamation.cpp
+    src/cpp/client_sdk.cpp
+)
+add_library(ugarit::dbms ALIAS ugarit_dbms)
+add_library(ugarit::client ALIAS ugarit_dbms)
+
+target_include_directories(ugarit_dbms
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+
+set_target_properties(ugarit_dbms PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_link_libraries(ugarit_dbms PUBLIC ugarit::framework)
+target_link_libraries(ugarit_dbms PRIVATE OpenSSL::SSL Threads::Threads)
+if(WIN32)
+    target_link_libraries(ugarit_dbms PRIVATE ws2_32 advapi32 crypt32)
+endif()
+target_compile_options(ugarit_dbms PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+if(UGARIT_SANITIZER_FLAGS)
+    target_link_options(ugarit_dbms PUBLIC ${UGARIT_SANITIZER_FLAGS})
+endif()
+
+add_executable(ugarit-admin tools/ugarit_admin.cpp)
+add_executable(ugarit-cli tools/ugarit_cli.cpp)
+add_executable(ugarit-server tools/ugarit_server.cpp)
+set_target_properties(ugarit-admin ugarit-cli ugarit-server PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_link_libraries(ugarit-admin PRIVATE ugarit::dbms)
+target_link_libraries(ugarit-cli PRIVATE ugarit::client)
+target_link_libraries(ugarit-server PRIVATE ugarit::dbms)
+target_compile_options(ugarit-admin PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+target_compile_options(ugarit-cli PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+target_compile_options(ugarit-server PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+
+if(UGARIT_BUILD_TESTS)
+    include(CTest)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+    add_test(
+        NAME d1_framework_pin_check
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_framework_pin.py
+            --root ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+
+    add_executable(d1_lifecycle_test tests/test_d1_lifecycle.cpp)
+    set_target_properties(d1_lifecycle_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d1_lifecycle_test PRIVATE ugarit::dbms)
+    target_compile_options(d1_lifecycle_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d1_lifecycle_test COMMAND d1_lifecycle_test)
+
+    add_executable(d1_crash_recovery_test tests/test_d1_crash_recovery.cpp)
+    set_target_properties(d1_crash_recovery_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d1_crash_recovery_test PRIVATE ugarit::dbms)
+    target_compile_options(d1_crash_recovery_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d1_crash_recovery_test COMMAND d1_crash_recovery_test)
+
+    add_executable(d2_sql_frontend_test tests/test_d2_sql_frontend.cpp)
+    set_target_properties(d2_sql_frontend_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d2_sql_frontend_test PRIVATE ugarit::dbms)
+    target_compile_options(d2_sql_frontend_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d2_sql_frontend_test COMMAND d2_sql_frontend_test)
+
+    add_executable(d3_sql_row_test tests/test_d3_sql_rows.cpp)
+    set_target_properties(d3_sql_row_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d3_sql_row_test PRIVATE ugarit::dbms)
+    target_compile_options(d3_sql_row_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d3_sql_row_test COMMAND d3_sql_row_test)
+
+    add_executable(d4_sql_security_test tests/test_d4_sql_security.cpp)
+    set_target_properties(d4_sql_security_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d4_sql_security_test PRIVATE ugarit::dbms)
+    target_compile_options(d4_sql_security_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d4_sql_security_test COMMAND d4_sql_security_test)
+
+    add_executable(d5_loopback_fixture tests/d5_loopback_fixture.cpp)
+    add_executable(d5_loopback_client tests/d5_loopback_client.cpp)
+    set_target_properties(d5_loopback_fixture d5_loopback_client PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d5_loopback_fixture PRIVATE ugarit::dbms)
+    target_link_libraries(d5_loopback_client PRIVATE ugarit::dbms OpenSSL::SSL)
+    target_compile_options(d5_loopback_fixture PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    target_compile_options(d5_loopback_client PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d5_loopback_tls_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_d5_loopback.py
+                $<TARGET_FILE:d5_loopback_fixture> $<TARGET_FILE:d5_loopback_client>)
+    add_test(NAME d5_deployment_tls_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_d5_loopback.py
+                $<TARGET_FILE:d5_loopback_fixture> $<TARGET_FILE:d5_loopback_client> deployment)
+    add_test(NAME d5_ipv6_tls_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_d5_loopback.py
+                $<TARGET_FILE:d5_loopback_fixture> $<TARGET_FILE:d5_loopback_client> ipv6)
+    set_tests_properties(d5_loopback_tls_test d5_deployment_tls_test d5_ipv6_tls_test PROPERTIES TIMEOUT 180)
+
+    add_executable(d6_abi_c17_test tests/test_d6_abi_c17.c)
+    set_target_properties(d6_abi_c17_test PROPERTIES
+        C_STANDARD 17
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_link_libraries(d6_abi_c17_test PRIVATE ugarit::client)
+    target_compile_options(d6_abi_c17_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d6_abi_c17_test COMMAND d6_abi_c17_test)
+
+    add_test(
+        NAME d6_cffi_abi_gate
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_d6_cffi_abi.py
+            --compiler ${CMAKE_C_COMPILER}
+            --header ${CMAKE_CURRENT_SOURCE_DIR}/include/ugarit/libugarit.h
+            --include-dir ${CMAKE_CURRENT_SOURCE_DIR}/include
+            --framework-include-dir ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Ugarit-Framwork/include
+    )
+
+    add_executable(d6_c17_client_e2e tests/d6_c17_client_e2e.c)
+    set_target_properties(d6_c17_client_e2e PROPERTIES
+        C_STANDARD 17
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_link_libraries(d6_c17_client_e2e PRIVATE ugarit::client)
+    target_compile_options(d6_c17_client_e2e PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    if(NOT WIN32)
+        target_link_libraries(d6_c17_client_e2e PRIVATE m)
+    endif()
+
+    add_test(
+        NAME d6_sdk_cli_e2e_test
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_d6_sdk_cli_e2e.py
+            $<TARGET_FILE:ugarit-admin>
+            $<TARGET_FILE:ugarit-server>
+            $<TARGET_FILE:ugarit-cli>
+            $<TARGET_FILE:d6_c17_client_e2e>
+    )
+    set_tests_properties(d6_sdk_cli_e2e_test PROPERTIES TIMEOUT 180)
+endif()
+
+if(UGARIT_DBMS_BUILD_FUZZER)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "The DBMS SQL parser fuzzer requires Linux and Clang")
+    endif()
+    # Compile the parser directly so its branches are visible to the fuzzer.
+    add_executable(fuzz_sql_parser tests/fuzz_sql_parser.cpp src/cpp/sql_parser.cpp)
+    target_compile_features(fuzz_sql_parser PRIVATE cxx_std_20)
+    set_target_properties(fuzz_sql_parser PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_libraries(fuzz_sql_parser PRIVATE ugarit::dbms)
+    target_compile_options(fuzz_sql_parser PRIVATE ${UGARIT_COMMON_WARNING_FLAGS}
+        -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+    target_link_options(fuzz_sql_parser PRIVATE -fsanitize=fuzzer,address,undefined)
+    if(UGARIT_BUILD_TESTS)
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sql-fuzz-generated")
+        add_test(NAME d2_sql_parser_fuzz_smoke COMMAND fuzz_sql_parser -runs=2000 -max_len=4096
+            "-dict=${CMAKE_CURRENT_SOURCE_DIR}/tests/sql_parser.dict"
+            "${CMAKE_CURRENT_BINARY_DIR}/sql-fuzz-generated"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/sql_parser_seeds")
+    endif()
+endif()
+
+include(GNUInstallDirs)
+install(TARGETS ugarit-server ugarit-admin ugarit-cli
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(TARGETS ugarit_dbms ugarit_framework
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(FILES include/ugarit/libugarit.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ugarit
+)
+install(FILES third_party/Ugarit-Framwork/include/ugarit/framework/ugarit_abi.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ugarit/framework
+)
+install(FILES README.md LICENSE
+    DESTINATION ${CMAKE_INSTALL_DOCDIR}
+)
+if(WIN32)
+    install(FILES
+        packaging/windows/Install-UgaritService.ps1
+        packaging/windows/Uninstall-UgaritService.ps1
+        packaging/windows/ugarit-server.conf.example
+        DESTINATION share/ugarit-dbms/windows
+    )
+endif()

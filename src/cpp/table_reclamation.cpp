@@ -1,0 +1,155 @@
+#include "ugarit/dbms/database.hpp"
+#include "storage_reclamation.hpp"
+
+#include <string>
+#include <vector>
+
+namespace ugarit::dbms {
+namespace {
+
+using framework::MvccRow;
+using framework::MvccTransaction;
+using framework::Status;
+using Bytes = std::vector<std::uint8_t>;
+
+constexpr std::size_t cleanup_page_rows = 64U;
+// WalEngine::append_batch includes the batch header and BEGIN/COMMIT framing.
+// MVCC stores a length-prefixed key and, for PUT, a length-prefixed value.
+constexpr std::size_t transaction_framing = 120U;
+constexpr std::size_t delete_framing = 44U;
+constexpr std::size_t put_framing = 48U;
+constexpr std::size_t put_record_framing = 20U;
+constexpr std::size_t cursor_header = 2U;
+constexpr std::uint8_t initial_format = 1U;
+constexpr std::uint8_t cursor_format = 2U;
+
+Status corruption() {
+    return Status::Error(UGARIT_ERR_CORRUPTION, framework::StatusDetail::NONE, "Invalid retirement marker");
+}
+
+Status read_ranges(std::string_view marker, std::vector<std::string> &ranges) {
+    if (marker.starts_with(storage::retired_tables)) {
+        const auto id = marker.substr(storage::retired_tables.size());
+        if (!storage::valid_number(id)) return corruption();
+        const auto suffix = std::string(id) + "/";
+        ranges = {"__sys/auth/grants/" + suffix, "__idx/" + suffix, "__row/" + suffix};
+        return Status::Ok();
+    }
+    if (!marker.starts_with(storage::retired_indexes)) return corruption();
+    const auto index = marker.substr(storage::retired_indexes.size());
+    const auto separator = index.find('/');
+    if (separator == std::string_view::npos || !storage::valid_number(index.substr(0, separator))) {
+        return corruption();
+    }
+    const auto physical_name = index.substr(separator + 1U);
+    if (physical_name.empty() || physical_name.size() > 128U ||
+        physical_name.find('\0') != std::string_view::npos ||
+        (physical_name.starts_with('/') ? !storage::valid_number(physical_name.substr(1U)) :
+                                          physical_name.find('/') != std::string_view::npos)) {
+        return corruption();
+    }
+    ranges = {"__idx/" + std::string(index) + "/"};
+    return Status::Ok();
+}
+
+Status stage_reclamation(MvccTransaction &tx, framework::MvccStore &store,
+                         const framework::WalConfig &wal, const MvccRow &marker,
+                         const std::vector<std::string> &ranges) {
+    const bool index_job = marker.key.starts_with(storage::retired_indexes);
+    const bool has_cursor = marker.value.size() >= cursor_header && marker.value.front() == cursor_format;
+    if (!has_cursor && marker.value != Bytes{initial_format}) return corruption();
+
+    std::size_t phase = has_cursor ? marker.value[1] : 0U;
+    if (phase >= ranges.size()) return corruption();
+    // An index's bare logical key can be reused by its replacement generation.
+    // Always exclude it when reclaiming an individual index.
+    std::string after = index_job || has_cursor ? ranges[phase] : std::string{};
+    if (has_cursor) {
+        after.append(reinterpret_cast<const char *>(marker.value.data() + cursor_header),
+                     marker.value.size() - cursor_header);
+    }
+    std::vector<MvccRow> entries;
+    for (; phase < ranges.size(); ++phase) {
+        auto status = store.scan_prefix_page(tx, ranges[phase], after, cleanup_page_rows, &entries);
+        if (!status.ok()) return status;
+        if (!entries.empty()) break;
+        after.clear();
+    }
+    if (entries.empty()) return store.del(tx, marker.key);
+
+    const auto &prefix = ranges[phase];
+    const std::size_t limit = wal.max_group_commit_batch_bytes;
+    std::size_t used = transaction_framing;
+    std::size_t deleted = 0;
+    for (const auto &entry : entries) {
+        const auto delete_bytes = delete_framing + entry.key.size();
+        const auto progress_bytes = marker.key.size() + cursor_header + entry.key.size() - prefix.size();
+        if (used > limit || delete_bytes > limit - used ||
+            put_framing + progress_bytes > limit - used - delete_bytes ||
+            put_record_framing + progress_bytes > wal.max_record_bytes) break;
+        auto status = store.del(tx, entry.key);
+        if (!status.ok()) return status;
+        used += delete_bytes;
+        ++deleted;
+    }
+    if (deleted == 0) {
+        // A custom, tight WAL limit may fit one large deletion but no cursor
+        // update in that batch. Delete safely, keeping the previous cursor.
+        if (transaction_framing + delete_framing + entries.front().key.size() <= limit) {
+            return store.del(tx, entries.front().key);
+        }
+        return Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, framework::StatusDetail::NONE,
+                             "WAL limit too small for one retired storage key");
+    }
+    const auto &last = entries[deleted - 1U].key;
+    Bytes progress{cursor_format, static_cast<std::uint8_t>(phase)};
+    progress.insert(progress.end(), last.begin() + static_cast<std::ptrdiff_t>(prefix.size()), last.end());
+    // The same WAL transaction records deletions and their resume position.
+    return store.put(tx, marker.key, progress);
+}
+
+} // namespace
+
+Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &drop) {
+    framework::TableSchema table;
+    auto status = catalog_->detach_table(tx, drop.table.text, table);
+    if (!status.ok()) return status;
+    // The marker and metadata removal commit together. Recovery can therefore
+    // find orphaned data without ever mistaking a live table for a dropped one.
+    return store_->put(tx, std::string(storage::retired_tables) + std::to_string(table.table_id), {initial_format});
+}
+
+Status Database::reclaim_dropped_tables(std::size_t max_batches, std::size_t *out_batches) {
+    std::lock_guard lock(lifecycle_mu_);
+    return reclaim_dropped_tables_locked(max_batches, out_batches);
+}
+
+Status Database::reclaim_dropped_tables_locked(std::size_t max_batches, std::size_t *out_batches) {
+    if (out_batches) *out_batches = 0;
+    if (!open_ || !store_) {
+        return Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, "Database is not open");
+    }
+    for (std::size_t batch = 0; batch < max_batches; ++batch) {
+        MvccTransaction tx;
+        auto status = store_->begin(&tx);
+        if (!status.ok()) return status;
+        std::vector<MvccRow> jobs;
+        status = store_->scan_prefix_page(tx, storage::retired_indexes, {}, 1U, &jobs);
+        if (!status.ok()) return status;
+        if (jobs.empty()) {
+            status = store_->scan_prefix_page(tx, storage::retired_tables, {}, 1U, &jobs);
+            if (!status.ok() || jobs.empty()) return status;
+        }
+        std::vector<std::string> ranges;
+        status = read_ranges(jobs.front().key, ranges);
+        if (!status.ok()) return status;
+        status = stage_reclamation(tx, *store_, wal_config_, jobs.front(), ranges);
+        if (!status.ok()) return status;
+        status = store_->commit(tx);
+        if (!status.ok()) return status;
+        if (out_batches) ++(*out_batches);
+    }
+    return Status::Ok();
+}
+
+} // namespace ugarit::dbms

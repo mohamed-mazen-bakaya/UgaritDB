@@ -1,0 +1,561 @@
+#include "ugarit/dbms/database.hpp"
+#include "ugarit/dbms/tls_server.hpp"
+#include "ugarit/framework/crypto_openssl.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#include <wincrypt.h>
+#include <aclapi.h>
+#include <filesystem>
+#else
+#include <poll.h>
+#include <unistd.h>
+#endif
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace fw = ugarit::framework;
+using ugarit::dbms::ClientCertificateMode;
+using ugarit::dbms::Database;
+using ugarit::dbms::DatabaseConfig;
+using ugarit::dbms::SqlSession;
+using ugarit::dbms::TlsServer;
+using ugarit::dbms::TlsServerConfig;
+
+namespace {
+
+std::atomic<bool> g_stop_requested{false};
+
+void handle_signal(int) {
+    g_stop_requested.store(true, std::memory_order_relaxed);
+}
+
+#ifdef _WIN32
+BOOL WINAPI handle_console_ctrl(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+        g_stop_requested.store(true, std::memory_order_relaxed);
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
+struct SecretString {
+    std::string value;
+    void clear_now() noexcept {
+        if (!value.empty()) {
+            ugarit_crypto_cleanse(value.data(), value.size());
+            value.clear();
+            value.shrink_to_fit();
+        }
+    }
+    ~SecretString() { clear_now(); }
+};
+
+struct ServerOptions {
+    std::string data_dir;
+    std::string listen_addr = "127.0.0.1";
+    std::string cert_file;
+    std::string key_file;
+    std::string client_ca;
+    std::string admin_user;
+    std::string dpapi_pw_file;
+    std::string service_name = "UgaritDBMS";
+    bool admin_pw_stdin = false;
+    bool exit_on_eof = false;
+    bool windows_service = false;
+    std::uint32_t port = 0;
+    std::uint32_t workers = 8;
+    std::uint32_t queue_cap = 16;
+    fw::KeyStoreProtection ks_mode = fw::KeyStoreProtection::AUTO;
+    ClientCertificateMode cert_mode = ClientCertificateMode::none;
+};
+
+bool parse_u32(std::string_view s, std::uint32_t &out) {
+    if (s.empty()) return false;
+    std::uint64_t v = 0;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+        v = v * 10ULL + static_cast<std::uint64_t>(ch - '0');
+        if (v > UINT32_MAX) return false;
+    }
+    out = static_cast<std::uint32_t>(v);
+    return true;
+}
+
+bool parse_protection(std::string_view s, fw::KeyStoreProtection &out) {
+    if (s == "auto") { out = fw::KeyStoreProtection::AUTO; return true; }
+    if (s == "dpapi") { out = fw::KeyStoreProtection::DPAPI_USER; return true; }
+    if (s == "file0600") { out = fw::KeyStoreProtection::FILE_0600; return true; }
+    return false;
+}
+
+bool parse_client_cert_mode(std::string_view s, ClientCertificateMode &out) {
+    if (s == "none") { out = ClientCertificateMode::none; return true; }
+    if (s == "optional") { out = ClientCertificateMode::optional; return true; }
+    if (s == "required") { out = ClientCertificateMode::required; return true; }
+    return false;
+}
+
+std::string_view trim_sv(std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+bool load_config_file(const std::string &path, ServerOptions &opts) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        std::cerr << "ERROR: cannot open config file: " << path << '\n';
+        return false;
+    }
+    const auto sz = in.tellg();
+    if (sz < 0 || sz > 65536) {
+        std::cerr << "ERROR: config file size out of range: " << path << '\n';
+        return false;
+    }
+    std::string content(static_cast<std::size_t>(sz), '\0');
+    in.seekg(0);
+    if (sz > 0 && !in.read(content.data(), sz)) {
+        std::cerr << "ERROR: failed reading config file: " << path << '\n';
+        return false;
+    }
+
+    std::size_t pos = 0;
+    std::size_t line_no = 0;
+    while (pos < content.size()) {
+        std::size_t nl = content.find('\n', pos);
+        if (nl == std::string::npos) nl = content.size();
+        ++line_no;
+        const std::string_view line = trim_sv(std::string_view(content).substr(pos, nl - pos));
+        pos = nl + 1U;
+        if (line.empty() || line.front() == '#') continue;
+        const std::size_t eq = line.find('=');
+        if (eq == std::string_view::npos) {
+            std::cerr << "ERROR: invalid config line " << line_no << " in " << path << '\n';
+            return false;
+        }
+        const std::string_view key = trim_sv(line.substr(0, eq));
+        std::string_view val = trim_sv(line.substr(eq + 1U));
+        if (val.size() >= 2U && ((val.front() == '"' && val.back() == '"') ||
+                                 (val.front() == '\'' && val.back() == '\''))) {
+            val = val.substr(1, val.size() - 2U);
+        }
+        if (key == "data_dir") opts.data_dir = std::string(val);
+        else if (key == "listen") opts.listen_addr = std::string(val);
+        else if (key == "cert") opts.cert_file = std::string(val);
+        else if (key == "key") opts.key_file = std::string(val);
+        else if (key == "client_ca") opts.client_ca = std::string(val);
+        else if (key == "admin_user") opts.admin_user = std::string(val);
+        else if (key == "admin_password_dpapi_file") opts.dpapi_pw_file = std::string(val);
+        else if (key == "service_name") opts.service_name = std::string(val);
+        else if (key == "port") {
+            if (!parse_u32(val, opts.port) || opts.port > UINT16_MAX) {
+                std::cerr << "ERROR: invalid port in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "workers") {
+            if (!parse_u32(val, opts.workers)) {
+                std::cerr << "ERROR: invalid workers in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "queue") {
+            if (!parse_u32(val, opts.queue_cap)) {
+                std::cerr << "ERROR: invalid queue in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "keystore_mode") {
+            if (!parse_protection(val, opts.ks_mode)) {
+                std::cerr << "ERROR: invalid keystore_mode in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "client_cert_mode") {
+            if (!parse_client_cert_mode(val, opts.cert_mode)) {
+                std::cerr << "ERROR: invalid client_cert_mode in config line " << line_no << '\n';
+                return false;
+            }
+        } else {
+            std::cerr << "ERROR: unknown config key '" << key << "' on line " << line_no << '\n';
+            return false;
+        }
+    }
+    return true;
+}
+
+#ifdef _WIN32
+bool verify_owner_only_acl(HANDLE file) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        return false;
+    }
+    PACL acl = nullptr;
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                        &owner, nullptr, &acl, nullptr, &descriptor) != ERROR_SUCCESS) {
+        return false;
+    }
+    std::unique_ptr<void, decltype(&LocalFree)> descriptor_guard(descriptor, LocalFree);
+    HANDLE token = nullptr;
+    if (!acl || !IsValidAcl(acl) || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    std::unique_ptr<void, decltype(&CloseHandle)> token_guard(token, CloseHandle);
+    alignas(TOKEN_USER) std::array<BYTE, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> storage{};
+    DWORD returned = 0;
+    if (!GetTokenInformation(token, TokenUser, storage.data(), static_cast<DWORD>(storage.size()), &returned)) {
+        return false;
+    }
+    PSID user = reinterpret_cast<TOKEN_USER *>(storage.data())->User.Sid;
+    const auto trusted = [user](PSID sid) {
+        return sid && IsValidSid(sid) && (EqualSid(sid, user) ||
+               IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid));
+    };
+    if (!trusted(owner)) return false;
+    for (DWORD i = 0; i < acl->AceCount; ++i) {
+        void *ace = nullptr;
+        if (!GetAce(acl, i, &ace)) return false;
+        const auto *header = static_cast<ACE_HEADER *>(ace);
+        if ((header->AceFlags & INHERIT_ONLY_ACE) || header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            !trusted(&static_cast<ACCESS_ALLOWED_ACE *>(ace)->SidStart)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool read_dpapi_password_file(const std::string &path, SecretString &out_secret) {
+    const std::wstring wpath = std::filesystem::path(path).wstring();
+    HANDLE handle = CreateFileW(wpath.c_str(), GENERIC_READ | READ_CONTROL,
+                                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    std::unique_ptr<void, decltype(&CloseHandle)> guard(handle, CloseHandle);
+    if (!verify_owner_only_acl(handle)) return false;
+
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(handle, &fsz) || fsz.QuadPart <= 0 || fsz.QuadPart > 65536) return false;
+    std::vector<BYTE> cipher(static_cast<std::size_t>(fsz.QuadPart));
+    DWORD got = 0;
+    if (!ReadFile(handle, cipher.data(), static_cast<DWORD>(cipher.size()), &got, nullptr) ||
+        got != cipher.size()) {
+        return false;
+    }
+
+    DATA_BLOB in_blob{};
+    in_blob.pbData = cipher.data();
+    in_blob.cbData = static_cast<DWORD>(cipher.size());
+    DATA_BLOB out_blob{};
+    if (!CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+        return false;
+    }
+    struct BlobGuard {
+        DATA_BLOB &b;
+        ~BlobGuard() {
+            if (b.pbData) {
+                ugarit_crypto_cleanse(b.pbData, b.cbData);
+                LocalFree(b.pbData);
+            }
+        }
+    } bg{out_blob};
+    if (out_blob.cbData == 0) return false;
+    out_secret.value.assign(reinterpret_cast<const char *>(out_blob.pbData), out_blob.cbData);
+    return !out_secret.value.empty();
+}
+#endif
+
+int usage() {
+    std::cerr
+        << "Usage: ugarit-server [--config <path>] --data-dir <dir> --cert <pem> --key <pem> --admin-user <u> (--admin-password-stdin | --admin-password-dpapi-file <path>) [options]\n"
+        << "Options:\n"
+        << "  --config <path>                 Load key=value settings file\n"
+        << "  --listen <ip>                   IPv4/IPv6 listen address (default: 127.0.0.1)\n"
+        << "  --port <n>                      TCP port (default: 0 = ephemeral)\n"
+        << "  --client-ca <pem>               Optional CA for client certificates\n"
+        << "  --client-cert-mode none|optional|required\n"
+        << "  --workers <n>                   Connection worker threads (default: 8)\n"
+        << "  --queue <n>                     Queued connections (default: 16)\n"
+        << "  --keystore-mode auto|dpapi|file0600\n"
+        << "  --admin-password-dpapi-file <p> Read DPAPI-encrypted admin password file (Windows)\n"
+        << "  --windows-service               Run as a Windows Service (requires DPAPI password file)\n"
+        << "  --service-name <name>           Windows Service name (default: UgaritDBMS)\n"
+        << "  --exit-on-stdin-eof             Shut down cleanly when stdin closes\n";
+    return 2;
+}
+
+int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t)> &on_ready) {
+    SecretString admin_pw;
+    if (opts.admin_pw_stdin) {
+        if (!std::getline(std::cin, admin_pw.value)) {
+            std::cerr << "ERROR: failed to read admin password from stdin\n";
+            return 2;
+        }
+        if (!admin_pw.value.empty() && admin_pw.value.back() == '\r') admin_pw.value.pop_back();
+        if (admin_pw.value.empty()) {
+            std::cerr << "ERROR: admin password must not be empty\n";
+            return 2;
+        }
+    } else {
+#ifdef _WIN32
+        if (!read_dpapi_password_file(opts.dpapi_pw_file, admin_pw)) {
+            std::cerr << "ERROR: failed to read or verify DPAPI admin password file\n";
+            return 1;
+        }
+#else
+        std::cerr << "ERROR: --admin-password-dpapi-file is only supported on Windows\n";
+        return 2;
+#endif
+    }
+
+    DatabaseConfig db_cfg;
+    db_cfg.data_dir = opts.data_dir;
+    db_cfg.keystore_protection = opts.ks_mode;
+    Database db;
+    auto st = db.open(db_cfg);
+    if (!st.ok()) {
+        admin_pw.clear_now();
+        std::cerr << "OPEN ERROR code=" << st.code << " message=" << st.message << '\n';
+        return 1;
+    }
+
+    SqlSession admin_session;
+    st = db.authenticate(opts.admin_user, admin_pw.value, admin_session);
+    admin_pw.clear_now();
+    if (!st.ok()) {
+        std::cerr << "AUTH ERROR code=" << st.code << " message=" << st.message << '\n';
+        (void)db.close();
+        return 1;
+    }
+
+    TlsServerConfig srv_cfg;
+    srv_cfg.certificate_file = opts.cert_file;
+    srv_cfg.private_key_file = opts.key_file;
+    srv_cfg.port = static_cast<std::uint16_t>(opts.port);
+    srv_cfg.connection_workers = opts.workers;
+    srv_cfg.queued_connections = opts.queue_cap;
+    srv_cfg.client_certificates = opts.cert_mode;
+    srv_cfg.client_ca_file = opts.client_ca;
+
+    TlsServer server;
+    st = server.start(db, admin_session, srv_cfg, opts.listen_addr);
+    if (!st.ok()) {
+        std::cerr << "SERVER ERROR code=" << st.code << " message=" << st.message << '\n';
+        (void)db.close();
+        return 1;
+    }
+
+    if (on_ready) {
+        on_ready(server.port());
+    }
+
+    if (opts.exit_on_eof && !opts.windows_service) {
+#ifdef _WIN32
+        HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+        const DWORD ftype = (h_in != INVALID_HANDLE_VALUE && h_in != nullptr) ? GetFileType(h_in) : FILE_TYPE_UNKNOWN;
+        while (!g_stop_requested.load(std::memory_order_relaxed)) {
+            if (ftype == FILE_TYPE_PIPE) {
+                DWORD avail = 0;
+                if (!PeekNamedPipe(h_in, nullptr, 0, nullptr, &avail, nullptr)) {
+                    break;
+                }
+                if (avail > 0) {
+                    char sink[256];
+                    DWORD got = 0;
+                    if (!ReadFile(h_in, sink, sizeof(sink), &got, nullptr) || got == 0) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+#else
+        while (!g_stop_requested.load(std::memory_order_relaxed)) {
+            pollfd pfd{STDIN_FILENO, POLLIN, 0};
+            const int prc = ::poll(&pfd, 1, 50);
+            if (prc > 0) {
+                if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                    break;
+                }
+                if (pfd.revents & POLLIN) {
+                    char sink[256];
+                    const ssize_t got = ::read(STDIN_FILENO, sink, sizeof(sink));
+                    if (got == 0) {
+                        break;
+                    }
+                }
+            }
+        }
+#endif
+    } else {
+        while (!g_stop_requested.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+
+    server.stop();
+    st = db.close();
+    if (!st.ok()) {
+        std::cerr << "CLOSE ERROR code=" << st.code << " message=" << st.message << '\n';
+        return 1;
+    }
+    return 0;
+}
+
+#ifdef _WIN32
+const ServerOptions *g_service_opts = nullptr;
+SERVICE_STATUS_HANDLE g_svc_status_handle = nullptr;
+SERVICE_STATUS g_svc_status{};
+
+void set_service_state(DWORD state, DWORD exit_code, DWORD wait_hint_ms) noexcept {
+    if (!g_svc_status_handle) return;
+    g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_status.dwCurrentState = state;
+    g_svc_status.dwWin32ExitCode = exit_code;
+    g_svc_status.dwWaitHint = wait_hint_ms;
+    g_svc_status.dwControlsAccepted = (state == SERVICE_RUNNING)
+                                          ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
+                                          : 0;
+    SetServiceStatus(g_svc_status_handle, &g_svc_status);
+}
+
+DWORD WINAPI service_ctrl_handler(DWORD control, DWORD, LPVOID, LPVOID) noexcept {
+    if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
+        g_stop_requested.store(true, std::memory_order_relaxed);
+        set_service_state(SERVICE_STOP_PENDING, NO_ERROR, 15000);
+        return NO_ERROR;
+    }
+    if (control == SERVICE_CONTROL_INTERROGATE) {
+        return NO_ERROR;
+    }
+    return ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+void WINAPI service_main(DWORD, LPWSTR *) {
+    if (!g_service_opts) return;
+    const std::wstring wname(g_service_opts->service_name.begin(), g_service_opts->service_name.end());
+    g_svc_status_handle = RegisterServiceCtrlHandlerExW(wname.c_str(), service_ctrl_handler, nullptr);
+    if (!g_svc_status_handle) return;
+    set_service_state(SERVICE_START_PENDING, NO_ERROR, 10000);
+    const int rc = run_server(*g_service_opts, [](std::uint16_t) {
+        set_service_state(SERVICE_RUNNING, NO_ERROR, 0);
+    });
+    set_service_state(SERVICE_STOPPED, rc == 0 ? NO_ERROR : ERROR_SERVICE_SPECIFIC_ERROR, 0);
+}
+#endif
+
+} // namespace
+
+int main(int argc, char **argv) {
+    ServerOptions opts;
+    std::string config_path;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--config") {
+            if (i + 1 >= argc) return usage();
+            config_path = argv[++i];
+        }
+    }
+    if (!config_path.empty() && !load_config_file(config_path, opts)) {
+        return 2;
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        auto need_val = [&](std::string &dst) -> bool {
+            if (i + 1 >= argc) return false;
+            dst = argv[++i];
+            return true;
+        };
+        if (arg == "--config") { std::string ignored; if (!need_val(ignored)) return usage(); }
+        else if (arg == "--data-dir") { if (!need_val(opts.data_dir)) return usage(); }
+        else if (arg == "--listen") { if (!need_val(opts.listen_addr)) return usage(); }
+        else if (arg == "--cert") { if (!need_val(opts.cert_file)) return usage(); }
+        else if (arg == "--key") { if (!need_val(opts.key_file)) return usage(); }
+        else if (arg == "--client-ca") { if (!need_val(opts.client_ca)) return usage(); }
+        else if (arg == "--admin-user") { if (!need_val(opts.admin_user)) return usage(); }
+        else if (arg == "--admin-password-dpapi-file") { if (!need_val(opts.dpapi_pw_file)) return usage(); }
+        else if (arg == "--service-name") { if (!need_val(opts.service_name)) return usage(); }
+        else if (arg == "--admin-password-stdin") { opts.admin_pw_stdin = true; }
+        else if (arg == "--exit-on-stdin-eof") { opts.exit_on_eof = true; }
+        else if (arg == "--windows-service") { opts.windows_service = true; }
+        else if (arg == "--port") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.port) || opts.port > UINT16_MAX) return usage();
+        } else if (arg == "--workers") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.workers)) return usage();
+        } else if (arg == "--queue") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.queue_cap)) return usage();
+        } else if (arg == "--keystore-mode") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_protection(tmp, opts.ks_mode)) return usage();
+        } else if (arg == "--client-cert-mode") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_client_cert_mode(tmp, opts.cert_mode)) return usage();
+        } else {
+            return usage();
+        }
+    }
+
+    if (opts.data_dir.empty() || opts.cert_file.empty() || opts.key_file.empty() || opts.admin_user.empty()) {
+        return usage();
+    }
+    if (opts.admin_pw_stdin != opts.dpapi_pw_file.empty()) {
+        return usage();
+    }
+    if (opts.workers == 0U || opts.workers > 64U || opts.queue_cap == 0U || opts.queue_cap > 256U) {
+        return usage();
+    }
+    if (opts.cert_mode != ClientCertificateMode::none && opts.client_ca.empty()) {
+        return usage();
+    }
+    if (opts.windows_service) {
+        if (opts.dpapi_pw_file.empty() || opts.service_name.empty()) {
+            std::cerr << "ERROR: --windows-service requires --admin-password-dpapi-file and --service-name\n";
+            return 2;
+        }
+#ifdef _WIN32
+        g_service_opts = &opts;
+        std::wstring wname(opts.service_name.begin(), opts.service_name.end());
+        SERVICE_TABLE_ENTRYW table[] = {
+            {wname.data(), service_main},
+            {nullptr, nullptr},
+        };
+        if (!StartServiceCtrlDispatcherW(table)) {
+            std::cerr << "ERROR: StartServiceCtrlDispatcherW failed (err=" << GetLastError() << ")\n";
+            return 1;
+        }
+        return 0;
+#else
+        std::cerr << "ERROR: --windows-service is only supported on Windows\n";
+        return 2;
+#endif
+    }
+
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+#ifdef _WIN32
+    SetConsoleCtrlHandler(handle_console_ctrl, TRUE);
+#endif
+
+    return run_server(opts, [](std::uint16_t bound_port) {
+        std::cout << "READY " << bound_port << std::endl;
+    });
+}

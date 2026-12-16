@@ -1,0 +1,1 @@
+INSERT INTO stock (id, label) VALUES (10, 'available'), (11, NULL);

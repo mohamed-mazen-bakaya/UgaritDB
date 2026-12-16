@@ -1,0 +1,16 @@
+build/
+.cache/
+*.user
+.vs/
+*.pdb
+*.ilk
+__pycache__/
+*.pyc
+pdf/
+archived-PDF/
+releases-zips/
+*.pdf
+*.zip
+*.docx
+~*
+Ugarit Database Management System.txt

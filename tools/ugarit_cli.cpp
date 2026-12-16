@@ -1,0 +1,203 @@
+#include "ugarit/libugarit.h"
+#include "ugarit/framework/crypto_openssl.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <string_view>
+
+namespace {
+
+struct SecretString {
+    std::string value;
+    void clear_now() noexcept {
+        if (!value.empty()) {
+            ugarit_crypto_cleanse(value.data(), value.size());
+            value.clear();
+            value.shrink_to_fit();
+        }
+    }
+    ~SecretString() { clear_now(); }
+};
+
+bool parse_u32(std::string_view s, std::uint32_t &out) {
+    if (s.empty()) return false;
+    std::uint64_t v = 0;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+        v = v * 10ULL + static_cast<std::uint64_t>(ch - '0');
+        if (v > UINT32_MAX) return false;
+    }
+    out = static_cast<std::uint32_t>(v);
+    return true;
+}
+
+int usage() {
+    std::cerr
+        << "Usage: ugarit-cli --port <port> --ca <pem> --user <name> (--password-stdin | env UGARIT_PASSWORD) [options]\n"
+        << "Options:\n"
+        << "  --host <addr>       Server IP/hostname (default: 127.0.0.1)\n"
+        << "  --cert <pem>        Optional client mTLS certificate\n"
+        << "  --key <pem>         Optional client mTLS private key\n"
+        << "  --alpn <proto>      ALPN protocol (default: ugarit-dbms-v1)\n"
+        << "  --timeout-ms <n>    I/O timeout in ms (default: 30000)\n"
+        << "  --sql <stmt>        Execute one SQL statement and exit (otherwise read lines from stdin)\n";
+    return 2;
+}
+
+void print_result(const ugarit_result_t *res) {
+    const std::size_t cols = ugarit_result_column_count(res);
+    const std::size_t rows = ugarit_result_row_count(res);
+    if (cols == 0U) {
+        std::cout << "OK affected_rows=" << ugarit_result_affected_rows(res) << '\n';
+        return;
+    }
+    for (std::size_t c = 0; c < cols; ++c) {
+        if (c > 0U) std::cout << '\t';
+        const char *name = ugarit_result_column_name(res, c);
+        std::cout << (name ? name : "");
+    }
+    std::cout << '\n';
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t c = 0; c < cols; ++c) {
+            if (c > 0U) std::cout << '\t';
+            const std::uint8_t vt = ugarit_result_value_type(res, r, c);
+            if (vt == UGARIT_VAL_NULL) {
+                std::cout << "NULL";
+            } else if (vt == UGARIT_VAL_BOOL) {
+                int v = 0;
+                (void)ugarit_result_get_bool(res, r, c, &v);
+                std::cout << (v ? "true" : "false");
+            } else if (vt == UGARIT_VAL_INT64) {
+                std::int64_t v = 0;
+                (void)ugarit_result_get_int64(res, r, c, &v);
+                std::cout << v;
+            } else if (vt == UGARIT_VAL_DOUBLE) {
+                double v = 0.0;
+                (void)ugarit_result_get_double(res, r, c, &v);
+                std::cout << v;
+            } else if (vt == UGARIT_VAL_TEXT) {
+                const char *txt = nullptr;
+                std::size_t len = 0;
+                (void)ugarit_result_get_text(res, r, c, &txt, &len);
+                std::cout.write(txt, static_cast<std::streamsize>(len));
+            }
+        }
+        std::cout << '\n';
+    }
+}
+
+bool execute_one(ugarit_client_t *client, const std::string &sql) {
+    ugarit_result_t *res = nullptr;
+    const ugarit_status_t st = ugarit_client_execute(client, sql.data(), sql.size(), &res);
+    if (st != UGARIT_OK) {
+        std::uint32_t detail = 0;
+        char msg[256]{};
+        (void)ugarit_client_last_error(client, &detail, msg, sizeof(msg));
+        std::cerr << "SQL ERROR code=" << st << " detail=" << detail << " message=" << msg << '\n';
+        return false;
+    }
+    print_result(res);
+    ugarit_result_free(res);
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    std::string host = "127.0.0.1";
+    std::string ca_file;
+    std::string cert_file;
+    std::string key_file;
+    std::string user;
+    std::string alpn;
+    std::string single_sql;
+    bool has_single_sql = false;
+    bool password_stdin = false;
+    std::uint32_t port = 0;
+    std::uint32_t timeout_ms = 30000U;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        auto need_val = [&](std::string &dst) -> bool {
+            if (i + 1 >= argc) return false;
+            dst = argv[++i];
+            return true;
+        };
+        if (arg == "--host") { if (!need_val(host)) return usage(); }
+        else if (arg == "--port") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, port) || port == 0U || port > UINT16_MAX) return usage();
+        } else if (arg == "--ca") { if (!need_val(ca_file)) return usage(); }
+        else if (arg == "--cert") { if (!need_val(cert_file)) return usage(); }
+        else if (arg == "--key") { if (!need_val(key_file)) return usage(); }
+        else if (arg == "--user") { if (!need_val(user)) return usage(); }
+        else if (arg == "--alpn") { if (!need_val(alpn)) return usage(); }
+        else if (arg == "--timeout-ms") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, timeout_ms)) return usage();
+        } else if (arg == "--sql") {
+            if (!need_val(single_sql)) return usage();
+            has_single_sql = true;
+        } else if (arg == "--password-stdin") {
+            password_stdin = true;
+        } else {
+            return usage();
+        }
+    }
+
+    if (port == 0U || ca_file.empty() || user.empty()) return usage();
+    if (cert_file.empty() != key_file.empty()) return usage();
+
+    SecretString password;
+    if (password_stdin) {
+        if (!std::getline(std::cin, password.value)) {
+            std::cerr << "ERROR: failed to read password from stdin\n";
+            return 2;
+        }
+        if (!password.value.empty() && password.value.back() == '\r') password.value.pop_back();
+    } else if (const char *env_pw = std::getenv("UGARIT_PASSWORD")) {
+        password.value = env_pw;
+    } else {
+        return usage();
+    }
+
+    ugarit_connect_options_t opts{};
+    opts.host = host.c_str();
+    opts.port = static_cast<std::uint16_t>(port);
+    opts.ca_file = ca_file.c_str();
+    opts.client_cert_file = cert_file.empty() ? nullptr : cert_file.c_str();
+    opts.client_key_file = key_file.empty() ? nullptr : key_file.c_str();
+    opts.username = user.c_str();
+    opts.password = password.value.c_str();
+    opts.alpn_protocol = alpn.empty() ? nullptr : alpn.c_str();
+    opts.io_timeout_ms = timeout_ms;
+
+    ugarit_client_t *client = nullptr;
+    const ugarit_status_t cst = ugarit_client_connect(&opts, &client);
+    password.clear_now();
+    if (cst != UGARIT_OK || !client) {
+        std::cerr << "CONNECT ERROR code=" << cst << '\n';
+        return 1;
+    }
+
+    bool ok = true;
+    if (has_single_sql) {
+        ok = execute_one(client, single_sql);
+    } else {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (!execute_one(client, line)) {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    ugarit_client_close(client);
+    return ok ? 0 : 1;
+}

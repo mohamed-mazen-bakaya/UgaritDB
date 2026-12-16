@@ -1,0 +1,292 @@
+# Ugarit-DBMS
+
+Ugarit-DBMS is a durable in-memory relational engine for transactions and analytics built over **Ugarit-Framwork** (`C23` OS/crypto/framing + `C++20` WAL, MVCC, catalog, checkpoint, backup, and SCRAM/TLS).
+
+## Release v1 Roadmap
+- **D1 — Database Lifecycle:** Open, recover, checkpoint, orphan sweep, and online backup/restore over `Ugarit-Framwork`.
+- **D2 — Real SQL Front-End:** Quote-aware lexer, recursive-descent AST parser, binder (`NULL` vs `'NULL'`), UgaritScript `U0` hooks.
+- **D3 — Row Engine & MVCC:** Memory-resident rows/indexes, Snapshot Isolation (`First-Updater-Wins`).
+- **D4 — RBAC & Security:** Account and role lifecycle, `GRANT`/`REVOKE`, `127.0.0.1` default bind, mandatory bootstrap credentials.
+- **D5 — TLS 1.3 Server & Pool:** Wire Protocol v1, SCRAM-SHA-256 (`600,000` default / `100,000` floor), `PLUS` no-downgrade, bounded queues.
+- **D6 — C17-Safe Client SDK & CLIs:** `include/ugarit/libugarit.h` (`-std=c17` + `cffi`, TLS 1.3 + SCRAM-SHA-256-PLUS), `ugarit-cli`, `ugarit-admin`, and `ugarit-server`.
+
+## Embedded transaction lifecycle
+
+Use Database::begin_transaction(), commit_transaction(), and
+abort_transaction() for caller-managed SQL transactions. Database::close()
+returns WRITE_BUSY while any read or write transaction is active and leaves
+the database open. Commit or abort those transactions before retrying close.
+Keep the Database alive while using it. Coordinate direct access through the
+borrowed store, catalog, and WAL pointers with database shutdown.
+
+Each write transaction must fit in one WAL batch, including record overhead.
+The default limit is 20 MiB. Split bulk inserts into smaller transactions.
+Repeat DELETE FROM table LIMIT n in separate transactions to empty a large
+table. Choose n based on the row keys, indexes, and configured WAL budget.
+A commit rejected for its size leaves the database contents intact.
+
+DROP TABLE and DROP INDEX retire the catalog object and record a durable
+cleanup marker in the same transaction. Old snapshots retain their view.
+A replacement table receives a fresh ID. A same-name index created while its
+old physical range is queued receives a distinct range. The authenticated
+SQL drops and checkpoints each attempt one cleanup batch. The database also
+runs one bounded batch every 250 ms on host storage, including after a reopen.
+Set `DatabaseConfig::automatic_reclamation` to override the default. Custom
+filesystems must opt in and support concurrent callbacks. Operators can check
+`Database::stats().reclamation_status`. For manual maintenance, call
+`Database::reclaim_dropped_tables(max_batches, &completed)` until no batches
+complete. Both modes process retired tables and indexes.
+
+Normal maintenance batches record their range and resume key in the same WAL
+transaction as their deletions. Restart continues after the last committed
+key. D4-r3 reads existing D4 retirement markers. A custom WAL limit that
+fits a single deletion without room for a cursor update can still reclaim
+that key, then retry from the prior cursor. Use D4-r3 or later to reopen a
+database that has written the updated markers or reused an index name while
+its old range was queued.
+
+Row statements hold a shared database lifecycle lock. Administrative SQL,
+schema changes, and lifecycle operations take an exclusive lock. WAL commits
+still have a defined durable order. Use a separate transaction for each
+concurrent caller.
+
+## D2 SQL front end
+
+The C++20 API in `ugarit/dbms/sql.hpp` parses one statement of up to 1 MiB. The
+initial grammar covers `CREATE [ROW] TABLE`, `DROP TABLE`, multi-row
+`INSERT ... VALUES`, and single-table `SELECT` with an optional equality or
+`IS [NOT] NULL` predicate. Unquoted names fold to lowercase. Double-quoted
+names preserve case, and single-quoted strings remain text, including `'NULL'`.
+New names, string literals, and comments must be valid UTF-8. Identifiers
+are at most 128 bytes, and new names exclude control and invisible formatting
+characters. Double-quoted references resolve legacy names by their stored
+bytes, including names with control characters or older non-UTF-8 encodings.
+Older persisted values remain readable through the existing decoding path.
+The SQL parser has an optional Linux Clang sanitizer fuzz target. Configure with
+UGARIT_DBMS_BUILD_FUZZER=ON and run fuzz_sql_parser.
+
+The binder resolves SELECT and INSERT columns against a supplied catalog
+transaction and checks literal types and required INSERT values.
+
+`Database::execute_ddl()` stages table and index creation and removal, plus UgaritScript
+procedure and function headers, in the caller's MVCC transaction. The caller
+commits successful changes. A catalog failure aborts the transaction so partial
+DDL cannot be committed. Routine definitions use separate procedure and function
+namespaces and survive WAL recovery and checkpoints. `Database::get_routine()`
+reads a signature from a transaction's catalog snapshot.
+
+UgaritScript U0 signatures can declare scalar or `TABLE (...)` parameters and
+function results. Table columns can be marked `NOT NULL`. Unqualified
+`VARCHAR` is an alias for `TEXT`. The catalog reads scalar signatures created
+by the D2 preview and uses a versioned encoding for table signatures.
+
+Run `d2_sql_frontend_test` to check parsing, binding, transactional DDL, and
+recovery of both catalog formats. UgaritScript bodies and `CALL` belong to U1.
+
+## D3 row engine and snapshot isolation
+
+`Database::execute_dml(tx, sql, result)` executes single-table SELECT,
+multi-row INSERT, UPDATE with literal assignments, and DELETE. The caller
+opens the transaction and commits successful writes. SELECT returns typed rows
+and writes return the affected row count. Equality can use a primary key or a
+materialized secondary index. Other predicates read bounded pages of
+snapshot-visible rows. SELECT and DELETE support LIMIT, including zero.
+A limit counts matching rows. `SELECT … LIMIT n OFFSET m` skips the first
+`m` matching rows before returning up to `n` projected rows. Use a single
+embedded read transaction for a consistent multi-page snapshot. Network
+requests use separate snapshots, so updates between pages can shift rows.
+Choose a page size that fits the listener's 1 MiB result frame.
+UPDATE without WHERE affects
+all visible rows, as does DELETE without WHERE or LIMIT.
+
+The preview supports a single-column primary key and keyless tables. It stores
+rows in the Framework MVCC store and uses its WAL and checkpoints. Duplicate
+keys abort the write transaction, including earlier rows in the same INSERT
+or UPDATE. A primary-key change moves the row to its new key in the same
+transaction. Effective row writes hold a shared schema guard until the
+transaction ends. Independent rows can be written by overlapping transactions.
+Competing writes to the same row or unique index key fail with a conflict.
+DDL takes an exclusive catalog lock and rejects snapshots that missed a
+guarded write. Keyless inserts use generated 128-bit IDs. Rows created by the
+earlier sequence-based engine remain readable and writable.
+
+`CREATE [UNIQUE] INDEX index_name ON table_name (column_name)` backfills one
+non-BLOB column in the caller's transaction. Unique indexes allow multiple NULLs.
+INSERT, UPDATE, DELETE and primary-key moves update entries atomically. Use
+`DROP INDEX index_name ON table_name` to remove both the definition and entries.
+Manage SQL row indexes using SQL DDL. DROP INDEX detaches the definition
+in one transaction and queues its entries for reclamation. For earlier
+catalog-only definitions, reads scan and writes require dropping and
+recreating the index through SQL.
+
+Run `d3_sql_row_test` to check row and index results, overlapping writes,
+schema conflicts, and power-loss recovery. D4 adds role-based authorization.
+
+## D4 authentication and roles
+
+An operator calls `Database::bootstrap_admin(username, password)` once per
+database, including an existing D3 database. It requires an explicitly supplied
+password of 12 to 1024 bytes. Use `Database::authenticate()` with the exact SQL
+username to obtain an opaque `SqlSession`. The session is valid for one open
+database instance. Each `Database::execute_sql()` call checks current
+permissions and commits one statement.
+
+Administrators can use `CREATE USER`, `CREATE USER name AS ADMIN`, `ALTER USER name PASSWORD`,
+`DROP USER`, and `CREATE ROLE` or `DROP ROLE`. Supply passwords for user
+creation and reset as the separate `execute_sql()` argument. A password reset
+or user deletion invalidates that account's existing sessions, including open
+TLS connections. Dropping a user removes its memberships. Dropping a role
+removes its memberships and table grants in the same commit. Reusing the name
+starts with fresh permissions. The last administrator is protected from
+deletion. For rotation, create a second administrator, verify it can sign in,
+and use that account to drop the outgoing administrator. A second administrator
+can also reset a lost administrator password. Keep a second authorized
+administrator available for recovery.
+
+Use `GRANT [ROLE] role TO user` and `REVOKE [ROLE] role FROM user` to manage
+role membership. `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE table_name TO role`
+and the corresponding `REVOKE ... FROM role` control row access. Multiple roles
+combine permissions. Filtered updates and deletes also require SELECT.
+INSERT requires SELECT on tables with a primary key or unique index because
+uniqueness errors would reveal existing rows.
+Administrators control schema changes. The catalog persists salted SCRAM-SHA-256
+verifiers and authorization records. New verifiers include their iteration
+count. Existing version 1 verifiers retain their original 600,000 iterations
+and are upgraded on password reset. Take a backup before upgrading a D4
+installation. D4 builds through r4 cannot read the new verifier format
+after a user is created or a password is reset. Dropping a table removes its grants.
+Administrator setup, user creation, and password reset derive verifiers outside
+the database lifecycle lock. Before committing, the database rechecks the open
+instance and authorization. A reset also rechecks the target credential. Temporary verifier copies are cleared after use.
+
+Use the authenticated API for application SQL. The existing raw transaction
+and catalog APIs remain trusted embedding interfaces. Test with
+`d4_sql_security_test` and `d5_loopback_tls_test`.
+
+### D5 deployment listener
+
+An embedding application can start a listener on one assigned IPv4 or IPv6 address with
+`TlsServer` in `ugarit/dbms/tls_server.hpp`. The default address is 127.0.0.1.
+Configure the address, certificate and private key on the server host. Use a
+certificate whose Subject Alternative Name includes the IP address clients
+verify. Choose a fixed port for a deployment. Port zero requests an available
+port for tests. The host manages firewall policy and certificate renewal.
+
+```cpp
+ugarit::dbms::TlsServer server;
+ugarit::dbms::TlsServerConfig config;
+config.certificate_file = cert_path;
+config.private_key_file = key_path;
+config.port = port;
+auto status = server.start(database, admin_session, config, listen_address);
+```
+
+Check the returned status before advertising the port. The listener accepts a
+single numeric unicast address and rejects wildcard, multicast, scoped link-local IPv6 and IPv4-mapped IPv6 addresses. The deployment client verifies the certificate and negotiates ALPN
+`ugarit-dbms-v1`, then completes SCRAM-SHA-256-PLUS before sending SQL. Login
+backoff uses the IP address observed on the socket. Clients behind a proxy or
+NAT share its source-address limit. Stop the listener before destroying the
+database. After a restart, clients establish a new session and authenticate again.
+
+Run `d5_deployment_tls_test` for administrator access, address selection, TLS
+identity, authenticated SQL and listener restart. Its default test address is
+127.0.0.2. To exercise a private container interface, set
+`UGARIT_TEST_LISTEN_IPV4` to that container's assigned address.
+
+### D5 compatibility loopback listener
+
+`LoopbackServer::start()` takes an open database, an authenticated administrator
+session from that database, a TLS certificate chain, and its PEM private key.
+It binds exclusively to IPv4 `127.0.0.1`. Port zero selects an available port,
+returned by `port()`. Stop the listener before destroying the database.
+The host application supplies its certificate. The private key file stays in
+the deployment environment. On POSIX, the server requires a regular key file
+owned by its effective user with no group or other permissions. On Windows, Ugarit checks the file owner and DACL on the handle used to read the PEM. Grant access only to the service account, SYSTEM and local Administrators. Reparse-point keys are rejected.
+Clients must verify the certificate and the IP address. The listener accepts
+TLS 1.3 and requires ALPN `ugarit-d5-local`. Existing D4 clients need the D5
+authentication exchange to connect.
+
+The default pool has eight connection workers and sixteen queued sockets.
+The listener closes excess connections promptly. Queued sockets expire
+after the configured I/O timeout. Default deadlines are 10 seconds for the TLS
+handshake, 15 seconds for the whole authentication exchange, 30 seconds for a
+partial frame or write, and 300 seconds between queries. An operator can also
+configure an absolute session lifetime. The default wire payload limit is 16 MiB.
+Set `max_frame_payload_bytes` to enforce a smaller limit. Each worker writes one
+result at a time and waits for completion before reading the next query.
+The SQL engine checks the result budget as it collects rows. Clients can use
+`LIMIT ... OFFSET ...` to fit requests within that budget.
+
+SCRAM-SHA-256-PLUS is mandatory. The client derives the proof from the
+challenge's salt and stored iteration count. The server verifies the proof
+using the database verifier. Both bind the exchange to the TLS session using
+the 32-byte `EXPORTER-Channel-Binding` value. The client verifies the server
+signature before sending SQL. Framework login backoff applies to new connection
+attempts. Network SQL checks current roles and credentials on each request.
+The listener obtains the synthetic-challenge secret from the database keystore.
+It survives restart and restore. Early malformed authentication messages count
+toward the connection source's backoff. Provision users through the authenticated
+local API, supplying passwords separately from SQL. One background worker per open
+database handles bootstrap, account creation and password changes. The default queue
+holds 16 waiting jobs. Set `DatabaseConfig::provisioning_queue_capacity` (1 to 256)
+when opening the database. A full queue returns `UGARIT_ERR_LIMIT_EXCEEDED` and
+the caller can retry. Authorization and credential freshness are rechecked before commit.
+
+To request client certificates, set `TlsServerConfig::client_certificates` to
+`ClientCertificateMode::optional` or `required` and supply a PEM trust bundle in
+`client_ca_file`. Both modes validate a presented chain and require clientAuth
+extended key usage on the leaf. Required mode also rejects connections without
+a certificate. All three modes still require SCRAM. For single-host IPv6 testing,
+run `d5_ipv6_tls_test` with the loopback address `::1`.
+
+All frames use the Framework's 12-byte UGWF header with version and flags
+`0x0100`. Payload fields use big-endian integers. Both listener entry points use the same frame and payload formats.
+
+| Message | Payload |
+| --- | --- |
+| AUTH_CLIENT_FIRST (1) | SCRAM client-first with the `p=tls-exporter,,` GS2 header |
+| AUTH_SERVER_FIRST (2) | SCRAM combined nonce, salt, and iteration count |
+| AUTH_CLIENT_FINAL (3) | SCRAM channel binding, nonce, and proof |
+| AUTH_SERVER_FINAL (4) | SCRAM server signature |
+| QUERY (16) | One SQL statement |
+| RESULT (17) | Affected row count (u64), column count (u32), then row count (u32). Each column has a length-prefixed name, type byte, and flag byte. Then come row values. |
+| ERROR (255) | Status code (u32) and status detail (u32) |
+
+Length-prefixed strings use a u32 byte count. Column type bytes follow
+`ColumnType`. Column flags use bit 0 for nullable and bit 1 for primary key.
+Each value has a tag byte followed by its data. Tags 0 to 4 represent NULL
+(no data), boolean (one byte), signed BIGINT (eight bytes), DOUBLE (eight
+IEEE 754 bytes), and length-prefixed text, respectively.
+
+Run `d5_loopback_tls_test` to verify certificate checks, SCRAM and channel
+binding, queue capacity, independent concurrent clients, the result size cap,
+credential reset, revocation, and shutdown. The test uses Python, the OpenSSL
+command-line tool, and a test-only C++ client.
+
+## Framework Consumption
+- **One-way dependency:** `Ugarit-DBMS` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `Ugarit-DBMS`.
+- **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
+- **Pinned Git submodule:** `third_party/Ugarit-Framwork` is pinned to `v8` for the verifier lookup. The manifest in [`versions.json`](versions.json) records the commit and tree digest. CTest and CI run [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
+- **GitHub Actions checkout:** The workflow reads the dependency commit from the DBMS gitlink and checks it out using the repository Actions secret `FRAMEWORK_SUBMODULE_SSH_KEY`. The corresponding deploy key has read-only access to the private Framework repository.
+- **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
+- **CMake integration:** `CMakeLists.txt` consumes the submodule with `add_subdirectory(third_party/Ugarit-Framwork EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
+- **Installed SDK scope:** Prebuilt installed `find_package()` SDK distribution is deferred to the C17-stable `libugarit.h` package in Release v4.
+
+## Quick Build
+```bash
+git clone --recurse-submodules https://github.com/mohamed-mazen-bakaya/Ugarit-DBMS.git
+cmake --preset windows-clang-debug
+cmake --build --preset windows-clang-debug
+ctest --preset windows-clang-debug --output-on-failure
+```
+
+The DBMS CMake version is the v1 series version. The stage and revision in
+versions.json identify the development snapshot. The archive pin and embedded
+SBOM check package consistency. Verify the archive SHA-256 using a digest
+obtained over a trusted channel. To independently anchor the bundled Framework
+pin, pass the versions.json from the published commit to the verifier with
+--versions. Use the independent checksum to authenticate the full archive.
+
+## Windows Installer & Service
+- **MSI Package:** `python scripts/build_windows_msi.py --label <label> --verify` builds `releases-zips/Ugarit-DBMS-<label>-win64.msi` via WiX (`wixl`), bundles `ugarit-server.exe`, `ugarit-admin.exe`, `ugarit-cli.exe`, required MSYS2 runtime DLLs, the C17 SDK (`include/ugarit/libugarit.h` + static libs), and PowerShell service scripts, then verifies `msiexec /a` extraction with zero MSYS2 directories on `PATH`.
+- **DPAPI Secret & Config:** `ugarit-admin protect-secret --out <path>` seals the admin password with Windows DPAPI user scope and an owner-only NTFS DACL. `ugarit-server --config <path>` loads settings including `admin_password_dpapi_file`, and `ugarit-server --windows-service --service-name UgaritDBMS --config <path>` runs under the Windows Service Control Manager (`packaging/windows/Install-UgaritService.ps1`).

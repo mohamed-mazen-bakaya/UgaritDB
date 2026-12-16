@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="Ugarit-DBMS"
+           Language="1033"
+           Version="@VERSION@"
+           Manufacturer="Ugarit Project"
+           UpgradeCode="6F2E9E2A-4D7B-4C9A-9F1E-5B8A3C7D1E01">
+
+    <Package InstallerVersion="405"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="Ugarit-DBMS Relational Database Server, Admin CLI, and C17 Client SDK" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <Media Id="1" Cabinet="ugarit.cab" EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Ugarit-DBMS">
+          <Directory Id="BINDIR" Name="bin" />
+          <Directory Id="INCLUDEDIR" Name="include">
+            <Directory Id="INCUGARITDIR" Name="ugarit">
+              <Directory Id="INCFWDIR" Name="framework" />
+            </Directory>
+          </Directory>
+          <Directory Id="LIBDIR" Name="lib" />
+          <Directory Id="SCRIPTSDIR" Name="scripts" />
+          <Directory Id="CONFIGDIR" Name="config" />
+          <Directory Id="DOCDIR" Name="doc" />
+        </Directory>
+      </Directory>
+      <Directory Id="CommonAppDataFolder">
+        <Directory Id="PROGRAMDATAUGARIT" Name="Ugarit-DBMS">
+          <Directory Id="PDDATADIR" Name="data" />
+          <Directory Id="PDCONFIGDIR" Name="config" />
+          <Directory Id="PDTLSDIR" Name="tls" />
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <DirectoryRef Id="BINDIR">
+      <Component Id="CmpPathEnv" Guid="7C9C5F7A-9F20-41B5-9C6E-18B9A6D4D001" Win64="yes">
+        <Environment Id="UgaritPathEnv"
+                     Name="PATH"
+                     Value="[BINDIR]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
+      </Component>
+@BIN_COMPONENTS@
+    </DirectoryRef>
+
+    <DirectoryRef Id="INCUGARITDIR">
+@INC_UGARIT_COMPONENTS@
+    </DirectoryRef>
+
+    <DirectoryRef Id="INCFWDIR">
+@INC_FW_COMPONENTS@
+    </DirectoryRef>
+
+    <DirectoryRef Id="LIBDIR">
+@LIB_COMPONENTS@
+    </DirectoryRef>
+
+    <DirectoryRef Id="SCRIPTSDIR">
+@SCRIPT_COMPONENTS@
+    </DirectoryRef>
+
+    <DirectoryRef Id="CONFIGDIR">
+@CONFIG_COMPONENTS@
+    </DirectoryRef>
+
+    <DirectoryRef Id="DOCDIR">
+@DOC_COMPONENTS@
+    </DirectoryRef>
+
+    <DirectoryRef Id="PDDATADIR">
+      <Component Id="CmpProgramDataData" Guid="7C9C5F7A-9F20-41B5-9C6E-18B9A6D4D002" Win64="yes">
+        <CreateFolder />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="PDCONFIGDIR">
+      <Component Id="CmpProgramDataConfig" Guid="7C9C5F7A-9F20-41B5-9C6E-18B9A6D4D003" Win64="yes">
+        <CreateFolder />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="PDTLSDIR">
+      <Component Id="CmpProgramDataTls" Guid="7C9C5F7A-9F20-41B5-9C6E-18B9A6D4D004" Win64="yes">
+        <CreateFolder />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="Ugarit-DBMS" Level="1">
+      <ComponentRef Id="CmpPathEnv" />
+      <ComponentRef Id="CmpProgramDataData" />
+      <ComponentRef Id="CmpProgramDataConfig" />
+      <ComponentRef Id="CmpProgramDataTls" />
+@COMPONENT_REFS@
+    </Feature>
+  </Product>
+</Wix>
