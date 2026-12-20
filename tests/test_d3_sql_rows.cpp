@@ -2,10 +2,13 @@
 #include "ugarit/dbms/sql.hpp"
 
 #include <cstdlib>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <latch>
 #include <thread>
+#include <vector>
 
 namespace sql = ugarit::dbms::sql;
 namespace fw = ugarit::framework;
@@ -29,9 +32,9 @@ void check_rows(const DatabaseConfig &cfg) {
     fw::MvccTransaction tx;
     sql::QueryResult result;
     CHECK(db.store()->begin(&tx).ok());
-    CHECK(db.execute_ddl(tx, "CREATE TABLE accounts (id BIGINT PRIMARY KEY, label TEXT, active BOOLEAN NOT NULL, score DOUBLE)").ok());
-    CHECK(db.execute_ddl(tx, "CREATE TABLE notes (label TEXT)").ok());
-    CHECK(db.execute_ddl(tx, "CREATE TABLE numbers (id DOUBLE PRIMARY KEY)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE accounts (id BIGINT PRIMARY KEY, label TEXT, active BOOLEAN NOT NULL, score DOUBLE)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE notes (label TEXT)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE numbers (id DOUBLE PRIMARY KEY)").ok());
     CHECK(db.store()->commit(tx).ok());
 
     fw::MvccTransaction old;
@@ -104,7 +107,7 @@ void check_recovery_and_fencing(const DatabaseConfig &cfg) {
     CHECK(!tx.is_active());
 
     CHECK(db.store()->begin(&tx).ok());
-    CHECK(db.execute_ddl(tx, "CREATE TABLE accounts (id BIGINT PRIMARY KEY, active BOOLEAN)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE accounts (id BIGINT PRIMARY KEY, active BOOLEAN)").ok());
     CHECK(db.execute_dml(tx, "SELECT * FROM accounts", result).ok() && result.rows.empty());
     CHECK(db.execute_dml(tx, "SELECT * FROM notes", result).ok() && result.rows.size() == 4);
     CHECK(db.store()->commit(tx).ok());
@@ -117,8 +120,8 @@ void check_mutations(const DatabaseConfig &cfg) {
     fw::MvccTransaction tx;
     sql::QueryResult result;
     CHECK(db.store()->begin(&tx).ok());
-    CHECK(db.execute_ddl(tx, "CREATE TABLE edited (id BIGINT PRIMARY KEY, label TEXT, active BOOLEAN NOT NULL)").ok());
-    CHECK(db.execute_ddl(tx, "CREATE TABLE scratch (label TEXT)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE edited (id BIGINT PRIMARY KEY, label TEXT, active BOOLEAN NOT NULL)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE scratch (label TEXT)").ok());
     CHECK(db.execute_dml(tx, "INSERT INTO edited VALUES (1, NULL, true), (2, 'two', false), (3, 'three', true)", result).ok());
     CHECK(db.execute_dml(tx, "INSERT INTO scratch VALUES ('old'), ('old')", result).ok());
     CHECK(db.store()->commit(tx).ok());
@@ -177,7 +180,7 @@ void check_indexes(const DatabaseConfig &cfg) {
     fw::MvccTransaction tx;
     sql::QueryResult result;
     CHECK(db.store()->begin(&tx).ok());
-    CHECK(db.execute_ddl(tx, "CREATE TABLE customers (id BIGINT PRIMARY KEY, region TEXT, email TEXT)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE customers (id BIGINT PRIMARY KEY, region TEXT, email TEXT)").ok());
     CHECK(db.execute_dml(tx, "INSERT INTO customers VALUES "
                           "(1, 'west', 'one'), (2, 'west', 'two'), (3, 'western', NULL), (4, '', NULL)", result).ok());
     CHECK(db.store()->commit(tx).ok());
@@ -298,9 +301,9 @@ void check_concurrent_writes(const DatabaseConfig &cfg) {
     fw::MvccTransaction first, second, conflict, ddl;
     sql::QueryResult result;
     CHECK(store.begin(&first).ok());
-    CHECK(db.execute_ddl(first, "CREATE TABLE work (id BIGINT PRIMARY KEY, label TEXT)").ok());
+    CHECK(db.execute_ddl(first, "CREATE ROW TABLE work (id BIGINT PRIMARY KEY, label TEXT)").ok());
     CHECK(db.execute_ddl(first, "CREATE UNIQUE INDEX work_label ON work(label)").ok());
-    CHECK(db.execute_ddl(first, "CREATE TABLE guarded (id BIGINT PRIMARY KEY, label TEXT)").ok());
+    CHECK(db.execute_ddl(first, "CREATE ROW TABLE guarded (id BIGINT PRIMARY KEY, label TEXT)").ok());
     CHECK(db.execute_dml(first, "INSERT INTO work VALUES (1, 'one'), (2, 'two')", result).ok());
     CHECK(store.commit(first).ok());
 
@@ -401,7 +404,7 @@ void check_bounded_delete_and_drop_recovery() {
         fw::MvccTransaction tx;
         sql::QueryResult result;
         CHECK(db.begin_transaction(tx).ok());
-        CHECK(db.execute_ddl(tx, "CREATE TABLE stock(id BIGINT PRIMARY KEY, label TEXT)").ok());
+        CHECK(db.execute_ddl(tx, "CREATE ROW TABLE stock(id BIGINT PRIMARY KEY, label TEXT)").ok());
         CHECK(db.execute_ddl(tx, "CREATE INDEX stock_label ON stock(label)").ok());
         fw::TableSchema table;
         CHECK(db.catalog()->get_table(tx, "stock", &table).ok());
@@ -462,7 +465,7 @@ void check_bounded_delete_and_drop_recovery() {
     sql::QueryResult result;
     CHECK(db.begin_transaction(tx).ok());
     CHECK(db.execute_dml(tx, "SELECT * FROM stock", result).code == UGARIT_ERR_NOT_FOUND);
-    CHECK(db.execute_ddl(tx, "CREATE TABLE stock(id BIGINT PRIMARY KEY, label TEXT)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE stock(id BIGINT PRIMARY KEY, label TEXT)").ok());
     CHECK(db.execute_dml(tx, "INSERT INTO stock VALUES (999, 'replacement')", result).ok());
     CHECK(db.commit_transaction(tx).ok());
 
@@ -507,7 +510,7 @@ void check_bounded_index_drop_recovery() {
     fw::MvccTransaction tx;
     sql::QueryResult result;
     CHECK(db.open(cfg).ok() && db.begin_transaction(tx).ok());
-    CHECK(db.execute_ddl(tx, "CREATE TABLE stock(id BIGINT PRIMARY KEY, label TEXT)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE stock(id BIGINT PRIMARY KEY, label TEXT)").ok());
     CHECK(db.execute_ddl(tx, "CREATE INDEX stock_label ON stock(label)").ok());
     fw::TableSchema table;
     CHECK(db.catalog()->get_table(tx, "stock", &table).ok());
@@ -568,7 +571,7 @@ void check_checkpoint_reports_reclamation_failure() {
         fw::MvccTransaction tx;
         sql::QueryResult rows;
         CHECK(db.begin_transaction(tx).ok());
-        CHECK(db.execute_ddl(tx, "CREATE TABLE stock(id BIGINT PRIMARY KEY)").ok());
+        CHECK(db.execute_ddl(tx, "CREATE ROW TABLE stock(id BIGINT PRIMARY KEY)").ok());
         CHECK(db.execute_dml(tx, "INSERT INTO stock VALUES (10), (20)", rows).ok());
         CHECK(db.commit_transaction(tx).ok());
         CHECK(db.begin_transaction(tx).ok());
@@ -613,7 +616,7 @@ void check_automatic_reclamation_after_reopen() {
     fw::MvccTransaction tx;
     sql::QueryResult result;
     CHECK(db.begin_transaction(tx).ok());
-    CHECK(db.execute_ddl(tx, "CREATE TABLE stock(id BIGINT PRIMARY KEY)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE stock(id BIGINT PRIMARY KEY)").ok());
     CHECK(db.execute_dml(tx, "INSERT INTO stock VALUES (10), (20)", result).ok());
     CHECK(db.commit_transaction(tx).ok());
     CHECK(db.begin_transaction(tx).ok());
@@ -632,6 +635,87 @@ void check_automatic_reclamation_after_reopen() {
     CHECK(db.close().ok());
 }
 
+void check_storage_kind_metadata() {
+    fw::FaultFileSystem fs;
+    DatabaseConfig cfg;
+    cfg.data_dir = "/d3_storage_kind_metadata";
+    cfg.filesystem = &fs;
+    cfg.keystore_protection = fw::KeyStoreProtection::FILE_0600;
+    CHECK(Database::init_fresh(cfg).ok());
+
+    Database db;
+    CHECK(db.open(cfg).ok());
+    fw::MvccTransaction tx;
+    sql::QueryResult result;
+    using Kind = ugarit::dbms::TableStorageKind;
+
+    CHECK(db.begin_transaction(tx).ok());
+    CHECK(db.execute_ddl(tx, "CREATE TABLE kind_default(id BIGINT PRIMARY KEY)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE kind_row(id BIGINT PRIMARY KEY)").ok());
+    CHECK(db.execute_ddl(tx, "CREATE COLUMN TABLE kind_column(id BIGINT PRIMARY KEY)").ok());
+    Kind kind = Kind::Row;
+    CHECK(db.get_table_storage_kind(tx, "kind_default", kind).ok() && kind == Kind::Column);
+    CHECK(db.get_table_storage_kind(tx, "kind_row", kind).ok() && kind == Kind::Row);
+    CHECK(db.get_table_storage_kind(tx, "kind_column", kind).ok() && kind == Kind::Column);
+
+    bool found = false;
+    std::vector<std::uint8_t> bytes;
+    CHECK(db.store()->get(tx, "__sys/table_storage/kind_default", &found, &bytes).ok());
+    CHECK(found && bytes == std::vector<std::uint8_t>({'U', 'G', 'T', 'S', 1, 1}));
+
+    // Framework-created legacy tables have no DBMS storage record and stay ROW.
+    CHECK(db.catalog()->create_table(tx, "kind_legacy",
+          std::vector<fw::ColumnDef>{{"id", fw::ColumnType::INT64, false, true}}).ok());
+    CHECK(db.get_table_storage_kind(tx, "kind_legacy", kind).ok() && kind == Kind::Row);
+    CHECK(db.store()->get(tx, "__sys/table_storage/kind_legacy", &found, &bytes).ok() && !found);
+
+    // Every malformed field is treated as corruption, not silently coerced.
+    CHECK(db.execute_ddl(tx, "CREATE TABLE kind_corrupt(id BIGINT PRIMARY KEY)").ok());
+    const std::array<std::vector<std::uint8_t>, 4> malformed{{
+        { 'U', 'G', 'T', 'S', 1 },
+        { 'B', 'A', 'D', '!', 1, 1 },
+        { 'U', 'G', 'T', 'S', 2, 1 },
+        { 'U', 'G', 'T', 'S', 1, 2 },
+    }};
+    for (const auto &bad : malformed) {
+        CHECK(db.store()->put(tx, "__sys/table_storage/kind_corrupt", bad).ok());
+        CHECK(db.get_table_storage_kind(tx, "kind_corrupt", kind).code == UGARIT_ERR_CORRUPTION);
+    }
+    CHECK(db.store()->put(tx, "__sys/table_storage/kind_corrupt",
+                          std::vector<std::uint8_t>{'U', 'G', 'T', 'S', 1, 1}).ok());
+    CHECK(db.get_table_storage_kind(tx, "kind_corrupt", kind).ok() && kind == Kind::Column);
+    CHECK(db.commit_transaction(tx).ok());
+
+    // Dropping removes the old record; recreation with the opposite layout gets a fresh value.
+    CHECK(db.begin_transaction(tx).ok());
+    CHECK(db.execute_ddl(tx, "DROP TABLE kind_default").ok());
+    CHECK(db.store()->get(tx, "__sys/table_storage/kind_default", &found, &bytes).ok() && !found);
+    CHECK(db.commit_transaction(tx).ok());
+    CHECK(db.begin_transaction(tx).ok());
+    CHECK(db.get_table_storage_kind(tx, "kind_default", kind).code == UGARIT_ERR_NOT_FOUND);
+    CHECK(db.execute_ddl(tx, "CREATE ROW TABLE kind_default(id BIGINT PRIMARY KEY)").ok());
+    CHECK(db.get_table_storage_kind(tx, "kind_default", kind).ok() && kind == Kind::Row);
+    CHECK(db.commit_transaction(tx).ok());
+
+    // Checkpoint plus close/reopen recovers both newly written and legacy defaults.
+    CHECK(db.checkpoint().ok());
+    CHECK(db.close().ok());
+    fs.simulate_power_loss();
+    CHECK(db.open(cfg).ok());
+    CHECK(db.begin_transaction(tx).ok());
+    CHECK(db.get_table_storage_kind(tx, "kind_default", kind).ok() && kind == Kind::Row);
+    CHECK(db.get_table_storage_kind(tx, "kind_column", kind).ok() && kind == Kind::Column);
+    CHECK(db.get_table_storage_kind(tx, "kind_legacy", kind).ok() && kind == Kind::Row);
+    CHECK(db.execute_ddl(tx, "DROP TABLE kind_legacy").ok());
+    CHECK(db.commit_transaction(tx).ok());
+    CHECK(db.begin_transaction(tx).ok());
+    CHECK(db.get_table_storage_kind(tx, "kind_legacy", kind).code == UGARIT_ERR_NOT_FOUND);
+    CHECK(db.execute_ddl(tx, "CREATE COLUMN TABLE kind_legacy(id BIGINT PRIMARY KEY)").ok());
+    CHECK(db.get_table_storage_kind(tx, "kind_legacy", kind).ok() && kind == Kind::Column);
+    db.abort_transaction(tx);
+    CHECK(db.close().ok());
+}
+
 void check_sql_commit_recovery() {
     for (const auto op : {fw::FaultOp::PWRITE, fw::FaultOp::FSYNC}) {
         for (const auto failure_call : {1U, 2U}) {
@@ -647,7 +731,7 @@ void check_sql_commit_recovery() {
                 fw::MvccTransaction tx;
                 sql::QueryResult result;
                 CHECK(db.begin_transaction(tx).ok());
-                CHECK(db.execute_ddl(tx, "CREATE TABLE accounts(id BIGINT PRIMARY KEY)").ok());
+                CHECK(db.execute_ddl(tx, "CREATE ROW TABLE accounts(id BIGINT PRIMARY KEY)").ok());
                 CHECK(db.commit_transaction(tx).ok());
                 CHECK(db.begin_transaction(tx).ok());
                 CHECK(db.execute_dml(tx, "INSERT INTO accounts VALUES (10), (20)", result).ok());
@@ -698,6 +782,7 @@ int main() {
     check_bounded_index_drop_recovery();
     check_checkpoint_reports_reclamation_failure();
     check_automatic_reclamation_after_reopen();
+    check_storage_kind_metadata();
     check_sql_commit_recovery();
     std::cout << "D3 row execution and recovery checks passed\n";
 }

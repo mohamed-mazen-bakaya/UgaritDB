@@ -32,7 +32,10 @@ Status read_ranges(std::string_view marker, std::vector<std::string> &ranges) {
         const auto id = marker.substr(storage::retired_tables.size());
         if (!storage::valid_number(id)) return corruption();
         const auto suffix = std::string(id) + "/";
-        ranges = {"__sys/auth/grants/" + suffix, "__idx/" + suffix, "__row/" + suffix};
+        ranges = {"__sys/auth/grants/" + suffix, "__idx/" + suffix, "__row/" + suffix,
+                  "__col/" + suffix, "__coldelta/" + suffix, "__colexist/" + suffix,
+                  "__colpk/" + suffix, "__colidx/" + suffix,
+                  "__colmain/" + suffix, "__colmeta/" + suffix};
         return Status::Ok();
     }
     if (!marker.starts_with(storage::retired_indexes)) return corruption();
@@ -48,7 +51,7 @@ Status read_ranges(std::string_view marker, std::vector<std::string> &ranges) {
                                           physical_name.find('/') != std::string_view::npos)) {
         return corruption();
     }
-    ranges = {"__idx/" + std::string(index) + "/"};
+    ranges = {"__idx/" + std::string(index) + "/", "__colidx/" + std::string(index) + "/"};
     return Status::Ok();
 }
 
@@ -113,6 +116,8 @@ Status stage_reclamation(MvccTransaction &tx, framework::MvccStore &store,
 Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &drop) {
     framework::TableSchema table;
     auto status = catalog_->detach_table(tx, drop.table.text, table);
+    if (!status.ok()) return status;
+    status = store_->del(tx, std::string("__sys/table_storage/") + drop.table.text);
     if (!status.ok()) return status;
     // The marker and metadata removal commit together. Recovery can therefore
     // find orphaned data without ever mistaking a live table for a dropped one.

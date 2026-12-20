@@ -1,7 +1,9 @@
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/sql.hpp"
+#include "ugarit/dbms/column_store.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "storage_reclamation.hpp"
+#include "sql_storage_helpers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -44,19 +46,7 @@ std::string table_prefix(const framework::TableSchema &table) {
     return "__row/" + std::to_string(table.table_id) + "/";
 }
 
-std::string key_suffix(const Value &value) {
-    if (const auto *integer = std::get_if<std::int64_t>(&value)) {
-        return framework::Catalog::encode_int64_ordered(*integer);
-    }
-    if (const auto *number = std::get_if<double>(&value)) {
-        // SQL considers both signs of zero equal.
-        return framework::Catalog::encode_double_ordered(*number == 0.0 ? 0.0 : *number);
-    }
-    if (const auto *boolean = std::get_if<bool>(&value)) {
-        return std::string(1, *boolean ? '\1' : '\0');
-    }
-    return std::get<std::string>(value);
-}
+
 
 std::string index_prefix(const framework::TableSchema &table, std::string_view name) {
     return "__idx/" + std::to_string(table.table_id) + "/" + std::string(name) + "/";
@@ -64,26 +54,8 @@ std::string index_prefix(const framework::TableSchema &table, std::string_view n
 
 std::string index_key(const framework::TableSchema &table, std::string_view physical_name,
                       bool unique, const Value &cell, std::string_view row_key) {
-    return framework::Catalog::encode_index_key(table.table_id, physical_name, key_suffix(cell),
+    return framework::Catalog::encode_index_key(table.table_id, physical_name, sql_storage::key_suffix(cell),
                                                 unique ? std::string_view{} : row_key);
-}
-
-Status read_index_storage(const MvccStore &store, const MvccTransaction &tx,
-                          const framework::TableSchema &table, std::string_view name,
-                          bool &ready, std::string &physical_name) {
-    // The logical prefix is the readiness marker. A legacy marker selects
-    // that same physical prefix. Version 2 selects a separate generation.
-    physical_name = name;
-    Bytes marker;
-    auto status = store.get(tx, index_prefix(table, name), &ready, &marker);
-    if (!status.ok() || !ready || marker == Bytes{1}) return status;
-    if (marker.size() < 2 || marker.front() != 2) {
-        return error(UGARIT_ERR_CORRUPTION, "Invalid SQL index marker");
-    }
-    const std::string generation(marker.begin() + 1, marker.end());
-    if (!storage::valid_number(generation)) return error(UGARIT_ERR_CORRUPTION, "Invalid SQL index generation");
-    physical_name = "/" + generation;
-    return Status::Ok();
 }
 
 Bytes encode_row(const std::vector<Value> &cells) {
@@ -104,6 +76,16 @@ Bytes encode_row(const std::vector<Value> &cells) {
     }
     return bytes;
 }
+
+// Forward declarations for functions used before definition
+Status put_new_row(MvccStore &store, MvccTransaction &tx, const framework::TableSchema &table,
+                   const std::string &key, const std::vector<Value> &cells);
+Status put_index_entry(MvccStore &store, MvccTransaction &tx, const framework::TableSchema &table,
+                       const IndexDef &index, std::string_view physical_name,
+                       const Value &value, const std::string &row_key);
+Status erase_index_entry(MvccStore &store, MvccTransaction &tx, const framework::TableSchema &table,
+                         const IndexDef &index, std::string_view physical_name,
+                       const Value &value, const std::string &row_key);
 
 bool decode_cell(const Bytes &bytes, std::size_t &pos, const framework::ColumnDef &column, Value &out) {
     if (pos == bytes.size()) return false;
@@ -148,87 +130,6 @@ bool decode_row(const Bytes &bytes, const framework::TableSchema &table, std::ve
     return pos == bytes.size();
 }
 
-bool matches(const sql::BoundPredicate &predicate, const Value &cell) {
-    const bool is_null = std::holds_alternative<std::monostate>(cell);
-    if (predicate.op == sql::PredicateOp::IsNull) return is_null;
-    if (predicate.op == sql::PredicateOp::IsNotNull) return !is_null;
-    return !is_null && !std::holds_alternative<std::monostate>(predicate.operand.value) &&
-           cell == predicate.operand.value;
-}
-
-template <typename Visitor>
-Status visit_prefix(const MvccStore &store, const MvccTransaction &tx,
-                    std::string_view prefix, bool &done, Visitor visit) {
-    constexpr std::size_t page_size = 64;
-    std::string after;
-    std::vector<framework::MvccRow> page;
-    while (!done) {
-        auto status = store.scan_prefix_page(tx, prefix, after, page_size, &page);
-        if (!status.ok() || page.empty()) return status;
-        after = page.back().key;
-        for (auto &row : page) {
-            status = visit(std::move(row), done);
-            if (!status.ok() || done) return status;
-        }
-        if (page.size() < page_size) break;
-    }
-    return Status::Ok();
-}
-
-template <typename Visitor>
-Status visit_candidates(const MvccStore &store, const MvccTransaction &tx,
-                         const framework::TableSchema &table,
-                         const std::optional<sql::BoundPredicate> &where, Visitor visit) {
-    const auto prefix = table_prefix(table) + "r/";
-    bool done = false;
-    if (!where || where->op != sql::PredicateOp::Equal) {
-        return visit_prefix(store, tx, prefix, done, visit);
-    }
-    const auto &value = where->operand.value;
-    if (std::holds_alternative<std::monostate>(value)) return Status::Ok();
-
-    const auto lookup = [&](std::string key, bool from_index, bool &stop) {
-        bool found = false;
-        Bytes data;
-        auto status = store.get(tx, key, &found, &data);
-        if (!status.ok()) return status;
-        if (found) return visit({std::move(key), std::move(data)}, stop);
-        return from_index ? error(UGARIT_ERR_CORRUPTION, "SQL index points to a missing row") : Status::Ok();
-    };
-    if (table.columns[where->column_index].primary_key &&
-        std::count_if(table.columns.begin(), table.columns.end(),
-                      [](const auto &column) { return column.primary_key; }) == 1) {
-        return lookup(prefix + key_suffix(value), false, done);
-    }
-
-    for (const auto &index : table.indexes) {
-        if (index.column_names.size() != 1 ||
-            index.column_names.front() != table.columns[where->column_index].name) continue;
-        bool ready = false;
-        std::string physical_name;
-        auto status = read_index_storage(store, tx, table, index.name, ready, physical_name);
-        if (!status.ok()) return status;
-        if (!ready) continue;
-        auto key = index_key(table, physical_name, index.unique, value, {});
-        const auto follow_index = [&](framework::MvccRow &&entry, bool &stop) {
-            std::string row_key(entry.value.begin(), entry.value.end());
-            if (!row_key.starts_with(prefix)) return error(UGARIT_ERR_CORRUPTION, "Invalid SQL index row key");
-            return lookup(std::move(row_key), true, stop);
-        };
-        if (index.unique) {
-            bool found = false;
-            Bytes data;
-            status = store.get(tx, key, &found, &data);
-            if (!status.ok() || !found) return status;
-            return follow_index({std::move(key), std::move(data)}, done);
-        }
-        // Catalog encodes the empty second field as a two-byte terminator.
-        key.resize(key.size() - 2);
-        return visit_prefix(store, tx, key, done, follow_index);
-    }
-    return visit_prefix(store, tx, prefix, done, visit);
-}
-
 Status select_rows(const MvccStore &store, const MvccTransaction &tx,
                    const sql::BoundSelect &query, sql::QueryResult &out, std::size_t result_budget) {
     sql::QueryResult result;
@@ -238,7 +139,6 @@ Status select_rows(const MvccStore &store, const MvccTransaction &tx,
         result_budget -= bytes;
         return true;
     };
-    // Wire v1 includes a 16-byte result header, then column names with type and flag bytes.
     if (!charge(16U)) return too_large();
     for (const auto i : query.projection) {
         const auto &column = query.table.columns[i];
@@ -247,13 +147,13 @@ Status select_rows(const MvccStore &store, const MvccTransaction &tx,
     }
     if (query.limit != 0U) {
         auto remaining_offset = query.offset;
-        auto status = visit_candidates(store, tx, query.table, query.where,
+        auto status = sql_storage::visit_candidates(store, tx, query.table, query.where,
             [&](framework::MvccRow &&row, bool &done) {
                 std::vector<Value> cells;
                 if (!decode_row(row.value, query.table, cells)) {
                     return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + query.table.name);
                 }
-                if (query.where && !matches(*query.where, cells[query.where->column_index])) return Status::Ok();
+                if (query.where && !sql_storage::matches(*query.where, cells[query.where->column_index])) return Status::Ok();
                 if (remaining_offset != 0) {
                     --remaining_offset;
                     return Status::Ok();
@@ -280,33 +180,38 @@ Status select_rows(const MvccStore &store, const MvccTransaction &tx,
     return Status::Ok();
 }
 
-Status guard_table(MvccStore &store, MvccTransaction &tx, const framework::TableSchema &table) {
-    return store.guard_key(tx, "__sys/tables/" + table.name);
-}
+Status insert_rows(MvccStore &store, MvccTransaction &tx,
+                   const sql::BoundInsert &query, sql::QueryResult &out) {
+    const auto &columns = query.table.columns;
+    std::vector<sql_storage::IndexedColumn> indexes;
+    auto status = sql_storage::load_write_indexes(store, tx, query.table, indexes);
+    if (!status.ok()) return status;
+    status = sql_storage::guard_table(store, tx, query.table);
+    if (!status.ok()) return status;
 
-struct IndexedColumn {
-    const IndexDef &index;
-    std::size_t column;
-    std::string physical_name;
-};
-
-Status load_write_indexes(const MvccStore &store, const MvccTransaction &tx,
-                          const framework::TableSchema &table, std::vector<IndexedColumn> &indexes) {
-    if (std::count_if(table.columns.begin(), table.columns.end(), [](const auto &col) { return col.primary_key; }) > 1) {
-        return error(UGARIT_ERR_INVALID_ARG, "This row engine requires a single-column primary key or a keyless table");
-    }
-    for (const auto &index : table.indexes) {
-        bool ready = false;
-        std::string physical_name;
-        auto status = read_index_storage(store, tx, table, index.name, ready, physical_name);
+    const auto primary = std::find_if(columns.begin(), columns.end(), [](const auto &col) { return col.primary_key; });
+    const auto prefix = table_prefix(query.table) + "r/";
+    for (const auto &values : query.rows) {
+        std::vector<Value> row(columns.size());
+        for (std::size_t i = 0; i < query.columns.size(); ++i) row[query.columns[i]] = values[i].value;
+        auto key = prefix;
+        if (primary == columns.end()) {
+            std::array<std::uint8_t, 16> id{};
+            if (ugarit_crypto_random_bytes(id.data(), id.size()) != UGARIT_OK) {
+                return error(UGARIT_ERR_IO, "Could not generate keyless row ID");
+            }
+            key.append(reinterpret_cast<const char *>(id.data()), id.size());
+        } else {
+            key += sql_storage::key_suffix(row[static_cast<std::size_t>(primary - columns.begin())]);
+        }
+        status = put_new_row(store, tx, query.table, key, row);
         if (!status.ok()) return status;
-        if (!ready) return error(UGARIT_ERR_INVALID_ARG, "Recreate catalog-only index in SQL before writing: " + index.name);
-        if (index.column_names.size() != 1) return error(UGARIT_ERR_CORRUPTION, "Invalid SQL index definition");
-        const auto column = std::find_if(table.columns.begin(), table.columns.end(),
-                                         [&](const auto &col) { return col.name == index.column_names.front(); });
-        if (column == table.columns.end()) return error(UGARIT_ERR_CORRUPTION, "Missing SQL index column");
-        indexes.push_back({index, static_cast<std::size_t>(column - table.columns.begin()), std::move(physical_name)});
+        for (const auto &[index, column, physical_name] : indexes) {
+            status = put_index_entry(store, tx, query.table, index, physical_name, row[column], key);
+            if (!status.ok()) return status;
+        }
     }
+    out = sql::QueryResult{{}, {}, query.rows.size()};
     return Status::Ok();
 }
 
@@ -342,51 +247,14 @@ Status put_new_row(MvccStore &store, MvccTransaction &tx, const framework::Table
     return store.put(tx, key, encode_row(cells));
 }
 
-Status insert_rows(MvccStore &store, MvccTransaction &tx,
-                   const sql::BoundInsert &query, sql::QueryResult &out) {
-    const auto &columns = query.table.columns;
-    std::vector<IndexedColumn> indexes;
-    auto status = load_write_indexes(store, tx, query.table, indexes);
-    if (!status.ok()) return status;
-    status = guard_table(store, tx, query.table);
-    if (!status.ok()) return status;
-
-    const auto primary = std::find_if(columns.begin(), columns.end(), [](const auto &col) { return col.primary_key; });
-    const auto prefix = table_prefix(query.table) + "r/";
-    for (const auto &values : query.rows) {
-        std::vector<Value> row(columns.size());
-        for (std::size_t i = 0; i < query.columns.size(); ++i) row[query.columns[i]] = values[i].value;
-        auto key = prefix;
-        if (primary == columns.end()) {
-            // Legacy sequence IDs are eight bytes. Sixteen-byte IDs share the
-            // row namespace and do not contend on a table-wide counter.
-            std::array<std::uint8_t, 16> id{};
-            if (ugarit_crypto_random_bytes(id.data(), id.size()) != UGARIT_OK) {
-                return error(UGARIT_ERR_IO, "Could not generate keyless row ID");
-            }
-            key.append(reinterpret_cast<const char *>(id.data()), id.size());
-        } else {
-            key += key_suffix(row[static_cast<std::size_t>(primary - columns.begin())]);
-        }
-        status = put_new_row(store, tx, query.table, key, row);
-        if (!status.ok()) return status;
-        for (const auto &[index, column, physical_name] : indexes) {
-            status = put_index_entry(store, tx, query.table, index, physical_name, row[column], key);
-            if (!status.ok()) return status;
-        }
-    }
-    out = sql::QueryResult{{}, {}, query.rows.size()};
-    return Status::Ok();
-}
-
 Status mutate_rows(MvccStore &store, MvccTransaction &tx,
                    const sql::BoundMutation &query, sql::QueryResult &out) {
     if (query.limit == 0U) {
         out = {};
         return Status::Ok();
     }
-    std::vector<IndexedColumn> indexes;
-    auto status = load_write_indexes(store, tx, query.table, indexes);
+    std::vector<sql_storage::IndexedColumn> indexes;
+    auto status = sql_storage::load_write_indexes(store, tx, query.table, indexes);
     if (!status.ok()) return status;
     const auto primary_assignment = std::find_if(
         query.assignments.begin(), query.assignments.end(),
@@ -397,9 +265,9 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
         if (!decode_row(row.value, query.table, cells)) {
             return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + query.table.name);
         }
-        if (query.where && !matches(*query.where, cells[query.where->column_index])) return Status::Ok();
+        if (query.where && !sql_storage::matches(*query.where, cells[query.where->column_index])) return Status::Ok();
         if (affected == 0) {
-            status = guard_table(store, tx, query.table);
+            status = sql_storage::guard_table(store, tx, query.table);
             if (!status.ok()) return status;
         }
         if (query.kind == sql::MutationKind::Delete) {
@@ -412,7 +280,7 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
             const auto prior_cells = indexes.empty() ? std::vector<Value>{} : cells;
             for (const auto &assignment : query.assignments) cells[assignment.column_index] = assignment.value;
             auto key = primary_assignment == query.assignments.end() ? row.key :
-                table_prefix(query.table) + "r/" + key_suffix(primary_assignment->value);
+                table_prefix(query.table) + "r/" + sql_storage::key_suffix(primary_assignment->value);
             if (key == row.key) {
                 status = store.put(tx, key, encode_row(cells));
             } else {
@@ -435,13 +303,11 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
         return Status::Ok();
     };
     if (query.kind == sql::MutationKind::Delete) {
-        status = visit_candidates(store, tx, query.table, query.where, apply);
+        status = sql_storage::visit_candidates(store, tx, query.table, query.where, apply);
         if (!status.ok()) return status;
     } else {
-        // Updates can move a row or index entry while the statement runs. Hold
-        // the input set fixed so a newly written key cannot be visited twice.
         std::vector<framework::MvccRow> candidates;
-        status = visit_candidates(store, tx, query.table, query.where,
+        status = sql_storage::visit_candidates(store, tx, query.table, query.where,
             [&](framework::MvccRow &&row, bool &) {
                 candidates.push_back(std::move(row));
                 return Status::Ok();
@@ -462,9 +328,10 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
 Status Database::stage_create_index(MvccTransaction &tx, const sql::CreateIndex &create) {
     const IndexDef index{create.name.text, {create.column.text}, create.unique};
     framework::TableSchema table;
-    // The catalog write takes the same table fence as row writes. Backfill,
-    // metadata, and the readiness marker become visible at the same commit.
     auto status = catalog_->create_index(tx, create.table.text, index, &table);
+    if (!status.ok()) return status;
+    TableStorageKind storage_kind;
+    status = get_table_storage_kind_locked(tx, table.name, storage_kind);
     if (!status.ok()) return status;
     bool legacy_prefix_retired = false;
     Bytes marker;
@@ -480,16 +347,22 @@ Status Database::stage_create_index(MvccTransaction &tx, const sql::CreateIndex 
                                      [&](const auto &col) { return col.name == create.column.text; });
     if (column->type == ColumnType::BLOB) return error(UGARIT_ERR_INVALID_ARG, "BLOB indexes are unsupported");
     const auto ordinal = static_cast<std::size_t>(column - table.columns.begin());
-    std::vector<framework::MvccRow> rows;
-    status = store_->scan_prefix(tx, table_prefix(table) + "r/", &rows);
-    if (!status.ok()) return status;
-    for (const auto &row : rows) {
-        std::vector<Value> cells;
-        if (!decode_row(row.value, table, cells)) {
-            return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
-        }
-        status = put_index_entry(*store_, tx, table, index, physical_name, cells[ordinal], row.key);
+    if (storage_kind == TableStorageKind::Column) {
+        ColumnStore column_store(*store_, *catalog_);
+        status = column_store.create_index(tx, table, index, physical_name);
         if (!status.ok()) return status;
+    } else {
+        std::vector<framework::MvccRow> rows;
+        status = store_->scan_prefix(tx, table_prefix(table) + "r/", &rows);
+        if (!status.ok()) return status;
+        for (const auto &row : rows) {
+            std::vector<Value> cells;
+            if (!decode_row(row.value, table, cells)) {
+                return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
+            }
+            status = put_index_entry(*store_, tx, table, index, physical_name, cells[ordinal], row.key);
+            if (!status.ok()) return status;
+        }
     }
     marker = Bytes{1};
     if (legacy_prefix_retired) {
@@ -505,15 +378,13 @@ Status Database::stage_drop_index(MvccTransaction &tx, const sql::DropIndex &dro
     if (!status.ok()) return status;
     bool ready = false;
     std::string physical_name;
-    status = read_index_storage(*store_, tx, table, drop.name.text, ready, physical_name);
+    status = sql_storage::read_index_storage(*store_, tx, table, drop.name.text, ready, physical_name);
     if (!status.ok()) return status;
     if (ready) {
         status = store_->del(tx, index_prefix(table, drop.name.text));
         if (!status.ok()) return status;
     }
     if (!ready) {
-        // A catalog-only index may still have physical keys written through the
-        // Framework. Check for one key without materializing the whole range.
         std::vector<framework::MvccRow> entries;
         status = store_->scan_prefix_page(tx, index_prefix(table, physical_name), {}, 1U, &entries);
         if (!status.ok() || entries.empty()) return status;
@@ -534,16 +405,50 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
                                     std::size_t result_budget) {
     Status status;
     if (const auto *select = std::get_if<sql::Select>(&statement)) {
+        const bool needs_analytics =
+            select->join.has_value() ||
+            !select->group_by.empty() ||
+            (select->where && select->where->qualifier.has_value()) ||
+            std::any_of(select->items.begin(), select->items.end(), [](const sql::SelectItem &item) {
+                return item.agg != sql::AggregateFunc::None || item.qualifier.has_value() || item.alias.has_value();
+            });
+        if (needs_analytics) {
+            return execute_analytics_select_locked(tx, *select, out, result_budget);
+        }
         sql::BoundSelect bound;
         status = sql::bind_select(*select, *catalog_, tx, bound);
         if (!status.ok()) return status;
+        TableStorageKind kind;
+        status = get_table_storage_kind_locked(tx, bound.table.name, kind);
+        if (!status.ok()) return status;
+        if (kind == TableStorageKind::Column) {
+            ColumnStore col_store(*store_, *catalog_);
+            return col_store.select(bound.table, tx, bound, out, result_budget);
+        }
         return select_rows(*store_, tx, bound, out, result_budget);
     }
     if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
         sql::BoundInsert bound;
         status = sql::bind_insert(*insert, *catalog_, tx, bound);
         if (!status.ok()) return status;
-        status = insert_rows(*store_, tx, bound, out);
+        TableStorageKind kind;
+        status = get_table_storage_kind_locked(tx, bound.table.name, kind);
+        if (!status.ok()) return status;
+        if (kind == TableStorageKind::Column) {
+            ColumnStore col_store(*store_, *catalog_);
+            status = col_store.insert(tx, bound.table, bound, out);
+        } else {
+            status = insert_rows(*store_, tx, bound, out);
+        }
+        if (!status.ok()) store_->abort(tx);
+        return status;
+    }
+    if (const auto *call = std::get_if<sql::CallRoutine>(&statement)) {
+        std::vector<Value> arg_vals;
+        arg_vals.reserve(call->args.size());
+        for (const auto &lit : call->args) arg_vals.push_back(lit.value);
+        status = call_routine_as(tx, sql::RoutineKind::Procedure, call->routine.text,
+                                 arg_vals, {}, true, 0U, out, result_budget);
         if (!status.ok()) store_->abort(tx);
         return status;
     }
@@ -556,9 +461,126 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         return error(UGARIT_ERR_INVALID_ARG, "Expected SELECT, INSERT, UPDATE, or DELETE");
     }
     if (!status.ok()) return status;
-    status = mutate_rows(*store_, tx, bound, out);
+    TableStorageKind kind;
+    status = get_table_storage_kind_locked(tx, bound.table.name, kind);
+    if (!status.ok()) return status;
+    if (kind == TableStorageKind::Column) {
+        ColumnStore col_store(*store_, *catalog_);
+        if (std::holds_alternative<sql::Update>(statement)) {
+            status = col_store.update(tx, bound.table, bound, out);
+        } else {
+            status = col_store.delete_rows(tx, bound.table, bound, out);
+        }
+    } else {
+        status = mutate_rows(*store_, tx, bound, out);
+    }
     if (!status.ok()) store_->abort(tx);
     return status;
+}
+
+Status Database::stage_convert_table_storage(MvccTransaction &tx,
+                                             std::string_view table_name,
+                                             TableStorageKind target_kind) {
+    framework::TableSchema table;
+    auto status = catalog_->get_table(tx, std::string(table_name), &table);
+    if (!status.ok()) return status;
+
+    TableStorageKind current_kind = TableStorageKind::Row;
+    status = get_table_storage_kind_locked(tx, table.name, current_kind);
+    if (!status.ok()) return status;
+
+    // Acquire exclusive write lock on the table catalog entry so concurrent
+    // guarded DML (and concurrent DDL) fails with UGARIT_ERR_WRITE_BUSY.
+    bool table_key_found = false;
+    Bytes table_key_bytes;
+    const std::string table_catalog_key = "__sys/tables/" + table.name;
+    status = store_->get(tx, table_catalog_key, &table_key_found, &table_key_bytes);
+    if (!status.ok()) return status;
+    if (!table_key_found) return error(UGARIT_ERR_CORRUPTION, "Missing catalog entry for " + table.name);
+    status = store_->put(tx, table_catalog_key, table_key_bytes);
+    if (!status.ok()) return status;
+
+    if (current_kind == target_kind) {
+        return write_table_storage_kind_locked(tx, table.name, target_kind);
+    }
+
+    std::vector<sql_storage::IndexedColumn> indexes;
+    status = sql_storage::load_write_indexes(*store_, tx, table, indexes);
+    if (!status.ok()) return status;
+
+    std::optional<std::size_t> pk_col;
+    for (std::size_t i = 0; i < table.columns.size(); ++i) {
+        if (table.columns[i].primary_key) {
+            pk_col = i;
+            break;
+        }
+    }
+
+    ColumnStore col_store(*store_, *catalog_);
+    if (target_kind == TableStorageKind::Column) {
+        const std::string row_prefix = table_prefix(table) + "r/";
+        std::vector<framework::MvccRow> row_entries;
+        status = store_->scan_prefix(tx, row_prefix, &row_entries);
+        if (!status.ok()) return status;
+
+        std::map<std::string, std::vector<Value>> converted;
+        for (const auto &entry : row_entries) {
+            std::vector<Value> cells;
+            if (!decode_row(entry.value, table, cells)) {
+                return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
+            }
+            const std::string rid = pk_col ? sql_storage::key_suffix(cells[*pk_col]) : entry.key.substr(row_prefix.size());
+            if (!converted.emplace(rid, std::move(cells)).second) {
+                return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate primary key in " + table.name);
+            }
+        }
+
+        std::vector<ColumnIndexSpec> col_indexes;
+        col_indexes.reserve(indexes.size());
+        for (const auto &idx : indexes) {
+            col_indexes.push_back({idx.index, idx.column, idx.physical_name});
+        }
+        status = col_store.import_rows(tx, table, converted, col_indexes);
+        if (!status.ok()) return status;
+
+        for (const auto &entry : row_entries) {
+            status = store_->del(tx, entry.key);
+            if (!status.ok()) return status;
+        }
+        for (const auto &idx : indexes) {
+            const std::string pfx = index_prefix(table, idx.physical_name);
+            const std::string marker_key = index_prefix(table, idx.index.name);
+            std::vector<framework::MvccRow> idx_entries;
+            status = store_->scan_prefix(tx, pfx, &idx_entries);
+            if (!status.ok()) return status;
+            for (const auto &entry : idx_entries) {
+                if (entry.key == marker_key) continue;
+                status = store_->del(tx, entry.key);
+                if (!status.ok()) return status;
+            }
+        }
+        return write_table_storage_kind_locked(tx, table.name, TableStorageKind::Column);
+    }
+
+    std::map<std::string, std::vector<Value>> exported;
+    status = col_store.export_rows(tx, table, exported);
+    if (!status.ok()) return status;
+
+    const std::string row_prefix = table_prefix(table) + "r/";
+    for (const auto &[rid, cells] : exported) {
+        const std::string row_key = row_prefix + (pk_col ? sql_storage::key_suffix(cells[*pk_col]) : rid);
+        status = put_new_row(*store_, tx, table, row_key, cells);
+        if (!status.ok()) return status;
+        for (const auto &idx : indexes) {
+            status = put_index_entry(*store_, tx, table, idx.index, idx.physical_name, cells[idx.column], row_key);
+            if (!status.ok()) return status;
+        }
+    }
+
+    status = col_store.reclaim_table(tx, table.table_id);
+    if (!status.ok()) return status;
+
+    return write_table_storage_kind_locked(tx, table.name, TableStorageKind::Row);
 }
 
 } // namespace ugarit::dbms

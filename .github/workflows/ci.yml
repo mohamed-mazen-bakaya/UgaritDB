@@ -25,6 +25,9 @@ jobs:
           - preset: linux-clang-asan
             cc: clang-18
             cxx: clang++-18
+          - preset: linux-clang-fuzz
+            cc: clang-18
+            cxx: clang++-18
           - preset: linux-clang-tsan
             cc: clang-18
             cxx: clang++-18
@@ -44,7 +47,7 @@ jobs:
       - name: Read pinned Framework revision
         id: framework
         shell: bash
-        run: git rev-parse HEAD:third_party/Ugarit-Framwork | sed 's/^/commit=/' >> "$GITHUB_OUTPUT"
+        run: python3 -c "import json; print('commit=' + json.load(open('versions.json'))['framework']['commit'])" >> "$GITHUB_OUTPUT"
       - name: Check out private Framework dependency
         uses: actions/checkout@v4
         with:
@@ -65,7 +68,7 @@ jobs:
         run: >-
           cmake --preset ${{ matrix.preset }}
           -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
-          -DUGARIT_DBMS_BUILD_FUZZER=${{ matrix.preset == 'linux-clang-asan' }}
+          -DUGARIT_DBMS_BUILD_FUZZER=${{ matrix.preset == 'linux-clang-fuzz' }}
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
       - name: Test
@@ -94,7 +97,7 @@ jobs:
       - name: Read pinned Framework revision
         id: framework
         shell: bash
-        run: git rev-parse HEAD:third_party/Ugarit-Framwork | sed 's/^/commit=/' >> "$GITHUB_OUTPUT"
+        run: python -c "import json; print('commit=' + json.load(open('versions.json'))['framework']['commit'])" >> "$GITHUB_OUTPUT"
       - name: Check out private Framework dependency
         uses: actions/checkout@v4
         with:

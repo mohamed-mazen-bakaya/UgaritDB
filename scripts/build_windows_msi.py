@@ -13,7 +13,7 @@ import uuid
 import xml.sax.saxutils as xmlutil
 
 GUID_NS = uuid.UUID("9c0c8e90-7a12-4a45-8c8f-3a0d12a34b56")
-MSYS_BIN = pathlib.Path(r"C:\msys64\clang64\bin")
+MSYS_BIN = pathlib.Path(os.environ.get("UGARIT_MSYS2_BIN") or r"C:\msys64\clang64\bin")
 
 
 def run(cmd: list[str], env: dict[str, str] | None = None, input_text: str | None = None, cwd: str | None = None) -> subprocess.CompletedProcess:
@@ -214,7 +214,7 @@ def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", required=True, help="Artifact label, e.g. v1-D6-r3 or v1")
-    ap.add_argument("--version", default="1.0.0", help="MSI product version (x.y.z)")
+    ap.add_argument("--version", default="2.0.0", help="MSI product version (x.y.z)")
     ap.add_argument("--verify", action="store_true", help="Verify MSI via msiinfo and msiexec /a")
     ap.add_argument("--force", action="store_true", help="Overwrite existing MSI sidecar")
     args = ap.parse_args()

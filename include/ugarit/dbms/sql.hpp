@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ugarit/dbms/storage_kind.hpp"
 #include "ugarit/framework/catalog.hpp"
 
 #include <cstddef>
@@ -37,15 +38,22 @@ struct Predicate {
     Name column;
     PredicateOp op;
     Literal operand;
+    std::optional<Name> qualifier = std::nullopt;
 };
 
 struct CreateTable {
     Name table;
     std::vector<framework::ColumnDef> columns;
+    ugarit::dbms::TableStorageKind storage_kind = ugarit::dbms::TableStorageKind::Column;
 };
 
 struct DropTable {
     Name table;
+};
+
+struct AlterTableStorage {
+    Name table;
+    ugarit::dbms::TableStorageKind storage_kind = ugarit::dbms::TableStorageKind::Column;
 };
 
 struct CreateIndex {
@@ -96,6 +104,26 @@ struct ChangeTablePrivileges {
     bool revoke;
 };
 
+enum class JoinKind { Inner, Left };
+enum class AggregateFunc { None, CountStar, Count, Sum, Min, Max, Avg };
+
+struct SelectItem {
+    AggregateFunc agg = AggregateFunc::None;
+    std::optional<Name> qualifier;
+    Name column;
+    std::optional<Name> alias;
+};
+
+struct JoinClause {
+    JoinKind kind = JoinKind::Inner;
+    Name table;
+    std::optional<Name> alias;
+    std::optional<Name> left_qualifier;
+    Name left_column;
+    std::optional<Name> right_qualifier;
+    Name right_column;
+};
+
 struct Select {
     Name table;
     bool all_columns = false;
@@ -103,6 +131,10 @@ struct Select {
     std::optional<Predicate> where;
     std::optional<std::size_t> limit = std::nullopt;
     std::size_t offset = 0;
+    std::optional<Name> table_alias = std::nullopt;
+    std::vector<SelectItem> items{};
+    std::optional<JoinClause> join = std::nullopt;
+    std::vector<SelectItem> group_by{};
 };
 
 struct Insert {
@@ -130,6 +162,7 @@ struct Delete {
 };
 
 enum class RoutineKind { Procedure, Function };
+enum class RoutineSecurity : std::uint8_t { Invoker = 0, Definer = 1 };
 enum class ParameterMode : std::uint8_t { In = 0, Out = 1, InOut = 2 };
 
 struct TableType {
@@ -149,6 +182,9 @@ struct RoutineSignature {
     Name name;
     std::vector<RoutineParameter> parameters;
     std::optional<RoutineType> returns;
+    RoutineSecurity security = RoutineSecurity::Invoker;
+    std::string definer;
+    std::string body;
 };
 
 struct DropRoutine {
@@ -156,9 +192,21 @@ struct DropRoutine {
     Name name;
 };
 
-using Statement = std::variant<CreateTable, DropTable, Select, Insert, RoutineSignature, DropRoutine,
-                               Update, Delete, CreateIndex, DropIndex, CreateUser, CreateRole,
-                               ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole>;
+struct CallRoutine {
+    Name routine;
+    std::vector<Literal> args;
+};
+
+struct ChangeRoutinePrivilege {
+    RoutineKind kind = RoutineKind::Procedure;
+    Name routine;
+    Name role;
+    bool revoke = false;
+};
+
+using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select, Insert, RoutineSignature, DropRoutine,
+                               CallRoutine, ChangeRoutinePrivilege, Update, Delete, CreateIndex, DropIndex, CreateUser,
+                               CreateRole, ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole>;
 
 // Parses one statement. The output is replaced only on success.
 [[nodiscard]] framework::Status parse(std::string_view input, Statement &out);

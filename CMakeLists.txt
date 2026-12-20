@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(UgaritDBMS VERSION 1.0.0 LANGUAGES C CXX)
+project(UgaritDBMS VERSION 2.0.0 LANGUAGES C CXX)
 
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS "14.2")
     message(FATAL_ERROR
@@ -62,12 +62,24 @@ elseif(UGARIT_ENABLE_TSAN)
     set(UGARIT_SANITIZER_FLAGS -fsanitize=thread -fno-omit-frame-pointer)
 endif()
 
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Ugarit-Framwork/CMakeLists.txt")
+set(UGARIT_FRAMEWORK_DIR "" CACHE PATH "Path to Ugarit-Framwork source tree")
+if(NOT UGARIT_FRAMEWORK_DIR)
+    foreach(_fw_candidate IN ITEMS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Ugarit-Framwork"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../IBS-Ugarit-Framwork"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Ugarit-Framwork")
+        if(EXISTS "${_fw_candidate}/CMakeLists.txt")
+            set(UGARIT_FRAMEWORK_DIR "${_fw_candidate}")
+            break()
+        endif()
+    endforeach()
+endif()
+if(NOT EXISTS "${UGARIT_FRAMEWORK_DIR}/CMakeLists.txt")
     message(FATAL_ERROR
-        "Missing submodule third_party/Ugarit-Framwork. Run: git submodule update --init --recursive")
+        "Missing Ugarit-Framwork at '${UGARIT_FRAMEWORK_DIR}'. Clone Ugarit-Framwork alongside Ugarit-DBMS or pass -DUGARIT_FRAMEWORK_DIR=...")
 endif()
 
-add_subdirectory(third_party/Ugarit-Framwork EXCLUDE_FROM_ALL)
+add_subdirectory("${UGARIT_FRAMEWORK_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_fw" EXCLUDE_FROM_ALL)
 find_package(OpenSSL 3.0 REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -78,9 +90,12 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_binder.cpp
     src/cpp/sql_catalog.cpp
     src/cpp/sql_rows.cpp
+    src/cpp/column_store.cpp
     src/cpp/sql_security.cpp
     src/cpp/table_reclamation.cpp
     src/cpp/client_sdk.cpp
+    src/cpp/ugaritscript.cpp
+    src/cpp/sql_analytics.cpp
 )
 add_library(ugarit::dbms ALIAS ugarit_dbms)
 add_library(ugarit::client ALIAS ugarit_dbms)
@@ -222,7 +237,7 @@ if(UGARIT_BUILD_TESTS)
             --compiler ${CMAKE_C_COMPILER}
             --header ${CMAKE_CURRENT_SOURCE_DIR}/include/ugarit/libugarit.h
             --include-dir ${CMAKE_CURRENT_SOURCE_DIR}/include
-            --framework-include-dir ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Ugarit-Framwork/include
+            --framework-include-dir ${UGARIT_FRAMEWORK_DIR}/include
     )
 
     add_executable(d6_c17_client_e2e tests/d6_c17_client_e2e.c)
@@ -247,6 +262,61 @@ if(UGARIT_BUILD_TESTS)
             $<TARGET_FILE:d6_c17_client_e2e>
     )
     set_tests_properties(d6_sdk_cli_e2e_test PROPERTIES TIMEOUT 180)
+
+    add_executable(d7_column_store_test tests/test_d7_column_store.cpp)
+    set_target_properties(d7_column_store_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d7_column_store_test PRIVATE ugarit::dbms)
+    target_compile_options(d7_column_store_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d7_column_store_test COMMAND d7_column_store_test)
+    set_tests_properties(d7_column_store_test PROPERTIES TIMEOUT 180)
+
+    add_executable(d7b_delta_merge_test tests/test_d7b_delta_merge.cpp)
+    set_target_properties(d7b_delta_merge_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d7b_delta_merge_test PRIVATE ugarit::dbms)
+    target_compile_options(d7b_delta_merge_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d7b_delta_merge_test COMMAND d7b_delta_merge_test)
+    set_tests_properties(d7b_delta_merge_test PROPERTIES TIMEOUT 180)
+
+    add_executable(d7c_table_conversion_test tests/test_d7c_table_conversion.cpp)
+    set_target_properties(d7c_table_conversion_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d7c_table_conversion_test PRIVATE ugarit::dbms)
+    target_compile_options(d7c_table_conversion_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d7c_table_conversion_test COMMAND d7c_table_conversion_test)
+    set_tests_properties(d7c_table_conversion_test PROPERTIES TIMEOUT 180)
+
+    add_executable(d7d_ugaritscript_u1_test tests/test_d7d_ugaritscript_u1.cpp)
+    set_target_properties(d7d_ugaritscript_u1_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d7d_ugaritscript_u1_test PRIVATE ugarit::dbms)
+    target_compile_options(d7d_ugaritscript_u1_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d7d_ugaritscript_u1_test COMMAND d7d_ugaritscript_u1_test)
+    set_tests_properties(d7d_ugaritscript_u1_test PROPERTIES TIMEOUT 180)
+
+    add_executable(d8_analytics_avx2_test tests/test_d8_analytics_avx2.cpp)
+    set_target_properties(d8_analytics_avx2_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(d8_analytics_avx2_test PRIVATE ugarit::dbms)
+    target_compile_options(d8_analytics_avx2_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME d8_analytics_avx2_test COMMAND d8_analytics_avx2_test)
+    set_tests_properties(d8_analytics_avx2_test PROPERTIES TIMEOUT 180)
 endif()
 
 if(UGARIT_DBMS_BUILD_FUZZER)
@@ -280,7 +350,7 @@ install(TARGETS ugarit_dbms ugarit_framework
 install(FILES include/ugarit/libugarit.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ugarit
 )
-install(FILES third_party/Ugarit-Framwork/include/ugarit/framework/ugarit_abi.h
+install(FILES ${UGARIT_FRAMEWORK_DIR}/include/ugarit/framework/ugarit_abi.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ugarit/framework
 )
 install(FILES README.md LICENSE

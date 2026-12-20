@@ -57,6 +57,30 @@
       }
     },
     {
+      "name": "windows-clang-arm64-base",
+      "hidden": true,
+      "inherits": "base-dev",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "environment": { "PATH": "$penv{UGARIT_MSYS2_BIN};C:/msys64/clangarm64/bin;$penv{PATH}" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "C:/msys64/clangarm64/bin/clang.exe",
+        "CMAKE_CXX_COMPILER": "C:/msys64/clangarm64/bin/clang++.exe",
+        "OPENSSL_ROOT_DIR": "C:/msys64/clangarm64"
+      }
+    },
+    {
+      "name": "windows-clang-arm64-debug",
+      "displayName": "Windows MSYS2 CLANGARM64 Debug (Enterprise)",
+      "inherits": "windows-clang-arm64-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "UGARIT_EDITION": "Enterprise" }
+    },
+    {
+      "name": "windows-clang-arm64-release",
+      "displayName": "Windows MSYS2 CLANGARM64 Release (Enterprise)",
+      "inherits": "windows-clang-arm64-base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "UGARIT_EDITION": "Enterprise" }
+    },
+    {
       "name": "linux-base",
       "hidden": true,
       "inherits": "base-dev",
@@ -105,6 +129,12 @@
       "cacheVariables": { "UGARIT_ENABLE_ASAN": "ON" }
     },
     {
+      "name": "linux-clang-fuzz",
+      "displayName": "Linux Clang Fuzzer (ASan+UBSan)",
+      "inherits": "linux-clang-asan",
+      "cacheVariables": { "UGARIT_DBMS_BUILD_FUZZER": "ON" }
+    },
+    {
       "name": "linux-clang-tsan",
       "displayName": "Linux Clang TSan",
       "inherits": "linux-clang-debug",
@@ -126,6 +156,8 @@
     { "name": "windows-clang-lite-debug", "configurePreset": "windows-clang-lite-debug" },
     { "name": "windows-clang-release", "configurePreset": "windows-clang-release" },
     { "name": "windows-gcc-debug", "configurePreset": "windows-gcc-debug" },
+    { "name": "windows-clang-arm64-debug", "configurePreset": "windows-clang-arm64-debug" },
+    { "name": "windows-clang-arm64-release", "configurePreset": "windows-clang-arm64-release" },
     { "name": "linux-clang-debug", "configurePreset": "linux-clang-debug" },
     { "name": "linux-gcc-debug", "configurePreset": "linux-gcc-debug" },
     { "name": "linux-lite-debug", "configurePreset": "linux-lite-debug" },
@@ -133,6 +165,7 @@
     { "name": "linux-clang-openssl4", "configurePreset": "linux-clang-openssl4" },
     { "name": "linux-clang-pkcs11", "configurePreset": "linux-clang-pkcs11" },
     { "name": "linux-clang-asan", "configurePreset": "linux-clang-asan" },
+    { "name": "linux-clang-fuzz", "configurePreset": "linux-clang-fuzz" },
     { "name": "linux-clang-tsan", "configurePreset": "linux-clang-tsan" },
     { "name": "linux-clang-23", "configurePreset": "linux-clang-23" },
     { "name": "linux-gcc-16", "configurePreset": "linux-gcc-16" }
@@ -142,6 +175,8 @@
     { "name": "windows-clang-lite-debug", "configurePreset": "windows-clang-lite-debug", "output": { "outputOnFailure": true } },
     { "name": "windows-clang-release", "configurePreset": "windows-clang-release", "output": { "outputOnFailure": true } },
     { "name": "windows-gcc-debug", "configurePreset": "windows-gcc-debug", "output": { "outputOnFailure": true } },
+    { "name": "windows-clang-arm64-debug", "configurePreset": "windows-clang-arm64-debug", "output": { "outputOnFailure": true } },
+    { "name": "windows-clang-arm64-release", "configurePreset": "windows-clang-arm64-release", "output": { "outputOnFailure": true } },
     { "name": "linux-clang-debug", "configurePreset": "linux-clang-debug", "output": { "outputOnFailure": true } },
     { "name": "linux-gcc-debug", "configurePreset": "linux-gcc-debug", "output": { "outputOnFailure": true } },
     { "name": "linux-lite-debug", "configurePreset": "linux-lite-debug", "output": { "outputOnFailure": true } },
@@ -149,6 +184,7 @@
     { "name": "linux-clang-openssl4", "configurePreset": "linux-clang-openssl4", "output": { "outputOnFailure": true } },
     { "name": "linux-clang-pkcs11", "configurePreset": "linux-clang-pkcs11", "output": { "outputOnFailure": true } },
     { "name": "linux-clang-asan", "configurePreset": "linux-clang-asan", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-fuzz", "configurePreset": "linux-clang-fuzz", "output": { "outputOnFailure": true } },
     { "name": "linux-clang-tsan", "configurePreset": "linux-clang-tsan", "output": { "outputOnFailure": true } },
     { "name": "linux-clang-23", "configurePreset": "linux-clang-23", "output": { "outputOnFailure": true } },
     { "name": "linux-gcc-16", "configurePreset": "linux-gcc-16", "output": { "outputOnFailure": true } }

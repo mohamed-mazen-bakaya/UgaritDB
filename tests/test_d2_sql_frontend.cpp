@@ -33,14 +33,36 @@ T parse_ok(std::string_view text) {
 }
 
 void check_parser() {
-    const auto table = parse_ok<sql::CreateTable>(
+    // ---- bare CREATE TABLE defaults Column (v2) ----
+    const auto table_default = parse_ok<sql::CreateTable>(
+        R"(CREATE TABLE AcCoUnTs (ID BIGINT PRIMARY KEY, "from" TEXT NOT NULL))");
+    CHECK(table_default.storage_kind == ugarit::dbms::TableStorageKind::Column);
+    CHECK(table_default.table.text == "accounts");
+    CHECK(table_default.columns.size() == 2);
+    CHECK(table_default.columns[0].name == "id");
+    CHECK(table_default.columns[1].name == "from");
+    CHECK(table_default.columns[0].primary_key && !table_default.columns[0].nullable);
+
+    // ---- CREATE ROW TABLE ----
+    const auto table_row = parse_ok<sql::CreateTable>(
         R"(/* header */ CREATE ROW TABLE AcCoUnTs (ID BIGINT PRIMARY KEY, "from" TEXT NOT NULL, "a""b" BOOLEAN); -- end)");
-    CHECK(table.table.text == "accounts");
-    CHECK(table.columns.size() == 3);
-    CHECK(table.columns[0].name == "id");
-    CHECK(table.columns[0].primary_key && !table.columns[0].nullable);
-    CHECK(table.columns[1].name == "from" && !table.columns[1].nullable);
-    CHECK(table.columns[2].name == "a\"b" && table.columns[2].nullable);
+    CHECK(table_row.storage_kind == ugarit::dbms::TableStorageKind::Row);
+    CHECK(table_row.table.text == "accounts");
+    CHECK(table_row.columns.size() == 3);
+    CHECK(table_row.columns[0].name == "id");
+    CHECK(table_row.columns[0].primary_key && !table_row.columns[0].nullable);
+    CHECK(table_row.columns[1].name == "from" && !table_row.columns[1].nullable);
+    CHECK(table_row.columns[2].name == "a\"b" && table_row.columns[2].nullable);
+
+    // ---- CREATE COLUMN TABLE ----
+    const auto table_col = parse_ok<sql::CreateTable>(
+        R"(CREATE COLUMN TABLE AcCoUnTs (ID BIGINT PRIMARY KEY, "from" TEXT NOT NULL))");
+    CHECK(table_col.storage_kind == ugarit::dbms::TableStorageKind::Column);
+    CHECK(table_col.table.text == "accounts");
+    CHECK(table_col.columns.size() == 2);
+    CHECK(table_col.columns[0].name == "id");
+    CHECK(table_col.columns[0].primary_key && !table_col.columns[0].nullable);
+    CHECK(table_col.columns[1].name == "from");
 
     const auto select = parse_ok<sql::Select>(R"(SELECT "from" FROM "select" WHERE "NULL" IS NOT NULL)");
     CHECK(select.table.text == "select");
@@ -77,7 +99,44 @@ void check_parser() {
     CHECK(shaped.returns && std::get<sql::TableType>(*shaped.returns).columns.front().name == "total");
     CHECK(parse_ok<sql::DropRoutine>(R"(DROP FUNCTION "Total")").name.text == "Total");
 
+    const auto proc_u1 = parse_ok<sql::RoutineSignature>(
+        "CREATE PROCEDURE calc_totals(IN p_region VARCHAR, OUT o_totals TABLE (region VARCHAR, total BIGINT)) "
+        "LANGUAGE UGARITSCRIPT SQL SECURITY INVOKER AS BEGIN IF p_region = 'eu' THEN INSERT INTO t VALUES (1); END IF; END");
+    CHECK(proc_u1.security == sql::RoutineSecurity::Invoker);
+    CHECK(!proc_u1.body.empty());
+
+    const auto func_u1 = parse_ok<sql::RoutineSignature>(
+        "CREATE FUNCTION double_it(IN x BIGINT) RETURNS BIGINT LANGUAGE UGARITSCRIPT SQL SECURITY DEFINER AS BEGIN RETURN x * 2; END");
+    CHECK(func_u1.security == sql::RoutineSecurity::Definer);
+    CHECK(!func_u1.body.empty());
+
+    const auto call_stmt = parse_ok<sql::CallRoutine>("CALL calc_totals('eu', 42)");
+    CHECK(call_stmt.routine.text == "calc_totals" && call_stmt.args.size() == 2);
+
+    const auto grant_exec = parse_ok<sql::ChangeRoutinePrivilege>("GRANT EXECUTE ON PROCEDURE calc_totals TO analyst");
+    CHECK(grant_exec.kind == sql::RoutineKind::Procedure && !grant_exec.revoke && grant_exec.role.text == "analyst");
+    const auto revoke_exec = parse_ok<sql::ChangeRoutinePrivilege>("REVOKE EXECUTE ON FUNCTION double_it FROM analyst");
+    CHECK(revoke_exec.kind == sql::RoutineKind::Function && revoke_exec.revoke && revoke_exec.role.text == "analyst");
+
+    const auto join_q = parse_ok<sql::Select>(
+        "SELECT c.id AS cid, o.amount FROM customers AS c INNER JOIN orders o ON c.id = o.cust_id WHERE o.amount = 10 LIMIT 5 OFFSET 1");
+    CHECK(join_q.table.text == "customers" && join_q.table_alias && join_q.table_alias->text == "c");
+    CHECK(join_q.join && join_q.join->kind == sql::JoinKind::Inner && join_q.join->table.text == "orders");
+    CHECK(join_q.join->alias && join_q.join->alias->text == "o");
+    CHECK(join_q.where && join_q.where->qualifier && join_q.where->qualifier->text == "o");
+
+    const auto agg_q = parse_ok<sql::Select>(
+        "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total, MIN(amount), MAX(amount), AVG(amount) "
+        "FROM sales LEFT OUTER JOIN regions r ON sales.region_id = r.id GROUP BY region");
+    CHECK(agg_q.join && agg_q.join->kind == sql::JoinKind::Left);
+    CHECK(agg_q.items.size() == 6 && agg_q.items[1].agg == sql::AggregateFunc::CountStar);
+    CHECK(agg_q.items[2].agg == sql::AggregateFunc::Sum && agg_q.group_by.size() == 1);
+
     CHECK(parse_ok<sql::Select>("SELECT * FROM t LIMIT 0").limit == 0U);
+    const auto alter_col = parse_ok<sql::AlterTableStorage>("ALTER TABLE AcCoUnTs CONVERT TO COLUMN");
+    CHECK(alter_col.table.text == "accounts" && alter_col.storage_kind == ugarit::dbms::TableStorageKind::Column);
+    const auto alter_row = parse_ok<sql::AlterTableStorage>("ALTER TABLE AcCoUnTs CONVERT TO ROW");
+    CHECK(alter_row.table.text == "accounts" && alter_row.storage_kind == ugarit::dbms::TableStorageKind::Row);
     CHECK(parse_ok<sql::Select>("SELECT * FROM t LIMIT 10 OFFSET 20").offset == 20U);
     CHECK(parse_ok<sql::Delete>("DELETE FROM t WHERE id = 1 LIMIT 2").limit == 2U);
     CHECK(parse_ok<sql::Select>("SELECT * FROM \"Caf\xC3\xA9\"").table.text == "Caf\xC3\xA9");
@@ -89,6 +148,21 @@ void check_parser() {
              "INSERT INTO t VALUES ('lost)", "INSERT INTO t VALUES (1e+)",
              "INSERT INTO t VALUES (9223372036854775808)", "INSERT INTO t VALUES (1e1000)",
              "CREATE TABLE t (x TEXT, X TEXT)", "CREATE TABLE t (x BIGINT PRIMARY KEY, y BIGINT PRIMARY KEY)",
+             "CREATE FOO TABLE t (id BIGINT PRIMARY KEY)",
+             "CREATE ROW COLUMN TABLE t (id BIGINT PRIMARY KEY)",
+             "CREATE COLUMN ROW TABLE t (id BIGINT PRIMARY KEY)",
+             "CREATE ROW t (id BIGINT PRIMARY KEY)",
+             "CREATE COLUMN t (id BIGINT PRIMARY KEY)",
+             "ALTER TABLE t CONVERT TO FOO",
+             "ALTER TABLE t TO ROW",
+             "ALTER TABLE t CONVERT ROW",
+             "CREATE PROCEDURE p() LANGUAGE UGARITSCRIPT SQL SECURITY FOO AS BEGIN RETURN; END",
+             "CREATE PROCEDURE p() LANGUAGE UGARITSCRIPT AS BEGIN RETURN;",
+             "CALL p(",
+             "GRANT EXECUTE ON TABLE t TO analyst",
+             "SELECT * FROM t GROUP region",
+             "SELECT COUNT() FROM t",
+             "SELECT * FROM a JOIN b",
              "CREATE FUNCTION f(x TEXT, x TEXT) RETURNS BIGINT LANGUAGE UGARITSCRIPT",
              "CREATE FUNCTION f() RETURNS TABLE () LANGUAGE UGARITSCRIPT",
              "CREATE FUNCTION f() RETURNS TABLE (a BIGINT, A TEXT) LANGUAGE UGARITSCRIPT",

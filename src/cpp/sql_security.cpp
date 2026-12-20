@@ -1,4 +1,5 @@
 #include "ugarit/dbms/database.hpp"
+#include "ugarit/dbms/ugaritscript.hpp"
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 
@@ -18,6 +19,7 @@ using Bytes = std::vector<std::uint8_t>;
 constexpr std::string_view bootstrap_key = "__sys/auth/bootstrap";
 constexpr std::string_view memberships_root = "__sys/auth/members/";
 constexpr std::string_view grants_root = "__sys/auth/grants/";
+constexpr std::string_view exec_grants_root = "__sys/auth/exec/";
 constexpr std::string_view users_root = "__sys/auth/users/";
 constexpr std::uint8_t format_version = 1;
 constexpr std::uint8_t verifier_version = 2;
@@ -278,6 +280,8 @@ Status drop_role(MvccStore &store, MvccTransaction &tx, const std::string &role)
     if (!status.ok()) return status;
     status = erase_catalog_entries(store, tx, grants_root, suffix);
     if (!status.ok()) return status;
+    status = erase_catalog_entries(store, tx, exec_grants_root, suffix);
+    if (!status.ok()) return status;
     return store.del(tx, "__sys/auth/roles/" + role);
 }
 
@@ -316,15 +320,71 @@ Status change_privileges(MvccStore &store, MvccTransaction &tx, const framework:
     return next == 0 ? store.del(tx, key) : store.put(tx, key, {format_version, next});
 }
 
+std::string exec_grant_prefix(sql::RoutineKind kind, std::string_view routine_name) {
+    return std::string(exec_grants_root) +
+           (kind == sql::RoutineKind::Procedure ? "procedures/" : "functions/") +
+           std::string(routine_name) + "/";
+}
+
+Status change_routine_privilege(MvccStore &store, MvccTransaction &tx,
+                                const sql::ChangeRoutinePrivilege &change) {
+    if (!valid_name(change.routine.text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid routine name");
+    auto status = require_role(store, tx, change.role.text);
+    if (!status.ok()) return status;
+    const std::string rkey = std::string(change.kind == sql::RoutineKind::Procedure ?
+        "__sys/routines/procedures/" : "__sys/routines/functions/") + change.routine.text;
+    bool routine_found = false;
+    Bytes routine_bytes;
+    status = store.get(tx, rkey, &routine_found, &routine_bytes);
+    if (!status.ok()) return status;
+    if (!routine_found) return error(UGARIT_ERR_NOT_FOUND, "Routine does not exist: " + change.routine.text);
+
+    const std::string gkey = exec_grant_prefix(change.kind, change.routine.text) + change.role.text;
+    bool found = false;
+    status = read_marker(store, tx, gkey, found);
+    if (!status.ok()) return status;
+    if (change.revoke) return found ? store.del(tx, gkey) : Status::Ok();
+    return found ? Status::Ok() : store.put(tx, gkey, {format_version});
+}
+
+Status authorize_routine_execute(const MvccStore &store, const MvccTransaction &tx,
+                                 std::string_view username, sql::RoutineKind kind,
+                                 std::string_view routine_name) {
+    const std::string gprefix = exec_grant_prefix(kind, routine_name);
+    const std::string mprefix = member_prefix(username);
+    std::string cursor;
+    std::vector<framework::MvccRow> page;
+    do {
+        auto status = store.scan_prefix_page(tx, mprefix, cursor, 64U, &page);
+        if (!status.ok()) return status;
+        if (page.empty()) break;
+        cursor = page.back().key;
+        for (const auto &entry : page) {
+            if (entry.value != Bytes{format_version}) {
+                return error(UGARIT_ERR_CORRUPTION, "Invalid security membership record");
+            }
+            const auto role = std::string_view(entry.key).substr(mprefix.size());
+            bool granted = false;
+            status = read_marker(store, tx, gprefix + std::string(role), granted);
+            if (!status.ok()) return status;
+            if (granted) return Status::Ok();
+        }
+    } while (page.size() == 64U);
+    return error(UGARIT_ERR_PERMISSION_DENIED, "Routine EXECUTE access denied");
+}
+
 struct RowAccess {
     const sql::Name *table = nullptr;
     std::uint8_t mask = 0;
     bool inserting = false;
+    const sql::Name *second_table = nullptr;
 };
 
 RowAccess row_access(const sql::Statement &statement) {
     constexpr auto select = static_cast<std::uint8_t>(TablePrivilege::Select);
-    if (const auto *read = std::get_if<sql::Select>(&statement)) return {&read->table, select};
+    if (const auto *read = std::get_if<sql::Select>(&statement)) {
+        return {&read->table, select, false, read->join ? &read->join->table : nullptr};
+    }
     if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
         return {&insert->table, static_cast<std::uint8_t>(TablePrivilege::Insert), true};
     }
@@ -341,37 +401,43 @@ RowAccess row_access(const sql::Statement &statement) {
 
 Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
                       std::string_view username, const RowAccess &access) {
-    framework::TableSchema table;
-    auto status = catalog.get_table(tx, access.table->text, &table);
-    if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_INVALID_ARG) {
-        return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
-    }
-    if (!status.ok()) return status;
-    auto required = access.mask;
-    if (access.inserting &&
-        (std::ranges::any_of(table.columns, &framework::ColumnDef::primary_key) ||
-         std::ranges::any_of(table.indexes, &framework::IndexDef::unique))) {
-        // A uniqueness violation would disclose the existence of a row.
-        required |= static_cast<std::uint8_t>(TablePrivilege::Select);
-    }
     const auto prefix = member_prefix(username);
     std::vector<framework::MvccRow> memberships;
-    status = store.scan_prefix(tx, prefix, &memberships);
+    auto status = store.scan_prefix(tx, prefix, &memberships);
     if (!status.ok()) return status;
-    const auto grants = privilege_prefix(table.table_id);
-    std::uint8_t allowed = 0;
-    for (const auto &membership : memberships) {
-        const auto role = std::string_view(membership.key).substr(prefix.size());
-        if (!valid_name(role) || membership.value != Bytes{format_version}) {
-            return error(UGARIT_ERR_CORRUPTION, "Invalid role membership record");
+
+    for (const sql::Name *target : {access.table, access.second_table}) {
+        if (target == nullptr) continue;
+        framework::TableSchema table;
+        status = catalog.get_table(tx, target->text, &table);
+        if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_INVALID_ARG) {
+            return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
         }
-        std::uint8_t mask = 0;
-        status = read_privileges(store, tx, grants + std::string(role), mask);
         if (!status.ok()) return status;
-        allowed = static_cast<std::uint8_t>(allowed | mask);
+        auto required = access.mask;
+        if (access.inserting &&
+            (std::ranges::any_of(table.columns, &framework::ColumnDef::primary_key) ||
+             std::ranges::any_of(table.indexes, &framework::IndexDef::unique))) {
+            // A uniqueness violation would disclose the existence of a row.
+            required |= static_cast<std::uint8_t>(TablePrivilege::Select);
+        }
+        const auto grants = privilege_prefix(table.table_id);
+        std::uint8_t allowed = 0;
+        for (const auto &membership : memberships) {
+            const auto role = std::string_view(membership.key).substr(prefix.size());
+            if (!valid_name(role) || membership.value != Bytes{format_version}) {
+                return error(UGARIT_ERR_CORRUPTION, "Invalid role membership record");
+            }
+            std::uint8_t mask = 0;
+            status = read_privileges(store, tx, grants + std::string(role), mask);
+            if (!status.ok()) return status;
+            allowed = static_cast<std::uint8_t>(allowed | mask);
+        }
+        if ((allowed & required) != required) {
+            return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
+        }
     }
-    return (allowed & required) == required ? Status::Ok() :
-        error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
+    return Status::Ok();
 }
 
 } // namespace
@@ -546,6 +612,21 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             if (!status.ok()) return status;
         }
         status = execute_dml_locked(tx, statement, result, result_budget);
+    } else if (const auto *call = std::get_if<sql::CallRoutine>(&statement)) {
+        sql::RoutineSignature sig;
+        status = get_routine_locked(tx, sql::RoutineKind::Procedure, call->routine.text, sig);
+        if (!status.ok()) return status;
+        if (!user.admin) {
+            status = authorize_routine_execute(*store_, tx, session.username_,
+                                               sql::RoutineKind::Procedure, sig.name.text);
+            if (!status.ok()) return status;
+        }
+        std::vector<sql::Value> arg_vals;
+        arg_vals.reserve(call->args.size());
+        for (const auto &lit : call->args) arg_vals.push_back(lit.value);
+        status = call_routine_as(tx, sql::RoutineKind::Procedure, sig.name.text, arg_vals,
+                                 session.username_, user.admin, 0U, result, result_budget);
+        if (!status.ok()) store_->abort(tx);
     } else if (!user.admin) {
         return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
     } else if (account != nullptr) {
@@ -593,6 +674,11 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         status = change_membership(*store_, tx, *change);
     } else if (const auto *grant = std::get_if<sql::ChangeTablePrivileges>(&statement)) {
         status = change_privileges(*store_, tx, *catalog_, *grant);
+    } else if (const auto *rgrant = std::get_if<sql::ChangeRoutinePrivilege>(&statement)) {
+        status = change_routine_privilege(*store_, tx, *rgrant);
+    } else if (auto *routine_sig = std::get_if<sql::RoutineSignature>(&statement)) {
+        routine_sig->definer = session.username_;
+        status = execute_ddl_locked(tx, statement);
     } else {
         status = execute_ddl_locked(tx, statement);
     }
@@ -605,6 +691,55 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         }
     }
     return status;
+}
+
+Status Database::call_routine_as(MvccTransaction &tx,
+                                 sql::RoutineKind kind,
+                                 std::string_view name,
+                                 const std::vector<sql::Value> &args,
+                                 std::string_view caller_user,
+                                 bool caller_is_admin,
+                                 std::size_t depth,
+                                 sql::QueryResult &out,
+                                 std::size_t result_budget) {
+    sql::RoutineSignature sig;
+    auto status = get_routine_locked(tx, kind, name, sig);
+    if (!status.ok()) return status;
+
+    std::string eff_user(caller_user);
+    bool eff_admin = caller_is_admin;
+    if (sig.security == sql::RoutineSecurity::Definer && !sig.definer.empty()) {
+        UserRecord definer_rec;
+        bool def_found = false;
+        status = read_user(*store_, tx, sig.definer, definer_rec, def_found);
+        if (!status.ok()) return status;
+        if (!def_found) return error(UGARIT_ERR_PERMISSION_DENIED, "Routine definer no longer exists");
+        eff_user = sig.definer;
+        eff_admin = definer_rec.admin;
+    }
+
+    ScriptContext ctx{*this, tx, eff_user, eff_admin, depth, 0U, ScriptLimits{}, nullptr, nullptr};
+    ctx.limits.max_result_bytes = result_budget;
+    ctx.exec_sql = [&](std::string_view stmt_sql, sql::QueryResult &stmt_out) -> Status {
+        sql::Statement parsed;
+        auto st = sql::parse(stmt_sql, parsed);
+        if (!st.ok()) return st;
+        const auto stmt_access = row_access(parsed);
+        if (stmt_access.table == nullptr) {
+            return error(UGARIT_ERR_PERMISSION_DENIED, "Only SQL DML statements are permitted inside UgaritScript");
+        }
+        if (!eff_admin) {
+            st = authorize_rows(*store_, tx, *catalog_, eff_user, stmt_access);
+            if (!st.ok()) return st;
+        }
+        return execute_dml_locked(tx, parsed, stmt_out, result_budget);
+    };
+    ctx.call_nested = [&](sql::RoutineKind nkind, std::string_view nname,
+                          const std::vector<sql::Value> &nargs, sql::QueryResult &nout,
+                          std::size_t ndepth) -> Status {
+        return call_routine_as(tx, nkind, nname, nargs, eff_user, eff_admin, ndepth, nout, result_budget);
+    };
+    return execute_ugaritscript(ctx, sig, args, out);
 }
 
 } // namespace ugarit::dbms

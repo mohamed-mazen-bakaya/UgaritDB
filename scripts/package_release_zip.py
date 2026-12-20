@@ -14,6 +14,7 @@ from verify_framework_pin import (
     LF_TREE_FORMAT,
     compute_framework_tree_sha256,
     is_text_rel,
+    resolve_framework_dir,
     resolve_tag_commit,
     run_git,
 )
@@ -40,8 +41,9 @@ def main() -> int:
     tree_format = fw.get("tree_hash_format", LEGACY_TREE_FORMAT)
     if tree_format not in {LEGACY_TREE_FORMAT, LF_TREE_FORMAT}:
         raise RuntimeError(f"Unknown Framework tree hash format: {tree_format!r}")
-    sub_rel = fw.get("submodule_path", "third_party/Ugarit-Framwork")
-    sub_dir = os.path.join(root, sub_rel)
+    sub_rel = fw.get("submodule_path", "../Ugarit-Framwork")
+    sub_dir = resolve_framework_dir(root, sub_rel)
+    archive_fw_rel = "third_party/Ugarit-Framwork"
 
     actual_head = run_git(sub_dir, "rev-parse", "HEAD")
     actual_tag_commit = resolve_tag_commit(sub_dir, fw["tag"])
@@ -60,7 +62,7 @@ def main() -> int:
         entries.append((rel, data))
 
     for srel in git_ls_files(sub_dir):
-        arc_rel = f"{sub_rel}/{srel}"
+        arc_rel = f"{archive_fw_rel}/{srel}"
         with open(os.path.join(sub_dir, srel), "rb") as f:
             data = f.read()
         if is_text_rel(srel, tree_format):
@@ -79,7 +81,7 @@ def main() -> int:
         )
         + "\n"
     ).encode("utf-8")
-    entries.append((f"{sub_rel}/.ugarit-release-pin.json", pin_bytes))
+    entries.append((f"{archive_fw_rel}/.ugarit-release-pin.json", pin_bytes))
     entries.sort(key=lambda item: item[0])
 
     out_dir = os.path.join(root, "releases-zips")

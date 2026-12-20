@@ -23,21 +23,56 @@ def is_text_rel(rel: str, tree_format: str = LF_TREE_FORMAT) -> bool:
     return base in {"LICENSE", "NOTICE", ".gitattributes"}
 
 
+def resolve_framework_dir(root: str, configured_rel: str, override: str | None = None) -> str:
+    candidates: list[str] = []
+    if override:
+        candidates.append(override)
+    if configured_rel:
+        candidates.append(os.path.join(root, configured_rel))
+    candidates.extend([
+        os.path.join(root, "..", "Ugarit-Framwork"),
+        os.path.join(root, "..", "IBS-Ugarit-Framwork"),
+        os.path.join(root, "third_party", "Ugarit-Framwork"),
+    ])
+    for cand in candidates:
+        norm = os.path.normpath(cand)
+        if os.path.isfile(os.path.join(norm, "CMakeLists.txt")):
+            return norm
+    return os.path.normpath(candidates[0])
+
+
 def compute_framework_tree_sha256(sub_dir: str, tree_format: str = LF_TREE_FORMAT) -> str:
     entries: list[str] = []
-    for dp, dns, fns in os.walk(sub_dir):
-        dns[:] = sorted(d for d in dns if d != ".git")
-        for fn in sorted(fns):
-            if fn in (".git", ".ugarit-release-pin.json"):
+    if os.path.exists(os.path.join(sub_dir, ".git")):
+        rels = [
+            line.strip().replace("\\", "/")
+            for line in run_git(sub_dir, "ls-files").splitlines()
+            if line.strip()
+        ]
+        for rel in sorted(rels):
+            if os.path.basename(rel) == ".ugarit-release-pin.json":
                 continue
-            full = os.path.join(dp, fn)
-            rel = os.path.relpath(full, sub_dir).replace("\\", "/")
+            full = os.path.join(sub_dir, rel)
             with open(full, "rb") as f:
                 data = f.read()
             if is_text_rel(rel, tree_format):
                 data = data.replace(b"\r\n", b"\n")
             digest = hashlib.sha256(data).hexdigest()
             entries.append(f"{rel}:{digest}\n")
+    else:
+        for dp, dns, fns in os.walk(sub_dir):
+            dns[:] = sorted(d for d in dns if d != ".git")
+            for fn in sorted(fns):
+                if fn in (".git", ".ugarit-release-pin.json"):
+                    continue
+                full = os.path.join(dp, fn)
+                rel = os.path.relpath(full, sub_dir).replace("\\", "/")
+                with open(full, "rb") as f:
+                    data = f.read()
+                if is_text_rel(rel, tree_format):
+                    data = data.replace(b"\r\n", b"\n")
+                digest = hashlib.sha256(data).hexdigest()
+                entries.append(f"{rel}:{digest}\n")
     entries.sort()
     h = hashlib.sha256()
     for line in entries:
@@ -67,6 +102,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=root_default)
     ap.add_argument("--versions", default=None, help="Path to a trusted external versions.json, if supplied")
+    ap.add_argument("--framework-dir", default=os.environ.get("UGARIT_FRAMEWORK_DIR"), help="Optional override path to Ugarit-Framwork")
     args = ap.parse_args()
 
     root = os.path.abspath(args.root)
@@ -84,7 +120,7 @@ def main() -> int:
     expected_commit = fw.get("commit", "")
     expected_tree_sha = fw.get("tree_sha256", "")
     tree_format = fw.get("tree_hash_format", LEGACY_TREE_FORMAT)
-    sub_dir = os.path.join(root, sub_rel)
+    sub_dir = resolve_framework_dir(root, sub_rel, args.framework_dir)
 
     if not os.path.exists(sub_dir):
         print(f"ERROR: Submodule directory missing: {sub_dir}", file=sys.stderr)
@@ -104,7 +140,7 @@ def main() -> int:
         )
         return 1
 
-    has_git = os.path.exists(os.path.join(root, ".git")) or os.path.exists(os.path.join(sub_dir, ".git"))
+    has_git = os.path.exists(os.path.join(sub_dir, ".git"))
     if not has_git:
         pin_path = os.path.join(sub_dir, ".ugarit-release-pin.json")
         if not os.path.isfile(pin_path):

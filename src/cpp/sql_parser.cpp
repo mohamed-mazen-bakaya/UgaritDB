@@ -12,7 +12,7 @@ using framework::ColumnType;
 using framework::Status;
 using framework::StatusDetail;
 
-enum class Kind { End, Word, Identifier, String, Number, Left, Right, Comma, Star, Equal, Semicolon };
+enum class Kind { End, Word, Identifier, String, Number, Left, Right, Comma, Star, Equal, Semicolon, Dot };
 
 struct Token {
     Kind kind;
@@ -78,6 +78,9 @@ class Lexer {
 public:
     explicit Lexer(std::string_view input) : input_(input) {}
 
+    std::string_view input() const noexcept { return input_; }
+    void reset_at(std::size_t pos) noexcept { pos_ = pos; }
+
     Token next() {
         skip_trivia();
         const auto start = pos_;
@@ -91,6 +94,9 @@ public:
         case '*': return {Kind::Star, start, {}};
         case '=': return {Kind::Equal, start, {}};
         case ';': return {Kind::Semicolon, start, {}};
+        case '.':
+            if (!digit(peek())) return {Kind::Dot, start, {}};
+            break;
         case '\'': return quoted(c, Kind::String, start);
         case '"': return quoted(c, Kind::Identifier, start);
         default: break;
@@ -310,6 +316,7 @@ private:
     Statement start_statement() {
         if (accept("grant")) return change_grant(false);
         if (accept("revoke")) return change_grant(true);
+        if (accept("call")) return call_routine();
         if (accept("select")) return select();
         if (accept("insert")) return insert();
         if (accept("update")) return update();
@@ -352,11 +359,24 @@ private:
                 expect(Kind::Right, "')'");
                 return CreateIndex{std::move(index), std::move(table), std::move(column), unique};
             }
-            (void)accept("row");
+            auto storage_kind = ugarit::dbms::TableStorageKind::Column;
+            if (accept("row")) {
+                storage_kind = ugarit::dbms::TableStorageKind::Row;
+            } else {
+                (void)accept("column");
+            }
             expect("table");
-            return create_table();
+            return create_table(storage_kind);
         }
         if (accept("alter")) {
+            if (accept("table")) {
+                auto table = name();
+                expect("convert");
+                expect("to");
+                if (accept("row")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Row};
+                if (accept("column")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Column};
+                expected("ROW or COLUMN");
+            }
             expect("user");
             auto user = name();
             expect("password");
@@ -374,6 +394,15 @@ private:
     }
 
     Statement change_grant(bool revoke) {
+        if (accept("execute")) {
+            expect("on");
+            RoutineKind kind = RoutineKind::Procedure;
+            if (accept("function")) kind = RoutineKind::Function;
+            else expect("procedure");
+            auto routine_name = name();
+            expect(revoke ? "from" : "to");
+            return ChangeRoutinePrivilege{kind, std::move(routine_name), name(), revoke};
+        }
         const bool membership = accept("role");
         auto privileges = membership ? std::uint8_t{0} : table_privilege();
         if (privileges == 0) {
@@ -393,8 +422,8 @@ private:
         return ChangeTablePrivileges{std::move(table), name(), privileges, revoke};
     }
 
-    CreateTable create_table() {
-        CreateTable result{declared_name(), {}};
+    CreateTable create_table(ugarit::dbms::TableStorageKind storage_kind) {
+        CreateTable result{declared_name(), {}, storage_kind};
         expect(Kind::Left, "'('");
         std::unordered_set<std::string> seen;
         bool have_primary_key = false;
@@ -421,16 +450,78 @@ private:
         return result;
     }
 
+    std::pair<std::optional<Name>, Name> qualified_name() {
+        auto first = name();
+        if (accept(Kind::Dot)) {
+            auto second = name();
+            return {std::move(first), std::move(second)};
+        }
+        return {std::nullopt, std::move(first)};
+    }
+
+    std::optional<Name> optional_alias(bool is_from_table) {
+        if (accept("as")) return declared_name();
+        if (current_.kind == Kind::Identifier) return declared_name();
+        if (current_.kind == Kind::Word) {
+            if (current_.text == "where" || current_.text == "limit" || current_.text == "offset" ||
+                current_.text == "inner" || current_.text == "left" || current_.text == "join" ||
+                current_.text == "on" || current_.text == "group") {
+                return std::nullopt;
+            }
+            if (is_from_table || current_.text != "from") {
+                return declared_name();
+            }
+        }
+        return std::nullopt;
+    }
+
+    SelectItem select_item() {
+        auto parse_agg = [&](AggregateFunc fn) -> SelectItem {
+            expect(Kind::Left, "'('");
+            SelectItem item;
+            item.agg = fn;
+            if (fn == AggregateFunc::CountStar) {
+                if (accept(Kind::Star)) {
+                    item.column = Name{"*", current_.offset};
+                } else {
+                    item.agg = AggregateFunc::Count;
+                    auto [q, c] = qualified_name();
+                    item.qualifier = std::move(q);
+                    item.column = std::move(c);
+                }
+            } else {
+                auto [q, c] = qualified_name();
+                item.qualifier = std::move(q);
+                item.column = std::move(c);
+            }
+            expect(Kind::Right, "')'");
+            if (accept("as")) item.alias = declared_name();
+            return item;
+        };
+        if (accept("count")) return parse_agg(AggregateFunc::CountStar);
+        if (accept("sum")) return parse_agg(AggregateFunc::Sum);
+        if (accept("min")) return parse_agg(AggregateFunc::Min);
+        if (accept("max")) return parse_agg(AggregateFunc::Max);
+        if (accept("avg")) return parse_agg(AggregateFunc::Avg);
+
+        auto [q, c] = qualified_name();
+        SelectItem item;
+        item.qualifier = std::move(q);
+        item.column = std::move(c);
+        if (accept("as")) item.alias = declared_name();
+        return item;
+    }
+
     std::optional<Predicate> where_clause() {
         if (!accept("where")) return std::nullopt;
-        auto column = name();
+        auto [qual, column] = qualified_name();
         if (accept(Kind::Equal)) {
-            return Predicate{std::move(column), PredicateOp::Equal, literal()};
+            return Predicate{std::move(column), PredicateOp::Equal, literal(), std::move(qual)};
         }
         expect("is");
         const bool negated = accept("not");
         expect("null");
-        return Predicate{std::move(column), negated ? PredicateOp::IsNotNull : PredicateOp::IsNull, {}};
+        return Predicate{std::move(column), negated ? PredicateOp::IsNotNull : PredicateOp::IsNull, {}, std::move(qual)};
     }
 
     std::optional<std::size_t> limit_clause() {
@@ -453,12 +544,51 @@ private:
         result.all_columns = accept(Kind::Star);
         if (!result.all_columns) {
             do {
-                result.columns.push_back(name());
+                auto item = select_item();
+                if (item.agg == AggregateFunc::None && !item.qualifier && !item.alias) {
+                    result.columns.push_back(item.column);
+                }
+                result.items.push_back(std::move(item));
             } while (accept(Kind::Comma));
         }
         expect("from");
         result.table = name();
+        result.table_alias = optional_alias(true);
+
+        if (current_.kind == Kind::Word &&
+            (current_.text == "inner" || current_.text == "left" || current_.text == "join")) {
+            JoinClause jc;
+            if (accept("inner")) {
+                jc.kind = JoinKind::Inner;
+            } else if (accept("left")) {
+                jc.kind = JoinKind::Left;
+                (void)accept("outer");
+            }
+            expect("join");
+            jc.table = name();
+            jc.alias = optional_alias(true);
+            expect("on");
+            auto [lq, lc] = qualified_name();
+            expect(Kind::Equal, "'='");
+            auto [rq, rc] = qualified_name();
+            jc.left_qualifier = std::move(lq);
+            jc.left_column = std::move(lc);
+            jc.right_qualifier = std::move(rq);
+            jc.right_column = std::move(rc);
+            result.join = std::move(jc);
+        }
+
         result.where = where_clause();
+        if (accept("group")) {
+            expect("by");
+            do {
+                auto [q, c] = qualified_name();
+                SelectItem gi;
+                gi.qualifier = std::move(q);
+                gi.column = std::move(c);
+                result.group_by.push_back(std::move(gi));
+            } while (accept(Kind::Comma));
+        }
         result.limit = limit_clause();
         if (result.limit && accept("offset")) result.offset = row_count("OFFSET");
         return result;
@@ -497,8 +627,99 @@ private:
         return result;
     }
 
+    CallRoutine call_routine() {
+        CallRoutine result{name(), {}};
+        expect(Kind::Left, "'('");
+        if (!accept(Kind::Right)) {
+            do {
+                result.args.push_back(literal());
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        }
+        return result;
+    }
+
+    static std::string lower_ascii(std::string_view sv) {
+        std::string out(sv);
+        for (char &ch : out) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+        }
+        return out;
+    }
+
+    static std::size_t scan_script_body(std::string_view input, std::size_t body_start,
+                                        std::size_t &out_body_end, std::size_t &out_after_end) {
+        std::size_t pos = body_start;
+        std::size_t depth = 1;
+        auto skip_trivia = [&]() {
+            while (pos < input.size()) {
+                if (whitespace(input[pos])) {
+                    ++pos;
+                } else if (input.substr(pos).starts_with("--")) {
+                    pos = input.find_first_of("\r\n", pos + 2);
+                    if (pos == std::string_view::npos) pos = input.size();
+                } else if (input.substr(pos).starts_with("/*")) {
+                    const auto end = input.find("*/", pos + 2);
+                    if (end == std::string_view::npos) throw ParseError{pos, "Unterminated comment"};
+                    pos = end + 2;
+                } else {
+                    break;
+                }
+            }
+        };
+        while (pos < input.size()) {
+            skip_trivia();
+            if (pos >= input.size()) break;
+            const char c = input[pos];
+            if (c == '\'' || c == '"') {
+                const std::size_t qstart = pos++;
+                while (pos < input.size()) {
+                    if (input[pos++] == c) {
+                        if (pos < input.size() && input[pos] == c) {
+                            ++pos;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (pos >= input.size()) throw ParseError{qstart, "Unterminated literal in routine body"};
+                }
+                continue;
+            }
+            if (name_start(c)) {
+                const std::size_t wstart = pos++;
+                while (pos < input.size() && (name_start(input[pos]) || digit(input[pos]))) ++pos;
+                const auto word = lower_ascii(input.substr(wstart, pos - wstart));
+                if (word == "begin") {
+                    ++depth;
+                } else if (word == "end") {
+                    const std::size_t after_end = pos;
+                    skip_trivia();
+                    if (pos < input.size() && name_start(input[pos])) {
+                        const std::size_t nstart = pos;
+                        std::size_t nend = pos + 1;
+                        while (nend < input.size() && (name_start(input[nend]) || digit(input[nend]))) ++nend;
+                        const auto next_word = lower_ascii(input.substr(nstart, nend - nstart));
+                        if (next_word == "if" || next_word == "while" || next_word == "for") {
+                            pos = nend;
+                            continue;
+                        }
+                    }
+                    --depth;
+                    if (depth == 0) {
+                        out_body_end = wstart;
+                        out_after_end = after_end;
+                        return wstart;
+                    }
+                }
+                continue;
+            }
+            ++pos;
+        }
+        throw ParseError{body_start, "Unterminated BEGIN ... END routine body"};
+    }
+
     RoutineSignature routine(RoutineKind kind) {
-        RoutineSignature result{kind, declared_name(), {}, {}};
+        RoutineSignature result{kind, declared_name(), {}, {}, RoutineSecurity::Invoker, {}, {}};
         expect(Kind::Left, "'('");
         if (!accept(Kind::Right)) {
             std::unordered_set<std::string> seen;
@@ -521,6 +742,27 @@ private:
         }
         expect("language");
         expect("ugaritscript");
+        if (accept("sql")) {
+            expect("security");
+            if (accept("definer")) result.security = RoutineSecurity::Definer;
+            else {
+                expect("invoker");
+                result.security = RoutineSecurity::Invoker;
+            }
+        }
+        if (accept("as") || (current_.kind == Kind::Word && current_.text == "begin")) {
+            if (current_.kind != Kind::Word || current_.text != "begin") {
+                expected("BEGIN");
+            }
+            const auto begin_tok = take();
+            const std::size_t body_start = begin_tok.offset + 5U;
+            std::size_t body_end = 0;
+            std::size_t after_end = 0;
+            (void)scan_script_body(lexer_.input(), body_start, body_end, after_end);
+            result.body = std::string(lexer_.input().substr(body_start, body_end - body_start));
+            lexer_.reset_at(after_end);
+            current_ = lexer_.next();
+        }
         return result;
     }
 

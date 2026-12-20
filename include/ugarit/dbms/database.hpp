@@ -83,6 +83,14 @@ struct DatabaseStats {
     ugarit_status_t reclamation_status = UGARIT_OK;
 };
 
+struct NativeFilterDiagnostics {
+    bool avx2_selected = false;
+    bool has_avx2 = false;
+    bool osxsave_verified = false;
+    std::string selected_routine;
+    std::string fallback_reason;
+};
+
 class Database {
 public:
     Database() = default;
@@ -163,15 +171,36 @@ public:
                                                 std::string_view input,
                                                 sql::QueryResult &out);
 
+    // Merge committed column-table delta rows into a new immutable segment.
+    [[nodiscard]] framework::Status merge_column_table(std::string_view table_name);
+
+    // Transactionally convert an existing table between Row and Column storage.
+    [[nodiscard]] framework::Status convert_table_storage(std::string_view table_name, TableStorageKind target_kind);
+
+    // Returns the persisted storage kind for an existing table. Tables without
+    // DBMS storage metadata (legacy v1 tables) resolve to Row.
+    [[nodiscard]] framework::Status get_table_storage_kind(
+        const framework::MvccTransaction &tx,
+        std::string_view table_name,
+        TableStorageKind &out_kind) const;
+
     // The name uses catalog spelling after SQL identifier normalization.
     [[nodiscard]] framework::Status get_routine(const framework::MvccTransaction &tx,
                                                 sql::RoutineKind kind,
                                                 std::string_view name,
                                                 sql::RoutineSignature &out) const;
 
+    // Execute a stored UgaritScript procedure or function inside tx.
+    [[nodiscard]] framework::Status call_routine(framework::MvccTransaction &tx,
+                                                 sql::RoutineKind kind,
+                                                 std::string_view name,
+                                                 const std::vector<sql::Value> &args,
+                                                 sql::QueryResult &out);
+
     [[nodiscard]] bool is_open() const;
     [[nodiscard]] bool is_poisoned() const;
     [[nodiscard]] DatabaseStats stats() const;
+    [[nodiscard]] NativeFilterDiagnostics native_filter_diagnostics() const;
 
     // Borrowed embedding interfaces. Keep the Database alive and open, and
     // synchronize these accesses with any concurrent open, close or destruction.
@@ -199,6 +228,32 @@ private:
     framework::Status execute_dml_locked(framework::MvccTransaction &tx, const sql::Statement &statement,
                                         sql::QueryResult &out,
                                         std::size_t result_budget = std::numeric_limits<std::size_t>::max());
+    framework::Status execute_analytics_select_locked(const framework::MvccTransaction &tx,
+                                                      const sql::Select &select,
+                                                      sql::QueryResult &out,
+                                                      std::size_t result_budget);
+    framework::Status get_table_storage_kind_locked(const framework::MvccTransaction &tx,
+                                                    std::string_view table_name,
+                                                    TableStorageKind &out_kind) const;
+    framework::Status get_routine_locked(const framework::MvccTransaction &tx,
+                                         sql::RoutineKind kind,
+                                         std::string_view name,
+                                         sql::RoutineSignature &out) const;
+    framework::Status call_routine_as(framework::MvccTransaction &tx,
+                                      sql::RoutineKind kind,
+                                      std::string_view name,
+                                      const std::vector<sql::Value> &args,
+                                      std::string_view caller_user,
+                                      bool caller_is_admin,
+                                      std::size_t depth,
+                                      sql::QueryResult &out,
+                                      std::size_t result_budget);
+    framework::Status write_table_storage_kind_locked(framework::MvccTransaction &tx,
+                                                      std::string_view table_name,
+                                                      TableStorageKind kind);
+    framework::Status stage_convert_table_storage(framework::MvccTransaction &tx,
+                                                  std::string_view table_name,
+                                                  TableStorageKind target_kind);
     framework::Status stage_drop_table(framework::MvccTransaction &tx, const sql::DropTable &drop);
     framework::Status stage_create_index(framework::MvccTransaction &tx, const sql::CreateIndex &index);
     framework::Status stage_drop_index(framework::MvccTransaction &tx, const sql::DropIndex &index);
