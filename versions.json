@@ -2,7 +2,7 @@
   "product": "Ugarit-Connectors-Hub",
   "version": "v1-dev",
   "phase": "K1",
-  "phase_status": "planned",
+  "phase_status": "implemented",
   "dbms": {
     "repo": "https://git.intelligent-business-solutions.com/ugarit-admin/Ugarit-DBMS.git",
     "sibling_path": "../Ugarit-DBMS",
