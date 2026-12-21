@@ -246,7 +246,7 @@ def main(admin_bin: str, server_bin: str, cli_bin: str, c17_e2e_bin: str) -> int
             assert r_lock_purge.returncode != 0 and "code=7 detail=1" in r_lock_purge.stderr
 
             r_lock_rec = run_cmd([
-                admin_bin, "recover", "--without-mac-key", "--data-dir", str(data_dir), "--keystore-mode", "file0600",
+                admin_bin, "recover", "--without-mac-key", "--i-understand-mac-bypass", "--data-dir", str(data_dir), "--keystore-mode", "file0600",
             ], check=False)
             assert r_lock_rec.returncode != 0 and "code=7 detail=1" in r_lock_rec.stderr
         finally:
@@ -379,8 +379,14 @@ def main(admin_bin: str, server_bin: str, cli_bin: str, c17_e2e_bin: str) -> int
         emerg_dir = root / "emerg_data"
         shutil.copytree(data_dir, emerg_dir)
         (emerg_dir / "keystore.dat").unlink()
-        r_emerg = run_cmd([
+        r_emerg_refused = run_cmd([
             admin_bin, "recover", "--without-mac-key",
+            "--data-dir", str(emerg_dir), "--keystore-mode", "file0600",
+        ], check=False)
+        assert r_emerg_refused.returncode != 0
+        assert "--i-understand-mac-bypass" in r_emerg_refused.stderr
+        r_emerg = run_cmd([
+            admin_bin, "recover", "--without-mac-key", "--i-understand-mac-bypass",
             "--data-dir", str(emerg_dir), "--keystore-mode", "file0600",
         ])
         assert "RECOVER OK" in r_emerg.stdout and "new_key_id=" in r_emerg.stdout

@@ -110,7 +110,7 @@ int usage() {
         << "  quarantine list --data-dir <dir>\n"
         << "  quarantine segment --data-dir <dir> --segment <name> [--grace-seconds N]\n"
         << "  quarantine purge --data-dir <dir> [--now-epoch N]\n"
-        << "  recover --without-mac-key --data-dir <dir> [--grace-seconds N] [--keystore-mode ...]\n"
+        << "  recover --without-mac-key --i-understand-mac-bypass --data-dir <dir> [--grace-seconds N] [--keystore-mode ...]\n"
         << "  protect-secret --out <path>   (Windows DPAPI: read secret line from stdin, write owner-only blob)\n";
     return 2;
 }
@@ -234,6 +234,7 @@ int main(int argc, char **argv) {
     bool no_sweep = false;
     bool discard_previous = false;
     bool without_mac_key = false;
+    bool understand_mac_bypass = false;
     bool has_now_epoch = false;
     std::uint64_t now_epoch = 0;
     std::uint64_t grace_seconds = 72ULL * 3600ULL;
@@ -261,6 +262,7 @@ int main(int argc, char **argv) {
         else if (arg == "--no-sweep") { no_sweep = true; }
         else if (arg == "--discard-previous") { discard_previous = true; }
         else if (arg == "--without-mac-key") { without_mac_key = true; }
+        else if (arg == "--i-understand-mac-bypass") { understand_mac_bypass = true; }
         else if (arg == "--grace-seconds") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u64(tmp, grace_seconds)) return usage();
@@ -473,6 +475,10 @@ int main(int argc, char **argv) {
 
     if (cmd == "recover") {
         if (!without_mac_key || data_dir.empty()) return usage();
+        if (!understand_mac_bypass) {
+            std::cerr << "ERROR: recover --without-mac-key requires explicit --i-understand-mac-bypass confirmation\n";
+            return 2;
+        }
         fw::HostFileSystem fs;
         std::unique_ptr<fw::DirLock> dir_lock;
         auto st = fs.acquire_data_dir_lock(data_dir, &dir_lock);
