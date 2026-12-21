@@ -1,0 +1,20 @@
+[Unit]
+Description=Ugarit-DBMS Relational & Columnar Database Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ugarit
+Group=ugarit
+ExecStart=/usr/bin/ugarit-server --config /etc/ugarit-dbms/ugarit-server.conf
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/ugarit-dbms
+
+[Install]
+WantedBy=multi-user.target

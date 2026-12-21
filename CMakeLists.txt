@@ -363,4 +363,18 @@ if(WIN32)
         packaging/windows/ugarit-server.conf.example
         DESTINATION share/ugarit-dbms/windows
     )
+elseif(APPLE)
+    install(FILES
+        packaging/macos/com.ugarit.dbms.plist
+        packaging/macos/ugarit-server.conf.example
+        DESTINATION share/ugarit-dbms/macos
+    )
+elseif(UNIX)
+    install(FILES
+        packaging/linux/ugarit-dbms.service
+        packaging/linux/ugarit-server.conf.example
+        packaging/linux/install.sh
+        packaging/linux/uninstall.sh
+        DESTINATION share/ugarit-dbms/linux
+    )
 endif()

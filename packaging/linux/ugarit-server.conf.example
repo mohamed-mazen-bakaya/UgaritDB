@@ -1,0 +1,23 @@
+# Ugarit-DBMS Server Configuration Example (Linux)
+# Lines starting with '#' are comments. Values are key = value.
+
+data_dir = /var/lib/ugarit-dbms/data
+listen = 127.0.0.1
+port = 5433
+
+cert = /etc/ugarit-dbms/tls/server.crt
+key = /etc/ugarit-dbms/tls/server.key
+
+# Client mTLS settings (optional: none | optional | required)
+client_cert_mode = none
+# client_ca = /etc/ugarit-dbms/tls/ca.crt
+
+# Operator account used to authorize the listener (pass password via --admin-password-stdin)
+admin_user = operator
+
+# Keystore protection: auto | file0600
+keystore_mode = file0600
+
+# Connection pool bounds
+workers = 8
+queue = 16

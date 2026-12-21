@@ -11,6 +11,7 @@ import sys
 import tempfile
 import uuid
 import xml.sax.saxutils as xmlutil
+import zipfile
 
 GUID_NS = uuid.UUID("9c0c8e90-7a12-4a45-8c8f-3a0d12a34b56")
 MSYS_BIN = pathlib.Path(os.environ.get("UGARIT_MSYS2_BIN") or r"C:\msys64\clang64\bin")
@@ -66,32 +67,22 @@ def build_components(prefix: str, files: list[pathlib.Path], refs: list[str]) ->
     return "\n".join(blocks)
 
 
-def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
-    msiinfo = str(MSYS_BIN / "msiinfo.exe")
-    suminfo = run([msiinfo, "suminfo", str(msi_path)], env=msys_env)
-    tables = run([msiinfo, "tables", str(msi_path)], env=msys_env)
-    print(f"msiinfo tables: {' '.join(tables.stdout.split())}")
-    assert "Ugarit-DBMS" in suminfo.stdout
+def verify_installed_tree(installed_root: pathlib.Path, msys_env: dict[str, str], label: str) -> None:
+    bin_dir = installed_root / "bin"
+    admin_exe = bin_dir / "ugarit-admin.exe"
+    server_exe = bin_dir / "ugarit-server.exe"
+    cli_exe = bin_dir / "ugarit-cli.exe"
+    assert admin_exe.is_file(), f"[{label}] Missing binary: {admin_exe}"
+    assert server_exe.is_file(), f"[{label}] Missing binary: {server_exe}"
+    assert cli_exe.is_file(), f"[{label}] Missing binary: {cli_exe}"
+    assert (installed_root / "include" / "ugarit" / "libugarit.h").is_file()
+    ps_script = installed_root / "scripts" / "Install-UgaritService.ps1"
+    if not ps_script.is_file():
+        ps_script = installed_root / "share" / "ugarit-dbms" / "windows" / "Install-UgaritService.ps1"
+    assert ps_script.is_file(), f"[{label}] Missing Install-UgaritService.ps1"
 
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
-        extract_dir = tmp / "extracted"
-        extract_dir.mkdir()
-        run(["msiexec", "/a", str(msi_path.resolve()), "/qn", f"TARGETDIR={extract_dir.resolve()}"])
-
-        installed_root = extract_dir / "PFiles64" / "Ugarit-DBMS"
-        if not installed_root.is_dir():
-            installed_root = extract_dir / "Ugarit-DBMS"
-        bin_dir = installed_root / "bin"
-        admin_exe = bin_dir / "ugarit-admin.exe"
-        server_exe = bin_dir / "ugarit-server.exe"
-        cli_exe = bin_dir / "ugarit-cli.exe"
-        assert admin_exe.is_file(), f"Missing extracted binary: {admin_exe}"
-        assert server_exe.is_file(), f"Missing extracted binary: {server_exe}"
-        assert cli_exe.is_file(), f"Missing extracted binary: {cli_exe}"
-        assert (installed_root / "include" / "ugarit" / "libugarit.h").is_file()
-        assert (installed_root / "scripts" / "Install-UgaritService.ps1").is_file()
-
         # Verify extracted binaries run with ZERO MSYS2 directories on PATH.
         clean_env = {
             "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
@@ -171,43 +162,99 @@ def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
         try:
             ready = srv.stdout.readline().strip()
             if not ready.startswith("READY "):
-                raise RuntimeError(f"Extracted server failed: {ready!r}\n{srv.stderr.read()}")
+                raise RuntimeError(f"[{label}] Extracted server failed: {ready!r}\n{srv.stderr.read()}")
             port = ready.split()[1]
-            run(
-                [
-                    str(cli_exe), "--port", port, "--ca", str(cert),
-                    "--user", "operator", "--password-stdin",
-                    "--sql", "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)",
-                ],
-                env=clean_env,
-                input_text=pw + "\n",
-            )
-            run(
-                [
-                    str(cli_exe), "--port", port, "--ca", str(cert),
-                    "--user", "operator", "--password-stdin",
-                    "--sql", "INSERT INTO t VALUES (1, 'msi-ok')",
-                ],
-                env=clean_env,
-                input_text=pw + "\n",
-            )
-            sel = run(
-                [
-                    str(cli_exe), "--port", port, "--ca", str(cert),
-                    "--user", "operator", "--password-stdin",
-                    "--sql", "SELECT id, name FROM t WHERE id = 1",
-                ],
-                env=clean_env,
-                input_text=pw + "\n",
-            )
-            assert "1\tmsi-ok" in sel.stdout
+
+            def cli(sql: str) -> str:
+                r = run(
+                    [
+                        str(cli_exe), "--port", port, "--ca", str(cert),
+                        "--user", "operator", "--password-stdin",
+                        "--sql", sql,
+                    ],
+                    env=clean_env,
+                    input_text=pw + "\n",
+                )
+                return r.stdout
+
+            cli("CREATE TABLE col_t (id BIGINT PRIMARY KEY, dept BIGINT, amount BIGINT)")
+            cli("CREATE ROW TABLE row_t (dept BIGINT PRIMARY KEY, label TEXT)")
+            cli("INSERT INTO row_t VALUES (10, 'msi-ok')")
+            cli("INSERT INTO col_t VALUES (1, 10, 25)")
+            cli("INSERT INTO col_t VALUES (2, 10, 17)")
+
+            join_out = cli("SELECT r.label, COUNT(*), SUM(c.amount) FROM col_t c INNER JOIN row_t r ON c.dept = r.dept GROUP BY r.label")
+            assert "msi-ok\t2\t42" in join_out, f"[{label}] Unexpected join output: {join_out!r}"
+
+            cli("ALTER TABLE col_t CONVERT TO ROW")
+            conv_out = cli("SELECT id, amount FROM col_t WHERE id = 2")
+            assert "2\t17" in conv_out, f"[{label}] Unexpected post-convert output: {conv_out!r}"
+
+            cli("CREATE PROCEDURE p_ping(OUT o_res TABLE (id BIGINT, amount BIGINT)) LANGUAGE UGARITSCRIPT AS BEGIN o_res = SELECT id, amount FROM col_t WHERE id = 1; END")
+            call_out = cli("CALL p_ping()")
+            assert "1\t25" in call_out, f"[{label}] Unexpected CALL output: {call_out!r}"
         finally:
             if srv.stdin and not srv.stdin.closed:
                 srv.stdin.close()
             rc = srv.wait(timeout=30)
             if rc != 0:
-                raise RuntimeError(f"Extracted server exited with {rc}: {srv.stderr.read()}")
-    print("MSI VERIFY OK: msiexec /a extraction + clean-PATH DPAPI/TLS/SQL passed")
+                raise RuntimeError(f"[{label}] Extracted server exited with {rc}: {srv.stderr.read()}")
+    print(f"WIN VERIFY OK [{label}]: clean-PATH DPAPI + TLS + v1/v2 SQL passed")
+
+
+def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
+    msiinfo = str(MSYS_BIN / "msiinfo.exe")
+    suminfo = run([msiinfo, "suminfo", str(msi_path)], env=msys_env)
+    tables = run([msiinfo, "tables", str(msi_path)], env=msys_env)
+    print(f"msiinfo tables: {' '.join(tables.stdout.split())}")
+    assert "Ugarit-DBMS" in suminfo.stdout
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        extract_dir = tmp / "extracted"
+        extract_dir.mkdir()
+        run(["msiexec", "/a", str(msi_path.resolve()), "/qn", f"TARGETDIR={extract_dir.resolve()}"])
+
+        installed_root = extract_dir / "PFiles64" / "Ugarit-DBMS"
+        if not installed_root.is_dir():
+            installed_root = extract_dir / "Ugarit-DBMS"
+        verify_installed_tree(installed_root, msys_env, "win64.msi")
+
+
+def record_artifact(artifact_path: pathlib.Path, out_dir: pathlib.Path, force: bool) -> tuple[int, str]:
+    name = artifact_path.name
+    sidecar = out_dir / f"{name}.sha256"
+    if sidecar.exists() and not force:
+        raise FileExistsError(f"Refusing to overwrite existing sidecar: {sidecar}")
+    sha256 = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+    size_bytes = artifact_path.stat().st_size
+    sidecar.write_text(f"{sha256}  {name}\n", encoding="utf-8")
+
+    sums_path = out_dir / "SHA256SUMS.txt"
+    lines = []
+    if sums_path.is_file():
+        for line in sums_path.read_text(encoding="utf-8").splitlines():
+            if line.strip() and not line.strip().endswith(name):
+                lines.append(line.strip())
+    lines.append(f"{sha256}  {name}")
+    lines.sort(key=lambda l: l.split(maxsplit=1)[1])
+    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return size_bytes, sha256
+
+
+def build_portable_zip(stage_dir: pathlib.Path, out_dir: pathlib.Path, label: str, force: bool) -> pathlib.Path:
+    bundle_name = f"Ugarit-DBMS-{label}-win64"
+    zip_path = out_dir / f"{bundle_name}.zip"
+    if zip_path.exists() and force:
+        zip_path.unlink()
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for p in sorted(stage_dir.rglob("*")):
+            if p.is_file():
+                rel = p.relative_to(stage_dir).as_posix()
+                zf.write(p, f"{bundle_name}/{rel}")
+    size_bytes, sha256 = record_artifact(zip_path, out_dir, force)
+    print(f"WIN PORTABLE ZIP PACKAGED: {zip_path} | bytes={size_bytes} | sha256={sha256}")
+    return zip_path
 
 
 def main() -> int:
@@ -216,6 +263,7 @@ def main() -> int:
     ap.add_argument("--label", required=True, help="Artifact label, e.g. v1-D6-r3 or v1")
     ap.add_argument("--version", default="2.0.0", help="MSI product version (x.y.z)")
     ap.add_argument("--verify", action="store_true", help="Verify MSI via msiinfo and msiexec /a")
+    ap.add_argument("--portable-zip", action="store_true", help="Also emit portable win64 .zip bundle")
     ap.add_argument("--force", action="store_true", help="Overwrite existing MSI sidecar")
     args = ap.parse_args()
 
@@ -273,23 +321,18 @@ def main() -> int:
 
     run([str(MSYS_BIN / "wixl.exe"), "-a", "x64", "-o", str(msi_path), str(wxs_path)], env=env)
 
-    sha256 = hashlib.sha256(msi_path.read_bytes()).hexdigest()
-    size_bytes = msi_path.stat().st_size
-    sidecar.write_text(f"{sha256}  {msi_name}\n", encoding="utf-8")
-
-    sums_path = out_dir / "SHA256SUMS.txt"
-    lines = []
-    if sums_path.is_file():
-        for line in sums_path.read_text(encoding="utf-8").splitlines():
-            if line.strip() and not line.strip().endswith(msi_name):
-                lines.append(line.strip())
-    lines.append(f"{sha256}  {msi_name}")
-    lines.sort(key=lambda l: l.split(maxsplit=1)[1])
-    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
+    size_bytes, sha256 = record_artifact(msi_path, out_dir, args.force)
     print(f"MSI PACKAGED: {msi_path} | bytes={size_bytes} | sha256={sha256}")
     if args.verify:
         verify_msi(msi_path, env)
+    if args.portable_zip:
+        pzip = build_portable_zip(stage_dir, out_dir, args.label, args.force)
+        if args.verify:
+            with tempfile.TemporaryDirectory() as td:
+                ex = pathlib.Path(td)
+                with zipfile.ZipFile(pzip, "r") as zf:
+                    zf.extractall(ex)
+                verify_installed_tree(ex / f"Ugarit-DBMS-{args.label}-win64", env, "win64.zip")
     return 0
 
 
