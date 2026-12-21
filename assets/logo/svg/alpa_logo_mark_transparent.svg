@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="tile-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1A202C" />
+      <stop offset="100%" stop-color="#0B0E14" />
+    </linearGradient>
+    <linearGradient id="gold-highlight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFF6D6" />
+      <stop offset="100%" stop-color="#F7D78C" />
+    </linearGradient>
+    <linearGradient id="gold-upper" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFF2C2" />
+      <stop offset="35%" stop-color="#FBE094" />
+      <stop offset="100%" stop-color="#D99B38" />
+    </linearGradient>
+    <linearGradient id="gold-warm" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#D99B38" />
+      <stop offset="100%" stop-color="#A66E1A" />
+    </linearGradient>
+    <linearGradient id="gold-deep" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B87A20" />
+      <stop offset="100%" stop-color="#7A490C" />
+    </linearGradient>
+  </defs>
+
+  <g id="alpa-logo-mark">
+    <polygon points="52,168 116,256 88,256" fill="url(#gold-highlight)" />
+    <polygon points="52,168 186,256 116,256" fill="url(#gold-upper)" />
+    <polygon points="52,344 116,256 88,256" fill="url(#gold-warm)" />
+    <polygon points="52,344 186,256 116,256" fill="url(#gold-deep)" />
+    <polygon points="144,168 208,256 180,256" fill="url(#gold-highlight)" />
+    <polygon points="144,168 252,238 464,256 208,256" fill="url(#gold-upper)" />
+    <polygon points="144,344 208,256 180,256" fill="url(#gold-warm)" />
+    <polygon points="144,344 252,274 464,256 208,256" fill="url(#gold-deep)" />
+  </g>
+</svg>

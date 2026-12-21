@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo/svg/ugarit_dbms_logo_dark.svg" alt="Ugarit-DBMS" width="520" />
+</p>
+
 # Ugarit-DBMS
 
 Ugarit-DBMS is a durable in-memory relational engine for transactions and analytics built over **Ugarit-Framwork** (`C23` OS/crypto/framing + `C++20` WAL, MVCC, catalog, checkpoint, backup, and SCRAM/TLS).
