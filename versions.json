@@ -1,0 +1,20 @@
+{
+  "product": "Ugarit-Connectors-Hub",
+  "version": "v1-dev",
+  "phase": "K1",
+  "phase_status": "planned",
+  "dbms": {
+    "repo": "https://git.intelligent-business-solutions.com/ugarit-admin/Ugarit-DBMS.git",
+    "sibling_path": "../Ugarit-DBMS",
+    "tag": "v2",
+    "commit": "becc0e659991d71fc832e48104d05d88a448ccbe",
+    "abi_version": "1.0.0"
+  },
+  "connectors": [
+    "pgproxy",
+    "jdbc",
+    "odbc",
+    "dbgate-plugin",
+    "python"
+  ]
+}
