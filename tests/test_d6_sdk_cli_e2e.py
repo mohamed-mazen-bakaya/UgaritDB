@@ -324,7 +324,8 @@ def main(admin_bin: str, server_bin: str, cli_bin: str, c17_e2e_bin: str) -> int
                 stdin_text=admin_pw + "\n",
             ).stdout
             conf_lines.append(f"admin_password_dpapi_file = {dpapi_path}")
-            conf_path.write_text("\n".join(conf_lines) + "\n", encoding="utf-8")
+            conf_path.write_text("\n".join(conf_lines) + "\n", encoding="utf-8-sig")
+            assert conf_path.read_bytes().startswith(b"\xef\xbb\xbf")
 
             srv_cfg = subprocess.Popen(
                 [server_bin, "--config", str(conf_path), "--exit-on-stdin-eof"],
@@ -350,7 +351,8 @@ def main(admin_bin: str, server_bin: str, cli_bin: str, c17_e2e_bin: str) -> int
             bad_acl = run_cmd([server_bin, "--config", str(conf_path), "--exit-on-stdin-eof"], check=False)
             assert bad_acl.returncode != 0
         else:
-            conf_path.write_text("\n".join(conf_lines) + "\n", encoding="utf-8")
+            conf_path.write_text("\n".join(conf_lines) + "\n", encoding="utf-8-sig")
+            assert conf_path.read_bytes().startswith(b"\xef\xbb\xbf")
             srv_cfg = subprocess.Popen(
                 [server_bin, "--config", str(conf_path), "--admin-password-stdin", "--exit-on-stdin-eof"],
                 stdin=subprocess.PIPE,

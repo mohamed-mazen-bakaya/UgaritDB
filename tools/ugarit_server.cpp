@@ -136,6 +136,12 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         std::cerr << "ERROR: failed reading config file: " << path << '\n';
         return false;
     }
+    if (content.size() >= 3U &&
+        static_cast<unsigned char>(content[0]) == 0xEFU &&
+        static_cast<unsigned char>(content[1]) == 0xBBU &&
+        static_cast<unsigned char>(content[2]) == 0xBFU) {
+        content.erase(0, 3U);
+    }
 
     std::size_t pos = 0;
     std::size_t line_no = 0;
