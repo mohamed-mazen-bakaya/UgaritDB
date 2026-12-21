@@ -202,12 +202,38 @@ def verify_installed_tree(installed_root: pathlib.Path, msys_env: dict[str, str]
     print(f"WIN VERIFY OK [{label}]: clean-PATH DPAPI + TLS + v1/v2 SQL passed")
 
 
+def generate_license_rtf(license_txt_path: pathlib.Path, out_rtf_path: pathlib.Path) -> None:
+    raw = license_txt_path.read_text(encoding="utf-8", errors="replace")
+    escaped = raw.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    rtf_body = "\\par\n".join(escaped.splitlines())
+    out_rtf_path.write_text(
+        "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\fs18\n" + rtf_body + "\n}\n",
+        encoding="ascii",
+        errors="replace",
+    )
+
+
 def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
     msiinfo = str(MSYS_BIN / "msiinfo.exe")
     suminfo = run([msiinfo, "suminfo", str(msi_path)], env=msys_env)
     tables = run([msiinfo, "tables", str(msi_path)], env=msys_env)
-    print(f"msiinfo tables: {' '.join(tables.stdout.split())}")
+    table_list = tables.stdout.split()
+    print(f"msiinfo tables: {' '.join(table_list)}")
     assert "Ugarit-DBMS" in suminfo.stdout
+    for req_table in ("Dialog", "Control", "ControlEvent", "InstallUISequence"):
+        assert req_table in table_list, f"Missing MSI wizard UI table: {req_table}"
+
+    dialogs = run([msiinfo, "export", str(msi_path), "Dialog"], env=msys_env).stdout
+    for dlg in (
+        "WelcomeDlg",
+        "UgaritLicenseDlg",
+        "VerifyReadyDlg",
+        "ProgressDlg",
+        "ExitDialog",
+        "MaintenanceWelcomeDlg",
+        "MaintenanceTypeDlg",
+    ):
+        assert dlg in dialogs, f"Missing MSI wizard dialog: {dlg}"
 
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
@@ -295,9 +321,13 @@ def main() -> int:
     cfg_xml = build_components("Cfg", list((stage_dir / "share" / "ugarit-dbms" / "windows").glob("*.example")), refs)
     doc_xml = build_components("Doc", list((stage_dir / "share" / "doc" / "UgaritDBMS").iterdir()), refs)
 
+    license_rtf = root / "build" / "License.rtf"
+    generate_license_rtf(root / "LICENSE", license_rtf)
+
     tpl = (root / "packaging" / "windows" / "UgaritDBMS.wxs.in").read_text(encoding="utf-8")
     wxs_text = (
         tpl.replace("@VERSION@", args.version)
+        .replace("@LICENSE_RTF@", str(license_rtf))
         .replace("@BIN_COMPONENTS@", bin_xml)
         .replace("@INC_UGARIT_COMPONENTS@", inc_u_xml)
         .replace("@INC_FW_COMPONENTS@", inc_fw_xml)
@@ -319,7 +349,7 @@ def main() -> int:
     if sidecar.exists() and not args.force:
         raise FileExistsError(f"Refusing to overwrite existing sidecar: {sidecar}")
 
-    run([str(MSYS_BIN / "wixl.exe"), "-a", "x64", "-o", str(msi_path), str(wxs_path)], env=env)
+    run([str(MSYS_BIN / "wixl.exe"), "-a", "x64", "--ext", "ui", "-o", str(msi_path), str(wxs_path)], env=env)
 
     size_bytes, sha256 = record_artifact(msi_path, out_dir, args.force)
     print(f"MSI PACKAGED: {msi_path} | bytes={size_bytes} | sha256={sha256}")
