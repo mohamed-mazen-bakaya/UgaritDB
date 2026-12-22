@@ -396,6 +396,46 @@ private:
     }
 
     Statement start_statement() {
+        if (accept("begin")) {
+            (void)accept("transaction");
+            return TxControl{TxControlKind::Begin, {}};
+        }
+        if (accept("start")) {
+            expect("transaction");
+            return TxControl{TxControlKind::Begin, {}};
+        }
+        if (accept("commit")) {
+            (void)accept("transaction");
+            return TxControl{TxControlKind::Commit, {}};
+        }
+        if (accept("rollback")) {
+            (void)accept("transaction");
+            if (accept("to")) {
+                (void)accept("savepoint");
+                return TxControl{TxControlKind::RollbackTo, name().text};
+            }
+            return TxControl{TxControlKind::Rollback, {}};
+        }
+        if (accept("abort")) {
+            return TxControl{TxControlKind::Rollback, {}};
+        }
+        if (accept("savepoint")) {
+            return TxControl{TxControlKind::Savepoint, name().text};
+        }
+        if (accept("release")) {
+            (void)accept("savepoint");
+            return TxControl{TxControlKind::Release, name().text};
+        }
+        if (accept("label")) {
+            expect("on");
+            expect("column");
+            auto tbl = name();
+            expect(Kind::Dot, "'.'");
+            auto col = name();
+            expect("is");
+            if (current_.kind != Kind::String) expected("a label string");
+            return LabelColumn{std::move(tbl), std::move(col), take().text};
+        }
         if (accept("grant")) return change_grant(false);
         if (accept("revoke")) return change_grant(true);
         if (accept("call")) return call_routine();
@@ -426,6 +466,21 @@ private:
             if (accept("procedure")) return DropRoutine{RoutineKind::Procedure, name()};
             if (accept("function")) return DropRoutine{RoutineKind::Function, name()};
             if (accept("view")) return DropView{name()};
+            if (accept("policy")) {
+                auto pname = name();
+                expect("on");
+                return DropPolicy{std::move(pname), name()};
+            }
+            if (accept("masking")) {
+                expect("policy");
+                auto pname = name();
+                expect("on");
+                return DropMaskingPolicy{std::move(pname), name()};
+            }
+            if (accept("audit")) {
+                expect("policy");
+                return DropAuditPolicy{name()};
+            }
             if (accept("trigger")) {
                 auto tname = name();
                 std::optional<Name> tbl;
@@ -450,8 +505,20 @@ private:
             if (accept("function")) return routine(RoutineKind::Function, replace);
             if (accept("view")) return create_view(replace);
             if (accept("trigger")) return create_trigger(replace);
+            if (accept("policy")) return create_policy(replace);
+            if (accept("masking")) {
+                expect("policy");
+                return create_masking_policy(replace);
+            }
             if (replace) {
-                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, and TRIGGER"};
+                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, TRIGGER, and POLICY"};
+            }
+            if (accept("audit")) {
+                expect("policy");
+                auto pname = declared_name();
+                std::optional<Name> tbl;
+                if (accept("on")) tbl = name();
+                return CreateAuditPolicy{std::move(pname), std::move(tbl)};
             }
             if (accept("user")) {
                 auto user = declared_name();
@@ -482,7 +549,7 @@ private:
                 (void)accept("column");
             }
             expect("table");
-            return create_table(storage_kind);
+            return create_table_or_partition(storage_kind);
         }
         if (accept("alter")) {
             if (accept("table")) {
@@ -541,16 +608,24 @@ private:
             expect(revoke ? "from" : "to");
             return ChangeMembership{std::move(role), name(), revoke};
         }
-        while (accept(Kind::Comma)) {
-            const auto privilege = table_privilege();
-            if (privilege == 0) expected("SELECT, INSERT, UPDATE, or DELETE");
-            privileges = static_cast<std::uint8_t>(privileges | privilege);
+        std::vector<Name> grant_cols;
+        if (privileges == static_cast<std::uint8_t>(TablePrivilege::Select) && accept(Kind::Left)) {
+            do {
+                grant_cols.push_back(name());
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        } else {
+            while (accept(Kind::Comma)) {
+                const auto privilege = table_privilege();
+                if (privilege == 0) expected("SELECT, INSERT, UPDATE, or DELETE");
+                privileges = static_cast<std::uint8_t>(privileges | privilege);
+            }
         }
         expect("on");
         (void)accept("table");
         auto table = name();
         expect(revoke ? "from" : "to");
-        return ChangeTablePrivileges{std::move(table), name(), privileges, revoke};
+        return ChangeTablePrivileges{std::move(table), name(), privileges, revoke, std::move(grant_cols)};
     }
 
     void parse_column_modifiers(framework::ColumnDef &def,
@@ -599,8 +674,24 @@ private:
         }
     }
 
-    CreateTable create_table(ugarit::dbms::TableStorageKind storage_kind) {
-        CreateTable result{declared_name(), {}, storage_kind};
+    Statement create_table_or_partition(ugarit::dbms::TableStorageKind storage_kind) {
+        auto tname = declared_name();
+        if (accept("partition")) {
+            expect("of");
+            auto parent = name();
+            expect("for");
+            expect("values");
+            expect("from");
+            expect(Kind::Left, "'('");
+            auto from_v = literal();
+            expect(Kind::Right, "')'");
+            expect("to");
+            expect(Kind::Left, "'('");
+            auto to_v = literal();
+            expect(Kind::Right, "')'");
+            return CreatePartition{std::move(tname), std::move(parent), std::move(from_v), std::move(to_v)};
+        }
+        CreateTable result{std::move(tname), {}, storage_kind};
         expect(Kind::Left, "'('");
         std::unordered_set<std::string> seen;
         bool have_primary_key = false;
@@ -710,7 +801,65 @@ private:
             result.column_ext.push_back(std::move(ext));
         } while (accept(Kind::Comma));
         expect(Kind::Right, "')'");
+        if (accept("partition")) {
+            expect("by");
+            PartitionSpec ps;
+            if (accept("range")) ps.kind = PartitionKind::Range;
+            else {
+                expect("hash");
+                ps.kind = PartitionKind::Hash;
+            }
+            expect(Kind::Left, "'('");
+            ps.column = name().text;
+            expect(Kind::Right, "')'");
+            if (ps.kind == PartitionKind::Hash && accept("partitions")) {
+                const auto nb = row_count("PARTITIONS");
+                if (nb < 1U || nb > 1024U) throw ParseError{current_.offset, "PARTITIONS must be 1..1024"};
+                ps.hash_buckets = static_cast<std::uint32_t>(nb);
+            }
+            result.partition_by = std::move(ps);
+        }
         return result;
+    }
+
+    CreatePolicy create_policy(bool replace) {
+        CreatePolicy pol;
+        pol.name = declared_name();
+        pol.replace = replace;
+        expect("on");
+        pol.table = name();
+        if (accept("for")) expect("select");
+        if (accept("to")) pol.role = name();
+        expect("using");
+        const auto lp = current_.offset;
+        expect(Kind::Left, "'('");
+        const std::size_t expr_start = lp + 1U;
+        (void)parse_expr();
+        if (current_.kind != Kind::Right) expected("')'");
+        const std::size_t expr_end = current_.offset;
+        (void)take();
+        pol.using_sql = std::string(lexer_.input().substr(expr_start, expr_end - expr_start));
+        return pol;
+    }
+
+    CreateMaskingPolicy create_masking_policy(bool replace) {
+        CreateMaskingPolicy pol;
+        pol.name = declared_name();
+        pol.replace = replace;
+        expect("on");
+        pol.table = name();
+        expect(Kind::Left, "'('");
+        pol.column = name();
+        expect(Kind::Right, "')'");
+        if (accept("as")) {
+            pol.mask_value = literal();
+        } else {
+            pol.mask_value = Literal{std::string("***"), current_.offset};
+        }
+        if (accept("exempt")) {
+            pol.exempt_role = name();
+        }
+        return pol;
     }
 
     CreateView create_view(bool replace) {

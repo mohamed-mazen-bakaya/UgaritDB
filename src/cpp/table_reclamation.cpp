@@ -148,6 +148,20 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
         status = store_->del(tx, tr.key);
         if (!status.ok()) return status;
     }
+    for (const auto &gpfx : {sql_meta::rls_prefix(drop.table.text),
+                              sql_meta::mask_prefix(drop.table.text),
+                              sql_meta::label_prefix(drop.table.text),
+                              sql_meta::col_grant_prefix(table.table_id)}) {
+        std::vector<framework::MvccRow> gentries;
+        status = store_->scan_prefix(tx, gpfx, &gentries);
+        if (!status.ok()) return status;
+        for (const auto &ge : gentries) {
+            status = store_->del(tx, ge.key);
+            if (!status.ok()) return status;
+        }
+    }
+    status = store_->del(tx, sql_meta::partition_key(drop.table.text));
+    if (!status.ok()) return status;
     if (!status.ok()) return status;
     // The marker and metadata removal commit together. Recovery can therefore
     // find orphaned data without ever mistaking a live table for a dropped one.

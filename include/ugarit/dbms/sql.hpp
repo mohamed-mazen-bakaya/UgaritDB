@@ -62,6 +62,14 @@ struct ForeignKeyDef {
     OnDeleteAction on_delete = OnDeleteAction::Restrict;
 };
 
+enum class PartitionKind : std::uint8_t { None = 0, Range = 1, Hash = 2 };
+
+struct PartitionSpec {
+    PartitionKind kind = PartitionKind::None;
+    std::string column;
+    std::uint32_t hash_buckets = 4;
+};
+
 struct CreateTable {
     Name table;
     std::vector<framework::ColumnDef> columns;
@@ -70,6 +78,14 @@ struct CreateTable {
     std::vector<std::string> composite_pk{};
     std::vector<ForeignKeyDef> foreign_keys{};
     std::vector<std::string> table_checks{};
+    std::optional<PartitionSpec> partition_by = std::nullopt;
+};
+
+struct CreatePartition {
+    Name name;
+    Name parent_table;
+    Literal from_value;
+    Literal to_value;
 };
 
 struct DropTable {
@@ -178,6 +194,56 @@ struct ChangeTablePrivileges {
     Name role;
     std::uint8_t privileges;
     bool revoke;
+    std::vector<Name> columns{};
+};
+
+enum class TxControlKind : std::uint8_t { Begin, Commit, Rollback, Savepoint, RollbackTo, Release };
+
+struct TxControl {
+    TxControlKind kind = TxControlKind::Begin;
+    std::string savepoint_name;
+};
+
+struct CreatePolicy {
+    Name name;
+    Name table;
+    std::optional<Name> role;
+    std::string using_sql;
+    bool replace = false;
+};
+
+struct DropPolicy {
+    Name name;
+    Name table;
+};
+
+struct CreateMaskingPolicy {
+    Name name;
+    Name table;
+    Name column;
+    Literal mask_value;
+    std::optional<Name> exempt_role;
+    bool replace = false;
+};
+
+struct DropMaskingPolicy {
+    Name name;
+    Name table;
+};
+
+struct LabelColumn {
+    Name table;
+    Name column;
+    std::string label;
+};
+
+struct CreateAuditPolicy {
+    Name name;
+    std::optional<Name> table;
+};
+
+struct DropAuditPolicy {
+    Name name;
 };
 
 enum class JoinKind { Inner, Left, Right, Full, Cross };
@@ -390,7 +456,9 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                CallRoutine, ChangeRoutinePrivilege, Update, Delete, CreateIndex, DropIndex, CreateUser,
                                CreateRole, ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole,
                                Explain, AlterTableAddColumn, AlterTableDropColumn, CreateView, DropView,
-                               CreateTrigger, DropTrigger, CopyTable, ShowTables>;
+                               CreateTrigger, DropTrigger, CopyTable, ShowTables,
+                               TxControl, CreatePolicy, DropPolicy, CreateMaskingPolicy, DropMaskingPolicy,
+                               LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition>;
 
 // Parses one statement. The output is replaced only on success.
 [[nodiscard]] framework::Status parse(std::string_view input, Statement &out);

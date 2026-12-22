@@ -27,6 +27,8 @@ namespace ugarit::framework { struct AuthUserRecord; class PasswordDerivationQue
 
 namespace ugarit::dbms {
 
+struct SessionTxState;
+
 class SqlSession {
 public:
     SqlSession() = default;
@@ -37,6 +39,7 @@ private:
     std::weak_ptr<const int> database_scope_;
     std::string username_;
     std::array<std::uint8_t, 16> credential_salt_{};
+    mutable std::shared_ptr<SessionTxState> tx_state_;
 };
 
 struct DatabaseConfig {
@@ -318,6 +321,19 @@ private:
                                             const std::vector<sql::Value> &row,
                                             std::string_view check_sql,
                                             bool &out_passed);
+    framework::Status stage_create_policy(framework::MvccTransaction &tx, const sql::CreatePolicy &pol);
+    framework::Status stage_drop_policy(framework::MvccTransaction &tx, const sql::DropPolicy &pol);
+    framework::Status stage_create_masking_policy(framework::MvccTransaction &tx, const sql::CreateMaskingPolicy &pol);
+    framework::Status stage_drop_masking_policy(framework::MvccTransaction &tx, const sql::DropMaskingPolicy &pol);
+    framework::Status stage_label_column(framework::MvccTransaction &tx, const sql::LabelColumn &lbl);
+    framework::Status stage_create_audit_policy(framework::MvccTransaction &tx, const sql::CreateAuditPolicy &pol);
+    framework::Status stage_drop_audit_policy(framework::MvccTransaction &tx, const sql::DropAuditPolicy &pol);
+    framework::Status stage_create_partition(framework::MvccTransaction &tx, const sql::CreatePartition &part);
+    framework::Status append_audit_event_locked(framework::MvccTransaction &tx,
+                                              std::string_view username,
+                                              std::string_view action,
+                                              std::string_view target,
+                                              std::string_view status_str);
 
     framework::Status reclaim_dropped_tables_locked(std::size_t max_batches, std::size_t *out_batches);
     void run_reclamation(std::stop_token stop);

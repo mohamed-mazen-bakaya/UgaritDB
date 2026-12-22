@@ -339,6 +339,17 @@ if(UGARIT_BUILD_TESTS)
     target_compile_options(v1_types_ddl_views_triggers_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
     add_test(NAME v1_types_ddl_views_triggers_test COMMAND v1_types_ddl_views_triggers_test)
     set_tests_properties(v1_types_ddl_views_triggers_test PROPERTIES TIMEOUT 180)
+
+    add_executable(v1_remote_tx_governance_partition_test tests/test_v1_remote_tx_governance_partition.cpp)
+    set_target_properties(v1_remote_tx_governance_partition_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(v1_remote_tx_governance_partition_test PRIVATE ugarit::dbms)
+    target_compile_options(v1_remote_tx_governance_partition_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME v1_remote_tx_governance_partition_test COMMAND v1_remote_tx_governance_partition_test)
+    set_tests_properties(v1_remote_tx_governance_partition_test PROPERTIES TIMEOUT 180)
 endif()
 
 if(UGARIT_DBMS_BUILD_FUZZER)

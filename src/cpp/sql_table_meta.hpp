@@ -555,4 +555,208 @@ inline std::string encode_composite_tuple(const std::vector<sql::Value> &vals) {
     return out;
 }
 
+// ---- Security, Governance & Partitioning Metadata ----
+
+struct StoredPolicy {
+    std::string name;
+    std::string table;
+    std::string role;
+    std::string using_sql;
+};
+
+struct StoredMaskingPolicy {
+    std::string name;
+    std::string table;
+    std::string column;
+    sql::Literal mask_value{};
+    std::string exempt_role;
+};
+
+struct StoredAuditPolicy {
+    std::string name;
+    std::string table; // empty = all tables
+};
+
+struct StoredAuditEntry {
+    std::uint64_t seq = 0;
+    std::string event_time;
+    std::string username;
+    std::string action;
+    std::string target;
+    std::string status;
+};
+
+struct RangePartitionDef {
+    std::string name;
+    sql::Literal from_val{};
+    sql::Literal to_val{};
+};
+
+struct PartitionMeta {
+    sql::PartitionKind kind = sql::PartitionKind::None;
+    std::string column;
+    std::uint32_t hash_buckets = 4;
+    std::vector<RangePartitionDef> ranges;
+};
+
+inline std::string rls_prefix(std::string_view table_name) {
+    return "__sys/gov/rls/" + std::string(table_name) + "/";
+}
+inline std::string rls_key(std::string_view table_name, std::string_view name) {
+    return rls_prefix(table_name) + std::string(name);
+}
+inline std::string col_grant_prefix(std::uint64_t table_id) {
+    return "__sys/gov/colgrants/" + std::to_string(table_id) + "/";
+}
+inline std::string col_grant_key(std::uint64_t table_id, std::string_view role) {
+    return col_grant_prefix(table_id) + std::string(role);
+}
+inline std::string mask_prefix(std::string_view table_name) {
+    return "__sys/gov/mask/" + std::string(table_name) + "/";
+}
+inline std::string mask_key(std::string_view table_name, std::string_view name) {
+    return mask_prefix(table_name) + std::string(name);
+}
+inline std::string label_prefix(std::string_view table_name) {
+    return "__sys/gov/labels/" + std::string(table_name) + "/";
+}
+inline std::string label_key(std::string_view table_name, std::string_view col_name) {
+    return label_prefix(table_name) + std::string(col_name);
+}
+inline std::string audit_policy_key(std::string_view name) {
+    return "__sys/gov/audit_policies/" + std::string(name);
+}
+inline std::string partition_key(std::string_view table_name) {
+    return "__sys/gov/partitions/" + std::string(table_name);
+}
+
+inline Bytes encode_rls_policy(const StoredPolicy &p) {
+    Bytes b{'U', 'G', 'R', 'L', 1};
+    write_str(b, p.role);
+    write_str(b, p.using_sql);
+    return b;
+}
+
+inline Status decode_rls_policy(const Bytes &b, std::string_view table, std::string_view name, StoredPolicy &out) {
+    if (b.size() < 5U || b[0] != 'U' || b[1] != 'G' || b[2] != 'R' || b[3] != 'L' || b[4] != 1U) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid RLS policy metadata");
+    }
+    std::size_t pos = 5U;
+    out.name = std::string(name);
+    out.table = std::string(table);
+    if (!read_str(b, pos, out.role) || !read_str(b, pos, out.using_sql) || pos != b.size()) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGRL payload");
+    }
+    return Status::Ok();
+}
+
+inline Bytes encode_col_grants(const std::vector<std::string> &cols) {
+    Bytes b{'U', 'G', 'C', 'G', 1};
+    write_u32(b, static_cast<std::uint32_t>(cols.size()));
+    for (const auto &c : cols) write_str(b, c);
+    return b;
+}
+
+inline Status decode_col_grants(const Bytes &b, std::vector<std::string> &cols) {
+    if (b.size() < 9U || b[0] != 'U' || b[1] != 'G' || b[2] != 'C' || b[3] != 'G' || b[4] != 1U) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid column grant metadata");
+    }
+    std::size_t pos = 5U;
+    std::uint32_t n = 0;
+    if (!read_u32(b, pos, n)) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGCG count");
+    cols.resize(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        if (!read_str(b, pos, cols[i])) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGCG col");
+    }
+    if (pos != b.size()) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Trailing UGCG bytes");
+    return Status::Ok();
+}
+
+inline Bytes encode_mask_policy(const StoredMaskingPolicy &p) {
+    Bytes b{'U', 'G', 'M', 'K', 1};
+    write_str(b, p.column);
+    write_literal(b, p.mask_value);
+    write_str(b, p.exempt_role);
+    return b;
+}
+
+inline Status decode_mask_policy(const Bytes &b, std::string_view table, std::string_view name, StoredMaskingPolicy &out) {
+    if (b.size() < 5U || b[0] != 'U' || b[1] != 'G' || b[2] != 'M' || b[3] != 'K' || b[4] != 1U) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid masking policy metadata");
+    }
+    std::size_t pos = 5U;
+    out.name = std::string(name);
+    out.table = std::string(table);
+    std::optional<sql::Literal> mv;
+    if (!read_str(b, pos, out.column) || !read_literal(b, pos, mv) || !mv ||
+        !read_str(b, pos, out.exempt_role) || pos != b.size()) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGMK payload");
+    }
+    out.mask_value = *mv;
+    return Status::Ok();
+}
+
+inline Bytes encode_audit_entry(const StoredAuditEntry &e) {
+    Bytes b{'U', 'G', 'A', 'L', 1};
+    write_u64(b, e.seq);
+    write_str(b, e.event_time);
+    write_str(b, e.username);
+    write_str(b, e.action);
+    write_str(b, e.target);
+    write_str(b, e.status);
+    return b;
+}
+
+inline Status decode_audit_entry(const Bytes &b, StoredAuditEntry &out) {
+    if (b.size() < 13U || b[0] != 'U' || b[1] != 'G' || b[2] != 'A' || b[3] != 'L' || b[4] != 1U) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid audit log entry");
+    }
+    std::size_t pos = 5U;
+    if (!read_u64(b, pos, out.seq) || !read_str(b, pos, out.event_time) ||
+        !read_str(b, pos, out.username) || !read_str(b, pos, out.action) ||
+        !read_str(b, pos, out.target) || !read_str(b, pos, out.status) || pos != b.size()) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGAL payload");
+    }
+    return Status::Ok();
+}
+
+inline Bytes encode_partition_meta(const PartitionMeta &pm) {
+    Bytes b{'U', 'G', 'P', 'T', 1};
+    b.push_back(static_cast<std::uint8_t>(pm.kind));
+    write_str(b, pm.column);
+    write_u32(b, pm.hash_buckets);
+    write_u32(b, static_cast<std::uint32_t>(pm.ranges.size()));
+    for (const auto &r : pm.ranges) {
+        write_str(b, r.name);
+        write_literal(b, r.from_val);
+        write_literal(b, r.to_val);
+    }
+    return b;
+}
+
+inline Status decode_partition_meta(const Bytes &b, PartitionMeta &pm) {
+    if (b.size() < 14U || b[0] != 'U' || b[1] != 'G' || b[2] != 'P' || b[3] != 'T' || b[4] != 1U) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid partition metadata");
+    }
+    std::size_t pos = 5U;
+    pm = {};
+    pm.kind = static_cast<sql::PartitionKind>(b[pos++]);
+    std::uint32_t cnt = 0;
+    if (!read_str(b, pos, pm.column) || !read_u32(b, pos, pm.hash_buckets) || !read_u32(b, pos, cnt)) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGPT header");
+    }
+    pm.ranges.resize(cnt);
+    for (std::uint32_t i = 0; i < cnt; ++i) {
+        std::optional<sql::Literal> fv, tv;
+        if (!read_str(b, pos, pm.ranges[i].name) || !read_literal(b, pos, fv) || !fv ||
+            !read_literal(b, pos, tv) || !tv) {
+            return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGPT range");
+        }
+        pm.ranges[i].from_val = *fv;
+        pm.ranges[i].to_val = *tv;
+    }
+    if (pos != b.size()) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Trailing UGPT bytes");
+    return Status::Ok();
+}
+
 } // namespace ugarit::dbms::sql_meta

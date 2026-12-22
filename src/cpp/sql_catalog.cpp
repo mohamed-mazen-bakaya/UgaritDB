@@ -370,7 +370,24 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
         meta.composite_pk = create->composite_pk;
         meta.foreign_keys = std::move(resolved_fks);
         meta.table_checks = create->table_checks;
-        return sql_meta::save_table_meta(store, tx, create->table.text, meta);
+        status = sql_meta::save_table_meta(store, tx, create->table.text, meta);
+        if (!status.ok()) return status;
+
+        if (create->partition_by) {
+            const bool has_pcol = std::any_of(create->columns.begin(), create->columns.end(),
+                                              [&](const auto &c) { return c.name == create->partition_by->column; });
+            if (!has_pcol) {
+                return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE,
+                                     "Unknown PARTITION BY column " + create->partition_by->column);
+            }
+            sql_meta::PartitionMeta pm;
+            pm.kind = create->partition_by->kind;
+            pm.column = create->partition_by->column;
+            pm.hash_buckets = create->partition_by->hash_buckets;
+            return store.put(tx, sql_meta::partition_key(create->table.text),
+                             sql_meta::encode_partition_meta(pm));
+        }
+        return Status::Ok();
     }
     if (const auto *create = std::get_if<RoutineSignature>(&statement)) {
         return create_routine(store, tx, *create);
@@ -478,9 +495,17 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::DropView>(statement) &&
         !std::holds_alternative<sql::CreateTrigger>(statement) &&
         !std::holds_alternative<sql::DropTrigger>(statement) &&
+        !std::holds_alternative<sql::CreatePolicy>(statement) &&
+        !std::holds_alternative<sql::DropPolicy>(statement) &&
+        !std::holds_alternative<sql::CreateMaskingPolicy>(statement) &&
+        !std::holds_alternative<sql::DropMaskingPolicy>(statement) &&
+        !std::holds_alternative<sql::LabelColumn>(statement) &&
+        !std::holds_alternative<sql::CreateAuditPolicy>(statement) &&
+        !std::holds_alternative<sql::DropAuditPolicy>(statement) &&
+        !std::holds_alternative<sql::CreatePartition>(statement) &&
         !std::holds_alternative<RoutineSignature>(statement) &&
         !std::holds_alternative<sql::DropRoutine>(statement)) {
-        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Expected a table, index, view, trigger, or routine DDL statement");
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Expected a table, index, view, trigger, governance, or routine DDL statement");
     }
 
     Status status;
@@ -504,6 +529,22 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_create_trigger(tx, *ctrig);
     } else if (const auto *dtrig = std::get_if<sql::DropTrigger>(&statement)) {
         status = stage_drop_trigger(tx, *dtrig);
+    } else if (const auto *cpol = std::get_if<sql::CreatePolicy>(&statement)) {
+        status = stage_create_policy(tx, *cpol);
+    } else if (const auto *dpol = std::get_if<sql::DropPolicy>(&statement)) {
+        status = stage_drop_policy(tx, *dpol);
+    } else if (const auto *cmpol = std::get_if<sql::CreateMaskingPolicy>(&statement)) {
+        status = stage_create_masking_policy(tx, *cmpol);
+    } else if (const auto *dmpol = std::get_if<sql::DropMaskingPolicy>(&statement)) {
+        status = stage_drop_masking_policy(tx, *dmpol);
+    } else if (const auto *lbl = std::get_if<sql::LabelColumn>(&statement)) {
+        status = stage_label_column(tx, *lbl);
+    } else if (const auto *capol = std::get_if<sql::CreateAuditPolicy>(&statement)) {
+        status = stage_create_audit_policy(tx, *capol);
+    } else if (const auto *dapol = std::get_if<sql::DropAuditPolicy>(&statement)) {
+        status = stage_drop_audit_policy(tx, *dapol);
+    } else if (const auto *cpart = std::get_if<sql::CreatePartition>(&statement)) {
+        status = stage_create_partition(tx, *cpart);
     } else {
         status = stage_ddl(*catalog_, *store_, tx, statement);
     }
@@ -984,6 +1025,119 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
         if (!st.ok()) return st;
     }
     return Status::Ok();
+}
+
+Status Database::stage_create_policy(framework::MvccTransaction &tx, const sql::CreatePolicy &pol) {
+    framework::TableSchema tbl;
+    auto st = catalog_->get_table(tx, pol.table.text, &tbl);
+    if (!st.ok()) return st;
+    const auto key = sql_meta::rls_key(pol.table.text, pol.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (found && !pol.replace) {
+        return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Policy already exists: " + pol.name.text);
+    }
+    sql_meta::StoredPolicy sp{pol.name.text, pol.table.text, pol.role ? pol.role->text : std::string{}, pol.using_sql};
+    return store_->put(tx, key, sql_meta::encode_rls_policy(sp));
+}
+
+Status Database::stage_drop_policy(framework::MvccTransaction &tx, const sql::DropPolicy &pol) {
+    const auto key = sql_meta::rls_key(pol.table.text, pol.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    auto st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Policy not found: " + pol.name.text);
+    return store_->del(tx, key);
+}
+
+Status Database::stage_create_masking_policy(framework::MvccTransaction &tx, const sql::CreateMaskingPolicy &pol) {
+    framework::TableSchema tbl;
+    auto st = catalog_->get_table(tx, pol.table.text, &tbl);
+    if (!st.ok()) return st;
+    const bool has_col = std::any_of(tbl.columns.begin(), tbl.columns.end(),
+                                     [&](const auto &c) { return c.name == pol.column.text; });
+    if (!has_col) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Unknown column " + pol.column.text);
+    const auto key = sql_meta::mask_key(pol.table.text, pol.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (found && !pol.replace) {
+        return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Masking policy already exists: " + pol.name.text);
+    }
+    sql_meta::StoredMaskingPolicy sp{pol.name.text, pol.table.text, pol.column.text,
+                                     pol.mask_value, pol.exempt_role ? pol.exempt_role->text : std::string{}};
+    return store_->put(tx, key, sql_meta::encode_mask_policy(sp));
+}
+
+Status Database::stage_drop_masking_policy(framework::MvccTransaction &tx, const sql::DropMaskingPolicy &pol) {
+    const auto key = sql_meta::mask_key(pol.table.text, pol.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    auto st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Masking policy not found: " + pol.name.text);
+    return store_->del(tx, key);
+}
+
+Status Database::stage_label_column(framework::MvccTransaction &tx, const sql::LabelColumn &lbl) {
+    framework::TableSchema tbl;
+    auto st = catalog_->get_table(tx, lbl.table.text, &tbl);
+    if (!st.ok()) return st;
+    const bool has_col = std::any_of(tbl.columns.begin(), tbl.columns.end(),
+                                     [&](const auto &c) { return c.name == lbl.column.text; });
+    if (!has_col) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Unknown column " + lbl.column.text);
+    std::vector<std::uint8_t> bytes(lbl.label.begin(), lbl.label.end());
+    return store_->put(tx, sql_meta::label_key(lbl.table.text, lbl.column.text), bytes);
+}
+
+Status Database::stage_create_audit_policy(framework::MvccTransaction &tx, const sql::CreateAuditPolicy &pol) {
+    if (pol.table) {
+        framework::TableSchema tbl;
+        auto st = catalog_->get_table(tx, pol.table->text, &tbl);
+        if (!st.ok()) return st;
+    }
+    const auto key = sql_meta::audit_policy_key(pol.name.text);
+    const std::string target = pol.table ? pol.table->text : std::string{};
+    return store_->put(tx, key, std::vector<std::uint8_t>(target.begin(), target.end()));
+}
+
+Status Database::stage_drop_audit_policy(framework::MvccTransaction &tx, const sql::DropAuditPolicy &pol) {
+    const auto key = sql_meta::audit_policy_key(pol.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    auto st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Audit policy not found: " + pol.name.text);
+    return store_->del(tx, key);
+}
+
+Status Database::stage_create_partition(framework::MvccTransaction &tx, const sql::CreatePartition &part) {
+    const auto key = sql_meta::partition_key(part.parent_table.text);
+    bool found = false;
+    std::vector<std::uint8_t> raw;
+    auto st = store_->get(tx, key, &found, &raw);
+    if (!st.ok()) return st;
+    if (!found) {
+        return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE,
+                             "Table is not partitioned: " + part.parent_table.text);
+    }
+    sql_meta::PartitionMeta pm;
+    st = sql_meta::decode_partition_meta(raw, pm);
+    if (!st.ok()) return st;
+    if (pm.kind != sql::PartitionKind::Range) {
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Explicit partitions require PARTITION BY RANGE");
+    }
+    for (const auto &r : pm.ranges) {
+        if (r.name == part.name.text) {
+            return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Partition already exists: " + part.name.text);
+        }
+    }
+    pm.ranges.push_back({part.name.text, part.from_value, part.to_value});
+    return store_->put(tx, key, sql_meta::encode_partition_meta(pm));
 }
 
 } // namespace ugarit::dbms

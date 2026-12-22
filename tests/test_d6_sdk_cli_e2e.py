@@ -303,6 +303,38 @@ def main(admin_bin: str, server_bin: str, cli_bin: str, c17_e2e_bin: str) -> int
                 "--sql", "SELECT id, price, label FROM items WHERE id = 7",
             ], stdin_text=admin_pw + "\n")
             assert "7\t19.5\twidget" in r_cli2.stdout
+
+            # Live TLS remote multi-statement transaction + savepoint + disconnect auto-rollback
+            run_cmd([
+                cli_bin, "--port", str(port2), "--ca", str(ca_cert),
+                "--cert", str(client_cert), "--key", str(client_key),
+                "--user", "operator", "--password-stdin",
+            ], stdin_text=(
+                admin_pw + "\n"
+                "BEGIN\n"
+                "INSERT INTO items VALUES (8, 1.5, 'keep_tx', true, NULL)\n"
+                "SAVEPOINT sp1\n"
+                "INSERT INTO items VALUES (9, 2.5, 'drop_tx', false, NULL)\n"
+                "ROLLBACK TO SAVEPOINT sp1\n"
+                "COMMIT\n"
+            ))
+            run_cmd([
+                cli_bin, "--port", str(port2), "--ca", str(ca_cert),
+                "--cert", str(client_cert), "--key", str(client_key),
+                "--user", "operator", "--password-stdin",
+            ], stdin_text=(
+                admin_pw + "\n"
+                "BEGIN\n"
+                "INSERT INTO items VALUES (10, 3.5, 'uncommitted_disconnect', true, NULL)\n"
+            ))
+            r_tx_check = run_cmd([
+                cli_bin, "--port", str(port2), "--ca", str(ca_cert),
+                "--cert", str(client_cert), "--key", str(client_key),
+                "--user", "operator", "--password-stdin",
+                "--sql", "SELECT id, label FROM items WHERE id >= 8 ORDER BY id ASC",
+            ], stdin_text=admin_pw + "\n")
+            assert "8\tkeep_tx" in r_tx_check.stdout, r_tx_check.stdout
+            assert "drop_tx" not in r_tx_check.stdout and "uncommitted_disconnect" not in r_tx_check.stdout, r_tx_check.stdout
         finally:
             stop_server(srv2)
 

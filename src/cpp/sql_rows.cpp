@@ -574,6 +574,47 @@ Status Database::check_write_constraints_locked(MvccTransaction &tx,
     bool meta_found = false;
     auto st = sql_meta::load_table_meta(*store_, tx, table.name, meta, &meta_found);
     if (!st.ok()) return st;
+
+    // 0. Declarative RANGE partition bound check
+    bool pfound = false;
+    Bytes praw;
+    st = store_->get(tx, sql_meta::partition_key(table.name), &pfound, &praw);
+    if (!st.ok()) return st;
+    if (pfound) {
+        sql_meta::PartitionMeta pm;
+        st = sql_meta::decode_partition_meta(praw, pm);
+        if (!st.ok()) return st;
+        if (pm.kind == sql::PartitionKind::Range && !pm.ranges.empty()) {
+            const auto pit = std::find_if(table.columns.begin(), table.columns.end(),
+                                          [&](const auto &c) { return c.name == pm.column; });
+            if (pit != table.columns.end()) {
+                const auto &pv = row[static_cast<std::size_t>(pit - table.columns.begin())];
+                auto cmp_lit = [](const Value &a, const Value &b) -> int {
+                    if (std::holds_alternative<std::int64_t>(a) && std::holds_alternative<std::int64_t>(b)) {
+                        const auto ia = std::get<std::int64_t>(a), ib = std::get<std::int64_t>(b);
+                        return ia < ib ? -1 : (ia > ib ? 1 : 0);
+                    }
+                    if (std::holds_alternative<std::string>(a) && std::holds_alternative<std::string>(b)) {
+                        const auto &sa = std::get<std::string>(a), &sb = std::get<std::string>(b);
+                        return sa < sb ? -1 : (sa > sb ? 1 : 0);
+                    }
+                    return 0;
+                };
+                bool in_any = false;
+                for (const auto &r : pm.ranges) {
+                    if (cmp_lit(pv, r.from_val.value) >= 0 && cmp_lit(pv, r.to_val.value) < 0) {
+                        in_any = true;
+                        break;
+                    }
+                }
+                if (!in_any) {
+                    return error(UGARIT_ERR_INVALID_ARG,
+                                 "Partition key value does not match any RANGE partition on " + table.name);
+                }
+            }
+        }
+    }
+
     if (!meta_found) return Status::Ok();
 
     // 1. Normalize logical types (DECIMAL, DATE, TIMESTAMP)
@@ -1150,6 +1191,14 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
                             if (ce.logical_type != sql::LogicalType::Native) { is_virtual_or_meta = true; break; }
                         }
                     }
+                    if (!is_virtual_or_meta && !caller_is_admin) {
+                        std::vector<framework::MvccRow> gov_probe;
+                        if (store_->scan_prefix_page(tx, sql_meta::rls_prefix(select->table.text), {}, 1U, &gov_probe).ok() && !gov_probe.empty()) {
+                            is_virtual_or_meta = true;
+                        } else if (store_->scan_prefix_page(tx, sql_meta::mask_prefix(select->table.text), {}, 1U, &gov_probe).ok() && !gov_probe.empty()) {
+                            is_virtual_or_meta = true;
+                        }
+                    }
                 }
             }
         }
@@ -1220,7 +1269,11 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         std::vector<framework::MvccRow> trig_probe;
         status = store_->scan_prefix_page(tx, sql_meta::trigger_prefix(tbl_schema.name), {}, 1U, &trig_probe);
         if (!status.ok()) return status;
-        const bool has_triggers = !trig_probe.empty();
+        bool pfound = false;
+        Bytes pdummy;
+        status = store_->get(tx, sql_meta::partition_key(tbl_schema.name), &pfound, &pdummy);
+        if (!status.ok()) return status;
+        const bool has_triggers = !trig_probe.empty() || pfound;
 
         // Apply DEFAULT values for omitted columns when meta_found
         if (meta_found && !ins_ptr->columns.empty() && meta.columns.size() == tbl_schema.columns.size()) {
