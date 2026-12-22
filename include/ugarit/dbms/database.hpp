@@ -236,6 +236,16 @@ private:
                                                       std::size_t result_budget,
                                                       std::string_view caller_user = {},
                                                       bool caller_is_admin = true);
+    framework::Status execute_explain_locked(framework::MvccTransaction &tx,
+                                             const sql::Explain &explain,
+                                             sql::QueryResult &out,
+                                             std::size_t result_budget);
+    framework::Status execute_expr_mutation_locked(framework::MvccTransaction &tx,
+                                                   const sql::Statement &statement,
+                                                   sql::QueryResult &out,
+                                                   std::size_t result_budget,
+                                                   std::string_view caller_user = {},
+                                                   bool caller_is_admin = true);
     framework::Status authorize_routine_execute_locked(const framework::MvccTransaction &tx,
                                                        std::string_view username,
                                                        sql::RoutineKind kind,

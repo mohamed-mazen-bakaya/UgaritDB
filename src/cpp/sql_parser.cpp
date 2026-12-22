@@ -12,7 +12,30 @@ using framework::ColumnType;
 using framework::Status;
 using framework::StatusDetail;
 
-enum class Kind { End, Word, Identifier, String, Number, Left, Right, Comma, Star, Equal, Semicolon, Dot };
+enum class Kind {
+    End,
+    Word,
+    Identifier,
+    String,
+    Number,
+    Left,
+    Right,
+    Comma,
+    Star,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
+    Concat,
+    Semicolon,
+    Dot
+};
 
 struct Token {
     Kind kind;
@@ -93,7 +116,24 @@ public:
         case ',': return {Kind::Comma, start, {}};
         case '*': return {Kind::Star, start, {}};
         case '=': return {Kind::Equal, start, {}};
+        case '+': return {Kind::Plus, start, {}};
+        case '-': return {Kind::Minus, start, {}};
+        case '/': return {Kind::Slash, start, {}};
+        case '%': return {Kind::Percent, start, {}};
         case ';': return {Kind::Semicolon, start, {}};
+        case '<':
+            if (peek() == '>') { ++pos_; return {Kind::NotEqual, start, {}}; }
+            if (peek() == '=') { ++pos_; return {Kind::LessEqual, start, {}}; }
+            return {Kind::Less, start, {}};
+        case '>':
+            if (peek() == '=') { ++pos_; return {Kind::GreaterEqual, start, {}}; }
+            return {Kind::Greater, start, {}};
+        case '!':
+            if (peek() == '=') { ++pos_; return {Kind::NotEqual, start, {}}; }
+            throw ParseError{start, "Unexpected character"};
+        case '|':
+            if (peek() == '|') { ++pos_; return {Kind::Concat, start, {}}; }
+            throw ParseError{start, "Unexpected character"};
         case '.':
             if (!digit(peek())) return {Kind::Dot, start, {}};
             break;
@@ -109,7 +149,7 @@ public:
             }
             return {Kind::Word, start, std::move(word)};
         }
-        if (digit(c) || c == '+' || c == '-' || c == '.') return number(start);
+        if (digit(c) || c == '.') return number(start);
         throw ParseError{start, "Unexpected character"};
     }
 
@@ -156,7 +196,6 @@ private:
 
     Token number(std::size_t start) {
         pos_ = start;
-        if (peek() == '+' || peek() == '-') ++pos_;
         const auto digits_start = pos_;
         while (digit(peek())) ++pos_;
         bool have_digits = pos_ != digits_start;
@@ -289,17 +328,9 @@ private:
         return table;
     }
 
-    Literal literal() {
-        const auto offset = current_.offset;
-        if (accept("null")) return {std::monostate{}, offset};
-        if (accept("true")) return {true, offset};
-        if (accept("false")) return {false, offset};
-        if (current_.kind == Kind::String) return {take().text, offset};
-        if (current_.kind != Kind::Number) expected("a literal");
-
-        const auto token = take();
-        std::string_view number(token.text);
-        if (number.starts_with('+')) number.remove_prefix(1);
+    Literal parse_number_literal(std::size_t offset, bool negative, const Token &token) {
+        std::string signed_text = negative ? ("-" + token.text) : token.text;
+        std::string_view number(signed_text);
         const auto *const end = number.data() + number.size();
         if (number.find_first_of(".eE") == std::string_view::npos) {
             std::int64_t value = 0;
@@ -313,17 +344,38 @@ private:
         throw ParseError{offset, "Numeric literal is outside DOUBLE range"};
     }
 
+    Literal literal() {
+        const auto offset = current_.offset;
+        if (accept("null")) return {std::monostate{}, offset};
+        if (accept("true")) return {true, offset};
+        if (accept("false")) return {false, offset};
+        if (current_.kind == Kind::String) return {take().text, offset};
+        bool negative = false;
+        if (accept(Kind::Minus)) negative = true;
+        else (void)accept(Kind::Plus);
+        if (current_.kind != Kind::Number) expected("a literal");
+        return parse_number_literal(offset, negative, take());
+    }
+
     Statement start_statement() {
         if (accept("grant")) return change_grant(false);
         if (accept("revoke")) return change_grant(true);
         if (accept("call")) return call_routine();
+        if (accept("explain")) return Explain{std::make_shared<Select>(explain_target())};
+        if (accept("with")) return with_select();
         if (accept("select")) return select();
         if (accept("insert")) return insert();
         if (accept("update")) return update();
         if (accept("delete")) {
             expect("from");
             auto table = name();
-            return Delete{std::move(table), where_clause(), limit_clause()};
+            std::shared_ptr<Expr> where_ex;
+            std::optional<Predicate> where_pred;
+            if (accept("where")) {
+                where_ex = parse_expr();
+                extract_simple_predicate(where_ex, where_pred);
+            }
+            return Delete{std::move(table), std::move(where_pred), limit_clause(), std::move(where_ex)};
         }
         if (accept("drop")) {
             if (accept("user")) return DropUser{name()};
@@ -472,8 +524,12 @@ private:
         if (current_.kind == Kind::Identifier) return declared_name();
         if (current_.kind == Kind::Word) {
             if (current_.text == "where" || current_.text == "limit" || current_.text == "offset" ||
-                current_.text == "inner" || current_.text == "left" || current_.text == "join" ||
-                current_.text == "on" || current_.text == "group") {
+                current_.text == "inner" || current_.text == "left" || current_.text == "right" ||
+                current_.text == "full" || current_.text == "cross" || current_.text == "join" ||
+                current_.text == "on" || current_.text == "group" || current_.text == "having" ||
+                current_.text == "order" || current_.text == "union" || current_.text == "set" ||
+                current_.text == "values" || current_.text == "using" || current_.text == "into" ||
+                current_.text == "returning") {
                 return std::nullopt;
             }
             if (is_from_table || current_.text != "from") {
@@ -483,77 +539,559 @@ private:
         return std::nullopt;
     }
 
-    SelectItem select_item() {
-        auto parse_agg = [&](AggregateFunc fn) -> SelectItem {
-            expect(Kind::Left, "'('");
-            SelectItem item;
-            item.agg = fn;
-            if (fn == AggregateFunc::CountStar) {
-                if (accept(Kind::Star)) {
-                    item.column = Name{"*", current_.offset};
-                } else {
-                    item.agg = AggregateFunc::Count;
-                    auto [q, c] = qualified_name();
-                    item.qualifier = std::move(q);
-                    item.column = std::move(c);
-                }
-            } else {
-                auto [q, c] = qualified_name();
-                item.qualifier = std::move(q);
-                item.column = std::move(c);
-            }
-            expect(Kind::Right, "')'");
-            if (accept("as")) item.alias = declared_name();
-            return item;
-        };
-        if (accept("count")) return parse_agg(AggregateFunc::CountStar);
-        if (accept("sum")) return parse_agg(AggregateFunc::Sum);
-        if (accept("min")) return parse_agg(AggregateFunc::Min);
-        if (accept("max")) return parse_agg(AggregateFunc::Max);
-        if (accept("avg")) return parse_agg(AggregateFunc::Avg);
+    struct DepthGuard {
+        std::size_t &depth;
+        explicit DepthGuard(std::size_t &d, std::size_t max_d, std::size_t off, const char *msg) : depth(d) {
+            if (depth >= max_d) throw ParseError{off, msg};
+            ++depth;
+        }
+        ~DepthGuard() { --depth; }
+    };
 
-        auto [q, c] = qualified_name();
-        SelectItem item;
-        item.qualifier = std::move(q);
-        item.column = std::move(c);
-        if (!item.qualifier && accept(Kind::Left)) {
-            item.is_func_call = true;
-            if (!accept(Kind::Right)) {
-                do {
-                    SelectArg arg;
-                    const bool is_lit =
-                        current_.kind == Kind::String ||
-                        current_.kind == Kind::Number ||
-                        (current_.kind == Kind::Word &&
-                         (current_.text == "true" || current_.text == "false" || current_.text == "null"));
-                    if (is_lit) {
-                        arg.is_column = false;
-                        arg.literal = literal();
-                    } else {
-                        auto [aq, ac] = qualified_name();
-                        arg.is_column = true;
-                        arg.qualifier = std::move(aq);
-                        arg.column = std::move(ac);
-                    }
-                    item.func_args.push_back(std::move(arg));
-                } while (accept(Kind::Comma));
-                expect(Kind::Right, "')'");
+    static bool is_agg_name(std::string_view fn, AggregateFunc &out) {
+        if (fn == "count") { out = AggregateFunc::Count; return true; }
+        if (fn == "sum") { out = AggregateFunc::Sum; return true; }
+        if (fn == "min") { out = AggregateFunc::Min; return true; }
+        if (fn == "max") { out = AggregateFunc::Max; return true; }
+        if (fn == "avg") { out = AggregateFunc::Avg; return true; }
+        return false;
+    }
+
+    static void extract_simple_predicate(const std::shared_ptr<Expr> &e, std::optional<Predicate> &out_pred) {
+        if (!e) return;
+        if (e->kind == Expr::Kind::Unary &&
+            (e->unary_op == UnaryOp::IsNull || e->unary_op == UnaryOp::IsNotNull) &&
+            e->lhs && e->lhs->kind == Expr::Kind::ColumnRef) {
+            out_pred = Predicate{e->lhs->column,
+                                 e->unary_op == UnaryOp::IsNull ? PredicateOp::IsNull : PredicateOp::IsNotNull,
+                                 {},
+                                 e->lhs->qualifier};
+            return;
+        }
+        if (e->kind == Expr::Kind::Binary && e->binary_op == BinaryOp::Eq && e->lhs && e->rhs) {
+            if (e->lhs->kind == Expr::Kind::ColumnRef && e->rhs->kind == Expr::Kind::Literal) {
+                out_pred = Predicate{e->lhs->column, PredicateOp::Equal, e->rhs->literal, e->lhs->qualifier};
+            } else if (e->lhs->kind == Expr::Kind::Literal && e->rhs->kind == Expr::Kind::ColumnRef) {
+                out_pred = Predicate{e->rhs->column, PredicateOp::Equal, e->lhs->literal, e->rhs->qualifier};
             }
         }
-        if (accept("as")) item.alias = declared_name();
+    }
+
+    std::shared_ptr<Expr> parse_expr() {
+        return parse_or();
+    }
+
+    std::shared_ptr<Expr> parse_or() {
+        DepthGuard guard(expr_depth_, 64U, current_.offset, "Expression nesting exceeds limit");
+        auto left = parse_and();
+        while (accept("or")) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Binary;
+            node->offset = left->offset;
+            node->binary_op = BinaryOp::Or;
+            node->lhs = std::move(left);
+            node->rhs = parse_and();
+            left = std::move(node);
+        }
+        return left;
+    }
+
+    std::shared_ptr<Expr> parse_and() {
+        DepthGuard guard(expr_depth_, 64U, current_.offset, "Expression nesting exceeds limit");
+        auto left = parse_not();
+        while (accept("and")) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Binary;
+            node->offset = left->offset;
+            node->binary_op = BinaryOp::And;
+            node->lhs = std::move(left);
+            node->rhs = parse_not();
+            left = std::move(node);
+        }
+        return left;
+    }
+
+    std::shared_ptr<Expr> parse_not() {
+        DepthGuard guard(expr_depth_, 64U, current_.offset, "Expression nesting exceeds limit");
+        if (accept("not")) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Unary;
+            node->offset = current_.offset;
+            node->unary_op = UnaryOp::Not;
+            node->lhs = parse_not();
+            return node;
+        }
+        return parse_comparison();
+    }
+
+    std::shared_ptr<Expr> parse_comparison() {
+        DepthGuard guard(expr_depth_, 64U, current_.offset, "Expression nesting exceeds limit");
+        auto left = parse_concat();
+
+        if (accept("is")) {
+            const bool neg = accept("not");
+            expect("null");
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Unary;
+            node->offset = left->offset;
+            node->unary_op = neg ? UnaryOp::IsNotNull : UnaryOp::IsNull;
+            node->lhs = std::move(left);
+            return node;
+        }
+
+        const bool neg = accept("not");
+        if (accept("like")) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Like;
+            node->offset = left->offset;
+            node->negated = neg;
+            node->lhs = std::move(left);
+            node->rhs = parse_concat();
+            return node;
+        }
+        if (accept("between")) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Between;
+            node->offset = left->offset;
+            node->negated = neg;
+            node->lhs = std::move(left);
+            node->rhs = parse_concat();
+            expect("and");
+            node->third = parse_concat();
+            return node;
+        }
+        if (accept("in")) {
+            expect(Kind::Left, "'('");
+            if (current_.kind == Kind::Word && (current_.text == "select" || current_.text == "with")) {
+                auto sub = parse_subquery_body();
+                expect(Kind::Right, "')'");
+                auto node = std::make_shared<Expr>();
+                node->kind = Expr::Kind::InSubquery;
+                node->offset = left->offset;
+                node->negated = neg;
+                node->lhs = std::move(left);
+                node->subquery = std::move(sub);
+                return node;
+            }
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::InList;
+            node->offset = left->offset;
+            node->negated = neg;
+            node->lhs = std::move(left);
+            do {
+                node->args.push_back(parse_expr());
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+            return node;
+        }
+        if (neg) {
+            expected("LIKE, BETWEEN, or IN after NOT");
+        }
+
+        BinaryOp op{};
+        if (accept(Kind::Equal)) op = BinaryOp::Eq;
+        else if (accept(Kind::NotEqual)) op = BinaryOp::Ne;
+        else if (accept(Kind::Less)) op = BinaryOp::Lt;
+        else if (accept(Kind::LessEqual)) op = BinaryOp::Le;
+        else if (accept(Kind::Greater)) op = BinaryOp::Gt;
+        else if (accept(Kind::GreaterEqual)) op = BinaryOp::Ge;
+        else return left;
+
+        auto node = std::make_shared<Expr>();
+        node->kind = Expr::Kind::Binary;
+        node->offset = left->offset;
+        node->binary_op = op;
+        node->lhs = std::move(left);
+        node->rhs = parse_concat();
+        return node;
+    }
+
+    std::shared_ptr<Expr> parse_concat() {
+        DepthGuard guard(expr_depth_, 64U, current_.offset, "Expression nesting exceeds limit");
+        auto left = parse_add();
+        while (accept(Kind::Concat)) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Binary;
+            node->offset = left->offset;
+            node->binary_op = BinaryOp::Concat;
+            node->lhs = std::move(left);
+            node->rhs = parse_add();
+            left = std::move(node);
+        }
+        return left;
+    }
+
+    std::shared_ptr<Expr> parse_add() {
+        DepthGuard guard(expr_depth_, 64U, current_.offset, "Expression nesting exceeds limit");
+        auto left = parse_mul();
+        while (current_.kind == Kind::Plus || current_.kind == Kind::Minus) {
+            const bool is_plus = accept(Kind::Plus);
+            if (!is_plus) (void)accept(Kind::Minus);
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Binary;
+            node->offset = left->offset;
+            node->binary_op = is_plus ? BinaryOp::Add : BinaryOp::Sub;
+            node->lhs = std::move(left);
+            node->rhs = parse_mul();
+            left = std::move(node);
+        }
+        return left;
+    }
+
+    std::shared_ptr<Expr> parse_mul() {
+        DepthGuard guard(expr_depth_, 64U, current_.offset, "Expression nesting exceeds limit");
+        auto left = parse_unary();
+        while (current_.kind == Kind::Star || current_.kind == Kind::Slash || current_.kind == Kind::Percent) {
+            BinaryOp op = BinaryOp::Mul;
+            if (accept(Kind::Star)) op = BinaryOp::Mul;
+            else if (accept(Kind::Slash)) op = BinaryOp::Div;
+            else { (void)accept(Kind::Percent); op = BinaryOp::Mod; }
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Binary;
+            node->offset = left->offset;
+            node->binary_op = op;
+            node->lhs = std::move(left);
+            node->rhs = parse_unary();
+            left = std::move(node);
+        }
+        return left;
+    }
+
+    std::shared_ptr<Expr> parse_unary() {
+        DepthGuard guard(expr_depth_, 64U, current_.offset, "Expression nesting exceeds limit");
+        const auto off = current_.offset;
+        if (accept(Kind::Minus)) {
+            if (current_.kind == Kind::Number) {
+                auto node = std::make_shared<Expr>();
+                node->kind = Expr::Kind::Literal;
+                node->offset = off;
+                node->literal = parse_number_literal(off, true, take());
+                return node;
+            }
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Unary;
+            node->offset = off;
+            node->unary_op = UnaryOp::Neg;
+            node->lhs = parse_unary();
+            return node;
+        }
+        if (accept(Kind::Plus)) {
+            if (current_.kind == Kind::Number) {
+                auto node = std::make_shared<Expr>();
+                node->kind = Expr::Kind::Literal;
+                node->offset = off;
+                node->literal = parse_number_literal(off, false, take());
+                return node;
+            }
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Unary;
+            node->offset = off;
+            node->unary_op = UnaryOp::Plus;
+            node->lhs = parse_unary();
+            return node;
+        }
+        return parse_primary();
+    }
+
+    std::shared_ptr<Expr> parse_primary() {
+        DepthGuard guard(expr_depth_, 64U, current_.offset, "Expression nesting exceeds limit");
+        const auto off = current_.offset;
+        if (accept("null")) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Literal;
+            node->offset = off;
+            node->literal = {std::monostate{}, off};
+            return node;
+        }
+        if (accept("true")) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Literal;
+            node->offset = off;
+            node->literal = {true, off};
+            return node;
+        }
+        if (accept("false")) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Literal;
+            node->offset = off;
+            node->literal = {false, off};
+            return node;
+        }
+        if (current_.kind == Kind::String) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Literal;
+            node->offset = off;
+            node->literal = {take().text, off};
+            return node;
+        }
+        if (current_.kind == Kind::Number) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Literal;
+            node->offset = off;
+            node->literal = parse_number_literal(off, false, take());
+            return node;
+        }
+        if (accept("exists")) {
+            expect(Kind::Left, "'('");
+            auto sub = parse_subquery_body();
+            expect(Kind::Right, "')'");
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Exists;
+            node->offset = off;
+            node->subquery = std::move(sub);
+            return node;
+        }
+        if (accept("case")) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Case;
+            node->offset = off;
+            if (!(current_.kind == Kind::Word && current_.text == "when")) {
+                node->lhs = parse_expr();
+            }
+            while (accept("when")) {
+                CaseWhen cw;
+                cw.when_expr = parse_expr();
+                expect("then");
+                cw.then_expr = parse_expr();
+                node->when_clauses.push_back(std::move(cw));
+            }
+            if (node->when_clauses.empty()) expected("WHEN");
+            if (accept("else")) {
+                node->third = parse_expr();
+            }
+            expect("end");
+            return node;
+        }
+        if (accept("cast")) {
+            expect(Kind::Left, "'('");
+            auto inner = parse_expr();
+            expect("as");
+            auto target_type = type();
+            expect(Kind::Right, "')'");
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Cast;
+            node->offset = off;
+            node->lhs = std::move(inner);
+            node->cast_type = target_type;
+            return node;
+        }
+        if (accept("position")) {
+            expect(Kind::Left, "'('");
+            auto sub = parse_expr();
+            expect("in");
+            auto str = parse_expr();
+            expect(Kind::Right, "')'");
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::FuncCall;
+            node->offset = off;
+            node->func_name = "strpos";
+            node->args.push_back(std::move(str));
+            node->args.push_back(std::move(sub));
+            return node;
+        }
+        if (accept(Kind::Left)) {
+            if (current_.kind == Kind::Word && (current_.text == "select" || current_.text == "with")) {
+                auto sub = parse_subquery_body();
+                expect(Kind::Right, "')'");
+                auto node = std::make_shared<Expr>();
+                node->kind = Expr::Kind::ScalarSubquery;
+                node->offset = off;
+                node->subquery = std::move(sub);
+                return node;
+            }
+            auto inner = parse_expr();
+            expect(Kind::Right, "')'");
+            return inner;
+        }
+
+        if (current_.kind == Kind::Word &&
+            (current_.text == "current_date" || current_.text == "current_timestamp" ||
+             current_.text == "current_user")) {
+            std::string kw = take().text;
+            if (accept(Kind::Left)) expect(Kind::Right, "')'");
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::FuncCall;
+            node->offset = off;
+            node->func_name = std::move(kw);
+            return node;
+        }
+
+        auto [q, c] = qualified_name();
+        if (!q && accept(Kind::Left)) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::FuncCall;
+            node->offset = off;
+            node->func_name = c.text;
+            if (accept("distinct")) node->distinct = true;
+            if (accept(Kind::Star)) {
+                node->star_arg = true;
+            } else if (!accept(Kind::Right)) {
+                do {
+                    node->args.push_back(parse_expr());
+                } while (accept(Kind::Comma));
+                expect(Kind::Right, "')'");
+                goto parsed_func_args;
+            } else {
+                // Empty argument list ()
+                if (c.text == "count") {
+                    throw ParseError{off, "COUNT requires * or an argument"};
+                }
+                goto parsed_func_args;
+            }
+            expect(Kind::Right, "')'");
+        parsed_func_args:
+            if (accept("over")) {
+                expect(Kind::Left, "'('");
+                WindowSpec ws;
+                if (accept("partition")) {
+                    expect("by");
+                    do {
+                        ws.partition_by.push_back(parse_expr());
+                    } while (accept(Kind::Comma));
+                }
+                if (accept("order")) {
+                    expect("by");
+                    parse_order_by_list(ws.order_by);
+                }
+                expect(Kind::Right, "')'");
+                node->kind = Expr::Kind::WindowCall;
+                node->window = std::move(ws);
+            }
+            return node;
+        }
+
+        auto node = std::make_shared<Expr>();
+        node->kind = Expr::Kind::ColumnRef;
+        node->offset = off;
+        node->qualifier = std::move(q);
+        node->column = std::move(c);
+        return node;
+    }
+
+    void parse_order_by_list(std::vector<OrderByItem> &out) {
+        do {
+            OrderByItem ob;
+            ob.expr = parse_expr();
+            if (accept("desc")) ob.desc = true;
+            else (void)accept("asc");
+            if (accept("nulls")) {
+                if (accept("first")) ob.nulls_first = true;
+                else {
+                    expect("last");
+                    ob.nulls_first = false;
+                }
+            }
+            out.push_back(std::move(ob));
+        } while (accept(Kind::Comma));
+    }
+
+    SelectItem select_item() {
+        // Support t.* (qualified star)
+        if (current_.kind == Kind::Word || current_.kind == Kind::Identifier) {
+            const auto saved_pos = current_.offset;
+            auto maybe_q = name();
+            if (accept(Kind::Dot) && accept(Kind::Star)) {
+                SelectItem item;
+                item.is_star = true;
+                item.qualifier = std::move(maybe_q);
+                item.column = Name{"*", current_.offset};
+                return item;
+            }
+            // Rewind to before maybe_q
+            lexer_.reset_at(saved_pos);
+            current_ = lexer_.next();
+        }
+
+        auto ex = parse_expr();
+        std::optional<Name> alias;
+        if (accept("as")) alias = declared_name();
+
+        SelectItem item;
+        item.expr = ex;
+        item.alias = std::move(alias);
+
+        if (ex->kind == Expr::Kind::ColumnRef) {
+            item.qualifier = ex->qualifier;
+            item.column = ex->column;
+        } else if (ex->kind == Expr::Kind::FuncCall) {
+            AggregateFunc fn = AggregateFunc::None;
+            if (!ex->distinct && is_agg_name(ex->func_name, fn)) {
+                if (fn == AggregateFunc::Count && ex->star_arg) {
+                    item.agg = AggregateFunc::CountStar;
+                    item.column = Name{"*", ex->offset};
+                } else if (ex->args.size() == 1 && ex->args[0]->kind == Expr::Kind::ColumnRef) {
+                    item.agg = fn;
+                    item.qualifier = ex->args[0]->qualifier;
+                    item.column = ex->args[0]->column;
+                } else {
+                    item.column = Name{ex->func_name, ex->offset};
+                }
+            } else {
+                item.column = Name{ex->func_name, ex->offset};
+                bool simple_args = true;
+                std::vector<SelectArg> legacy_args;
+                for (const auto &a : ex->args) {
+                    SelectArg sa;
+                    if (a->kind == Expr::Kind::Literal) {
+                        sa.is_column = false;
+                        sa.literal = a->literal;
+                    } else if (a->kind == Expr::Kind::ColumnRef) {
+                        sa.is_column = true;
+                        sa.qualifier = a->qualifier;
+                        sa.column = a->column;
+                    } else {
+                        simple_args = false;
+                        break;
+                    }
+                    legacy_args.push_back(std::move(sa));
+                }
+                if (simple_args) {
+                    item.is_func_call = true;
+                    item.func_args = std::move(legacy_args);
+                }
+            }
+        } else {
+            item.column = Name{"expr", ex->offset};
+        }
         return item;
     }
 
-    std::optional<Predicate> where_clause() {
-        if (!accept("where")) return std::nullopt;
-        auto [qual, column] = qualified_name();
-        if (accept(Kind::Equal)) {
-            return Predicate{std::move(column), PredicateOp::Equal, literal(), std::move(qual)};
-        }
-        expect("is");
-        const bool negated = accept("not");
-        expect("null");
-        return Predicate{std::move(column), negated ? PredicateOp::IsNotNull : PredicateOp::IsNull, {}, std::move(qual)};
+    std::shared_ptr<Select> parse_subquery_body() {
+        DepthGuard guard(select_depth_, 16U, current_.offset, "Subquery nesting exceeds limit");
+        if (accept("with")) return std::make_shared<Select>(with_select());
+        expect("select");
+        return std::make_shared<Select>(select());
+    }
+
+    Select explain_target() {
+        if (accept("with")) return with_select();
+        expect("select");
+        return select();
+    }
+
+    Select with_select() {
+        std::vector<CteDef> ctes;
+        const bool recursive = accept("recursive");
+        do {
+            CteDef cte;
+            cte.recursive = recursive;
+            cte.name = declared_name();
+            if (accept(Kind::Left)) {
+                do {
+                    cte.column_aliases.push_back(declared_name());
+                } while (accept(Kind::Comma));
+                expect(Kind::Right, "')'");
+            }
+            expect("as");
+            expect(Kind::Left, "'('");
+            cte.query = parse_subquery_body();
+            expect(Kind::Right, "')'");
+            ctes.push_back(std::move(cte));
+        } while (accept(Kind::Comma));
+        expect("select");
+        auto result = select();
+        result.ctes = std::move(ctes);
+        return result;
     }
 
     std::optional<std::size_t> limit_clause() {
@@ -571,13 +1109,15 @@ private:
         throw ParseError{token.offset, std::string(clause) + " requires a nonnegative integer in range"};
     }
 
-    Select select() {
+    Select select_core() {
         Select result;
+        result.distinct = accept("distinct");
         result.all_columns = accept(Kind::Star);
         if (!result.all_columns) {
             do {
                 auto item = select_item();
-                if (item.agg == AggregateFunc::None && !item.qualifier && !item.alias) {
+                if (item.agg == AggregateFunc::None && !item.qualifier && !item.alias &&
+                    item.expr && item.expr->kind == Expr::Kind::ColumnRef) {
                     result.columns.push_back(item.column);
                 }
                 result.items.push_back(std::move(item));
@@ -585,46 +1125,107 @@ private:
         }
         if (accept("from")) {
             result.has_from = true;
-            result.table = name();
-            result.table_alias = optional_alias(true);
+            if (accept(Kind::Left)) {
+                result.from_subquery = parse_subquery_body();
+                expect(Kind::Right, "')'");
+                result.table_alias = optional_alias(true);
+                if (result.table_alias) result.table = *result.table_alias;
+                else result.table = Name{"__subquery", current_.offset};
+            } else {
+                result.table = name();
+                result.table_alias = optional_alias(true);
+            }
 
-            if (current_.kind == Kind::Word &&
-                (current_.text == "inner" || current_.text == "left" || current_.text == "join")) {
+            while (current_.kind == Kind::Word &&
+                   (current_.text == "inner" || current_.text == "left" || current_.text == "right" ||
+                    current_.text == "full" || current_.text == "cross" || current_.text == "join")) {
+                if (result.joins.size() >= 31U) {
+                    throw ParseError{current_.offset, "Query exceeds maximum of 32 joined tables"};
+                }
                 JoinClause jc;
                 if (accept("inner")) {
                     jc.kind = JoinKind::Inner;
                 } else if (accept("left")) {
                     jc.kind = JoinKind::Left;
                     (void)accept("outer");
+                } else if (accept("right")) {
+                    jc.kind = JoinKind::Right;
+                    (void)accept("outer");
+                } else if (accept("full")) {
+                    jc.kind = JoinKind::Full;
+                    (void)accept("outer");
+                } else if (accept("cross")) {
+                    jc.kind = JoinKind::Cross;
                 }
                 expect("join");
-                jc.table = name();
-                jc.alias = optional_alias(true);
-                expect("on");
-                auto [lq, lc] = qualified_name();
-                expect(Kind::Equal, "'='");
-                auto [rq, rc] = qualified_name();
-                jc.left_qualifier = std::move(lq);
-                jc.left_column = std::move(lc);
-                jc.right_qualifier = std::move(rq);
-                jc.right_column = std::move(rc);
-                result.join = std::move(jc);
+                if (accept(Kind::Left)) {
+                    jc.derived_subquery = parse_subquery_body();
+                    expect(Kind::Right, "')'");
+                    jc.alias = optional_alias(true);
+                    jc.table = jc.alias ? *jc.alias : Name{"__subquery", current_.offset};
+                } else {
+                    jc.table = name();
+                    jc.alias = optional_alias(true);
+                }
+                if (jc.kind != JoinKind::Cross) {
+                    expect("on");
+                    jc.on_expr = parse_expr();
+                    if (jc.on_expr && jc.on_expr->kind == Expr::Kind::Binary &&
+                        jc.on_expr->binary_op == BinaryOp::Eq &&
+                        jc.on_expr->lhs && jc.on_expr->rhs &&
+                        jc.on_expr->lhs->kind == Expr::Kind::ColumnRef &&
+                        jc.on_expr->rhs->kind == Expr::Kind::ColumnRef) {
+                        jc.left_qualifier = jc.on_expr->lhs->qualifier;
+                        jc.left_column = jc.on_expr->lhs->column;
+                        jc.right_qualifier = jc.on_expr->rhs->qualifier;
+                        jc.right_column = jc.on_expr->rhs->column;
+                    }
+                }
+                result.joins.push_back(std::move(jc));
+            }
+            if (!result.joins.empty()) {
+                result.join = result.joins.front();
             }
 
-            result.where = where_clause();
+            if (accept("where")) {
+                result.where_expr = parse_expr();
+                extract_simple_predicate(result.where_expr, result.where);
+            }
             if (accept("group")) {
                 expect("by");
                 do {
-                    auto [q, c] = qualified_name();
-                    SelectItem gi;
-                    gi.qualifier = std::move(q);
-                    gi.column = std::move(c);
-                    result.group_by.push_back(std::move(gi));
+                    auto gex = parse_expr();
+                    if (gex->kind == Expr::Kind::ColumnRef) {
+                        SelectItem gi;
+                        gi.qualifier = gex->qualifier;
+                        gi.column = gex->column;
+                        result.group_by.push_back(std::move(gi));
+                    }
+                    result.group_by_exprs.push_back(std::move(gex));
                 } while (accept(Kind::Comma));
+            }
+            if (accept("having")) {
+                result.having_expr = parse_expr();
             }
         } else {
             if (result.all_columns || result.items.empty()) expected("FROM");
             result.has_from = false;
+        }
+        return result;
+    }
+
+    Select select() {
+        Select result = select_core();
+        while (accept("union")) {
+            SetOp sop;
+            sop.all = accept("all");
+            expect("select");
+            sop.right = std::make_shared<Select>(select_core());
+            result.unions.push_back(std::move(sop));
+        }
+        if (accept("order")) {
+            expect("by");
+            parse_order_by_list(result.order_by);
         }
         result.limit = limit_clause();
         if (result.limit && accept("offset")) result.offset = row_count("OFFSET");
@@ -632,25 +1233,39 @@ private:
     }
 
     Update update() {
-        Update result{name(), {}, {}};
+        Update result{name(), {}, {}, {}};
         expect("set");
         do {
             auto column = name();
             expect(Kind::Equal, "'='");
-            result.assignments.push_back({std::move(column), literal()});
+            auto ex = parse_expr();
+            Literal lit{};
+            if (ex->kind == Expr::Kind::Literal) lit = ex->literal;
+            result.assignments.push_back({std::move(column), std::move(lit), std::move(ex)});
         } while (accept(Kind::Comma));
-        result.where = where_clause();
+        if (accept("where")) {
+            result.where_expr = parse_expr();
+            extract_simple_predicate(result.where_expr, result.where);
+        }
         return result;
     }
 
     Insert insert() {
         expect("into");
-        Insert result{name(), {}, {}};
+        Insert result{name(), {}, {}, {}};
         if (accept(Kind::Left)) {
             do {
                 result.columns.push_back(name());
             } while (accept(Kind::Comma));
             expect(Kind::Right, "')'");
+        }
+        if (accept("with")) {
+            result.select_source = std::make_shared<Select>(with_select());
+            return result;
+        }
+        if (accept("select")) {
+            result.select_source = std::make_shared<Select>(select());
+            return result;
         }
         expect("values");
         do {
@@ -815,6 +1430,8 @@ private:
 
     Lexer lexer_;
     Token current_;
+    std::size_t expr_depth_ = 0;
+    std::size_t select_depth_ = 0;
 };
 
 } // namespace

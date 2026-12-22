@@ -406,15 +406,30 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
                                     std::string_view caller_user,
                                     bool caller_is_admin) {
     Status status;
+    if (const auto *explain = std::get_if<sql::Explain>(&statement)) {
+        return execute_explain_locked(tx, *explain, out, result_budget);
+    }
     if (const auto *select = std::get_if<sql::Select>(&statement)) {
         const bool needs_analytics =
             !select->has_from ||
+            !select->ctes.empty() ||
+            select->from_subquery != nullptr ||
+            !select->joins.empty() ||
             select->join.has_value() ||
+            select->distinct ||
+            (select->where_expr && !select->where) ||
+            !select->group_by_exprs.empty() ||
             !select->group_by.empty() ||
+            select->having_expr != nullptr ||
+            !select->order_by.empty() ||
+            !select->unions.empty() ||
             (select->where && select->where->qualifier.has_value()) ||
             std::any_of(select->items.begin(), select->items.end(), [](const sql::SelectItem &item) {
-                return item.agg != sql::AggregateFunc::None || item.qualifier.has_value() ||
-                       item.alias.has_value() || item.is_func_call;
+                if (item.agg != sql::AggregateFunc::None || item.qualifier.has_value() ||
+                    item.alias.has_value() || item.is_func_call || item.is_star) {
+                    return true;
+                }
+                return item.expr && item.expr->kind != sql::Expr::Kind::ColumnRef;
             });
         if (needs_analytics) {
             return execute_analytics_select_locked(tx, *select, out, result_budget, caller_user, caller_is_admin);
@@ -432,8 +447,26 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         return select_rows(*store_, tx, bound, out, result_budget);
     }
     if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
+        sql::Insert materialized;
+        const sql::Insert *ins_ptr = insert;
+        if (insert->select_source) {
+            sql::QueryResult sel_res;
+            status = execute_analytics_select_locked(tx, *insert->select_source, sel_res,
+                                                     result_budget, caller_user, caller_is_admin);
+            if (!status.ok()) { store_->abort(tx); return status; }
+            materialized.table = insert->table;
+            materialized.columns = insert->columns;
+            materialized.rows.reserve(sel_res.rows.size());
+            for (const auto &r : sel_res.rows) {
+                std::vector<sql::Literal> lrow;
+                lrow.reserve(r.size());
+                for (const auto &v : r) lrow.push_back(sql::Literal{v, insert->table.offset});
+                materialized.rows.push_back(std::move(lrow));
+            }
+            ins_ptr = &materialized;
+        }
         sql::BoundInsert bound;
-        status = sql::bind_insert(*insert, *catalog_, tx, bound);
+        status = sql::bind_insert(*ins_ptr, *catalog_, tx, bound);
         if (!status.ok()) return status;
         TableStorageKind kind;
         status = get_table_storage_kind_locked(tx, bound.table.name, kind);
@@ -455,6 +488,18 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
                                  arg_vals, {}, true, 0U, out, result_budget);
         if (!status.ok()) store_->abort(tx);
         return status;
+    }
+    if (const auto *update = std::get_if<sql::Update>(&statement)) {
+        const bool expr_where = update->where_expr && !update->where;
+        const bool expr_assign = std::any_of(update->assignments.begin(), update->assignments.end(),
+            [](const sql::Assignment &a) { return a.expr && a.expr->kind != sql::Expr::Kind::Literal; });
+        if (expr_where || expr_assign) {
+            return execute_expr_mutation_locked(tx, statement, out, result_budget, caller_user, caller_is_admin);
+        }
+    } else if (const auto *remove = std::get_if<sql::Delete>(&statement)) {
+        if (remove->where_expr && !remove->where) {
+            return execute_expr_mutation_locked(tx, statement, out, result_budget, caller_user, caller_is_admin);
+        }
     }
     sql::BoundMutation bound;
     if (const auto *update = std::get_if<sql::Update>(&statement)) {

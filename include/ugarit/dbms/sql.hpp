@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -104,8 +105,69 @@ struct ChangeTablePrivileges {
     bool revoke;
 };
 
-enum class JoinKind { Inner, Left };
+enum class JoinKind { Inner, Left, Right, Full, Cross };
 enum class AggregateFunc { None, CountStar, Count, Sum, Min, Max, Avg };
+
+struct Expr;
+struct Select;
+
+enum class UnaryOp { Neg, Plus, Not, IsNull, IsNotNull };
+enum class BinaryOp { Or, And, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Concat };
+
+struct OrderByItem {
+    std::shared_ptr<Expr> expr;
+    bool desc = false;
+    std::optional<bool> nulls_first;
+};
+
+struct WindowSpec {
+    std::vector<std::shared_ptr<Expr>> partition_by;
+    std::vector<OrderByItem> order_by;
+};
+
+struct CaseWhen {
+    std::shared_ptr<Expr> when_expr;
+    std::shared_ptr<Expr> then_expr;
+};
+
+struct Expr {
+    enum class Kind {
+        Literal,
+        ColumnRef,
+        Unary,
+        Binary,
+        Like,
+        Between,
+        InList,
+        InSubquery,
+        Exists,
+        ScalarSubquery,
+        Case,
+        Cast,
+        FuncCall,
+        WindowCall
+    };
+
+    Kind kind = Kind::Literal;
+    std::size_t offset = 0;
+    Literal literal{};
+    std::optional<Name> qualifier;
+    Name column{};
+    UnaryOp unary_op = UnaryOp::Neg;
+    BinaryOp binary_op = BinaryOp::Eq;
+    std::shared_ptr<Expr> lhs;
+    std::shared_ptr<Expr> rhs;
+    std::shared_ptr<Expr> third; // BETWEEN upper bound or CASE ELSE
+    bool negated = false;        // NOT LIKE, NOT BETWEEN, NOT IN
+    std::vector<std::shared_ptr<Expr>> args;
+    std::string func_name;
+    bool distinct = false;
+    bool star_arg = false;
+    std::shared_ptr<Select> subquery;
+    std::vector<CaseWhen> when_clauses;
+    framework::ColumnType cast_type = framework::ColumnType::INT64;
+    std::optional<WindowSpec> window;
+};
 
 struct SelectArg {
     bool is_column = false;
@@ -121,6 +183,8 @@ struct SelectItem {
     std::optional<Name> alias;
     bool is_func_call = false;
     std::vector<SelectArg> func_args{};
+    std::shared_ptr<Expr> expr;
+    bool is_star = false;
 };
 
 struct JoinClause {
@@ -131,6 +195,20 @@ struct JoinClause {
     Name left_column;
     std::optional<Name> right_qualifier;
     Name right_column;
+    std::shared_ptr<Select> derived_subquery;
+    std::shared_ptr<Expr> on_expr;
+};
+
+struct CteDef {
+    Name name;
+    std::vector<Name> column_aliases;
+    std::shared_ptr<Select> query;
+    bool recursive = false;
+};
+
+struct SetOp {
+    bool all = false;
+    std::shared_ptr<Select> right;
 };
 
 struct Select {
@@ -145,6 +223,16 @@ struct Select {
     std::optional<JoinClause> join = std::nullopt;
     std::vector<SelectItem> group_by{};
     bool has_from = true;
+
+    bool distinct = false;
+    std::vector<CteDef> ctes{};
+    std::shared_ptr<Select> from_subquery;
+    std::vector<JoinClause> joins{};
+    std::shared_ptr<Expr> where_expr;
+    std::vector<std::shared_ptr<Expr>> group_by_exprs{};
+    std::shared_ptr<Expr> having_expr;
+    std::vector<OrderByItem> order_by{};
+    std::vector<SetOp> unions{};
 };
 
 struct Insert {
@@ -152,23 +240,31 @@ struct Insert {
     // An empty list means the schema's column order.
     std::vector<Name> columns;
     std::vector<std::vector<Literal>> rows;
+    std::shared_ptr<Select> select_source;
 };
 
 struct Assignment {
     Name column;
     Literal value;
+    std::shared_ptr<Expr> expr;
 };
 
 struct Update {
     Name table;
     std::vector<Assignment> assignments;
     std::optional<Predicate> where;
+    std::shared_ptr<Expr> where_expr;
 };
 
 struct Delete {
     Name table;
     std::optional<Predicate> where;
     std::optional<std::size_t> limit = std::nullopt;
+    std::shared_ptr<Expr> where_expr;
+};
+
+struct Explain {
+    std::shared_ptr<Select> select;
 };
 
 enum class RoutineKind { Procedure, Function };
@@ -217,7 +313,8 @@ struct ChangeRoutinePrivilege {
 
 using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select, Insert, RoutineSignature, DropRoutine,
                                CallRoutine, ChangeRoutinePrivilege, Update, Delete, CreateIndex, DropIndex, CreateUser,
-                               CreateRole, ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole>;
+                               CreateRole, ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole,
+                               Explain>;
 
 // Parses one statement. The output is replaced only on success.
 [[nodiscard]] framework::Status parse(std::string_view input, Statement &out);

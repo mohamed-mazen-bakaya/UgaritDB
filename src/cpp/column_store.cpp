@@ -714,6 +714,111 @@ Status ColumnStore::delete_rows(framework::MvccTransaction &tx,
     return status;
 }
 
+Status ColumnStore::delete_row_ids(framework::MvccTransaction &tx,
+                                   const framework::TableSchema &table,
+                                   const std::vector<std::string> &row_ids,
+                                   std::size_t &out_affected) {
+    out_affected = 0;
+    if (row_ids.empty()) return Status::Ok();
+    auto status = guard_table(tx, table);
+    if (!status.ok()) return status;
+    std::vector<IndexedColumn> indexes;
+    status = load_write_indexes(store_, tx, table, indexes);
+    if (!status.ok()) return status;
+    std::map<std::string, std::vector<Value>> visible_rows;
+    status = read_visible_rows(tx, table, visible_rows);
+    if (!status.ok()) return status;
+    const auto pk_col = find_pk_column(table);
+    for (const auto &row_id : row_ids) {
+        const auto it = visible_rows.find(row_id);
+        if (it == visible_rows.end()) continue;
+        const auto &cells = it->second;
+        for (const auto &idx_col : indexes) {
+            status = erase_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name,
+                                       cells[idx_col.column], row_id);
+            if (!status.ok()) return status;
+        }
+        if (pk_col) {
+            status = store_.del(tx, col_pk_prefix(table.table_id) + row_id);
+            if (!status.ok()) return status;
+        }
+        status = write_delta_row(tx, table, row_id, nullptr);
+        if (!status.ok()) return status;
+        ++out_affected;
+    }
+    return Status::Ok();
+}
+
+Status ColumnStore::update_rows_by_id(
+    framework::MvccTransaction &tx,
+    const framework::TableSchema &table,
+    const std::vector<std::pair<std::string, std::vector<sql::Value>>> &updates,
+    std::size_t &out_affected) {
+    out_affected = 0;
+    if (updates.empty()) return Status::Ok();
+    auto status = guard_table(tx, table);
+    if (!status.ok()) return status;
+    std::vector<IndexedColumn> indexes;
+    status = load_write_indexes(store_, tx, table, indexes);
+    if (!status.ok()) return status;
+    std::map<std::string, std::vector<Value>> visible_rows;
+    status = read_visible_rows(tx, table, visible_rows);
+    if (!status.ok()) return status;
+    const auto pk_col = find_pk_column(table);
+    for (const auto &[row_id, new_cells] : updates) {
+        const auto it = visible_rows.find(row_id);
+        if (it == visible_rows.end()) continue;
+        const auto &prior_cells = it->second;
+        std::string new_row_id = row_id;
+        if (pk_col && new_cells[*pk_col] != prior_cells[*pk_col]) {
+            new_row_id = pk_value_to_row_id(new_cells[*pk_col]);
+            bool exists = false;
+            Bytes ignored;
+            status = store_.get(tx, col_pk_prefix(table.table_id) + new_row_id, &exists, &ignored);
+            if (!status.ok()) return status;
+            if (exists) return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate primary key in " + table.name);
+        }
+        status = write_delta_row(tx, table, new_row_id, &new_cells);
+        if (!status.ok()) return status;
+        if (new_row_id != row_id) {
+            status = store_.put(tx, col_exist_prefix(table.table_id) + new_row_id,
+                                Bytes(col_magic.begin(), col_magic.end()));
+            if (!status.ok()) return status;
+            status = store_.put(tx, col_pk_prefix(table.table_id) + new_row_id, {});
+            if (!status.ok()) return status;
+        }
+        for (const auto &idx_col : indexes) {
+            if (prior_cells[idx_col.column] == new_cells[idx_col.column] && new_row_id == row_id) continue;
+            if (idx_col.index.unique && !std::holds_alternative<std::monostate>(new_cells[idx_col.column])) {
+                std::vector<std::string> existing;
+                status = scan_index(tx, table.table_id, idx_col.index, idx_col.physical_name,
+                                    new_cells[idx_col.column], existing);
+                if (!status.ok()) return status;
+                if (std::any_of(existing.begin(), existing.end(), [&](const std::string &candidate) {
+                        return candidate != row_id;
+                    })) {
+                    return error(UGARIT_ERR_ALREADY_EXISTS,
+                                 "Duplicate value for unique index " + idx_col.index.name);
+                }
+            }
+            status = erase_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name,
+                                       prior_cells[idx_col.column], row_id);
+            if (!status.ok()) return status;
+            status = put_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name,
+                                     new_cells[idx_col.column], new_row_id);
+            if (!status.ok()) return status;
+        }
+        if (new_row_id != row_id) {
+            status = write_delta_row(tx, table, row_id, nullptr);
+            if (!status.ok()) return status;
+            status = store_.del(tx, col_pk_prefix(table.table_id) + row_id);
+            if (!status.ok()) return status;
+        }
+        ++out_affected;
+    }
+    return Status::Ok();
+}
+
 Status ColumnStore::merge_table(framework::MvccTransaction &tx,
                                 const framework::TableSchema &table) {
     auto status = guard_table(tx, table);

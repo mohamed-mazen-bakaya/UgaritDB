@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <unordered_set>
 #include <utility>
 
 namespace ugarit::dbms {
@@ -377,40 +378,107 @@ struct RowAccess {
     const sql::Name *table = nullptr;
     std::uint8_t mask = 0;
     bool inserting = false;
-    const sql::Name *second_table = nullptr;
 };
 
-RowAccess row_access(const sql::Statement &statement) {
-    constexpr auto select = static_cast<std::uint8_t>(TablePrivilege::Select);
+void collect_select_accesses(const sql::Select &sel,
+                             std::unordered_set<std::string> cte_names,
+                             std::vector<RowAccess> &out);
+
+void collect_expr_accesses(const sql::Expr *e,
+                           const std::unordered_set<std::string> &cte_names,
+                           std::vector<RowAccess> &out) {
+    if (!e) return;
+    if (e->subquery) collect_select_accesses(*e->subquery, cte_names, out);
+    collect_expr_accesses(e->lhs.get(), cte_names, out);
+    collect_expr_accesses(e->rhs.get(), cte_names, out);
+    collect_expr_accesses(e->third.get(), cte_names, out);
+    for (const auto &a : e->args) collect_expr_accesses(a.get(), cte_names, out);
+    for (const auto &cw : e->when_clauses) {
+        collect_expr_accesses(cw.when_expr.get(), cte_names, out);
+        collect_expr_accesses(cw.then_expr.get(), cte_names, out);
+    }
+    if (e->window) {
+        for (const auto &pe : e->window->partition_by) collect_expr_accesses(pe.get(), cte_names, out);
+        for (const auto &ob : e->window->order_by) collect_expr_accesses(ob.expr.get(), cte_names, out);
+    }
+}
+
+void collect_select_accesses(const sql::Select &sel,
+                             std::unordered_set<std::string> cte_names,
+                             std::vector<RowAccess> &out) {
+    constexpr auto select_priv = static_cast<std::uint8_t>(TablePrivilege::Select);
+    for (const auto &cte : sel.ctes) {
+        if (cte.recursive) cte_names.insert(cte.name.text);
+        if (cte.query) collect_select_accesses(*cte.query, cte_names, out);
+        cte_names.insert(cte.name.text);
+    }
+    if (sel.has_from) {
+        if (sel.from_subquery) {
+            collect_select_accesses(*sel.from_subquery, cte_names, out);
+        } else if (!cte_names.contains(sel.table.text)) {
+            out.push_back({&sel.table, select_priv, false});
+        }
+        for (const auto &jc : sel.joins) {
+            if (jc.derived_subquery) {
+                collect_select_accesses(*jc.derived_subquery, cte_names, out);
+            } else if (!cte_names.contains(jc.table.text)) {
+                out.push_back({&jc.table, select_priv, false});
+            }
+            collect_expr_accesses(jc.on_expr.get(), cte_names, out);
+        }
+        if (sel.joins.empty() && sel.join) {
+            if (!cte_names.contains(sel.join->table.text)) {
+                out.push_back({&sel.join->table, select_priv, false});
+            }
+        }
+    }
+    collect_expr_accesses(sel.where_expr.get(), cte_names, out);
+    collect_expr_accesses(sel.having_expr.get(), cte_names, out);
+    for (const auto &it : sel.items) collect_expr_accesses(it.expr.get(), cte_names, out);
+    for (const auto &ge : sel.group_by_exprs) collect_expr_accesses(ge.get(), cte_names, out);
+    for (const auto &ob : sel.order_by) collect_expr_accesses(ob.expr.get(), cte_names, out);
+    for (const auto &u : sel.unions) {
+        if (u.right) collect_select_accesses(*u.right, cte_names, out);
+    }
+}
+
+void collect_row_accesses(const sql::Statement &statement, std::vector<RowAccess> &out) {
+    constexpr auto select_priv = static_cast<std::uint8_t>(TablePrivilege::Select);
+    std::unordered_set<std::string> empty_ctes;
     if (const auto *read = std::get_if<sql::Select>(&statement)) {
-        if (!read->has_from) return {};
-        return {&read->table, select, false, read->join ? &read->join->table : nullptr};
+        collect_select_accesses(*read, empty_ctes, out);
+    } else if (const auto *explain = std::get_if<sql::Explain>(&statement)) {
+        if (explain->select) collect_select_accesses(*explain->select, empty_ctes, out);
+    } else if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
+        out.push_back({&insert->table, static_cast<std::uint8_t>(TablePrivilege::Insert), true});
+        if (insert->select_source) collect_select_accesses(*insert->select_source, empty_ctes, out);
+    } else if (const auto *update = std::get_if<sql::Update>(&statement)) {
+        const bool has_where = update->where.has_value() || update->where_expr != nullptr;
+        out.push_back({&update->table,
+                       static_cast<std::uint8_t>(static_cast<std::uint8_t>(TablePrivilege::Update) |
+                                                 (has_where ? select_priv : 0))});
+        for (const auto &a : update->assignments) collect_expr_accesses(a.expr.get(), empty_ctes, out);
+        collect_expr_accesses(update->where_expr.get(), empty_ctes, out);
+    } else if (const auto *remove = std::get_if<sql::Delete>(&statement)) {
+        const bool has_where = remove->where.has_value() || remove->where_expr != nullptr;
+        out.push_back({&remove->table,
+                       static_cast<std::uint8_t>(static_cast<std::uint8_t>(TablePrivilege::Delete) |
+                                                 (has_where ? select_priv : 0))});
+        collect_expr_accesses(remove->where_expr.get(), empty_ctes, out);
     }
-    if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
-        return {&insert->table, static_cast<std::uint8_t>(TablePrivilege::Insert), true};
-    }
-    if (const auto *update = std::get_if<sql::Update>(&statement)) {
-        return {&update->table,
-                static_cast<std::uint8_t>(static_cast<std::uint8_t>(TablePrivilege::Update) | (update->where ? select : 0))};
-    }
-    if (const auto *remove = std::get_if<sql::Delete>(&statement)) {
-        return {&remove->table,
-                static_cast<std::uint8_t>(static_cast<std::uint8_t>(TablePrivilege::Delete) | (remove->where ? select : 0))};
-    }
-    return {};
 }
 
 Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
-                      std::string_view username, const RowAccess &access) {
+                      std::string_view username, const std::vector<RowAccess> &accesses) {
     const auto prefix = member_prefix(username);
     std::vector<framework::MvccRow> memberships;
     auto status = store.scan_prefix(tx, prefix, &memberships);
     if (!status.ok()) return status;
 
-    for (const sql::Name *target : {access.table, access.second_table}) {
-        if (target == nullptr) continue;
+    for (const auto &access : accesses) {
+        if (access.table == nullptr) continue;
         framework::TableSchema table;
-        status = catalog.get_table(tx, target->text, &table);
+        status = catalog.get_table(tx, access.table->text, &table);
         if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_INVALID_ARG) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
         }
@@ -590,10 +658,11 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     if (!new_user_password.empty() && account == nullptr) {
         return error(UGARIT_ERR_INVALID_ARG, "A password may only accompany CREATE USER or ALTER USER");
     }
-    const auto *read_stmt = std::get_if<sql::Select>(&statement);
-    const bool tableless_select = (read_stmt != nullptr && !read_stmt->has_from);
-    const auto access = row_access(statement);
-    if (access.table == nullptr && !tableless_select) {
+    const bool is_read_query = std::holds_alternative<sql::Select>(statement) ||
+                               std::holds_alternative<sql::Explain>(statement);
+    std::vector<RowAccess> accesses;
+    collect_row_accesses(statement, accesses);
+    if (accesses.empty() && !is_read_query) {
         read_lock.unlock();
         write_lock.lock();
         if (!open_ || session.database_scope_.lock() != session_scope_) {
@@ -609,9 +678,9 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     if (!status.ok()) return status;
 
     sql::QueryResult result;
-    if (access.table != nullptr || tableless_select) {
-        if (access.table != nullptr && !user.admin) {
-            status = authorize_rows(*store_, tx, *catalog_, session.username_, access);
+    if (!accesses.empty() || is_read_query) {
+        if (!accesses.empty() && !user.admin) {
+            status = authorize_rows(*store_, tx, *catalog_, session.username_, accesses);
             if (!status.ok()) return status;
         }
         status = execute_dml_locked(tx, statement, result, result_budget, session.username_, user.admin);
@@ -734,14 +803,15 @@ Status Database::call_routine_as(MvccTransaction &tx,
         sql::Statement parsed;
         auto st = sql::parse(stmt_sql, parsed);
         if (!st.ok()) return st;
-        const auto *rsel = std::get_if<sql::Select>(&parsed);
-        const bool is_tableless = (rsel != nullptr && !rsel->has_from);
-        const auto stmt_access = row_access(parsed);
-        if (stmt_access.table == nullptr && !is_tableless) {
+        const bool is_read = std::holds_alternative<sql::Select>(parsed) ||
+                             std::holds_alternative<sql::Explain>(parsed);
+        std::vector<RowAccess> stmt_accesses;
+        collect_row_accesses(parsed, stmt_accesses);
+        if (stmt_accesses.empty() && !is_read) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Only SQL DML statements are permitted inside UgaritScript");
         }
-        if (stmt_access.table != nullptr && !eff_admin) {
-            st = authorize_rows(*store_, tx, *catalog_, eff_user, stmt_access);
+        if (!stmt_accesses.empty() && !eff_admin) {
+            st = authorize_rows(*store_, tx, *catalog_, eff_user, stmt_accesses);
             if (!st.ok()) return st;
         }
         return execute_dml_locked(tx, parsed, stmt_out, result_budget, eff_user, eff_admin);

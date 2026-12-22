@@ -63,6 +63,18 @@ public:
                                                 const sql::BoundMutation &query,
                                                 sql::QueryResult &out);
 
+    // Mutate explicit row IDs (for expression-based UPDATE/DELETE)
+    [[nodiscard]] framework::Status delete_row_ids(framework::MvccTransaction &tx,
+                                                   const framework::TableSchema &table,
+                                                   const std::vector<std::string> &row_ids,
+                                                   std::size_t &out_affected);
+
+    [[nodiscard]] framework::Status update_rows_by_id(
+        framework::MvccTransaction &tx,
+        const framework::TableSchema &table,
+        const std::vector<std::pair<std::string, std::vector<sql::Value>>> &updates,
+        std::size_t &out_affected);
+
     // Create secondary index (backfill)
     [[nodiscard]] framework::Status create_index(framework::MvccTransaction &tx,
                                                  const framework::TableSchema &table,
