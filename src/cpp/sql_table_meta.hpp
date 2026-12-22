@@ -759,4 +759,124 @@ inline Status decode_partition_meta(const Bytes &b, PartitionMeta &pm) {
     return Status::Ok();
 }
 
+// --- L3/L11 Table Statistics (__sys/stats/<table_name>) ---
+struct StoredColStats {
+    std::string name;
+    std::uint64_t ndv = 0;
+    double null_fraction = 0.0;
+};
+
+struct StoredTableStats {
+    std::uint64_t row_count = 0;
+    std::vector<StoredColStats> columns;
+};
+
+inline std::string stats_key(std::string_view table_name) {
+    return "__sys/stats/" + std::string(table_name);
+}
+
+inline Bytes encode_table_stats(const StoredTableStats &st) {
+    Bytes b{'U', 'G', 'S', 'T', 1};
+    write_u64(b, st.row_count);
+    write_u32(b, static_cast<std::uint32_t>(st.columns.size()));
+    for (const auto &c : st.columns) {
+        write_str(b, c.name);
+        write_u64(b, c.ndv);
+        write_u64(b, std::bit_cast<std::uint64_t>(c.null_fraction));
+    }
+    return b;
+}
+
+inline Status decode_table_stats(const Bytes &b, StoredTableStats &st) {
+    if (b.size() < 17U || b[0] != 'U' || b[1] != 'G' || b[2] != 'S' || b[3] != 'T' || b[4] != 1U) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid table statistics");
+    }
+    std::size_t pos = 5U;
+    std::uint32_t cnt = 0;
+    if (!read_u64(b, pos, st.row_count) || !read_u32(b, pos, cnt)) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGST header");
+    }
+    st.columns.resize(cnt);
+    for (std::uint32_t i = 0; i < cnt; ++i) {
+        std::uint64_t nf_bits = 0;
+        if (!read_str(b, pos, st.columns[i].name) || !read_u64(b, pos, st.columns[i].ndv) ||
+            !read_u64(b, pos, nf_bits)) {
+            return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGST column");
+        }
+        st.columns[i].null_fraction = std::bit_cast<double>(nf_bits);
+    }
+    if (pos != b.size()) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Trailing UGST bytes");
+    return Status::Ok();
+}
+
+// --- L9 Schemas (__sys/schemas/<name>) ---
+inline std::string schema_key(std::string_view name) {
+    return "__sys/schemas/" + std::string(name);
+}
+
+// --- L9 Sequences (__sys/sequences/<name>) ---
+struct StoredSequence {
+    std::string name;
+    std::int64_t current_value = 1;
+    std::int64_t increment_by = 1;
+    bool initialized = false;
+};
+
+inline std::string sequence_key(std::string_view name) {
+    return "__sys/sequences/" + std::string(name);
+}
+
+inline Bytes encode_sequence(const StoredSequence &sq) {
+    Bytes b{'U', 'G', 'S', 'Q', 1};
+    write_str(b, sq.name);
+    write_u64(b, std::bit_cast<std::uint64_t>(sq.current_value));
+    write_u64(b, std::bit_cast<std::uint64_t>(sq.increment_by));
+    b.push_back(sq.initialized ? 1U : 0U);
+    return b;
+}
+
+inline Status decode_sequence(const Bytes &b, StoredSequence &sq) {
+    if (b.size() < 22U || b[0] != 'U' || b[1] != 'G' || b[2] != 'S' || b[3] != 'Q' || b[4] != 1U) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid sequence metadata");
+    }
+    std::size_t pos = 5U;
+    std::uint64_t cv = 0, ib = 0;
+    if (!read_str(b, pos, sq.name) || !read_u64(b, pos, cv) || !read_u64(b, pos, ib) || pos >= b.size()) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGSQ record");
+    }
+    sq.current_value = std::bit_cast<std::int64_t>(cv);
+    sq.increment_by = std::bit_cast<std::int64_t>(ib);
+    sq.initialized = (b[pos++] != 0U);
+    if (pos != b.size()) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Trailing UGSQ bytes");
+    return Status::Ok();
+}
+
+// --- L12 Materialized Views (__sys/matviews/<name>) ---
+struct StoredMatView {
+    std::string name;
+    std::string query_sql;
+};
+
+inline std::string matview_key(std::string_view name) {
+    return "__sys/matviews/" + std::string(name);
+}
+
+inline Bytes encode_matview(const StoredMatView &mv) {
+    Bytes b{'U', 'G', 'M', 'V', 1};
+    write_str(b, mv.name);
+    write_str(b, mv.query_sql);
+    return b;
+}
+
+inline Status decode_matview(const Bytes &b, StoredMatView &mv) {
+    if (b.size() < 13U || b[0] != 'U' || b[1] != 'G' || b[2] != 'M' || b[3] != 'V' || b[4] != 1U) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid materialized view metadata");
+    }
+    std::size_t pos = 5U;
+    if (!read_str(b, pos, mv.name) || !read_str(b, pos, mv.query_sql) || pos != b.size()) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGMV record");
+    }
+    return Status::Ok();
+}
+
 } // namespace ugarit::dbms::sql_meta

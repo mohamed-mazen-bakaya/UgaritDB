@@ -440,11 +440,55 @@ private:
         if (accept("revoke")) return change_grant(true);
         if (accept("call")) return call_routine();
         if (accept("show")) {
+            if (accept("health")) return ShowHealth{};
             expect("tables");
             return ShowTables{};
         }
+        if (accept("vacuum")) return VacuumStmt{};
+        if (accept("analyze")) {
+            (void)accept("table");
+            return AnalyzeTable{name()};
+        }
+        if (accept("prepare")) {
+            auto pname = declared_name();
+            expect("as");
+            if (current_.kind == Kind::End) expected("SQL statement");
+            std::string_view rest = lexer_.input().substr(current_.offset);
+            while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\t' || rest.back() == '\n' || rest.back() == '\r')) {
+                rest.remove_suffix(1);
+            }
+            if (!rest.empty() && rest.back() == ';') rest.remove_suffix(1);
+            lexer_.reset_at(lexer_.input().size());
+            current_ = {Kind::End, lexer_.input().size(), {}};
+            return PrepareStmt{std::move(pname), std::string(rest)};
+        }
+        if (accept("execute")) {
+            auto pname = name();
+            std::vector<Literal> params;
+            if (accept(Kind::Left)) {
+                if (!accept(Kind::Right)) {
+                    do {
+                        params.push_back(literal());
+                    } while (accept(Kind::Comma));
+                    expect(Kind::Right, "')'");
+                }
+            }
+            return ExecuteStmt{std::move(pname), std::move(params)};
+        }
+        if (accept("deallocate")) {
+            (void)accept("prepare");
+            return DeallocateStmt{name()};
+        }
+        if (accept("refresh")) {
+            expect("materialized");
+            expect("view");
+            return RefreshMaterializedView{name()};
+        }
         if (accept("copy")) return copy_table();
-        if (accept("explain")) return Explain{std::make_shared<Select>(explain_target())};
+        if (accept("explain")) {
+            const bool analyze = accept("analyze");
+            return Explain{std::make_shared<Select>(explain_target()), analyze};
+        }
         if (accept("with")) return with_select();
         if (accept("select")) return select();
         if (accept("insert")) return insert();
@@ -466,6 +510,12 @@ private:
             if (accept("procedure")) return DropRoutine{RoutineKind::Procedure, name()};
             if (accept("function")) return DropRoutine{RoutineKind::Function, name()};
             if (accept("view")) return DropView{name()};
+            if (accept("materialized")) {
+                expect("view");
+                return DropMaterializedView{name()};
+            }
+            if (accept("schema")) return DropSchema{name()};
+            if (accept("sequence")) return DropSequence{name()};
             if (accept("policy")) {
                 auto pname = name();
                 expect("on");
@@ -493,7 +543,11 @@ private:
                 return DropIndex{std::move(index), name()};
             }
             expect("table");
-            return DropTable{name()};
+            auto tname = name();
+            bool cascade = false;
+            if (accept("cascade")) cascade = true;
+            else (void)accept("restrict");
+            return DropTable{std::move(tname), cascade};
         }
         if (accept("create")) {
             bool replace = false;
@@ -504,6 +558,19 @@ private:
             if (accept("procedure")) return routine(RoutineKind::Procedure, replace);
             if (accept("function")) return routine(RoutineKind::Function, replace);
             if (accept("view")) return create_view(replace);
+            if (accept("materialized")) {
+                expect("view");
+                auto mvname = declared_name();
+                expect("as");
+                if (current_.kind == Kind::End) expected("SELECT");
+                const std::size_t qoff = current_.offset;
+                Select sel = explain_target();
+                std::string_view qsql = lexer_.input().substr(qoff, current_.offset - qoff);
+                while (!qsql.empty() && (qsql.back() == ' ' || qsql.back() == '\t' || qsql.back() == '\n' || qsql.back() == '\r' || qsql.back() == ';')) {
+                    qsql.remove_suffix(1);
+                }
+                return CreateMaterializedView{std::move(mvname), std::string(qsql), std::make_shared<Select>(std::move(sel)), replace};
+            }
             if (accept("trigger")) return create_trigger(replace);
             if (accept("policy")) return create_policy(replace);
             if (accept("masking")) {
@@ -511,7 +578,33 @@ private:
                 return create_masking_policy(replace);
             }
             if (replace) {
-                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, TRIGGER, and POLICY"};
+                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, MATERIALIZED VIEW, TRIGGER, and POLICY"};
+            }
+            if (accept("schema")) return CreateSchema{declared_name()};
+            if (accept("sequence")) {
+                auto sqname = declared_name();
+                std::int64_t start_with = 1;
+                std::int64_t increment_by = 1;
+                while (current_.kind == Kind::Word) {
+                    if (accept("start")) {
+                        (void)accept("with");
+                        bool neg = accept(Kind::Minus);
+                        const auto lit = literal();
+                        if (!std::holds_alternative<std::int64_t>(lit.value)) expected("integer");
+                        start_with = std::get<std::int64_t>(lit.value);
+                        if (neg) start_with = -start_with;
+                    } else if (accept("increment")) {
+                        (void)accept("by");
+                        bool neg = accept(Kind::Minus);
+                        const auto lit = literal();
+                        if (!std::holds_alternative<std::int64_t>(lit.value)) expected("integer");
+                        increment_by = std::get<std::int64_t>(lit.value);
+                        if (neg) increment_by = -increment_by;
+                    } else {
+                        break;
+                    }
+                }
+                return CreateSequence{std::move(sqname), start_with, increment_by};
             }
             if (accept("audit")) {
                 expect("policy");

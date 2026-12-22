@@ -134,6 +134,25 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
         }
     }
 
+    // Dependency Manager: check views referencing this table
+    std::vector<framework::MvccRow> views;
+    status = store_->scan_prefix(tx, "__sys/views/", &views);
+    if (!status.ok()) return status;
+    for (const auto &v : views) {
+        const std::string vname = v.key.substr(std::string_view("__sys/views/").size());
+        sql_meta::StoredView sv;
+        if (sql_meta::decode_view(v.value, vname, sv).ok()) {
+            if (sv.select_sql.find(drop.table.text) != std::string::npos) {
+                if (!drop.cascade) {
+                    return Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE,
+                                         "Cannot drop table referenced by VIEW " + vname);
+                }
+                status = store_->del(tx, v.key);
+                if (!status.ok()) return status;
+            }
+        }
+    }
+
     framework::TableSchema table;
     status = catalog_->detach_table(tx, drop.table.text, table);
     if (!status.ok()) return status;
@@ -162,6 +181,7 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
     }
     status = store_->del(tx, sql_meta::partition_key(drop.table.text));
     if (!status.ok()) return status;
+    status = store_->del(tx, sql_meta::stats_key(drop.table.text));
     if (!status.ok()) return status;
     // The marker and metadata removal commit together. Recovery can therefore
     // find orphaned data without ever mistaking a live table for a dropped one.

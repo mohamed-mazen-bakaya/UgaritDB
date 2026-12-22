@@ -643,6 +643,7 @@ struct SessionTxState {
     framework::MvccTransaction tx;
     std::vector<std::string> tx_log;
     std::vector<std::pair<std::string, std::size_t>> savepoints;
+    std::unordered_map<std::string, std::string> prepared_statements;
 };
 
 Status Database::bootstrap_admin(std::string_view username, std::string_view password) {
@@ -824,9 +825,92 @@ Status Database::append_audit_event_locked(MvccTransaction &tx,
 
 Status Database::execute_sql_bounded(const SqlSession &session, std::string_view input, sql::QueryResult &out,
                                      std::string_view new_user_password, std::size_t result_budget) {
+    const auto q_start = std::chrono::steady_clock::now();
+    auto record_and_return = [&](Status st) -> Status {
+        const auto dur_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - q_start)
+                .count());
+        monitor_.record_query(session.username_, input, dur_us, st.ok());
+        return st;
+    };
+
     sql::Statement statement;
     auto status = sql::parse(input, statement);
-    if (!status.ok()) return status;
+    if (!status.ok()) return record_and_return(status);
+
+    // Handle session-scoped PREPARE / EXECUTE / DEALLOCATE
+    if (const auto *prep = std::get_if<sql::PrepareStmt>(&statement)) {
+        SessionTxState *txs = session.tx_state_.get();
+        if (!txs) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Session does not support PREPARE"));
+        std::lock_guard<std::mutex> lk(txs->mu);
+        txs->prepared_statements[prep->name.text] = prep->sql_template;
+        out = {};
+        return record_and_return(Status::Ok());
+    }
+    if (const auto *dealloc = std::get_if<sql::DeallocateStmt>(&statement)) {
+        SessionTxState *txs = session.tx_state_.get();
+        if (!txs) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Session does not support DEALLOCATE"));
+        std::lock_guard<std::mutex> lk(txs->mu);
+        if (txs->prepared_statements.erase(dealloc->name.text) == 0U) {
+            return record_and_return(error(UGARIT_ERR_NOT_FOUND, "Unknown prepared statement: " + dealloc->name.text));
+        }
+        out = {};
+        return record_and_return(Status::Ok());
+    }
+    if (const auto *exec = std::get_if<sql::ExecuteStmt>(&statement)) {
+        SessionTxState *txs = session.tx_state_.get();
+        if (!txs) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Session does not support EXECUTE"));
+        std::string tmpl;
+        {
+            std::lock_guard<std::mutex> lk(txs->mu);
+            auto it = txs->prepared_statements.find(exec->name.text);
+            if (it == txs->prepared_statements.end()) {
+                return record_and_return(error(UGARIT_ERR_NOT_FOUND, "Unknown prepared statement: " + exec->name.text));
+            }
+            tmpl = it->second;
+        }
+        auto format_lit = [](const sql::Literal &lit) -> std::string {
+            if (std::holds_alternative<std::monostate>(lit.value)) return "NULL";
+            if (const auto *b = std::get_if<bool>(&lit.value)) return *b ? "TRUE" : "FALSE";
+            if (const auto *i = std::get_if<std::int64_t>(&lit.value)) return std::to_string(*i);
+            if (const auto *d = std::get_if<double>(&lit.value)) return std::to_string(*d);
+            const auto &s = std::get<std::string>(lit.value);
+            std::string esc = "'";
+            for (char c : s) {
+                if (c == '\'') esc += "''";
+                else esc.push_back(c);
+            }
+            esc.push_back('\'');
+            return esc;
+        };
+        std::string expanded;
+        bool in_sq = false;
+        for (std::size_t i = 0; i < tmpl.size(); ++i) {
+            char c = tmpl[i];
+            if (c == '\'') {
+                in_sq = !in_sq;
+                expanded.push_back(c);
+                continue;
+            }
+            if (!in_sq && c == '$' && i + 1 < tmpl.size() && tmpl[i + 1] >= '1' && tmpl[i + 1] <= '9') {
+                std::size_t j = i + 1;
+                std::size_t p_idx = 0;
+                while (j < tmpl.size() && tmpl[j] >= '0' && tmpl[j] <= '9') {
+                    p_idx = p_idx * 10U + static_cast<std::size_t>(tmpl[j] - '0');
+                    ++j;
+                }
+                if (p_idx == 0 || p_idx > exec->params.size()) {
+                    return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Missing EXECUTE parameter $" + std::to_string(p_idx)));
+                }
+                expanded += format_lit(exec->params[p_idx - 1U]);
+                i = j - 1U;
+                continue;
+            }
+            expanded.push_back(c);
+        }
+        return execute_sql_bounded(session, expanded, out, new_user_password, result_budget);
+    }
 
     // Strict lock order: tx_state->mu BEFORE lifecycle_mu_.
     // On autocommit statements (no active transaction and not TxControl),
@@ -861,7 +945,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         }
         const bool is_read_query = std::holds_alternative<sql::Select>(stmt) ||
                                    std::holds_alternative<sql::Explain>(stmt) ||
-                                   std::holds_alternative<sql::ShowTables>(stmt);
+                                   std::holds_alternative<sql::ShowTables>(stmt) ||
+                                   std::holds_alternative<sql::ShowHealth>(stmt);
         std::vector<RowAccess> accesses;
         collect_row_accesses(stmt, accesses);
         if (accesses.empty() && !is_read_query && read_lock.owns_lock()) {
@@ -881,7 +966,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 st = authorize_rows(*store_, tx, *catalog_, session.username_, accesses);
                 if (!st.ok()) return st;
             }
-            st = execute_dml_locked(tx, stmt, result, result_budget, session.username_, user.admin);
+            st = execute_dml_locked(tx, stmt, result, result_budget, session.username_, user.admin, input);
         } else if (const auto *call = std::get_if<sql::CallRoutine>(&stmt)) {
             sql::RoutineSignature sig;
             st = get_routine_locked(tx, sql::RoutineKind::Procedure, call->routine.text, sig);
@@ -949,6 +1034,18 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         } else if (const auto *copy = std::get_if<sql::CopyTable>(&stmt)) {
             st = execute_copy_locked(tx, *copy, result, session.username_, user.admin);
             if (!st.ok()) store_->abort(tx);
+        } else if (const auto *cmv = std::get_if<sql::CreateMaterializedView>(&stmt)) {
+            st = stage_create_materialized_view(tx, *cmv, session.username_, user.admin, result_budget);
+            if (st.ok()) schema_epoch_.fetch_add(1U, std::memory_order_release);
+            else store_->abort(tx);
+        } else if (const auto *rmv = std::get_if<sql::RefreshMaterializedView>(&stmt)) {
+            st = stage_refresh_materialized_view(tx, *rmv, session.username_, user.admin, result_budget);
+            if (!st.ok()) store_->abort(tx);
+        } else if (std::holds_alternative<sql::VacuumStmt>(stmt)) {
+            store_->abort(tx);
+            st = reclaim_dropped_tables_locked(16U, nullptr);
+            if (st.ok()) monitor_.record_vacuum();
+            return st;
         } else if (auto *routine_sig = const_cast<sql::RoutineSignature *>(std::get_if<sql::RoutineSignature>(&stmt))) {
             routine_sig->definer = session.username_;
             st = execute_ddl_locked(tx, stmt);
@@ -975,30 +1072,35 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             out = {};
             return Status::Ok();
         case sql::TxControlKind::Commit:
-            if (!tx_state->active) return error(UGARIT_ERR_INVALID_ARG, "No active transaction");
+            if (!tx_state->active) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "No active transaction"));
             if (tx_state->failed) {
                 store_->abort(tx_state->tx);
                 tx_state->active = false;
                 tx_state->failed = false;
                 tx_state->tx_log.clear();
                 tx_state->savepoints.clear();
-                return error(UGARIT_ERR_INVALID_ARG, "Transaction was aborted; rolled back");
+                monitor_.record_tx_rollback();
+                return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Transaction was aborted; rolled back"));
             }
             status = store_->commit(tx_state->tx);
             tx_state->active = false;
             tx_state->tx_log.clear();
             tx_state->savepoints.clear();
-            if (status.ok()) out = {};
-            return status;
+            if (status.ok()) {
+                out = {};
+                monitor_.record_tx_commit();
+            }
+            return record_and_return(status);
         case sql::TxControlKind::Rollback:
-            if (!tx_state->active) return error(UGARIT_ERR_INVALID_ARG, "No active transaction");
+            if (!tx_state->active) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "No active transaction"));
             store_->abort(tx_state->tx);
             tx_state->active = false;
             tx_state->failed = false;
             tx_state->tx_log.clear();
             tx_state->savepoints.clear();
             out = {};
-            return Status::Ok();
+            monitor_.record_tx_rollback();
+            return record_and_return(Status::Ok());
         case sql::TxControlKind::Savepoint:
             if (!tx_state->active || tx_state->failed) {
                 return error(UGARIT_ERR_INVALID_ARG, "SAVEPOINT requires an active healthy transaction");
@@ -1073,7 +1175,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         }
         const bool is_mutating = !std::holds_alternative<sql::Select>(statement) &&
                                  !std::holds_alternative<sql::Explain>(statement) &&
-                                 !std::holds_alternative<sql::ShowTables>(statement);
+                                 !std::holds_alternative<sql::ShowTables>(statement) &&
+                                 !std::holds_alternative<sql::ShowHealth>(statement);
         if (is_mutating) {
             tx_state->tx_log.emplace_back(input);
         }
@@ -1083,12 +1186,23 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             (void)append_audit_event_locked(tx_state->tx, session.username_, act, tgt, "ALLOW");
         }
         out = std::move(result);
-        return Status::Ok();
+        return record_and_return(Status::Ok());
+    }
+
+    if (std::holds_alternative<sql::VacuumStmt>(statement)) {
+        sql::QueryResult ignored;
+        MvccTransaction vtx;
+        status = store_->begin(&vtx);
+        if (!status.ok()) return record_and_return(status);
+        status = run_statement_in_tx(vtx, statement, ignored, true);
+        if (vtx.is_active()) store_->abort(vtx);
+        if (status.ok()) out = {};
+        return record_and_return(status);
     }
 
     MvccTransaction tx;
     status = store_->begin(&tx);
-    if (!status.ok()) return status;
+    if (!status.ok()) return record_and_return(status);
     sql::QueryResult result;
     status = run_statement_in_tx(tx, statement, result, true);
     std::string act, tgt;
@@ -1107,13 +1221,13 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 }
             }
         }
-        return status;
+        return record_and_return(status);
     }
     if (tgt != "information_schema.audit_log" &&
         !std::holds_alternative<sql::CreateAuditPolicy>(statement) &&
         !std::holds_alternative<sql::DropAuditPolicy>(statement)) {
         status = append_audit_event_locked(tx, session.username_, act, tgt, "ALLOW");
-        if (!status.ok()) { store_->abort(tx); return status; }
+        if (!status.ok()) { store_->abort(tx); return record_and_return(status); }
     }
     status = store_->commit(tx);
     if (status.ok()) {
@@ -1125,7 +1239,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             (void)reclaim_dropped_tables_locked(1U, nullptr);
         }
     }
-    return status;
+    return record_and_return(status);
 }
 
 Status Database::authorize_routine_execute_locked(const MvccTransaction &tx,

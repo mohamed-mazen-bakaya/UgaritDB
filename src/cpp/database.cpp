@@ -153,6 +153,9 @@ framework::Status Database::open(
     }
     data_dir_ = cfg.data_dir;
     wal_config_ = cfg.wal_config;
+    monitor_.set_slow_threshold_ms(cfg.slow_query_threshold_ms);
+    max_query_rows_ = cfg.max_query_rows;
+    plan_cache_.clear();
 
     // Construct LocalKeyStore unloaded and let wal_->open() promote any staged .new
     // restore files and load/verify keys under the exclusive data_dir/.ugarit.lock.

@@ -1,5 +1,6 @@
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/sql.hpp"
+#include "ugarit/dbms/sql_executor.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"
 #include "ugarit/framework/crypto_openssl.h"
@@ -1135,8 +1136,28 @@ Status Database::execute_dml(MvccTransaction &tx, std::string_view input, sql::Q
 Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &statement, sql::QueryResult &out,
                                     std::size_t result_budget,
                                     std::string_view caller_user,
-                                    bool caller_is_admin) {
+                                    bool caller_is_admin,
+                                    std::string_view raw_sql) {
     Status status;
+    if (std::holds_alternative<sql::ShowHealth>(statement)) {
+        const auto st_db = stats();
+        const auto ms = monitor_.snapshot();
+        sql::QueryResult res;
+        res.columns = {
+            {"component", ColumnType::TEXT, false, false},
+            {"status", ColumnType::TEXT, false, false},
+            {"detail", ColumnType::TEXT, false, false},
+        };
+        res.rows.push_back({std::string("storage"), std::string(st_db.is_poisoned ? "DEGRADED" : "OK"),
+                            std::string("checkpoint_lsn=") + std::to_string(st_db.checkpoint_lsn)});
+        res.rows.push_back({std::string("wal"), std::string(st_db.is_poisoned ? "POISONED" : "OK"),
+                            std::string("last_lsn=") + std::to_string(st_db.last_lsn)});
+        res.rows.push_back({std::string("query_engine"), std::string("OK"),
+                            std::string("queries_total=") + std::to_string(ms.queries_total) +
+                            " cache_hits=" + std::to_string(ms.plan_cache_hits)});
+        out = std::move(res);
+        return Status::Ok();
+    }
     if (std::holds_alternative<sql::ShowTables>(statement)) {
         std::vector<framework::TableSchema> tables;
         status = catalog_->list_tables(tx, &tables);
@@ -1171,73 +1192,10 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         return status;
     }
     if (const auto *explain = std::get_if<sql::Explain>(&statement)) {
-        return execute_explain_locked(tx, *explain, out, result_budget);
+        return sql::SqlExecutor::execute_explain(*this, tx, *explain, out, result_budget, caller_user, caller_is_admin);
     }
     if (const auto *select = std::get_if<sql::Select>(&statement)) {
-        bool is_virtual_or_meta = false;
-        if (select->has_from && !select->from_subquery) {
-            if (select->table.text.starts_with("information_schema.")) {
-                is_virtual_or_meta = true;
-            } else {
-                bool vfound = false;
-                Bytes vdummy;
-                if (store_->get(tx, sql_meta::view_key(select->table.text), &vfound, &vdummy).ok() && vfound) {
-                    is_virtual_or_meta = true;
-                } else {
-                    sql_meta::TableExtendedMeta tmeta;
-                    bool mfound = false;
-                    if (sql_meta::load_table_meta(*store_, tx, select->table.text, tmeta, &mfound).ok() && mfound) {
-                        for (const auto &ce : tmeta.columns) {
-                            if (ce.logical_type != sql::LogicalType::Native) { is_virtual_or_meta = true; break; }
-                        }
-                    }
-                    if (!is_virtual_or_meta && !caller_is_admin) {
-                        std::vector<framework::MvccRow> gov_probe;
-                        if (store_->scan_prefix_page(tx, sql_meta::rls_prefix(select->table.text), {}, 1U, &gov_probe).ok() && !gov_probe.empty()) {
-                            is_virtual_or_meta = true;
-                        } else if (store_->scan_prefix_page(tx, sql_meta::mask_prefix(select->table.text), {}, 1U, &gov_probe).ok() && !gov_probe.empty()) {
-                            is_virtual_or_meta = true;
-                        }
-                    }
-                }
-            }
-        }
-        const bool needs_analytics =
-            is_virtual_or_meta ||
-            !select->has_from ||
-            !select->ctes.empty() ||
-            select->from_subquery != nullptr ||
-            !select->joins.empty() ||
-            select->join.has_value() ||
-            select->distinct ||
-            (select->where_expr && !select->where) ||
-            !select->group_by_exprs.empty() ||
-            !select->group_by.empty() ||
-            select->having_expr != nullptr ||
-            !select->order_by.empty() ||
-            !select->unions.empty() ||
-            (select->where && select->where->qualifier.has_value()) ||
-            std::any_of(select->items.begin(), select->items.end(), [](const sql::SelectItem &item) {
-                if (item.agg != sql::AggregateFunc::None || item.qualifier.has_value() ||
-                    item.alias.has_value() || item.is_func_call || item.is_star) {
-                    return true;
-                }
-                return item.expr && item.expr->kind != sql::Expr::Kind::ColumnRef;
-            });
-        if (needs_analytics) {
-            return execute_analytics_select_locked(tx, *select, out, result_budget, caller_user, caller_is_admin);
-        }
-        sql::BoundSelect bound;
-        status = sql::bind_select(*select, *catalog_, tx, bound);
-        if (!status.ok()) return status;
-        TableStorageKind kind;
-        status = get_table_storage_kind_locked(tx, bound.table.name, kind);
-        if (!status.ok()) return status;
-        if (kind == TableStorageKind::Column) {
-            ColumnStore col_store(*store_, *catalog_);
-            return col_store.select(bound.table, tx, bound, out, result_budget);
-        }
-        return select_rows(*store_, tx, bound, out, result_budget);
+        return sql::SqlExecutor::execute_select(*this, tx, *select, out, result_budget, caller_user, caller_is_admin, raw_sql);
     }
     if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
         sql::Insert materialized;
@@ -1421,6 +1379,13 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
     }
     if (!status.ok()) store_->abort(tx);
     return status;
+}
+
+Status Database::execute_row_select_locked(const framework::MvccTransaction &tx,
+                                           const sql::BoundSelect &bound,
+                                           sql::QueryResult &out,
+                                           std::size_t result_budget) {
+    return select_rows(*store_, tx, bound, out, result_budget);
 }
 
 Status Database::stage_convert_table_storage(MvccTransaction &tx,

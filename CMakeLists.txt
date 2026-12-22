@@ -88,6 +88,9 @@ add_library(ugarit_dbms STATIC
     src/cpp/tls_server.cpp
     src/cpp/sql_parser.cpp
     src/cpp/sql_binder.cpp
+    src/cpp/sql_optimizer.cpp
+    src/cpp/sql_executor.cpp
+    src/cpp/sql_monitor.cpp
     src/cpp/sql_catalog.cpp
     src/cpp/sql_rows.cpp
     src/cpp/column_store.cpp
@@ -350,6 +353,28 @@ if(UGARIT_BUILD_TESTS)
     target_compile_options(v1_remote_tx_governance_partition_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
     add_test(NAME v1_remote_tx_governance_partition_test COMMAND v1_remote_tx_governance_partition_test)
     set_tests_properties(v1_remote_tx_governance_partition_test PROPERTIES TIMEOUT 180)
+
+    add_executable(v1_sql_pipeline_modules_test tests/test_v1_sql_pipeline_modules.cpp)
+    set_target_properties(v1_sql_pipeline_modules_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(v1_sql_pipeline_modules_test PRIVATE ugarit::dbms)
+    target_compile_options(v1_sql_pipeline_modules_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME v1_sql_pipeline_modules_test COMMAND v1_sql_pipeline_modules_test)
+    set_tests_properties(v1_sql_pipeline_modules_test PROPERTIES TIMEOUT 180)
+
+    add_executable(v1_metadata_monitor_json_matview_test tests/test_v1_metadata_monitor_json_matview.cpp)
+    set_target_properties(v1_metadata_monitor_json_matview_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(v1_metadata_monitor_json_matview_test PRIVATE ugarit::dbms)
+    target_compile_options(v1_metadata_monitor_json_matview_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME v1_metadata_monitor_json_matview_test COMMAND v1_metadata_monitor_json_matview_test)
+    set_tests_properties(v1_metadata_monitor_json_matview_test PROPERTIES TIMEOUT 180)
 endif()
 
 if(UGARIT_DBMS_BUILD_FUZZER)

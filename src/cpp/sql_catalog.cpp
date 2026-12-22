@@ -503,6 +503,12 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::CreateAuditPolicy>(statement) &&
         !std::holds_alternative<sql::DropAuditPolicy>(statement) &&
         !std::holds_alternative<sql::CreatePartition>(statement) &&
+        !std::holds_alternative<sql::AnalyzeTable>(statement) &&
+        !std::holds_alternative<sql::CreateSchema>(statement) &&
+        !std::holds_alternative<sql::DropSchema>(statement) &&
+        !std::holds_alternative<sql::CreateSequence>(statement) &&
+        !std::holds_alternative<sql::DropSequence>(statement) &&
+        !std::holds_alternative<sql::DropMaterializedView>(statement) &&
         !std::holds_alternative<RoutineSignature>(statement) &&
         !std::holds_alternative<sql::DropRoutine>(statement)) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Expected a table, index, view, trigger, governance, or routine DDL statement");
@@ -545,8 +551,23 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_drop_audit_policy(tx, *dapol);
     } else if (const auto *cpart = std::get_if<sql::CreatePartition>(&statement)) {
         status = stage_create_partition(tx, *cpart);
+    } else if (const auto *an = std::get_if<sql::AnalyzeTable>(&statement)) {
+        status = stage_analyze_table(tx, *an);
+    } else if (const auto *csch = std::get_if<sql::CreateSchema>(&statement)) {
+        status = stage_create_schema(tx, *csch, "operator");
+    } else if (const auto *dsch = std::get_if<sql::DropSchema>(&statement)) {
+        status = stage_drop_schema(tx, *dsch);
+    } else if (const auto *cseq = std::get_if<sql::CreateSequence>(&statement)) {
+        status = stage_create_sequence(tx, *cseq);
+    } else if (const auto *dseq = std::get_if<sql::DropSequence>(&statement)) {
+        status = stage_drop_sequence(tx, *dseq);
+    } else if (const auto *dmv = std::get_if<sql::DropMaterializedView>(&statement)) {
+        status = stage_drop_materialized_view(tx, *dmv);
     } else {
         status = stage_ddl(*catalog_, *store_, tx, statement);
+    }
+    if (status.ok()) {
+        schema_epoch_.fetch_add(1U, std::memory_order_release);
     }
     // DDL can fail after staging a write. Discard the transaction rather
     // than allowing a caller to commit a partially applied catalog change.
@@ -1138,6 +1159,205 @@ Status Database::stage_create_partition(framework::MvccTransaction &tx, const sq
     }
     pm.ranges.push_back({part.name.text, part.from_value, part.to_value});
     return store_->put(tx, key, sql_meta::encode_partition_meta(pm));
+}
+
+Status Database::stage_analyze_table(framework::MvccTransaction &tx, const sql::AnalyzeTable &analyze) {
+    framework::TableSchema tbl;
+    auto st = catalog_->get_table(tx, analyze.table.text, &tbl);
+    if (!st.ok()) return st;
+
+    sql::Select sel;
+    sel.has_from = true;
+    sel.table = analyze.table;
+    sel.all_columns = true;
+    sql::QueryResult res;
+    st = execute_analytics_select_locked(tx, sel, res, std::numeric_limits<std::size_t>::max(), {}, true);
+    if (!st.ok()) return st;
+
+    sql_meta::StoredTableStats sts;
+    sts.row_count = res.rows.size();
+    for (std::size_t ci = 0; ci < tbl.columns.size(); ++ci) {
+        std::unordered_set<std::string> distinct_vals;
+        std::size_t nulls = 0;
+        for (const auto &r : res.rows) {
+            if (ci >= r.size() || std::holds_alternative<std::monostate>(r[ci])) {
+                ++nulls;
+            } else if (const auto *iv = std::get_if<std::int64_t>(&r[ci])) {
+                distinct_vals.insert("i:" + std::to_string(*iv));
+            } else if (const auto *dv = std::get_if<double>(&r[ci])) {
+                distinct_vals.insert("d:" + std::to_string(*dv));
+            } else if (const auto *bv = std::get_if<bool>(&r[ci])) {
+                distinct_vals.insert(*bv ? "b:1" : "b:0");
+            } else if (const auto *sv = std::get_if<std::string>(&r[ci])) {
+                distinct_vals.insert("s:" + *sv);
+            }
+        }
+        const double nf = res.rows.empty() ? 0.0 : static_cast<double>(nulls) / static_cast<double>(res.rows.size());
+        sts.columns.push_back({tbl.columns[ci].name, distinct_vals.size(), nf});
+    }
+    monitor_.record_analyze();
+    return store_->put(tx, sql_meta::stats_key(tbl.name), sql_meta::encode_table_stats(sts));
+}
+
+Status Database::stage_create_schema(framework::MvccTransaction &tx, const sql::CreateSchema &schema, std::string_view owner) {
+    if (!valid_catalog_name(schema.name.text) ||
+        schema.name.text == "public" || schema.name.text == "information_schema") {
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid or reserved schema name");
+    }
+    const auto key = sql_meta::schema_key(schema.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    auto st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (found) return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Schema already exists: " + schema.name.text);
+    return store_->put(tx, key, std::vector<std::uint8_t>(owner.begin(), owner.end()));
+}
+
+Status Database::stage_drop_schema(framework::MvccTransaction &tx, const sql::DropSchema &schema) {
+    const auto key = sql_meta::schema_key(schema.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    auto st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Schema not found: " + schema.name.text);
+    return store_->del(tx, key);
+}
+
+Status Database::stage_create_sequence(framework::MvccTransaction &tx, const sql::CreateSequence &seq) {
+    if (!valid_catalog_name(seq.name.text) || seq.increment_by == 0) {
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid sequence definition");
+    }
+    const auto key = sql_meta::sequence_key(seq.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    auto st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (found) return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Sequence already exists: " + seq.name.text);
+    sql_meta::StoredSequence sq{seq.name.text, seq.start_with, seq.increment_by, false};
+    return store_->put(tx, key, sql_meta::encode_sequence(sq));
+}
+
+Status Database::stage_drop_sequence(framework::MvccTransaction &tx, const sql::DropSequence &seq) {
+    const auto key = sql_meta::sequence_key(seq.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    auto st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Sequence not found: " + seq.name.text);
+    return store_->del(tx, key);
+}
+
+Status Database::stage_create_materialized_view(framework::MvccTransaction &tx,
+                                                 const sql::CreateMaterializedView &mv,
+                                                 std::string_view caller_user,
+                                                 bool caller_is_admin,
+                                                 std::size_t result_budget) {
+    const auto key = sql_meta::matview_key(mv.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    auto st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (found) {
+        if (!mv.replace) {
+            return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Materialized view already exists: " + mv.name.text);
+        }
+        st = stage_drop_table(tx, sql::DropTable{mv.name, true});
+        if (!st.ok()) return st;
+    }
+
+    sql::QueryResult res;
+    st = execute_analytics_select_locked(tx, *mv.query, res, result_budget, caller_user, caller_is_admin);
+    if (!st.ok()) return st;
+
+    sql::CreateTable ct;
+    ct.table = mv.name;
+    ct.storage_kind = TableStorageKind::Column;
+    ct.columns = res.columns;
+    for (auto &c : ct.columns) {
+        c.nullable = true;
+        c.primary_key = false;
+    }
+    st = stage_ddl(*catalog_, *store_, tx, sql::Statement{ct});
+    if (!st.ok()) return st;
+
+    if (!res.rows.empty()) {
+        sql::Insert ins;
+        ins.table = mv.name;
+        for (const auto &r : res.rows) {
+            std::vector<sql::Literal> lrow;
+            lrow.reserve(r.size());
+            for (const auto &v : r) lrow.push_back(sql::Literal{v, mv.name.offset});
+            ins.rows.push_back(std::move(lrow));
+        }
+        sql::QueryResult ins_out;
+        st = execute_dml_locked(tx, sql::Statement{std::move(ins)}, ins_out, result_budget, caller_user, caller_is_admin);
+        if (!st.ok()) return st;
+    }
+    sql_meta::StoredMatView smv{mv.name.text, mv.query_sql};
+    return store_->put(tx, key, sql_meta::encode_matview(smv));
+}
+
+Status Database::stage_refresh_materialized_view(framework::MvccTransaction &tx,
+                                                  const sql::RefreshMaterializedView &mv,
+                                                  std::string_view caller_user,
+                                                  bool caller_is_admin,
+                                                  std::size_t result_budget) {
+    const auto key = sql_meta::matview_key(mv.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> raw;
+    auto st = store_->get(tx, key, &found, &raw);
+    if (!st.ok()) return st;
+    if (!found) {
+        return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Materialized view not found: " + mv.name.text);
+    }
+    sql_meta::StoredMatView smv;
+    st = sql_meta::decode_matview(raw, smv);
+    if (!st.ok()) return st;
+
+    sql::Statement qstmt;
+    st = sql::parse(smv.query_sql, qstmt);
+    if (!st.ok()) return st;
+    const auto *qsel = std::get_if<sql::Select>(&qstmt);
+    if (!qsel) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Materialized view query is not SELECT");
+
+    sql::Delete del;
+    del.table = mv.name;
+    sql::QueryResult del_out;
+    st = execute_dml_locked(tx, sql::Statement{del}, del_out, result_budget, caller_user, caller_is_admin);
+    if (!st.ok()) return st;
+
+    sql::QueryResult res;
+    st = execute_analytics_select_locked(tx, *qsel, res, result_budget, caller_user, caller_is_admin);
+    if (!st.ok()) return st;
+
+    if (!res.rows.empty()) {
+        sql::Insert ins;
+        ins.table = mv.name;
+        for (const auto &r : res.rows) {
+            std::vector<sql::Literal> lrow;
+            lrow.reserve(r.size());
+            for (const auto &v : r) lrow.push_back(sql::Literal{v, mv.name.offset});
+            ins.rows.push_back(std::move(lrow));
+        }
+        sql::QueryResult ins_out;
+        st = execute_dml_locked(tx, sql::Statement{std::move(ins)}, ins_out, result_budget, caller_user, caller_is_admin);
+        if (!st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
+Status Database::stage_drop_materialized_view(framework::MvccTransaction &tx, const sql::DropMaterializedView &mv) {
+    const auto key = sql_meta::matview_key(mv.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> dummy;
+    auto st = store_->get(tx, key, &found, &dummy);
+    if (!st.ok()) return st;
+    if (!found) {
+        return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Materialized view not found: " + mv.name.text);
+    }
+    st = stage_drop_table(tx, sql::DropTable{mv.name, true});
+    if (!st.ok()) return st;
+    return store_->del(tx, key);
 }
 
 } // namespace ugarit::dbms

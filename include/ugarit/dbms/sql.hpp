@@ -90,6 +90,7 @@ struct CreatePartition {
 
 struct DropTable {
     Name table;
+    bool cascade = false;
 };
 
 struct AlterTableStorage {
@@ -406,6 +407,62 @@ struct Delete {
 
 struct Explain {
     std::shared_ptr<Select> select;
+    bool analyze = false;
+};
+
+struct PrepareStmt {
+    Name name;
+    std::string sql_template;
+};
+
+struct ExecuteStmt {
+    Name name;
+    std::vector<Literal> params;
+};
+
+struct DeallocateStmt {
+    Name name;
+};
+
+struct AnalyzeTable {
+    Name table;
+};
+
+struct VacuumStmt {};
+
+struct ShowHealth {};
+
+struct CreateSchema {
+    Name name;
+};
+
+struct DropSchema {
+    Name name;
+};
+
+struct CreateSequence {
+    Name name;
+    std::int64_t start_with = 1;
+    std::int64_t increment_by = 1;
+};
+
+struct DropSequence {
+    Name name;
+};
+
+struct CreateMaterializedView {
+    Name name;
+    std::string query_sql;
+    std::shared_ptr<Select> query;
+    bool replace = false;
+};
+
+struct RefreshMaterializedView {
+    Name name;
+};
+
+struct DropMaterializedView {
+    Name name;
 };
 
 enum class RoutineKind { Procedure, Function };
@@ -458,7 +515,10 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                Explain, AlterTableAddColumn, AlterTableDropColumn, CreateView, DropView,
                                CreateTrigger, DropTrigger, CopyTable, ShowTables,
                                TxControl, CreatePolicy, DropPolicy, CreateMaskingPolicy, DropMaskingPolicy,
-                               LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition>;
+                               LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition,
+                               PrepareStmt, ExecuteStmt, DeallocateStmt, AnalyzeTable, VacuumStmt, ShowHealth,
+                               CreateSchema, DropSchema, CreateSequence, DropSequence,
+                               CreateMaterializedView, RefreshMaterializedView, DropMaterializedView>;
 
 // Parses one statement. The output is replaced only on success.
 [[nodiscard]] framework::Status parse(std::string_view input, Statement &out);

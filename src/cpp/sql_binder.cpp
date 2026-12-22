@@ -1,7 +1,10 @@
-#include "ugarit/dbms/sql.hpp"
+#include "ugarit/dbms/sql_binder.hpp"
+#include "sql_table_meta.hpp"
 
+#include <cctype>
 #include <numeric>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace ugarit::dbms::sql {
@@ -193,6 +196,694 @@ Status bind_delete(const Delete &statement,
     status = bind_where(result.table, index_columns(result.table), statement.where, result.where);
     if (!status.ok()) return status;
     result.limit = statement.limit;
+    out = std::move(result);
+    return Status::Ok();
+}
+
+namespace {
+
+std::string lower_fn(std::string_view sv) {
+    std::string out(sv);
+    for (char &c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+bool info_schema_columns(std::string_view table_name, std::vector<framework::ColumnDef> &cols) {
+    const std::string t = lower_fn(table_name);
+    if (t == "information_schema.tables") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"table_type", ColumnType::TEXT, false, false},
+                {"storage_kind", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.columns") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"column_name", ColumnType::TEXT, false, false},
+                {"ordinal_position", ColumnType::INT64, false, false},
+                {"data_type", ColumnType::TEXT, false, false},
+                {"is_nullable", ColumnType::TEXT, false, false},
+                {"is_primary_key", ColumnType::BOOL, false, false},
+                {"column_default", ColumnType::TEXT, true, false},
+                {"sensitivity_label", ColumnType::TEXT, true, false}};
+        return true;
+    }
+    if (t == "information_schema.routines") {
+        cols = {{"routine_name", ColumnType::TEXT, false, false},
+                {"routine_type", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.views") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"view_definition", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.triggers") {
+        cols = {{"trigger_name", ColumnType::TEXT, false, false},
+                {"event_object_table", ColumnType::TEXT, false, false},
+                {"action_timing", ColumnType::TEXT, false, false},
+                {"event_manipulation", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.table_constraints") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"constraint_type", ColumnType::TEXT, false, false},
+                {"detail", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.audit_log") {
+        cols = {{"seq", ColumnType::INT64, false, false},
+                {"timestamp_utc", ColumnType::TEXT, false, false},
+                {"username", ColumnType::TEXT, false, false},
+                {"action", ColumnType::TEXT, false, false},
+                {"target", ColumnType::TEXT, false, false},
+                {"status", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.partitions") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"partition_name", ColumnType::TEXT, false, false},
+                {"strategy", ColumnType::TEXT, false, false},
+                {"partition_key", ColumnType::TEXT, false, false},
+                {"bound_detail", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.table_statistics") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"row_count", ColumnType::INT64, false, false},
+                {"column_name", ColumnType::TEXT, false, false},
+                {"ndv", ColumnType::INT64, false, false},
+                {"null_fraction", ColumnType::DOUBLE, false, false}};
+        return true;
+    }
+    if (t == "information_schema.metrics") {
+        cols = {{"metric_name", ColumnType::TEXT, false, false},
+                {"metric_value", ColumnType::INT64, false, false}};
+        return true;
+    }
+    if (t == "information_schema.slow_queries") {
+        cols = {{"seq", ColumnType::INT64, false, false},
+                {"timestamp_utc", ColumnType::TEXT, false, false},
+                {"username", ColumnType::TEXT, false, false},
+                {"duration_us", ColumnType::INT64, false, false},
+                {"sql_text", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.health") {
+        cols = {{"component", ColumnType::TEXT, false, false},
+                {"status", ColumnType::TEXT, false, false},
+                {"detail", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.schemata") {
+        cols = {{"schema_name", ColumnType::TEXT, false, false},
+                {"owner", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.sequences") {
+        cols = {{"sequence_name", ColumnType::TEXT, false, false},
+                {"current_value", ColumnType::INT64, false, false},
+                {"increment_by", ColumnType::INT64, false, false}};
+        return true;
+    }
+    if (t == "information_schema.object_dependencies") {
+        cols = {{"object_type", ColumnType::TEXT, false, false},
+                {"object_name", ColumnType::TEXT, false, false},
+                {"depends_on_table", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    return false;
+}
+
+Status resolve_source_column(const std::vector<BoundSource> &local_sources,
+                             const std::vector<BoundSource> *outer_sources,
+                             const std::optional<Name> &qualifier,
+                             const Name &col_name,
+                             BoundColumnRef &out_ref) {
+    auto search_in = [&](const std::vector<BoundSource> &srcs, bool is_outer) -> int {
+        int matches = 0;
+        for (const auto &s : srcs) {
+            if (qualifier) {
+                if (s.alias != qualifier->text && s.name != qualifier->text) continue;
+            }
+            for (const auto &c : s.columns) {
+                if (c.name == col_name.text) {
+                    out_ref = BoundColumnRef{s.alias, c.name, c.type, is_outer};
+                    ++matches;
+                }
+            }
+        }
+        return matches;
+    };
+
+    const int local_matches = search_in(local_sources, false);
+    if (local_matches > 1) {
+        return at(col_name.offset, "Ambiguous column " + col_name.text, UGARIT_ERR_INVALID_ARG);
+    }
+    if (local_matches == 1) {
+        return Status::Ok();
+    }
+    if (outer_sources != nullptr) {
+        const int outer_matches = search_in(*outer_sources, true);
+        if (outer_matches > 1) {
+            return at(col_name.offset, "Ambiguous correlated column " + col_name.text, UGARIT_ERR_INVALID_ARG);
+        }
+        if (outer_matches == 1) {
+            return Status::Ok();
+        }
+    }
+    return at(col_name.offset,
+              qualifier ? ("Unknown column " + qualifier->text + "." + col_name.text)
+                        : ("Unknown column " + col_name.text),
+              UGARIT_ERR_NOT_FOUND);
+}
+
+Status bind_source_spec(const Name &table_name,
+                        const std::optional<Name> &alias,
+                        const std::shared_ptr<Select> &subq,
+                        const framework::MvccStore &store,
+                        const framework::Catalog &catalog,
+                        const framework::MvccTransaction &tx,
+                        const std::vector<BoundSource> *outer_sources,
+                        const std::unordered_map<std::string, std::vector<framework::ColumnDef>> &ctes,
+                        BoundSource &out_source) {
+    if (subq) {
+        BoundQuery sub_bound;
+        auto st = bind_query(*subq, store, catalog, tx, sub_bound, outer_sources, &ctes);
+        if (!st.ok()) return st;
+        out_source.kind = BoundSource::Kind::DerivedSubquery;
+        out_source.name = alias ? alias->text : "subquery";
+        out_source.alias = alias ? alias->text : "subquery";
+        out_source.columns = std::move(sub_bound.output_columns);
+        return Status::Ok();
+    }
+    std::vector<framework::ColumnDef> vcols;
+    if (info_schema_columns(table_name.text, vcols)) {
+        out_source.kind = BoundSource::Kind::VirtualSchema;
+        out_source.name = table_name.text;
+        out_source.alias = alias ? alias->text : table_name.text;
+        out_source.columns = std::move(vcols);
+        return Status::Ok();
+    }
+    if (auto cit = ctes.find(table_name.text); cit != ctes.end()) {
+        out_source.kind = BoundSource::Kind::Cte;
+        out_source.name = table_name.text;
+        out_source.alias = alias ? alias->text : table_name.text;
+        out_source.columns = cit->second;
+        return Status::Ok();
+    }
+    {
+        bool vfound = false;
+        std::vector<std::uint8_t> vraw;
+        auto st = store.get(tx, sql_meta::view_key(table_name.text), &vfound, &vraw);
+        if (!st.ok()) return st;
+        if (vfound) {
+            sql_meta::StoredView sv;
+            st = sql_meta::decode_view(vraw, table_name.text, sv);
+            if (!st.ok()) return st;
+            Statement vstmt;
+            st = parse(sv.select_sql, vstmt);
+            if (!st.ok()) return st;
+            const auto *vsel = std::get_if<Select>(&vstmt);
+            if (!vsel) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "View is not a SELECT");
+            BoundQuery vbound;
+            st = bind_query(*vsel, store, catalog, tx, vbound, nullptr, &ctes);
+            if (!st.ok()) return st;
+            out_source.kind = BoundSource::Kind::View;
+            out_source.name = table_name.text;
+            out_source.alias = alias ? alias->text : table_name.text;
+            out_source.columns = std::move(vbound.output_columns);
+            return Status::Ok();
+        }
+    }
+    framework::TableSchema tbl;
+    auto st = catalog.get_table(tx, table_name.text, &tbl);
+    if (!st.ok()) return st;
+    out_source.kind = BoundSource::Kind::BaseTable;
+    out_source.name = tbl.name;
+    out_source.alias = alias ? alias->text : tbl.name;
+    out_source.columns = tbl.columns;
+    out_source.table_schema = std::move(tbl);
+    return Status::Ok();
+}
+
+Status bind_expr_node(const Expr &expr,
+                      const std::vector<BoundSource> &local_sources,
+                      const std::vector<BoundSource> *outer_sources,
+                      const std::vector<framework::ColumnDef> *output_aliases,
+                      const framework::MvccStore &store,
+                      const framework::Catalog &catalog,
+                      const framework::MvccTransaction &tx,
+                      const std::unordered_map<std::string, std::vector<framework::ColumnDef>> &ctes,
+                      BoundQuery &bound,
+                      ColumnType &out_type) {
+    switch (expr.kind) {
+    case Expr::Kind::Literal:
+        if (std::holds_alternative<std::int64_t>(expr.literal.value)) out_type = ColumnType::INT64;
+        else if (std::holds_alternative<double>(expr.literal.value)) out_type = ColumnType::DOUBLE;
+        else if (std::holds_alternative<bool>(expr.literal.value)) out_type = ColumnType::BOOL;
+        else out_type = ColumnType::TEXT;
+        return Status::Ok();
+
+    case Expr::Kind::ColumnRef: {
+        BoundColumnRef ref;
+        auto st = resolve_source_column(local_sources, outer_sources, expr.qualifier, expr.column, ref);
+        if (!st.ok() && !expr.qualifier && output_aliases != nullptr) {
+            for (const auto &oa : *output_aliases) {
+                if (oa.name == expr.column.text) {
+                    out_type = oa.type;
+                    return Status::Ok();
+                }
+            }
+        }
+        if (!st.ok()) return st;
+        out_type = ref.type;
+        bound.resolved_columns.push_back(std::move(ref));
+        return Status::Ok();
+    }
+
+    case Expr::Kind::Unary: {
+        ColumnType t = ColumnType::TEXT;
+        auto st = bind_expr_node(*expr.lhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, t);
+        if (!st.ok()) return st;
+        if (expr.unary_op == UnaryOp::Not || expr.unary_op == UnaryOp::IsNull || expr.unary_op == UnaryOp::IsNotNull) {
+            out_type = ColumnType::BOOL;
+        } else {
+            out_type = t;
+        }
+        return Status::Ok();
+    }
+
+    case Expr::Kind::Binary: {
+        ColumnType lt = ColumnType::TEXT, rt = ColumnType::TEXT;
+        auto st = bind_expr_node(*expr.lhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, lt);
+        if (!st.ok()) return st;
+        st = bind_expr_node(*expr.rhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, rt);
+        if (!st.ok()) return st;
+        switch (expr.binary_op) {
+        case BinaryOp::Or:
+        case BinaryOp::And:
+        case BinaryOp::Eq:
+        case BinaryOp::Ne:
+        case BinaryOp::Lt:
+        case BinaryOp::Le:
+        case BinaryOp::Gt:
+        case BinaryOp::Ge:
+            out_type = ColumnType::BOOL;
+            break;
+        case BinaryOp::Concat:
+            out_type = ColumnType::TEXT;
+            break;
+        case BinaryOp::Add:
+        case BinaryOp::Sub:
+        case BinaryOp::Mul:
+        case BinaryOp::Div:
+        case BinaryOp::Mod:
+            out_type = (lt == ColumnType::DOUBLE || rt == ColumnType::DOUBLE || expr.binary_op == BinaryOp::Div)
+                           ? ColumnType::DOUBLE
+                           : ColumnType::INT64;
+            break;
+        }
+        return Status::Ok();
+    }
+
+    case Expr::Kind::Like: {
+        ColumnType lt = ColumnType::TEXT, rt = ColumnType::TEXT;
+        auto st = bind_expr_node(*expr.lhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, lt);
+        if (!st.ok()) return st;
+        st = bind_expr_node(*expr.rhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, rt);
+        if (!st.ok()) return st;
+        out_type = ColumnType::BOOL;
+        return Status::Ok();
+    }
+
+    case Expr::Kind::Between: {
+        ColumnType t = ColumnType::TEXT;
+        auto st = bind_expr_node(*expr.lhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, t);
+        if (!st.ok()) return st;
+        st = bind_expr_node(*expr.rhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, t);
+        if (!st.ok()) return st;
+        st = bind_expr_node(*expr.third, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, t);
+        if (!st.ok()) return st;
+        out_type = ColumnType::BOOL;
+        return Status::Ok();
+    }
+
+    case Expr::Kind::InList: {
+        ColumnType t = ColumnType::TEXT;
+        auto st = bind_expr_node(*expr.lhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, t);
+        if (!st.ok()) return st;
+        for (const auto &a : expr.args) {
+            st = bind_expr_node(*a, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, t);
+            if (!st.ok()) return st;
+        }
+        out_type = ColumnType::BOOL;
+        return Status::Ok();
+    }
+
+    case Expr::Kind::InSubquery: {
+        ColumnType t = ColumnType::TEXT;
+        auto st = bind_expr_node(*expr.lhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, t);
+        if (!st.ok()) return st;
+        std::vector<BoundSource> merged_outer;
+        if (outer_sources) merged_outer.insert(merged_outer.end(), outer_sources->begin(), outer_sources->end());
+        merged_outer.insert(merged_outer.end(), local_sources.begin(), local_sources.end());
+        BoundQuery sq_bound;
+        st = bind_query(*expr.subquery, store, catalog, tx, sq_bound, &merged_outer, &ctes);
+        if (!st.ok()) return st;
+        out_type = ColumnType::BOOL;
+        return Status::Ok();
+    }
+
+    case Expr::Kind::Exists:
+    case Expr::Kind::ScalarSubquery: {
+        std::vector<BoundSource> merged_outer;
+        if (outer_sources) merged_outer.insert(merged_outer.end(), outer_sources->begin(), outer_sources->end());
+        merged_outer.insert(merged_outer.end(), local_sources.begin(), local_sources.end());
+        BoundQuery sq_bound;
+        auto st = bind_query(*expr.subquery, store, catalog, tx, sq_bound, &merged_outer, &ctes);
+        if (!st.ok()) return st;
+        if (expr.kind == Expr::Kind::Exists) {
+            out_type = ColumnType::BOOL;
+        } else {
+            out_type = sq_bound.output_columns.empty() ? ColumnType::TEXT : sq_bound.output_columns.front().type;
+        }
+        return Status::Ok();
+    }
+
+    case Expr::Kind::Case: {
+        ColumnType res_type = ColumnType::TEXT;
+        if (expr.lhs) {
+            ColumnType t = ColumnType::TEXT;
+            auto st = bind_expr_node(*expr.lhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, t);
+            if (!st.ok()) return st;
+        }
+        for (const auto &wc : expr.when_clauses) {
+            ColumnType wt = ColumnType::TEXT, tt = ColumnType::TEXT;
+            auto st = bind_expr_node(*wc.when_expr, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, wt);
+            if (!st.ok()) return st;
+            st = bind_expr_node(*wc.then_expr, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, tt);
+            if (!st.ok()) return st;
+            res_type = tt;
+        }
+        if (expr.third) {
+            ColumnType et = ColumnType::TEXT;
+            auto st = bind_expr_node(*expr.third, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, et);
+            if (!st.ok()) return st;
+        }
+        out_type = res_type;
+        return Status::Ok();
+    }
+
+    case Expr::Kind::Cast: {
+        ColumnType t = ColumnType::TEXT;
+        auto st = bind_expr_node(*expr.lhs, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, t);
+        if (!st.ok()) return st;
+        out_type = expr.cast_type;
+        return Status::Ok();
+    }
+
+    case Expr::Kind::FuncCall:
+    case Expr::Kind::WindowCall: {
+        const std::string fn = lower_fn(expr.func_name);
+        const bool is_agg = is_aggregate_function(fn);
+        const bool is_win = (expr.kind == Expr::Kind::WindowCall) || is_window_function(fn);
+        if (is_agg) bound.has_aggregates = true;
+        if (is_win) bound.has_windows = true;
+        if (!is_builtin_scalar_function(fn) && !is_agg && !is_win) {
+            bool udf_found = false;
+            std::vector<std::uint8_t> udf_raw;
+            auto st = store.get(tx, "__sys/routines/functions/" + fn, &udf_found, &udf_raw);
+            if (!st.ok()) return st;
+            if (!udf_found) {
+                return at(expr.offset, "Unknown function " + expr.func_name, UGARIT_ERR_NOT_FOUND);
+            }
+        }
+        for (const auto &a : expr.args) {
+            ColumnType aty = ColumnType::TEXT;
+            auto st = bind_expr_node(*a, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, aty);
+            if (!st.ok()) return st;
+        }
+        if (expr.window) {
+            for (const auto &pb : expr.window->partition_by) {
+                ColumnType pt = ColumnType::TEXT;
+                auto st = bind_expr_node(*pb, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, pt);
+                if (!st.ok()) return st;
+            }
+            for (const auto &ob : expr.window->order_by) {
+                ColumnType ot = ColumnType::TEXT;
+                auto st = bind_expr_node(*ob.expr, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, ot);
+                if (!st.ok()) return st;
+            }
+        }
+        if (fn == "count" || fn == "row_number" || fn == "rank" || fn == "dense_rank" ||
+            fn == "length" || fn == "char_length" || fn == "ascii" || fn == "strpos" ||
+            fn == "instr" || fn == "epoch_seconds" || fn == "unix_timestamp" ||
+            fn == "nextval" || fn == "currval" || fn == "json_array_length") {
+            out_type = ColumnType::INT64;
+        } else if (fn == "avg" || fn == "sqrt" || fn == "pow" || fn == "power" || fn == "exp" ||
+                   fn == "ln" || fn == "log" || fn == "log10" || fn == "pi") {
+            out_type = ColumnType::DOUBLE;
+        } else if (fn == "json_valid") {
+            out_type = ColumnType::BOOL;
+        } else {
+            out_type = ColumnType::TEXT;
+        }
+        return Status::Ok();
+    }
+    }
+    return Status::Ok();
+}
+
+std::string infer_item_name(const SelectItem &item, std::size_t idx) {
+    if (item.alias) return item.alias->text;
+    if (!item.column.text.empty()) return item.column.text;
+    if (item.expr && item.expr->kind == Expr::Kind::ColumnRef) return item.expr->column.text;
+    if (item.expr && (item.expr->kind == Expr::Kind::FuncCall || item.expr->kind == Expr::Kind::WindowCall)) {
+        return lower_fn(item.expr->func_name);
+    }
+    return "col_" + std::to_string(idx);
+}
+
+} // namespace
+
+bool is_builtin_scalar_function(std::string_view fn) {
+    static const std::unordered_set<std::string_view> kScalarFns{
+        "abs", "ascii", "ceil", "ceiling", "char_length", "chr", "coalesce", "concat", "concat_ws",
+        "current_date", "current_timestamp", "current_user", "currval", "epoch_seconds", "exp",
+        "floor", "greatest", "ifnull", "instr", "json_array_length", "json_extract", "json_keys",
+        "json_type", "json_valid", "lcase", "least", "left", "length", "ln", "log", "log10",
+        "lower", "lpad", "ltrim", "mod", "nextval", "now", "nullif", "nvl", "pi", "pow", "power",
+        "repeat", "replace", "reverse", "right", "round", "rpad", "rtrim", "sign", "sqrt",
+        "strpos", "substr", "substring", "trim", "trunc", "truncate", "ucase", "unix_timestamp",
+        "upper", "version"
+    };
+    return kScalarFns.contains(lower_fn(fn));
+}
+
+bool is_aggregate_function(std::string_view fn) {
+    static const std::unordered_set<std::string_view> kAggFns{
+        "count", "sum", "min", "max", "avg"
+    };
+    return kAggFns.contains(lower_fn(fn));
+}
+
+bool is_window_function(std::string_view fn) {
+    static const std::unordered_set<std::string_view> kWinFns{
+        "row_number", "rank", "dense_rank", "count", "sum", "min", "max", "avg"
+    };
+    return kWinFns.contains(lower_fn(fn));
+}
+
+Status bind_query(const Select &select,
+                  const framework::MvccStore &store,
+                  const framework::Catalog &catalog,
+                  const framework::MvccTransaction &tx,
+                  BoundQuery &out,
+                  const std::vector<BoundSource> *outer_sources,
+                  const std::unordered_map<std::string, std::vector<framework::ColumnDef>> *outer_ctes) {
+    BoundQuery result;
+    result.ast = &select;
+
+    std::unordered_map<std::string, std::vector<framework::ColumnDef>> local_ctes;
+    if (outer_ctes) local_ctes = *outer_ctes;
+
+    for (const auto &cte : select.ctes) {
+        result.cte_names.push_back(cte.name.text);
+        result.cte_recursive.push_back(cte.recursive);
+        auto apply_cte_aliases = [&](std::vector<framework::ColumnDef> &cols) -> Status {
+            if (!cte.column_aliases.empty()) {
+                if (cte.column_aliases.size() != cols.size()) {
+                    return at(cte.name.offset, "CTE column alias count mismatch");
+                }
+                for (std::size_t i = 0; i < cte.column_aliases.size(); ++i) {
+                    cols[i].name = cte.column_aliases[i].text;
+                }
+            }
+            return Status::Ok();
+        };
+        if (cte.recursive && !cte.query->unions.empty()) {
+            Select base_only = *cte.query;
+            base_only.unions.clear();
+            BoundQuery base_bound;
+            auto st = bind_query(base_only, store, catalog, tx, base_bound, outer_sources, &local_ctes);
+            if (!st.ok()) return st;
+            st = apply_cte_aliases(base_bound.output_columns);
+            if (!st.ok()) return st;
+            local_ctes[cte.name.text] = std::move(base_bound.output_columns);
+            for (const auto &u : cte.query->unions) {
+                BoundQuery ubound;
+                st = bind_query(*u.right, store, catalog, tx, ubound, outer_sources, &local_ctes);
+                if (!st.ok()) return st;
+            }
+        } else {
+            BoundQuery cte_bound;
+            auto st = bind_query(*cte.query, store, catalog, tx, cte_bound, outer_sources, &local_ctes);
+            if (!st.ok()) return st;
+            st = apply_cte_aliases(cte_bound.output_columns);
+            if (!st.ok()) return st;
+            local_ctes[cte.name.text] = std::move(cte_bound.output_columns);
+        }
+    }
+
+    std::vector<BoundSource> local_sources;
+    if (select.has_from) {
+        BoundSource base;
+        auto st = bind_source_spec(select.table, select.table_alias, select.from_subquery,
+                                   store, catalog, tx, outer_sources, local_ctes, base);
+        if (!st.ok()) return st;
+        local_sources.push_back(base);
+        result.from = std::move(base);
+
+        auto bind_join_clause = [&](const JoinClause &jc) -> Status {
+            BoundSource jsrc;
+            auto jst = bind_source_spec(jc.table, jc.alias, jc.derived_subquery,
+                                        store, catalog, tx, outer_sources, local_ctes, jsrc);
+            if (!jst.ok()) return jst;
+            local_sources.push_back(jsrc);
+            result.joins.push_back({jc.kind, std::move(jsrc)});
+            if (jc.on_expr) {
+                ColumnType ot = ColumnType::BOOL;
+                jst = bind_expr_node(*jc.on_expr, local_sources, outer_sources, nullptr, store, catalog, tx, local_ctes, result, ot);
+                if (!jst.ok()) return jst;
+            } else if (jc.kind != JoinKind::Cross && !jc.left_column.text.empty()) {
+                BoundColumnRef ref;
+                jst = resolve_source_column(local_sources, outer_sources, jc.left_qualifier, jc.left_column, ref);
+                if (!jst.ok()) return jst;
+                result.resolved_columns.push_back(std::move(ref));
+                jst = resolve_source_column(local_sources, outer_sources, jc.right_qualifier, jc.right_column, ref);
+                if (!jst.ok()) return jst;
+                result.resolved_columns.push_back(std::move(ref));
+            }
+            return Status::Ok();
+        };
+
+        if (!select.joins.empty()) {
+            for (const auto &jc : select.joins) {
+                st = bind_join_clause(jc);
+                if (!st.ok()) return st;
+            }
+        } else if (select.join) {
+            st = bind_join_clause(*select.join);
+            if (!st.ok()) return st;
+        }
+    }
+
+    if (select.where_expr) {
+        ColumnType wt = ColumnType::BOOL;
+        auto st = bind_expr_node(*select.where_expr, local_sources, outer_sources, nullptr, store, catalog, tx, local_ctes, result, wt);
+        if (!st.ok()) return st;
+    } else if (select.where) {
+        BoundColumnRef ref;
+        auto st = resolve_source_column(local_sources, outer_sources, select.where->qualifier, select.where->column, ref);
+        if (!st.ok()) return st;
+        result.resolved_columns.push_back(std::move(ref));
+    }
+
+    if (select.all_columns && select.items.empty()) {
+        for (const auto &s : local_sources) {
+            result.output_columns.insert(result.output_columns.end(), s.columns.begin(), s.columns.end());
+        }
+    } else {
+        for (std::size_t idx = 0; idx < select.items.size(); ++idx) {
+            const auto &item = select.items[idx];
+            if (item.is_star) {
+                bool matched_src = false;
+                for (const auto &s : local_sources) {
+                    if (!item.qualifier || s.alias == item.qualifier->text || s.name == item.qualifier->text) {
+                        result.output_columns.insert(result.output_columns.end(), s.columns.begin(), s.columns.end());
+                        matched_src = true;
+                    }
+                }
+                if (!matched_src && item.qualifier) {
+                    return at(item.qualifier->offset, "Unknown table qualifier " + item.qualifier->text, UGARIT_ERR_NOT_FOUND);
+                }
+                continue;
+            }
+            ColumnType col_type = ColumnType::TEXT;
+            if (item.expr) {
+                auto st = bind_expr_node(*item.expr, local_sources, outer_sources, nullptr, store, catalog, tx, local_ctes, result, col_type);
+                if (!st.ok()) return st;
+            } else if (item.agg != AggregateFunc::None) {
+                result.has_aggregates = true;
+                if (item.agg != AggregateFunc::CountStar && !item.column.text.empty()) {
+                    BoundColumnRef ref;
+                    auto st = resolve_source_column(local_sources, outer_sources, item.qualifier, item.column, ref);
+                    if (!st.ok()) return st;
+                    result.resolved_columns.push_back(std::move(ref));
+                }
+                col_type = (item.agg == AggregateFunc::CountStar || item.agg == AggregateFunc::Count)
+                               ? ColumnType::INT64
+                               : ColumnType::DOUBLE;
+            } else if (!item.column.text.empty()) {
+                BoundColumnRef ref;
+                auto st = resolve_source_column(local_sources, outer_sources, item.qualifier, item.column, ref);
+                if (!st.ok()) return st;
+                col_type = ref.type;
+                result.resolved_columns.push_back(std::move(ref));
+            }
+            result.output_columns.push_back({infer_item_name(item, idx), col_type, true, false});
+        }
+        if (result.output_columns.empty() && select.all_columns) {
+            for (const auto &s : local_sources) {
+                result.output_columns.insert(result.output_columns.end(), s.columns.begin(), s.columns.end());
+            }
+        }
+    }
+
+    for (const auto &gb : select.group_by_exprs) {
+        ColumnType gt = ColumnType::TEXT;
+        auto st = bind_expr_node(*gb, local_sources, outer_sources, &result.output_columns, store, catalog, tx, local_ctes, result, gt);
+        if (!st.ok()) return st;
+    }
+    for (const auto &gb : select.group_by) {
+        BoundColumnRef ref;
+        auto st = resolve_source_column(local_sources, outer_sources, gb.qualifier, gb.column, ref);
+        if (!st.ok()) return st;
+        result.resolved_columns.push_back(std::move(ref));
+    }
+    if (select.having_expr) {
+        ColumnType ht = ColumnType::BOOL;
+        auto st = bind_expr_node(*select.having_expr, local_sources, outer_sources, &result.output_columns, store, catalog, tx, local_ctes, result, ht);
+        if (!st.ok()) return st;
+    }
+    for (const auto &ob : select.order_by) {
+        if (ob.expr->kind == Expr::Kind::Literal && std::holds_alternative<std::int64_t>(ob.expr->literal.value)) {
+            const auto ord = std::get<std::int64_t>(ob.expr->literal.value);
+            if (ord < 1 || static_cast<std::size_t>(ord) > result.output_columns.size()) {
+                return at(ob.expr->offset, "ORDER BY column ordinal out of range");
+            }
+            continue;
+        }
+        ColumnType ot = ColumnType::TEXT;
+        auto st = bind_expr_node(*ob.expr, local_sources, outer_sources, &result.output_columns, store, catalog, tx, local_ctes, result, ot);
+        if (!st.ok()) return st;
+    }
+    for (const auto &u : select.unions) {
+        BoundQuery ubound;
+        auto st = bind_query(*u.right, store, catalog, tx, ubound, outer_sources, &local_ctes);
+        if (!st.ok()) return st;
+    }
+
     out = std::move(result);
     return Status::Ok();
 }

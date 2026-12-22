@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ugarit/dbms/sql.hpp"
+#include "ugarit/dbms/sql_monitor.hpp"
+#include "ugarit/dbms/sql_optimizer.hpp"
 #include "ugarit/framework/backup_store.hpp"
 #include "ugarit/framework/catalog.hpp"
 #include "ugarit/framework/checkpoint.hpp"
@@ -24,6 +26,7 @@
 #include <thread>
 
 namespace ugarit::framework { struct AuthUserRecord; class PasswordDerivationQueue; }
+namespace ugarit::dbms::sql { class SqlExecutor; }
 
 namespace ugarit::dbms {
 
@@ -52,6 +55,8 @@ struct DatabaseConfig {
     // Default on for host storage. Custom filesystems must opt in to concurrent callbacks.
     std::optional<bool> automatic_reclamation;
     std::size_t provisioning_queue_capacity = 16;
+    std::uint64_t slow_query_threshold_ms = 100U;
+    std::size_t max_query_rows = 0U; // 0 = unlimited (Resource Governor)
 };
 
 struct DatabaseOpenInfo {
@@ -216,9 +221,12 @@ public:
     [[nodiscard]] framework::CheckpointLeaseManager &lease_manager() noexcept { return leases_; }
     [[nodiscard]] const framework::CheckpointLeaseManager &lease_manager() const noexcept { return leases_; }
     [[nodiscard]] const std::string &data_dir() const noexcept { return data_dir_; }
+    [[nodiscard]] SqlMonitor &monitor() noexcept { return monitor_; }
+    [[nodiscard]] const SqlMonitor &monitor() const noexcept { return monitor_; }
 
 private:
     friend class TlsServer;
+    friend class sql::SqlExecutor;
     framework::Status authorize_listener(const SqlSession &session, std::array<std::uint8_t, 32> &secret);
     framework::Status load_scram_verifier(std::string_view username, framework::AuthUserRecord &record,
                                          SqlSession &pending);
@@ -232,13 +240,18 @@ private:
                                         sql::QueryResult &out,
                                         std::size_t result_budget = std::numeric_limits<std::size_t>::max(),
                                         std::string_view caller_user = {},
-                                        bool caller_is_admin = true);
+                                        bool caller_is_admin = true,
+                                        std::string_view raw_sql = {});
     framework::Status execute_analytics_select_locked(framework::MvccTransaction &tx,
                                                       const sql::Select &select,
                                                       sql::QueryResult &out,
                                                       std::size_t result_budget,
                                                       std::string_view caller_user = {},
                                                       bool caller_is_admin = true);
+    framework::Status execute_row_select_locked(const framework::MvccTransaction &tx,
+                                                const sql::BoundSelect &bound,
+                                                sql::QueryResult &out,
+                                                std::size_t result_budget);
     framework::Status execute_explain_locked(framework::MvccTransaction &tx,
                                              const sql::Explain &explain,
                                              sql::QueryResult &out,
@@ -329,6 +342,16 @@ private:
     framework::Status stage_create_audit_policy(framework::MvccTransaction &tx, const sql::CreateAuditPolicy &pol);
     framework::Status stage_drop_audit_policy(framework::MvccTransaction &tx, const sql::DropAuditPolicy &pol);
     framework::Status stage_create_partition(framework::MvccTransaction &tx, const sql::CreatePartition &part);
+    framework::Status stage_analyze_table(framework::MvccTransaction &tx, const sql::AnalyzeTable &analyze);
+    framework::Status stage_create_schema(framework::MvccTransaction &tx, const sql::CreateSchema &schema, std::string_view owner);
+    framework::Status stage_drop_schema(framework::MvccTransaction &tx, const sql::DropSchema &schema);
+    framework::Status stage_create_sequence(framework::MvccTransaction &tx, const sql::CreateSequence &seq);
+    framework::Status stage_drop_sequence(framework::MvccTransaction &tx, const sql::DropSequence &seq);
+    framework::Status stage_create_materialized_view(framework::MvccTransaction &tx, const sql::CreateMaterializedView &mv,
+                                                     std::string_view caller_user, bool caller_is_admin, std::size_t result_budget);
+    framework::Status stage_refresh_materialized_view(framework::MvccTransaction &tx, const sql::RefreshMaterializedView &mv,
+                                                      std::string_view caller_user, bool caller_is_admin, std::size_t result_budget);
+    framework::Status stage_drop_materialized_view(framework::MvccTransaction &tx, const sql::DropMaterializedView &mv);
     framework::Status append_audit_event_locked(framework::MvccTransaction &tx,
                                               std::string_view username,
                                               std::string_view action,
@@ -356,6 +379,10 @@ private:
     ugarit_status_t reclamation_status_ = UGARIT_OK;
     std::shared_ptr<framework::PasswordDerivationQueue> provisioning_;
     std::jthread reclamation_worker_;
+    SqlMonitor monitor_;
+    mutable sql::SqlPlanCache plan_cache_{256U};
+    std::atomic<std::uint64_t> schema_epoch_{1U};
+    std::size_t max_query_rows_ = 0U;
 };
 
 } // namespace ugarit::dbms

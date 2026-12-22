@@ -1,5 +1,6 @@
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/column_store.hpp"
+#include "ugarit/dbms/sql_executor.hpp"
 #include "ugarit/framework/cpu_features.h"
 #include "sql_storage_helpers.hpp"
 #include "sql_table_meta.hpp"
@@ -902,6 +903,228 @@ Status eval_builtin_scalar(QueryContext &qctx,
         out = std::string("Ugarit-DBMS 2.0.0");
         return Status::Ok();
     }
+    if (fn == "nextval" || fn == "currval") {
+        if (args.size() != 1U || !std::holds_alternative<std::string>(args[0])) {
+            return error(UGARIT_ERR_INVALID_ARG, fn + " requires 1 string sequence name argument");
+        }
+        const std::string &seq_name = std::get<std::string>(args[0]);
+        bool found = false;
+        Bytes raw;
+        auto st = qctx.store.get(qctx.tx, sql_meta::sequence_key(seq_name), &found, &raw);
+        if (!st.ok()) return st;
+        if (!found) return error(UGARIT_ERR_NOT_FOUND, "Unknown sequence " + seq_name);
+        sql_meta::StoredSequence sq;
+        st = sql_meta::decode_sequence(raw, sq);
+        if (!st.ok()) return st;
+        if (fn == "currval") {
+            if (!sq.initialized) return error(UGARIT_ERR_INVALID_ARG, "CURRVAL called before NEXTVAL on " + seq_name);
+            out = sq.current_value;
+            return Status::Ok();
+        }
+        if (sq.initialized) sq.current_value += sq.increment_by;
+        else sq.initialized = true;
+        st = qctx.store.put(qctx.tx, sql_meta::sequence_key(seq_name), sql_meta::encode_sequence(sq));
+        if (!st.ok()) return st;
+        out = sq.current_value;
+        return Status::Ok();
+    }
+    if (fn == "json_valid" || fn == "json_type" || fn == "json_extract" ||
+        fn == "json_array_length" || fn == "json_keys") {
+        if (args.empty()) return error(UGARIT_ERR_INVALID_ARG, fn + " requires at least 1 argument");
+        if (is_null_val(args[0])) { out = (fn == "json_valid") ? Value(false) : Value(std::monostate{}); return Status::Ok(); }
+        const std::string jstr = to_sql_string(args[0]);
+        struct JsonNode {
+            enum Kind { Null, Bool, Int, Double, String, Array, Object } kind = Null;
+            bool bval = false;
+            std::int64_t ival = 0;
+            double dval = 0.0;
+            std::string sval;
+            std::vector<JsonNode> arr;
+            std::vector<std::pair<std::string, std::shared_ptr<JsonNode>>> obj;
+        };
+        auto parse_json = [](std::string_view src, JsonNode &root) -> bool {
+            std::size_t pos = 0;
+            auto skip_ws = [&]() {
+                while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\n' || src[pos] == '\r')) ++pos;
+            };
+            auto parse_str = [&](std::string &out_s) -> bool {
+                if (pos >= src.size() || src[pos] != '"') return false;
+                ++pos;
+                out_s.clear();
+                while (pos < src.size()) {
+                    char c = src[pos++];
+                    if (c == '"') return true;
+                    if (c == '\\') {
+                        if (pos >= src.size()) return false;
+                        char esc = src[pos++];
+                        if (esc == '"' || esc == '\\' || esc == '/') out_s.push_back(esc);
+                        else if (esc == 'n') out_s.push_back('\n');
+                        else if (esc == 'r') out_s.push_back('\r');
+                        else if (esc == 't') out_s.push_back('\t');
+                        else if (esc == 'b') out_s.push_back('\b');
+                        else if (esc == 'f') out_s.push_back('\f');
+                        else return false;
+                    } else if (static_cast<unsigned char>(c) < 0x20U) {
+                        return false;
+                    } else {
+                        out_s.push_back(c);
+                    }
+                }
+                return false;
+            };
+            std::function<bool(JsonNode &, int)> parse_val = [&](JsonNode &node, int depth) -> bool {
+                if (depth > 64) return false;
+                skip_ws();
+                if (pos >= src.size()) return false;
+                char c = src[pos];
+                if (c == 'n' && src.substr(pos, 4) == "null") { pos += 4; node.kind = JsonNode::Null; return true; }
+                if (c == 't' && src.substr(pos, 4) == "true") { pos += 4; node.kind = JsonNode::Bool; node.bval = true; return true; }
+                if (c == 'f' && src.substr(pos, 5) == "false") { pos += 5; node.kind = JsonNode::Bool; node.bval = false; return true; }
+                if (c == '"') { node.kind = JsonNode::String; return parse_str(node.sval); }
+                if (c == '[') {
+                    ++pos;
+                    node.kind = JsonNode::Array;
+                    skip_ws();
+                    if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
+                    while (true) {
+                        JsonNode el;
+                        if (!parse_val(el, depth + 1)) return false;
+                        node.arr.push_back(std::move(el));
+                        skip_ws();
+                        if (pos >= src.size()) return false;
+                        if (src[pos] == ']') { ++pos; return true; }
+                        if (src[pos] != ',') return false;
+                        ++pos;
+                    }
+                }
+                if (c == '{') {
+                    ++pos;
+                    node.kind = JsonNode::Object;
+                    skip_ws();
+                    if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
+                    while (true) {
+                        skip_ws();
+                        std::string k;
+                        if (!parse_str(k)) return false;
+                        skip_ws();
+                        if (pos >= src.size() || src[pos] != ':') return false;
+                        ++pos;
+                        auto v = std::make_shared<JsonNode>();
+                        if (!parse_val(*v, depth + 1)) return false;
+                        node.obj.emplace_back(std::move(k), std::move(v));
+                        skip_ws();
+                        if (pos >= src.size()) return false;
+                        if (src[pos] == '}') { ++pos; return true; }
+                        if (src[pos] != ',') return false;
+                        ++pos;
+                    }
+                }
+                if (c == '-' || (c >= '0' && c <= '9')) {
+                    const std::size_t nstart = pos;
+                    if (src[pos] == '-') ++pos;
+                    if (pos >= src.size() || !std::isdigit(static_cast<unsigned char>(src[pos]))) return false;
+                    while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
+                    bool is_float = false;
+                    if (pos < src.size() && src[pos] == '.') {
+                        is_float = true; ++pos;
+                        if (pos >= src.size() || !std::isdigit(static_cast<unsigned char>(src[pos]))) return false;
+                        while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
+                    }
+                    if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E')) {
+                        is_float = true; ++pos;
+                        if (pos < src.size() && (src[pos] == '+' || src[pos] == '-')) ++pos;
+                        if (pos >= src.size() || !std::isdigit(static_cast<unsigned char>(src[pos]))) return false;
+                        while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
+                    }
+                    std::string num_s(src.substr(nstart, pos - nstart));
+                    if (is_float) {
+                        node.kind = JsonNode::Double;
+                        auto rc = std::from_chars(num_s.data(), num_s.data() + num_s.size(), node.dval);
+                        return rc.ec == std::errc{};
+                    }
+                    node.kind = JsonNode::Int;
+                    auto rc = std::from_chars(num_s.data(), num_s.data() + num_s.size(), node.ival);
+                    return rc.ec == std::errc{};
+                }
+                return false;
+            };
+            if (!parse_val(root, 0)) return false;
+            skip_ws();
+            return pos == src.size();
+        };
+        JsonNode root;
+        const bool ok_json = parse_json(jstr, root);
+        if (fn == "json_valid") { out = ok_json; return Status::Ok(); }
+        if (!ok_json) return error(UGARIT_ERR_INVALID_ARG, "Invalid JSON document");
+        if (fn == "json_type") {
+            switch (root.kind) {
+            case JsonNode::Null: out = std::string("null"); break;
+            case JsonNode::Bool: out = std::string("boolean"); break;
+            case JsonNode::Int:
+            case JsonNode::Double: out = std::string("number"); break;
+            case JsonNode::String: out = std::string("string"); break;
+            case JsonNode::Array: out = std::string("array"); break;
+            case JsonNode::Object: out = std::string("object"); break;
+            }
+            return Status::Ok();
+        }
+        if (fn == "json_array_length") {
+            if (root.kind != JsonNode::Array) { out = std::monostate{}; return Status::Ok(); }
+            out = static_cast<std::int64_t>(root.arr.size());
+            return Status::Ok();
+        }
+        if (fn == "json_keys") {
+            if (root.kind != JsonNode::Object) { out = std::monostate{}; return Status::Ok(); }
+            std::string ks = "[";
+            for (std::size_t i = 0; i < root.obj.size(); ++i) {
+                if (i > 0) ks += ",";
+                ks += "\"" + root.obj[i].first + "\"";
+            }
+            ks += "]";
+            out = std::move(ks);
+            return Status::Ok();
+        }
+        // json_extract(doc, '$.a.b[0]')
+        if (args.size() != 2U || is_null_val(args[1])) { out = std::monostate{}; return Status::Ok(); }
+        std::string path = to_sql_string(args[1]);
+        if (path.empty() || path[0] != '$') return error(UGARIT_ERR_INVALID_ARG, "JSON path must start with '$'");
+        const JsonNode *cur = &root;
+        std::size_t pp = 1U;
+        while (pp < path.size() && cur != nullptr) {
+            if (path[pp] == '.') {
+                ++pp;
+                const std::size_t ks = pp;
+                while (pp < path.size() && path[pp] != '.' && path[pp] != '[') ++pp;
+                std::string key = path.substr(ks, pp - ks);
+                if (cur->kind != JsonNode::Object) { cur = nullptr; break; }
+                const JsonNode *next_n = nullptr;
+                for (const auto &kv : cur->obj) {
+                    if (kv.first == key) { next_n = kv.second.get(); break; }
+                }
+                cur = next_n;
+            } else if (path[pp] == '[') {
+                ++pp;
+                const std::size_t is = pp;
+                while (pp < path.size() && path[pp] != ']') ++pp;
+                if (pp >= path.size()) return error(UGARIT_ERR_INVALID_ARG, "Unterminated JSON array index");
+                std::size_t idx = 0;
+                auto rc = std::from_chars(path.data() + is, path.data() + pp, idx);
+                if (rc.ec != std::errc{}) return error(UGARIT_ERR_INVALID_ARG, "Invalid JSON array index");
+                ++pp;
+                if (cur->kind != JsonNode::Array || idx >= cur->arr.size()) { cur = nullptr; break; }
+                cur = &cur->arr[idx];
+            } else {
+                return error(UGARIT_ERR_INVALID_ARG, "Invalid JSON path syntax");
+            }
+        }
+        if (!cur || cur->kind == JsonNode::Null) out = std::monostate{};
+        else if (cur->kind == JsonNode::Bool) out = cur->bval;
+        else if (cur->kind == JsonNode::Int) out = cur->ival;
+        else if (cur->kind == JsonNode::Double) out = cur->dval;
+        else if (cur->kind == JsonNode::String) out = cur->sval;
+        else out = std::string(cur->kind == JsonNode::Array ? "[array]" : "{object}");
+        return Status::Ok();
+    }
     handled = false;
     return Status::Ok();
 }
@@ -1519,6 +1742,151 @@ Status load_table_source(QueryContext &qctx,
                 }
                 for (const auto &chk : meta.table_checks) {
                     src.rows.push_back({t.name, std::string("CHECK"), chk});
+                }
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.table_statistics") {
+            src.schema.columns = {
+                {"table_name", ColumnType::TEXT, false, false},
+                {"row_count", ColumnType::INT64, false, false},
+                {"column_name", ColumnType::TEXT, false, false},
+                {"ndv", ColumnType::INT64, false, false},
+                {"null_fraction", ColumnType::DOUBLE, false, false},
+            };
+            std::vector<MvccRow> srows;
+            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/stats/", &srows);
+            if (!st.ok()) return st;
+            for (const auto &r : srows) {
+                const std::string tbl = r.key.substr(std::string_view("__sys/stats/").size());
+                sql_meta::StoredTableStats sts;
+                st = sql_meta::decode_table_stats(r.value, sts);
+                if (!st.ok()) return st;
+                for (const auto &cs : sts.columns) {
+                    src.rows.push_back({tbl, static_cast<std::int64_t>(sts.row_count), cs.name,
+                                        static_cast<std::int64_t>(cs.ndv), cs.null_fraction});
+                }
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.metrics") {
+            src.schema.columns = {
+                {"metric_name", ColumnType::TEXT, false, false},
+                {"metric_value", ColumnType::INT64, false, false},
+            };
+            const auto ms = qctx.db.monitor().snapshot();
+            src.rows.push_back({std::string("queries_total"), static_cast<std::int64_t>(ms.queries_total)});
+            src.rows.push_back({std::string("errors_total"), static_cast<std::int64_t>(ms.errors_total)});
+            src.rows.push_back({std::string("tx_commits"), static_cast<std::int64_t>(ms.tx_commits)});
+            src.rows.push_back({std::string("tx_rollbacks"), static_cast<std::int64_t>(ms.tx_rollbacks)});
+            src.rows.push_back({std::string("plan_cache_hits"), static_cast<std::int64_t>(ms.plan_cache_hits)});
+            src.rows.push_back({std::string("plan_cache_misses"), static_cast<std::int64_t>(ms.plan_cache_misses)});
+            src.rows.push_back({std::string("slow_queries_total"), static_cast<std::int64_t>(ms.slow_queries_total)});
+            src.rows.push_back({std::string("vacuum_runs"), static_cast<std::int64_t>(ms.vacuum_runs)});
+            src.rows.push_back({std::string("analyze_runs"), static_cast<std::int64_t>(ms.analyze_runs)});
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.slow_queries") {
+            src.schema.columns = {
+                {"seq", ColumnType::INT64, false, false},
+                {"timestamp_utc", ColumnType::TEXT, false, false},
+                {"username", ColumnType::TEXT, false, false},
+                {"duration_us", ColumnType::INT64, false, false},
+                {"sql_text", ColumnType::TEXT, false, false},
+            };
+            for (const auto &sq : qctx.db.monitor().slow_queries()) {
+                src.rows.push_back({static_cast<std::int64_t>(sq.seq), sq.timestamp_utc, sq.username,
+                                    static_cast<std::int64_t>(sq.duration_us), sq.sql_text});
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.health") {
+            src.schema.columns = {
+                {"component", ColumnType::TEXT, false, false},
+                {"status", ColumnType::TEXT, false, false},
+                {"detail", ColumnType::TEXT, false, false},
+            };
+            const auto st_db = qctx.db.stats();
+            const auto ms = qctx.db.monitor().snapshot();
+            src.rows.push_back({std::string("storage"), std::string(st_db.is_poisoned ? "DEGRADED" : "OK"),
+                                std::string("checkpoint_lsn=") + std::to_string(st_db.checkpoint_lsn)});
+            src.rows.push_back({std::string("wal"), std::string(st_db.is_poisoned ? "POISONED" : "OK"),
+                                std::string("last_lsn=") + std::to_string(st_db.last_lsn)});
+            src.rows.push_back({std::string("query_engine"), std::string("OK"),
+                                std::string("queries_total=") + std::to_string(ms.queries_total)});
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.schemata") {
+            src.schema.columns = {
+                {"schema_name", ColumnType::TEXT, false, false},
+                {"owner", ColumnType::TEXT, false, false},
+            };
+            src.rows.push_back({std::string("public"), std::string("system")});
+            src.rows.push_back({std::string("information_schema"), std::string("system")});
+            std::vector<MvccRow> srows;
+            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/schemas/", &srows);
+            if (!st.ok()) return st;
+            for (const auto &r : srows) {
+                src.rows.push_back({r.key.substr(std::string_view("__sys/schemas/").size()),
+                                    std::string(r.value.begin(), r.value.end())});
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.sequences") {
+            src.schema.columns = {
+                {"sequence_name", ColumnType::TEXT, false, false},
+                {"current_value", ColumnType::INT64, false, false},
+                {"increment_by", ColumnType::INT64, false, false},
+            };
+            std::vector<MvccRow> srows;
+            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/sequences/", &srows);
+            if (!st.ok()) return st;
+            for (const auto &r : srows) {
+                sql_meta::StoredSequence sq;
+                st = sql_meta::decode_sequence(r.value, sq);
+                if (!st.ok()) return st;
+                src.rows.push_back({sq.name, sq.current_value, sq.increment_by});
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.object_dependencies") {
+            src.schema.columns = {
+                {"object_type", ColumnType::TEXT, false, false},
+                {"object_name", ColumnType::TEXT, false, false},
+                {"depends_on_table", ColumnType::TEXT, false, false},
+            };
+            std::vector<TableSchema> tables;
+            auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+            if (!st.ok()) return st;
+            for (const auto &t : tables) {
+                sql_meta::TableExtendedMeta meta;
+                st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
+                if (!st.ok()) return st;
+                for (const auto &fk : meta.foreign_keys) {
+                    src.rows.push_back({std::string("FOREIGN_KEY"), t.name, fk.ref_table});
+                }
+            }
+            std::vector<MvccRow> trows;
+            st = qctx.store.scan_prefix(qctx.tx, "__sys/triggers/", &trows);
+            if (!st.ok()) return st;
+            for (const auto &r : trows) {
+                const std::string rest = r.key.substr(std::string_view("__sys/triggers/").size());
+                const auto slash = rest.find('/');
+                if (slash == std::string::npos) continue;
+                src.rows.push_back({std::string("TRIGGER"), rest.substr(slash + 1), rest.substr(0, slash)});
+            }
+            std::vector<MvccRow> vrows;
+            st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &vrows);
+            if (!st.ok()) return st;
+            for (const auto &r : vrows) {
+                const std::string vn = r.key.substr(std::string_view("__sys/views/").size());
+                sql_meta::StoredView sv;
+                if (sql_meta::decode_view(r.value, vn, sv).ok()) {
+                    for (const auto &t : tables) {
+                        if (sv.select_sql.find(t.name) != std::string::npos) {
+                            src.rows.push_back({std::string("VIEW"), vn, t.name});
+                        }
+                    }
                 }
             }
             return Status::Ok();
@@ -2614,112 +2982,7 @@ Status Database::execute_explain_locked(MvccTransaction &tx,
                                         const sql::Explain &explain,
                                         QueryResult &out,
                                         std::size_t result_budget) {
-    (void)result_budget;
-    QueryResult res;
-    res.columns = {
-        {"step", ColumnType::INT64, false, false},
-        {"operator", ColumnType::TEXT, false, false},
-        {"detail", ColumnType::TEXT, false, false}
-    };
-    const auto &sel = *explain.select;
-    std::int64_t step = 1;
-    auto emit = [&](std::string op, std::string detail) {
-        res.rows.push_back({step++, std::move(op), std::move(detail)});
-    };
-    for (const auto &cte : sel.ctes) {
-        emit(cte.recursive ? "CTE_RECURSIVE" : "CTE", cte.name.text);
-    }
-    if (sel.has_from) {
-        if (sel.from_subquery) {
-            emit("SCAN_DERIVED", sel.table_alias ? sel.table_alias->text : "subquery");
-        } else {
-            TableStorageKind kind = TableStorageKind::Row;
-            auto st = get_table_storage_kind_locked(tx, sel.table.text, kind);
-            if (st.ok()) {
-                emit(kind == TableStorageKind::Column ? "SCAN_COLUMN" : "SCAN_ROW", sel.table.text);
-                bool pfound = false;
-                Bytes praw;
-                if (store_->get(tx, sql_meta::partition_key(sel.table.text), &pfound, &praw).ok() && pfound) {
-                    sql_meta::PartitionMeta pm;
-                    if (sql_meta::decode_partition_meta(praw, pm).ok()) {
-                        std::optional<Value> eq_val;
-                        std::optional<Value> lo_val, hi_val;
-                        auto check_expr = [&](const Expr *e) {
-                            if (!e) return;
-                            if (e->kind == Expr::Kind::Binary && e->lhs && e->rhs &&
-                                e->lhs->kind == Expr::Kind::ColumnRef && e->lhs->column.text == pm.column &&
-                                e->rhs->kind == Expr::Kind::Literal) {
-                                if (e->binary_op == BinaryOp::Eq) eq_val = e->rhs->literal.value;
-                                else if (e->binary_op == BinaryOp::Ge || e->binary_op == BinaryOp::Gt) lo_val = e->rhs->literal.value;
-                                else if (e->binary_op == BinaryOp::Le || e->binary_op == BinaryOp::Lt) hi_val = e->rhs->literal.value;
-                            } else if (e->kind == Expr::Kind::Between && !e->negated &&
-                                       e->lhs && e->rhs && e->third &&
-                                       e->lhs->kind == Expr::Kind::ColumnRef && e->lhs->column.text == pm.column &&
-                                       e->rhs->kind == Expr::Kind::Literal && e->third->kind == Expr::Kind::Literal) {
-                                lo_val = e->rhs->literal.value;
-                                hi_val = e->third->literal.value;
-                            }
-                        };
-                        if (sel.where && sel.where->op == PredicateOp::Equal && sel.where->column.text == pm.column) {
-                            eq_val = sel.where->operand.value;
-                        } else {
-                            check_expr(sel.where_expr.get());
-                        }
-                        if (pm.kind == sql::PartitionKind::Hash && eq_val) {
-                            const std::size_t h = std::hash<std::string>{}(value_key(*eq_val)) % pm.hash_buckets;
-                            emit("PARTITION_PRUNE", "HASH bucket=" + std::to_string(h) + " of " + std::to_string(pm.hash_buckets));
-                        } else if (pm.kind == sql::PartitionKind::Range && !pm.ranges.empty() && (eq_val || lo_val || hi_val)) {
-                            std::string pruned;
-                            for (const auto &rp : pm.ranges) {
-                                bool ok = true;
-                                if (eq_val) {
-                                    ok = (compare_values_order(*eq_val, rp.from_val.value) >= 0 &&
-                                          compare_values_order(*eq_val, rp.to_val.value) < 0);
-                                } else {
-                                    if (lo_val && compare_values_order(*lo_val, rp.to_val.value) >= 0) ok = false;
-                                    if (hi_val && compare_values_order(*hi_val, rp.from_val.value) < 0) ok = false;
-                                }
-                                if (ok) {
-                                    if (!pruned.empty()) pruned += ", ";
-                                    pruned += rp.name;
-                                }
-                            }
-                            emit("PARTITION_PRUNE", "RANGE pruned=[" + pruned + "]");
-                        }
-                    }
-                }
-            } else {
-                emit("SCAN_CTE", sel.table.text);
-            }
-        }
-        for (const auto &jc : sel.joins) {
-            const char *jk = jc.kind == JoinKind::Inner ? "INNER" :
-                             jc.kind == JoinKind::Left ? "LEFT" :
-                             jc.kind == JoinKind::Right ? "RIGHT" :
-                             jc.kind == JoinKind::Full ? "FULL" : "CROSS";
-            const char *algo = (jc.kind == JoinKind::Cross) ? "CARTESIAN" :
-                               (jc.left_column.text.empty() ? "NESTED_LOOP" : "HASH");
-            emit(std::string("JOIN_") + jk, jc.table.text + " [" + algo + "]");
-        }
-        if (sel.where && sel.where->op == PredicateOp::Equal) {
-            emit("FILTER_FAST", sel.where->column.text + " = <literal> (AVX2/Index eligible)");
-        } else if (sel.where_expr) {
-            emit("FILTER_EXPR", "General SQL predicate");
-        }
-    } else {
-        emit("VALUES_ROW", "Table-less projection");
-    }
-    if (!sel.group_by_exprs.empty() || !sel.group_by.empty()) {
-        emit("AGGREGATE", "GROUP BY hash aggregation");
-    }
-    if (sel.having_expr) emit("HAVING", "Group filter");
-    emit("PROJECT", sel.all_columns ? "*" : std::to_string(sel.items.size()) + " item(s)");
-    if (sel.distinct) emit("DISTINCT", "Hash deduplication");
-    for (const auto &u : sel.unions) emit(u.all ? "UNION_ALL" : "UNION", "Set union");
-    if (!sel.order_by.empty()) emit("SORT", std::to_string(sel.order_by.size()) + " key(s)");
-    if (sel.limit || sel.offset > 0) emit("LIMIT", "offset/limit");
-    out = std::move(res);
-    return Status::Ok();
+    return sql::SqlExecutor::execute_explain(*this, tx, explain, out, result_budget);
 }
 
 Status Database::eval_row_check_locked(MvccTransaction &tx,
