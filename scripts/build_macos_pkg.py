@@ -109,7 +109,7 @@ def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", required=True, help="Artifact label, e.g. v2")
-    ap.add_argument("--version", default="2.0.0", help="macOS package version (x.y.z)")
+    ap.add_argument("--version", default="1.0.0", help="macOS package version (x.y.z)")
     ap.add_argument("--verify", action="store_true", help="Expand and run TLS + SQL E2E check")
     ap.add_argument("--force", action="store_true", help="Overwrite existing sidecar")
     ap.add_argument("--out-dir", default=None, help="Output directory (defaults to releases-zips/)")

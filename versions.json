@@ -1,7 +1,7 @@
 {
   "product": "Ugarit-DBMS",
-  "version": "v2",
-  "phase": "v2",
+  "version": "v1",
+  "phase": "v1",
   "phase_status": "released",
   "framework": {
     "repo": "https://git.intelligent-business-solutions.com/ugarit-admin/Ugarit-Framwork.git",

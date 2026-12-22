@@ -900,7 +900,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
         return Status::Ok();
     }
     if (fn == "version") {
-        out = std::string("Ugarit-DBMS 2.0.0");
+        out = std::string("Ugarit-DBMS 1.0.0");
         return Status::Ok();
     }
     if (fn == "nextval" || fn == "currval") {

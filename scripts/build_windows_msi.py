@@ -299,7 +299,7 @@ def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", required=True, help="Artifact label, e.g. v1-D6-r3 or v1")
-    ap.add_argument("--version", default="2.0.0", help="MSI product version (x.y.z)")
+    ap.add_argument("--version", default="1.0.0", help="MSI product version (x.y.z)")
     ap.add_argument("--verify", action="store_true", help="Verify MSI via msiinfo and msiexec /a")
     ap.add_argument("--portable-zip", action="store_true", help="Also emit portable win64 .zip bundle")
     ap.add_argument("--force", action="store_true", help="Overwrite existing MSI sidecar")

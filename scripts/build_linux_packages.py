@@ -312,7 +312,7 @@ def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", required=True, help="Artifact label, e.g. v2")
-    ap.add_argument("--version", default="2.0.0", help="Package version (x.y.z)")
+    ap.add_argument("--version", default="1.0.0", help="Package version (x.y.z)")
     ap.add_argument("--verify", action="store_true", help="Verify .deb, .rpm, and .tar.gz end-to-end")
     ap.add_argument("--force", action="store_true", help="Overwrite existing sidecars")
     ap.add_argument("--out-dir", default=None, help="Output directory (defaults to releases-zips/)")
