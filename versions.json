@@ -6,8 +6,8 @@
   "dbms": {
     "repo": "https://git.intelligent-business-solutions.com/ugarit-admin/Ugarit-DBMS.git",
     "sibling_path": "../Ugarit-DBMS",
-    "tag": "v2",
-    "commit": "becc0e659991d71fc832e48104d05d88a448ccbe",
+    "tag": "v1",
+    "commit": "873f9a068d2d313ab453f6a21285ccaf67fbcbfb",
     "abi_version": "1.0.0"
   },
   "connectors": [

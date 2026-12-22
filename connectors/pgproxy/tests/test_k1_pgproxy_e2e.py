@@ -194,6 +194,59 @@ def main(admin_bin: str, server_bin: str, pgproxy_bin: str) -> int:
                     _, _, err = pg_simple_query(s, stmt)
                     assert err is None, f"Stmt {stmt!r} failed: {err}"
 
+                # Real remote multi-statement PGWire transactions + savepoints + disconnect auto-rollback
+                for stmt in (
+                    "BEGIN",
+                    "INSERT INTO depts VALUES (20, 'Temp')",
+                    "ROLLBACK",
+                ):
+                    _, _, err = pg_simple_query(s, stmt)
+                    assert err is None, (stmt, err)
+                _, rows, err = pg_simple_query(s, "SELECT dept FROM depts")
+                assert err is None and rows == [["10"]], (err, rows)
+
+                for stmt in (
+                    "BEGIN",
+                    "INSERT INTO depts VALUES (20, 'Finance')",
+                    "SAVEPOINT sp1",
+                    "INSERT INTO depts VALUES (30, 'Discard')",
+                    "ROLLBACK TO SAVEPOINT sp1",
+                    "COMMIT",
+                ):
+                    _, _, err = pg_simple_query(s, stmt)
+                    assert err is None, (stmt, err)
+                _, rows, err = pg_simple_query(s, "SELECT dept FROM depts ORDER BY dept ASC")
+                assert err is None and rows == [["10"], ["20"]], (err, rows)
+
+                s2 = pg_connect(px_port, "operator", pw)
+                try:
+                    _, _, err = pg_simple_query(s2, "BEGIN")
+                    assert err is None, err
+                    _, _, err = pg_simple_query(s2, "INSERT INTO depts VALUES (99, 'Uncommitted')")
+                    assert err is None, err
+                finally:
+                    s2.close()
+                _, rows, err = pg_simple_query(s, "SELECT dept FROM depts ORDER BY dept ASC")
+                assert err is None and rows == [["10"], ["20"]], (err, rows)
+
+                # In a pipeline, skip later Execute messages after an error until Sync.
+                for name, sql in (("bad_q", "SELECT * FROM no_such_table_k1"), ("after_q", "INSERT INTO depts VALUES (99, 'wrong')")):
+                    token = name.encode() + b"\x00"
+                    send_msg(s, "P", token + sql.encode() + b"\x00\x00\x00")
+                    send_msg(s, "B", token + token + bytes(6))
+                    send_msg(s, "E", token + bytes(4))
+                send_msg(s, "S", b"")
+                tags = []
+                while True:
+                    tag, body = read_msg(s)
+                    tags.append(tag)
+                    if tag == "Z":
+                        assert body == b"I"
+                        break
+                assert tags == ["1", "2", "E", "Z"], tags
+                _, rows, err = pg_simple_query(s, "SELECT dept FROM depts ORDER BY dept ASC")
+                assert err is None and rows == [["10"], ["20"]], (err, rows)
+
                 cols, rows, err = pg_simple_query(
                     s,
                     "SELECT d.name, COUNT(*), SUM(s.amount) FROM sales s INNER JOIN depts d ON s.dept = d.dept GROUP BY d.name",

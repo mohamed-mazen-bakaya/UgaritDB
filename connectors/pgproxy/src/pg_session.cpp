@@ -383,23 +383,21 @@ public:
             low.rfind("unlisten ", 0) == 0) {
             return send_cmd_tag ? send_command_complete(sock_, "SET") : true;
         }
-        if (low == "begin" || low.rfind("begin ", 0) == 0 || low.rfind("start transaction", 0) == 0) {
-            tx_status_ = 'T';
-            return send_cmd_tag ? send_command_complete(sock_, "BEGIN") : true;
-        }
-        if (low == "commit" || low.rfind("commit ", 0) == 0 || low == "end") {
-            tx_status_ = 'I';
-            return send_cmd_tag ? send_command_complete(sock_, "COMMIT") : true;
-        }
-        if (low == "rollback" || low.rfind("rollback ", 0) == 0) {
-            tx_status_ = 'I';
-            return send_cmd_tag ? send_command_complete(sock_, "ROLLBACK") : true;
-        }
+        std::string exec_stmt = stmt;
+        const std::string command = low.substr(0, low.find_first_not_of("abcdefghijklmnopqrstuvwxyz_"));
+        const bool is_begin = (command == "begin" || command == "start");
+        const bool is_commit = (command == "commit" || command == "end");
+        const bool is_rollback_to = (command == "rollback" && low.find(" to ") != std::string::npos);
+        const bool is_rollback = (!is_rollback_to && (command == "rollback" || command == "abort"));
+        const bool is_savepoint = (command == "savepoint");
+        const bool is_release = (command == "release");
+        if (command == "end") exec_stmt = "COMMIT";
+        else if (command == "abort") exec_stmt = "ROLLBACK";
 
         if (low.rfind("show ", 0) == 0) {
             const std::string param = trim_copy(low.substr(5));
             std::string val = "on";
-            if (param == "server_version") val = "16.0 (Ugarit-DBMS v2.0.0)";
+            if (param == "server_version") val = "16.0 (Ugarit-DBMS v1.0.0)";
             else if (param == "server_version_num") val = "160000";
             else if (param == "search_path") val = "public";
             else if (param == "transaction_isolation" || param == "default_transaction_isolation") val = "repeatable read";
@@ -412,7 +410,7 @@ public:
 
         if (low.find(" from ") == std::string::npos && low.rfind("select ", 0) == 0) {
             if (low.find("version()") != std::string::npos) {
-                return emit_single_row("version", "PostgreSQL 16.0 (Ugarit-DBMS v2.0.0)", 25, -1, send_row_desc, send_cmd_tag);
+                return emit_single_row("version", "PostgreSQL 16.0 (Ugarit-DBMS v1.0.0)", 25, -1, send_row_desc, send_cmd_tag);
             }
             if (low.find("current_database()") != std::string::npos) {
                 return emit_single_row("current_database", db_, 25, -1, send_row_desc, send_cmd_tag);
@@ -441,9 +439,14 @@ public:
         }
 
         ugarit_result_t *res = nullptr;
-        const ugarit_status_t st = ugarit_client_execute(client_, stmt.c_str(), stmt.size(), &res);
+        const ugarit_status_t st = ugarit_client_execute(client_, exec_stmt.c_str(), exec_stmt.size(), &res);
         if (st != UGARIT_OK) {
             ok_out = false;
+            if (is_commit || is_rollback) {
+                tx_status_ = 'I';
+            } else if (tx_status_ == 'T') {
+                tx_status_ = 'E';
+            }
             std::uint32_t detail = 0;
             char err_buf[512]{};
             ugarit_client_last_error(client_, &detail, err_buf, sizeof(err_buf));
@@ -451,6 +454,8 @@ public:
             if (res) ugarit_result_free(res);
             return send_error_response(sock_, "ERROR", map_ugarit_status_to_sqlstate(st), msg);
         }
+        if (is_begin || is_rollback_to) tx_status_ = 'T';
+        else if (is_commit || is_rollback) tx_status_ = 'I';
 
         if (auto ct = try_parse_create_table(stmt)) {
             meta_.record_create_table(*ct);
@@ -510,7 +515,12 @@ public:
         } else {
             if (send_cmd_tag) {
                 std::string tag = "OK";
-                if (low.rfind("insert ", 0) == 0) tag = "INSERT 0 " + std::to_string(affected);
+                if (is_begin) tag = "BEGIN";
+                else if (is_commit) tag = "COMMIT";
+                else if (is_rollback || is_rollback_to) tag = "ROLLBACK";
+                else if (is_savepoint) tag = "SAVEPOINT";
+                else if (is_release) tag = "RELEASE";
+                else if (low.rfind("insert ", 0) == 0) tag = "INSERT 0 " + std::to_string(affected);
                 else if (low.rfind("update ", 0) == 0) tag = "UPDATE " + std::to_string(affected);
                 else if (low.rfind("delete ", 0) == 0) tag = "DELETE " + std::to_string(affected);
                 else if (low.rfind("create ", 0) == 0) tag = "CREATE";
@@ -650,7 +660,7 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, Metadat
     }
 
     bool ok = send_auth_ok(sock) &&
-              send_parameter_status(sock, "server_version", "16.0 (Ugarit-DBMS v2.0.0)") &&
+              send_parameter_status(sock, "server_version", "16.0 (Ugarit-DBMS v1.0.0)") &&
               send_parameter_status(sock, "server_encoding", "UTF8") &&
               send_parameter_status(sock, "client_encoding", "UTF8") &&
               send_parameter_status(sock, "DateStyle", "ISO, MDY") &&
@@ -664,10 +674,12 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, Metadat
     std::unordered_map<std::string, PreparedStmt> stmts;
     std::unordered_map<std::string, Portal> portals;
 
+    bool discard_until_sync = false;
     while (ok && read_frontend_message(sock, tag, body)) {
         if (tag == 'X') {
             break;
         }
+        if (discard_until_sync && tag != 'S') continue;
         if (tag == 'Q') {
             std::size_t pos = 0;
             const std::string qsql = read_cstr_at(body, pos);
@@ -753,6 +765,7 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, Metadat
             } else {
                 bool stmt_ok = true;
                 ok = runner.execute_statement(it->second.bound_sql, true, true, stmt_ok);
+                discard_until_sync = !stmt_ok;
             }
         } else if (tag == 'C') {
             std::size_t pos = 0;
@@ -764,6 +777,7 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, Metadat
         } else if (tag == 'H') {
             // Flush: responses are already sent synchronously.
         } else if (tag == 'S') {
+            discard_until_sync = false;
             ok = send_ready_for_query(sock, runner.tx_status());
         } else {
             ok = send_error_response(sock, "ERROR", "0A000", "Unsupported PGWire frontend message");
