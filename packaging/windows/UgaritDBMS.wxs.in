@@ -14,6 +14,15 @@
              Description="Ugarit-DBMS Relational Database Server, Admin CLI, and C17 Client SDK" />
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <Upgrade Id="6F2E9E2A-4D7B-4C9A-9F1E-5B8A3C7D1E01">
+      <UpgradeVersion Minimum="@VERSION@"
+                      IncludeMinimum="yes"
+                      Maximum="@VERSION@"
+                      IncludeMaximum="yes"
+                      OnlyDetect="yes"
+                      Property="SAME_VERSION_INSTALLED" />
+    </Upgrade>
+    <Condition Message="[ProductName] [ProductVersion] is already installed. Uninstall it first.">Installed OR NOT SAME_VERSION_INSTALLED</Condition>
     <Media Id="1" Cabinet="ugarit.cab" EmbedCab="yes" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">

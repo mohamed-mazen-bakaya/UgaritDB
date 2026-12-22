@@ -235,6 +235,18 @@ def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
     ):
         assert dlg in dialogs, f"Missing MSI wizard dialog: {dlg}"
 
+    upgrade_tbl = run([msiinfo, "export", str(msi_path), "Upgrade"], env=msys_env).stdout
+    assert "SAME_VERSION_INSTALLED" in upgrade_tbl and "\t770\t" in upgrade_tbl, f"Missing SAME_VERSION_INSTALLED in Upgrade table:\n{upgrade_tbl}"
+    assert "WIX_UPGRADE_DETECTED" in upgrade_tbl and "WIX_DOWNGRADE_DETECTED" in upgrade_tbl, f"Missing MajorUpgrade rows in Upgrade table:\n{upgrade_tbl}"
+
+    lc_tbl = run([msiinfo, "export", str(msi_path), "LaunchCondition"], env=msys_env).stdout
+    assert "Installed OR NOT SAME_VERSION_INSTALLED" in lc_tbl, f"Missing same-version LaunchCondition:\n{lc_tbl}"
+    assert "[ProductName] [ProductVersion] is already installed. Uninstall it first." in lc_tbl, f"Missing same-version message:\n{lc_tbl}"
+    assert "NOT WIX_DOWNGRADE_DETECTED" in lc_tbl, f"Missing downgrade LaunchCondition:\n{lc_tbl}"
+
+    prop_tbl = run([msiinfo, "export", str(msi_path), "Property"], env=msys_env).stdout
+    assert "SAME_VERSION_INSTALLED" in prop_tbl, f"Missing SAME_VERSION_INSTALLED in Property/SecureCustomProperties:\n{prop_tbl}"
+
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
         extract_dir = tmp / "extracted"
