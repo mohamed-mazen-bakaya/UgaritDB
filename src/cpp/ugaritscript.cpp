@@ -592,12 +592,16 @@ private:
         if (accept_word("signal")) {
             auto s = std::make_shared<Stmt>();
             s->kind = Stmt::Kind::Signal;
-            expect_word("sqlstate");
-            if (cur_.kind != TokKind::String) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Expected SQLSTATE string", false);
-            s->sqlstate = take().text;
-            if (accept_word("set")) {
-                expect_word("message_text");
-                expect(TokKind::Eq, "'='");
+            if (accept_word("sqlstate")) {
+                if (cur_.kind != TokKind::String) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Expected SQLSTATE string", false);
+                s->sqlstate = take().text;
+                if (accept_word("set")) {
+                    expect_word("message_text");
+                    expect(TokKind::Eq, "'='");
+                    s->expr = parse_expr();
+                }
+            } else {
+                s->sqlstate = "45000";
                 s->expr = parse_expr();
             }
             expect(TokKind::Semi, "';'");
@@ -934,6 +938,18 @@ public:
         }
         if (routine_.body.empty()) {
             return make_error(UGARIT_ERR_INVALID_ARG, "Routine has no UgaritScript body: " + routine_.name.text);
+        }
+        for (const auto &[rec_name, fields] : ctx_.initial_records) {
+            for (const auto &[col_name, val] : fields) {
+                VarSlot slot;
+                slot.is_table = false;
+                if (std::holds_alternative<std::int64_t>(val)) slot.scalar_type = ColumnType::INT64;
+                else if (std::holds_alternative<double>(val)) slot.scalar_type = ColumnType::DOUBLE;
+                else if (std::holds_alternative<bool>(val)) slot.scalar_type = ColumnType::BOOL;
+                else slot.scalar_type = ColumnType::TEXT;
+                slot.scalar_val = val;
+                vars_[rec_name + "." + col_name] = std::move(slot);
+            }
         }
 
         if (args.size() > routine_.parameters.size()) {
@@ -1644,6 +1660,25 @@ private:
                 out += format_sql_literal(it->second.scalar_val);
                 pos = end;
                 continue;
+            }
+            if (ascii_alpha(c) && (pos == 0 || (!ascii_alpha(raw[pos - 1]) && !ascii_digit(raw[pos - 1])))) {
+                const std::size_t start = pos;
+                std::size_t end = start + 1;
+                while (end < raw.size() && (ascii_alpha(raw[end]) || ascii_digit(raw[end]))) ++end;
+                std::string ident = lower_ascii(raw.substr(start, end - start));
+                if ((ident == "new" || ident == "old") && end < raw.size() && raw[end] == '.' &&
+                    end + 1 < raw.size() && ascii_alpha(raw[end + 1])) {
+                    const std::size_t fstart = end + 1;
+                    std::size_t fend = fstart + 1;
+                    while (fend < raw.size() && (ascii_alpha(raw[fend]) || ascii_digit(raw[fend]))) ++fend;
+                    const std::string key = ident + "." + lower_ascii(raw.substr(fstart, fend - fstart));
+                    const auto it = vars_.find(key);
+                    if (it != vars_.end() && !it->second.is_table) {
+                        out += format_sql_literal(it->second.scalar_val);
+                        pos = fend;
+                        continue;
+                    }
+                }
             }
             out.push_back(c);
             ++pos;

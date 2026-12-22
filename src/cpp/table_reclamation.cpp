@@ -1,5 +1,6 @@
 #include "ugarit/dbms/database.hpp"
 #include "storage_reclamation.hpp"
+#include "sql_table_meta.hpp"
 
 #include <string>
 #include <vector>
@@ -32,7 +33,7 @@ Status read_ranges(std::string_view marker, std::vector<std::string> &ranges) {
         const auto id = marker.substr(storage::retired_tables.size());
         if (!storage::valid_number(id)) return corruption();
         const auto suffix = std::string(id) + "/";
-        ranges = {"__sys/auth/grants/" + suffix, "__idx/" + suffix, "__row/" + suffix,
+        ranges = {"__sys/auth/grants/" + suffix, "__idx/" + suffix, "__midx/" + suffix, "__row/" + suffix,
                   "__col/" + suffix, "__coldelta/" + suffix, "__colexist/" + suffix,
                   "__colpk/" + suffix, "__colidx/" + suffix,
                   "__colmain/" + suffix, "__colmeta/" + suffix};
@@ -114,10 +115,39 @@ Status stage_reclamation(MvccTransaction &tx, framework::MvccStore &store,
 } // namespace
 
 Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &drop) {
+    // Reject DROP TABLE if another table's FOREIGN KEY references it
+    std::vector<framework::MvccRow> metas;
+    auto status = store_->scan_prefix(tx, "__sys/table_meta/", &metas);
+    if (!status.ok()) return status;
+    const std::string self_meta_key = sql_meta::table_meta_key(drop.table.text);
+    for (const auto &m : metas) {
+        if (m.key == self_meta_key) continue;
+        sql_meta::TableExtendedMeta ext;
+        status = sql_meta::decode_table_meta(m.value, ext);
+        if (!status.ok()) return status;
+        for (const auto &fk : ext.foreign_keys) {
+            if (fk.ref_table == drop.table.text) {
+                return Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE,
+                                     "Cannot drop table referenced by FOREIGN KEY on " +
+                                         m.key.substr(std::string_view("__sys/table_meta/").size()));
+            }
+        }
+    }
+
     framework::TableSchema table;
-    auto status = catalog_->detach_table(tx, drop.table.text, table);
+    status = catalog_->detach_table(tx, drop.table.text, table);
     if (!status.ok()) return status;
     status = store_->del(tx, std::string("__sys/table_storage/") + drop.table.text);
+    if (!status.ok()) return status;
+    status = store_->del(tx, self_meta_key);
+    if (!status.ok()) return status;
+    std::vector<framework::MvccRow> trigs;
+    status = store_->scan_prefix(tx, sql_meta::trigger_prefix(drop.table.text), &trigs);
+    if (!status.ok()) return status;
+    for (const auto &tr : trigs) {
+        status = store_->del(tx, tr.key);
+        if (!status.ok()) return status;
+    }
     if (!status.ok()) return status;
     // The marker and metadata removal commit together. Recovery can therefore
     // find orphaned data without ever mistaking a live table for a dropped one.

@@ -8,6 +8,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace ugarit::dbms {
@@ -35,6 +36,7 @@ struct ScriptContext {
                                     sql::QueryResult &out, std::size_t depth)> call_nested;
     std::function<framework::Status(sql::RoutineKind kind, std::string_view name,
                                     sql::RoutineSignature &out)> get_routine_sig = nullptr;
+    std::unordered_map<std::string, std::unordered_map<std::string, sql::Value>> initial_records{};
 };
 
 [[nodiscard]] framework::Status execute_ugaritscript(

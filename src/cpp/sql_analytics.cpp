@@ -2,6 +2,7 @@
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/framework/cpu_features.h"
 #include "sql_storage_helpers.hpp"
+#include "sql_table_meta.hpp"
 
 #include <algorithm>
 #include <array>
@@ -132,6 +133,7 @@ struct TableSource {
     std::string alias;
     std::string table_name;
     TableSchema schema;
+    std::vector<sql::ColumnExtDef> col_exts;
     TableStorageKind kind = TableStorageKind::Row;
     std::vector<std::vector<Value>> rows;
     bool is_cte = false;
@@ -142,6 +144,7 @@ struct CombinedCol {
     std::string source_alias;
     std::string source_table;
     ColumnDef def;
+    sql::ColumnExtDef ext_def{};
 };
 
 Status resolve_combined_column(const std::vector<CombinedCol> &cols,
@@ -1009,6 +1012,41 @@ Status eval_expr(QueryContext &qctx,
             out = to_sql_string(lv) + to_sql_string(rv);
             return Status::Ok();
         }
+        // Check if either operand is a DECIMAL column for exact scaled arithmetic/comparison
+        auto find_dec = [&](const Expr *e, std::uint8_t &p, std::uint8_t &s) -> bool {
+            if (!e) return false;
+            if (e->kind == Expr::Kind::ColumnRef && scope.cols) {
+                std::size_t idx = 0;
+                if (resolve_combined_column(*scope.cols, e->qualifier, e->column, idx).ok() &&
+                    (*scope.cols)[idx].ext_def.logical_type == sql::LogicalType::Decimal) {
+                    p = (*scope.cols)[idx].ext_def.precision;
+                    s = (*scope.cols)[idx].ext_def.scale;
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::uint8_t dp = 18U, ds = 2U;
+        if (find_dec(expr.lhs.get(), dp, ds) || find_dec(expr.rhs.get(), dp, ds)) {
+            __int128 da = 0, db = 0;
+            if (sql_meta::parse_decimal(lv, 18U, ds, da).ok() &&
+                sql_meta::parse_decimal(rv, 18U, ds, db).ok()) {
+                if (expr.binary_op == BinaryOp::Add) { out = sql_meta::format_decimal(da + db, ds); return Status::Ok(); }
+                if (expr.binary_op == BinaryOp::Sub) { out = sql_meta::format_decimal(da - db, ds); return Status::Ok(); }
+                if (expr.binary_op == BinaryOp::Mul) { out = sql_meta::format_decimal((da * db) / sql_meta::pow10_i128(ds), ds); return Status::Ok(); }
+                if (expr.binary_op == BinaryOp::Div) {
+                    if (db == 0) return error(UGARIT_ERR_INVALID_ARG, "Division by zero");
+                    out = sql_meta::format_decimal((da * sql_meta::pow10_i128(ds)) / db, ds);
+                    return Status::Ok();
+                }
+                if (expr.binary_op == BinaryOp::Eq) { out = (da == db); return Status::Ok(); }
+                if (expr.binary_op == BinaryOp::Ne) { out = (da != db); return Status::Ok(); }
+                if (expr.binary_op == BinaryOp::Lt) { out = (da < db); return Status::Ok(); }
+                if (expr.binary_op == BinaryOp::Le) { out = (da <= db); return Status::Ok(); }
+                if (expr.binary_op == BinaryOp::Gt) { out = (da > db); return Status::Ok(); }
+                if (expr.binary_op == BinaryOp::Ge) { out = (da >= db); return Status::Ok(); }
+            }
+        }
         if (expr.binary_op == BinaryOp::Add || expr.binary_op == BinaryOp::Sub ||
             expr.binary_op == BinaryOp::Mul || expr.binary_op == BinaryOp::Div ||
             expr.binary_op == BinaryOp::Mod) {
@@ -1262,10 +1300,197 @@ Status load_table_source(QueryContext &qctx,
         return Status::Ok();
     }
 
+    if (tname.text.starts_with("information_schema.")) {
+        src.table_name = tname.text;
+        src.alias = alias_opt ? alias_opt->text : tname.text;
+        src.schema.name = src.table_name;
+        src.is_derived = true;
+        if (tname.text == "information_schema.tables") {
+            src.schema.columns = {
+                {"table_name", ColumnType::TEXT, false, false},
+                {"table_type", ColumnType::TEXT, false, false},
+                {"storage_kind", ColumnType::TEXT, false, false},
+            };
+            std::vector<TableSchema> tables;
+            auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+            if (!st.ok()) return st;
+            for (const auto &t : tables) {
+                TableStorageKind k = TableStorageKind::Row;
+                st = qctx.get_storage_kind(t.name, k);
+                if (!st.ok()) return st;
+                src.rows.push_back({t.name, std::string("BASE TABLE"),
+                                    std::string(k == TableStorageKind::Column ? "COLUMN" : "ROW")});
+            }
+            std::vector<MvccRow> views;
+            st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &views);
+            if (!st.ok()) return st;
+            for (const auto &v : views) {
+                src.rows.push_back({v.key.substr(std::string_view("__sys/views/").size()),
+                                    std::string("VIEW"), std::string("VIRTUAL")});
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.columns") {
+            src.schema.columns = {
+                {"table_name", ColumnType::TEXT, false, false},
+                {"column_name", ColumnType::TEXT, false, false},
+                {"ordinal_position", ColumnType::INT64, false, false},
+                {"data_type", ColumnType::TEXT, false, false},
+                {"is_nullable", ColumnType::TEXT, false, false},
+                {"column_default", ColumnType::TEXT, true, false},
+            };
+            std::vector<TableSchema> tables;
+            auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+            if (!st.ok()) return st;
+            for (const auto &t : tables) {
+                sql_meta::TableExtendedMeta meta;
+                st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
+                if (!st.ok()) return st;
+                for (std::size_t i = 0; i < t.columns.size(); ++i) {
+                    const auto &c = t.columns[i];
+                    std::string dt = c.type == ColumnType::INT64 ? "BIGINT" :
+                                     c.type == ColumnType::DOUBLE ? "DOUBLE" :
+                                     c.type == ColumnType::BOOL ? "BOOLEAN" :
+                                     c.type == ColumnType::BLOB ? "BLOB" : "TEXT";
+                    Value def_v = std::monostate{};
+                    if (i < meta.columns.size()) {
+                        const auto &ce = meta.columns[i];
+                        if (ce.logical_type == sql::LogicalType::Decimal) {
+                            dt = "DECIMAL(" + std::to_string(ce.precision) + "," + std::to_string(ce.scale) + ")";
+                        } else if (ce.logical_type == sql::LogicalType::Date) {
+                            dt = "DATE";
+                        } else if (ce.logical_type == sql::LogicalType::Timestamp) {
+                            dt = "TIMESTAMP";
+                        }
+                        if (ce.default_value) def_v = to_sql_string(ce.default_value->value);
+                    }
+                    src.rows.push_back({t.name, c.name, static_cast<std::int64_t>(i + 1),
+                                        std::move(dt), std::string(c.nullable ? "YES" : "NO"), std::move(def_v)});
+                }
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.routines") {
+            src.schema.columns = {
+                {"routine_name", ColumnType::TEXT, false, false},
+                {"routine_type", ColumnType::TEXT, false, false},
+            };
+            for (const char *kind_str : {"PROCEDURE", "FUNCTION"}) {
+                const std::string pfx = std::string("__sys/routines/") +
+                    (std::string_view(kind_str) == "PROCEDURE" ? "procedures/" : "functions/");
+                std::vector<MvccRow> rows;
+                auto st = qctx.store.scan_prefix(qctx.tx, pfx, &rows);
+                if (!st.ok()) return st;
+                for (const auto &r : rows) {
+                    src.rows.push_back({r.key.substr(pfx.size()), std::string(kind_str)});
+                }
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.views") {
+            src.schema.columns = {
+                {"table_name", ColumnType::TEXT, false, false},
+                {"view_definition", ColumnType::TEXT, false, false},
+            };
+            std::vector<MvccRow> rows;
+            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &rows);
+            if (!st.ok()) return st;
+            for (const auto &r : rows) {
+                const std::string vn = r.key.substr(std::string_view("__sys/views/").size());
+                sql_meta::StoredView sv;
+                st = sql_meta::decode_view(r.value, vn, sv);
+                if (!st.ok()) return st;
+                src.rows.push_back({sv.name, sv.select_sql});
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.triggers") {
+            src.schema.columns = {
+                {"trigger_name", ColumnType::TEXT, false, false},
+                {"event_object_table", ColumnType::TEXT, false, false},
+                {"action_timing", ColumnType::TEXT, false, false},
+                {"event_manipulation", ColumnType::TEXT, false, false},
+            };
+            std::vector<MvccRow> rows;
+            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/triggers/", &rows);
+            if (!st.ok()) return st;
+            for (const auto &r : rows) {
+                const std::string rest = r.key.substr(std::string_view("__sys/triggers/").size());
+                const auto slash = rest.find('/');
+                if (slash == std::string::npos) continue;
+                const std::string tbl = rest.substr(0, slash);
+                const std::string tnm = rest.substr(slash + 1);
+                sql_meta::StoredTrigger tr;
+                st = sql_meta::decode_trigger(r.value, tbl, tnm, tr);
+                if (!st.ok()) return st;
+                src.rows.push_back({tr.name, tr.table,
+                                    std::string(tr.timing == sql::TriggerTiming::Before ? "BEFORE" : "AFTER"),
+                                    std::string(tr.event == sql::TriggerEvent::Insert ? "INSERT" :
+                                                tr.event == sql::TriggerEvent::Update ? "UPDATE" : "DELETE")});
+            }
+            return Status::Ok();
+        }
+        if (tname.text == "information_schema.table_constraints") {
+            src.schema.columns = {
+                {"table_name", ColumnType::TEXT, false, false},
+                {"constraint_type", ColumnType::TEXT, false, false},
+                {"detail", ColumnType::TEXT, false, false},
+            };
+            std::vector<TableSchema> tables;
+            auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+            if (!st.ok()) return st;
+            for (const auto &t : tables) {
+                for (const auto &c : t.columns) {
+                    if (c.primary_key) src.rows.push_back({t.name, std::string("PRIMARY KEY"), c.name});
+                }
+                sql_meta::TableExtendedMeta meta;
+                st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
+                if (!st.ok()) return st;
+                if (!meta.composite_pk.empty()) {
+                    src.rows.push_back({t.name, std::string("PRIMARY KEY"), std::string("COMPOSITE")});
+                }
+                for (const auto &fk : meta.foreign_keys) {
+                    src.rows.push_back({t.name, std::string("FOREIGN KEY"), fk.ref_table});
+                }
+                for (const auto &chk : meta.table_checks) {
+                    src.rows.push_back({t.name, std::string("CHECK"), chk});
+                }
+            }
+            return Status::Ok();
+        }
+        return error(UGARIT_ERR_NOT_FOUND, "Unknown information_schema table: " + tname.text);
+    }
+
     src.table_name = tname.text;
     src.alias = alias_opt ? alias_opt->text : tname.text;
     auto st = qctx.catalog.get_table(qctx.tx, tname.text, &src.schema);
+    if (st.code == UGARIT_ERR_NOT_FOUND) {
+        bool vfound = false;
+        Bytes vbytes;
+        auto vst = qctx.store.get(qctx.tx, sql_meta::view_key(tname.text), &vfound, &vbytes);
+        if (!vst.ok()) return vst;
+        if (vfound) {
+            sql_meta::StoredView sv;
+            vst = sql_meta::decode_view(vbytes, tname.text, sv);
+            if (!vst.ok()) return vst;
+            sql::Statement vstmt;
+            vst = sql::parse(sv.select_sql, vstmt);
+            if (!vst.ok()) return vst;
+            QueryResult vres;
+            vst = execute_select_internal(qctx, std::get<sql::Select>(vstmt), outer, depth + 1, vres);
+            if (!vst.ok()) return vst;
+            src.schema.name = src.table_name;
+            src.schema.columns = std::move(vres.columns);
+            src.rows = std::move(vres.rows);
+            src.is_derived = true;
+            return Status::Ok();
+        }
+    }
     if (!st.ok()) return st;
+    sql_meta::TableExtendedMeta tmeta;
+    st = sql_meta::load_table_meta(qctx.store, qctx.tx, src.schema.name, tmeta);
+    if (!st.ok()) return st;
+    src.col_exts = std::move(tmeta.columns);
     st = qctx.get_storage_kind(src.schema.name, src.kind);
     if (!st.ok()) return st;
 
@@ -1396,8 +1621,9 @@ Status execute_select_single(QueryContext &qctx,
         TableSource left;
         status = load_table_source(local_ctx, select.table, select.table_alias, select.from_subquery, outer, depth, left);
         if (!status.ok()) return status;
-        for (const auto &c : left.schema.columns) {
-            combined_cols.push_back({left.alias, left.table_name, c});
+        for (std::size_t ci = 0; ci < left.schema.columns.size(); ++ci) {
+            sql::ColumnExtDef ext = ci < left.col_exts.size() ? left.col_exts[ci] : sql::ColumnExtDef{};
+            combined_cols.push_back({left.alias, left.table_name, left.schema.columns[ci], std::move(ext)});
         }
         joined_rows = std::move(left.rows);
 
@@ -1407,8 +1633,9 @@ Status execute_select_single(QueryContext &qctx,
             if (!status.ok()) return status;
             const std::size_t left_width = combined_cols.size();
             const std::size_t right_width = right.schema.columns.size();
-            for (const auto &c : right.schema.columns) {
-                combined_cols.push_back({right.alias, right.table_name, c});
+            for (std::size_t ci = 0; ci < right.schema.columns.size(); ++ci) {
+                sql::ColumnExtDef ext = ci < right.col_exts.size() ? right.col_exts[ci] : sql::ColumnExtDef{};
+                combined_cols.push_back({right.alias, right.table_name, right.schema.columns[ci], std::move(ext)});
             }
 
             std::vector<std::vector<Value>> next_rows;
@@ -1698,6 +1925,19 @@ Status execute_select_single(QueryContext &qctx,
                 std::int64_t isum = 0;
                 double dsum = 0.0;
                 bool any_double = false;
+                bool is_dec_agg = false;
+                std::uint8_t dec_prec = 18U, dec_scale = 2U;
+                if (ae->args[0]->kind == Expr::Kind::ColumnRef) {
+                    std::size_t aidx = 0;
+                    if (resolve_combined_column(combined_cols, ae->args[0]->qualifier, ae->args[0]->column, aidx).ok() &&
+                        combined_cols[aidx].ext_def.logical_type == sql::LogicalType::Decimal) {
+                        is_dec_agg = true;
+                        dec_prec = combined_cols[aidx].ext_def.precision;
+                        dec_scale = combined_cols[aidx].ext_def.scale;
+                    }
+                }
+                __int128 dec_sum = 0;
+                std::optional<__int128> dec_best;
                 std::optional<Value> best;
                 for (const std::size_t ri : grp) {
                     EvalScope sc{&combined_cols, &filtered_rows[ri], outer, nullptr, nullptr};
@@ -1707,6 +1947,20 @@ Status execute_select_single(QueryContext &qctx,
                     if (is_null_val(v)) continue;
                     if (ae->distinct && !distinct_keys.insert(value_key(v)).second) continue;
                     ++cnt;
+                    if (is_dec_agg) {
+                        __int128 dv = 0;
+                        status = sql_meta::parse_decimal(v, 18U, dec_scale, dv);
+                        if (!status.ok()) return status;
+                        if (fn == AggregateFunc::Sum || fn == AggregateFunc::Avg) dec_sum += dv;
+                        else if (fn == AggregateFunc::Min || fn == AggregateFunc::Max) {
+                            if (!dec_best || (fn == AggregateFunc::Min && dv < *dec_best) ||
+                                (fn == AggregateFunc::Max && dv > *dec_best)) {
+                                dec_best = dv;
+                                best = v;
+                            }
+                        }
+                        continue;
+                    }
                     if (fn == AggregateFunc::Sum || fn == AggregateFunc::Avg) {
                         if (const auto *iv = std::get_if<std::int64_t>(&v)) {
                             isum += *iv;
@@ -1730,6 +1984,14 @@ Status execute_select_single(QueryContext &qctx,
                 }
                 if (fn == AggregateFunc::Count) agg_map[ae] = cnt;
                 else if (cnt == 0) agg_map[ae] = std::monostate{};
+                else if (is_dec_agg) {
+                    (void)dec_prec;
+                    if (fn == AggregateFunc::Sum) agg_map[ae] = sql_meta::format_decimal(dec_sum, dec_scale);
+                    else if (fn == AggregateFunc::Avg) {
+                        agg_map[ae] = static_cast<double>(dec_sum) /
+                                      (static_cast<double>(sql_meta::pow10_i128(dec_scale)) * static_cast<double>(cnt));
+                    } else agg_map[ae] = *best;
+                }
                 else if (fn == AggregateFunc::Avg) agg_map[ae] = dsum / static_cast<double>(cnt);
                 else if (fn == AggregateFunc::Sum) agg_map[ae] = any_double ? Value{dsum} : Value{isum};
                 else agg_map[ae] = *best;
@@ -1991,7 +2253,22 @@ Status execute_select_single(QueryContext &qctx,
                         return nf ? na : nb;
                     }
                     if (na && nb) continue;
-                    const int cmp = compare_values_order(va, vb);
+                    int cmp = 0;
+                    bool dec_compared = false;
+                    if (select.order_by[k].expr && select.order_by[k].expr->kind == Expr::Kind::ColumnRef) {
+                        std::size_t oidx = 0;
+                        if (resolve_combined_column(combined_cols, select.order_by[k].expr->qualifier,
+                                                    select.order_by[k].expr->column, oidx).ok() &&
+                            combined_cols[oidx].ext_def.logical_type == sql::LogicalType::Decimal) {
+                            __int128 da = 0, db = 0;
+                            if (sql_meta::parse_decimal(va, 18U, combined_cols[oidx].ext_def.scale, da).ok() &&
+                                sql_meta::parse_decimal(vb, 18U, combined_cols[oidx].ext_def.scale, db).ok()) {
+                                cmp = (da < db) ? -1 : (da > db ? 1 : 0);
+                                dec_compared = true;
+                            }
+                        }
+                    }
+                    if (!dec_compared) cmp = compare_values_order(va, vb);
                     if (cmp != 0) return select.order_by[k].desc ? (cmp > 0) : (cmp < 0);
                 }
                 return false;
@@ -2266,6 +2543,48 @@ Status Database::execute_explain_locked(MvccTransaction &tx,
     return Status::Ok();
 }
 
+Status Database::eval_row_check_locked(MvccTransaction &tx,
+                                        const TableSchema &table,
+                                        const std::vector<Value> &row,
+                                        std::string_view check_sql,
+                                        bool &out_passed) {
+    sql::Statement stmt;
+    auto st = sql::parse("SELECT " + std::string(check_sql), stmt);
+    if (!st.ok()) return st;
+    const auto *sel = std::get_if<sql::Select>(&stmt);
+    if (!sel || sel->items.size() != 1U || !sel->items[0].expr) {
+        return error(UGARIT_ERR_INVALID_ARG, "Invalid CHECK constraint expression");
+    }
+    sql_meta::TableExtendedMeta meta;
+    st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    if (!st.ok()) return st;
+    std::vector<CombinedCol> cols;
+    cols.reserve(table.columns.size());
+    for (std::size_t i = 0; i < table.columns.size(); ++i) {
+        sql::ColumnExtDef ext = i < meta.columns.size() ? meta.columns[i] : sql::ColumnExtDef{};
+        cols.push_back({table.name, table.name, table.columns[i], std::move(ext)});
+    }
+    CteEnv empty_ctes;
+    QueryContext qctx{
+        *this, *store_, *catalog_, tx, {}, true, std::numeric_limits<std::size_t>::max(), empty_ctes,
+        [&](std::string_view tn, TableStorageKind &okind) -> Status {
+            return get_table_storage_kind_locked(tx, tn, okind);
+        },
+        [&](std::string_view fn_name, const std::vector<Value> &fargs, QueryResult &fn_out) -> Status {
+            return call_routine_as(tx, sql::RoutineKind::Function, fn_name, fargs,
+                                   {}, true, 0U, fn_out, std::numeric_limits<std::size_t>::max());
+        }};
+    EvalScope sc{&cols, &row, nullptr, nullptr, nullptr};
+    Value res;
+    st = eval_expr(qctx, sc, *sel->items[0].expr, 0U, res);
+    if (!st.ok()) return st;
+    if (is_null_val(res)) {
+        out_passed = true; // SQL CHECK passes when UNKNOWN
+        return Status::Ok();
+    }
+    return to_bool(res, out_passed);
+}
+
 Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                                               const sql::Statement &statement,
                                               QueryResult &out,
@@ -2286,9 +2605,16 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     status = get_table_storage_kind_locked(tx, table.name, kind);
     if (!status.ok()) return status;
 
+    sql_meta::TableExtendedMeta tmeta;
+    status = sql_meta::load_table_meta(*store_, tx, table.name, tmeta);
+    if (!status.ok()) return status;
+
     std::vector<CombinedCol> cols;
     cols.reserve(table.columns.size());
-    for (const auto &c : table.columns) cols.push_back({table.name, table.name, c});
+    for (std::size_t i = 0; i < table.columns.size(); ++i) {
+        sql::ColumnExtDef ext = i < tmeta.columns.size() ? tmeta.columns[i] : sql::ColumnExtDef{};
+        cols.push_back({table.name, table.name, table.columns[i], std::move(ext)});
+    }
 
     CteEnv empty_ctes;
     QueryContext qctx{
@@ -2305,13 +2631,16 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                                    caller_user, caller_is_admin, 0U, fn_out, result_budget);
         }};
 
-    auto coerce_cell = [](const ColumnDef &col, const Value &v, Value &out_val) -> Status {
+    auto coerce_cell = [](const ColumnDef &col, const sql::ColumnExtDef &ext, const Value &v, Value &out_val) -> Status {
         if (is_null_val(v)) {
             if (!col.nullable || col.primary_key) {
                 return error(UGARIT_ERR_INVALID_ARG, "Column " + col.name + " requires a non-NULL value");
             }
             out_val = std::monostate{};
             return Status::Ok();
+        }
+        if (ext.logical_type != sql::LogicalType::Native) {
+            return sql_meta::normalize_logical_value(ext, v, out_val);
         }
         switch (col.type) {
         case ColumnType::INT64:
@@ -2339,8 +2668,8 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
         status = col_store.export_rows(tx, table, rows);
         if (!status.ok()) return status;
 
-        std::vector<std::string> del_ids;
-        std::vector<std::pair<std::string, std::vector<Value>>> upd_rows;
+        std::vector<std::pair<std::string, std::vector<Value>>> del_items;
+        std::vector<std::tuple<std::string, std::vector<Value>, std::vector<Value>>> upd_items;
         for (const auto &[rid, cells] : rows) {
             EvalScope sc{&cols, &cells, nullptr, nullptr, nullptr};
             if (where_expr) {
@@ -2351,8 +2680,8 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                 if (is_null_val(cond) || !to_bool(cond, b).ok() || !b) continue;
             }
             if (!is_update) {
-                del_ids.push_back(rid);
-                if (limit && del_ids.size() == *limit) break;
+                del_items.emplace_back(rid, cells);
+                if (limit && del_items.size() == *limit) break;
             } else {
                 const auto &upd = std::get<sql::Update>(statement);
                 std::vector<Value> next_cells = cells;
@@ -2367,16 +2696,58 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                     } else {
                         ev = a.value.value;
                     }
-                    status = coerce_cell(table.columns[cidx], ev, next_cells[cidx]);
+                    status = coerce_cell(table.columns[cidx], cols[cidx].ext_def, ev, next_cells[cidx]);
                     if (!status.ok()) return status;
                 }
-                upd_rows.emplace_back(rid, std::move(next_cells));
+                upd_items.emplace_back(rid, cells, std::move(next_cells));
             }
         }
         std::size_t affected = 0;
-        if (!is_update) status = col_store.delete_row_ids(tx, table, del_ids, affected);
-        else status = col_store.update_rows_by_id(tx, table, upd_rows, affected);
-        if (!status.ok()) { store_->abort(tx); return status; }
+        if (!is_update) {
+            for (const auto &[rid, old_cells] : del_items) {
+                status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Delete,
+                                              table, &old_cells, nullptr, caller_user, caller_is_admin, 0U);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                status = enforce_parent_fk_locked(tx, table, old_cells, true, caller_user, caller_is_admin, 0U);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                std::size_t one = 0;
+                status = col_store.delete_row_ids(tx, table, {rid}, one);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                const std::string comp_rid = sql_meta::encode_composite_tuple(old_cells);
+                status = update_composite_indexes_locked(tx, table, comp_rid, &old_cells, nullptr);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::After, sql::TriggerEvent::Delete,
+                                              table, &old_cells, nullptr, caller_user, caller_is_admin, 0U);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                affected += one;
+            }
+        } else {
+            for (auto &[rid, old_cells, next_cells] : upd_items) {
+                const std::string old_comp_rid = sql_meta::encode_composite_tuple(old_cells);
+                status = check_write_constraints_locked(tx, table, next_cells, old_comp_rid, true);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Update,
+                                              table, &old_cells, &next_cells, caller_user, caller_is_admin, 0U);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                bool pk_changed = false;
+                for (std::size_t ci = 0; ci < table.columns.size(); ++ci) {
+                    if (table.columns[ci].primary_key && old_cells[ci] != next_cells[ci]) { pk_changed = true; break; }
+                }
+                if (pk_changed) {
+                    status = enforce_parent_fk_locked(tx, table, old_cells, false, caller_user, caller_is_admin, 0U);
+                    if (!status.ok()) { store_->abort(tx); return status; }
+                }
+                std::size_t one = 0;
+                status = col_store.update_rows_by_id(tx, table, {{rid, next_cells}}, one);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                status = update_composite_indexes_locked(tx, table, old_comp_rid, &old_cells, &next_cells);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::After, sql::TriggerEvent::Update,
+                                              table, &old_cells, &next_cells, caller_user, caller_is_admin, 0U);
+                if (!status.ok()) { store_->abort(tx); return status; }
+                affected += one;
+            }
+        }
         out = QueryResult{{}, {}, affected};
         return Status::Ok();
     }
@@ -2412,6 +2783,11 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
             if (!status.ok()) { store_->abort(tx); return status; }
         }
         if (!is_update) {
+            status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Delete,
+                                          table, &cells, nullptr, caller_user, caller_is_admin, 0U);
+            if (!status.ok()) { store_->abort(tx); return status; }
+            status = enforce_parent_fk_locked(tx, table, cells, true, caller_user, caller_is_admin, 0U);
+            if (!status.ok()) { store_->abort(tx); return status; }
             for (const auto &[index, column, physical_name] : indexes) {
                 if (!is_null_val(cells[column])) {
                     const auto ikey = framework::Catalog::encode_index_key(
@@ -2422,6 +2798,12 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                 }
             }
             status = store_->del(tx, entry.key);
+            if (!status.ok()) { store_->abort(tx); return status; }
+            const std::string comp_rid = sql_meta::encode_composite_tuple(cells);
+            status = update_composite_indexes_locked(tx, table, comp_rid, &cells, nullptr);
+            if (!status.ok()) { store_->abort(tx); return status; }
+            status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::After, sql::TriggerEvent::Delete,
+                                          table, &cells, nullptr, caller_user, caller_is_admin, 0U);
             if (!status.ok()) { store_->abort(tx); return status; }
             ++affected;
             if (limit && affected == *limit) break;
@@ -2439,13 +2821,21 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                 } else {
                     ev = a.value.value;
                 }
-                status = coerce_cell(table.columns[cidx], ev, cells[cidx]);
+                status = coerce_cell(table.columns[cidx], cols[cidx].ext_def, ev, cells[cidx]);
                 if (!status.ok()) { store_->abort(tx); return status; }
             }
+            const std::string old_comp_rid = sql_meta::encode_composite_tuple(prior_cells);
+            status = check_write_constraints_locked(tx, table, cells, old_comp_rid, true);
+            if (!status.ok()) { store_->abort(tx); return status; }
+            status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Update,
+                                          table, &prior_cells, &cells, caller_user, caller_is_admin, 0U);
+            if (!status.ok()) { store_->abort(tx); return status; }
             std::string new_key = entry.key;
             if (primary != table.columns.end()) {
                 const auto pk_idx = static_cast<std::size_t>(primary - table.columns.begin());
                 if (cells[pk_idx] != prior_cells[pk_idx]) {
+                    status = enforce_parent_fk_locked(tx, table, prior_cells, false, caller_user, caller_is_admin, 0U);
+                    if (!status.ok()) { store_->abort(tx); return status; }
                     new_key = row_pfx + sql_storage::key_suffix(cells[pk_idx]);
                     bool found = false;
                     Bytes existing;
@@ -2492,6 +2882,11 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                     if (!status.ok()) { store_->abort(tx); return status; }
                 }
             }
+            status = update_composite_indexes_locked(tx, table, old_comp_rid, &prior_cells, &cells);
+            if (!status.ok()) { store_->abort(tx); return status; }
+            status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::After, sql::TriggerEvent::Update,
+                                          table, &prior_cells, &cells, caller_user, caller_is_admin, 0U);
+            if (!status.ok()) { store_->abort(tx); return status; }
             ++affected;
         }
     }

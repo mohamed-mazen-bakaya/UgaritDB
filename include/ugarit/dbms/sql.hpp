@@ -42,10 +42,34 @@ struct Predicate {
     std::optional<Name> qualifier = std::nullopt;
 };
 
+enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3 };
+enum class OnDeleteAction : std::uint8_t { Restrict = 0, Cascade = 1 };
+
+struct ColumnExtDef {
+    std::string name;
+    LogicalType logical_type = LogicalType::Native;
+    std::uint8_t precision = 0;
+    std::uint8_t scale = 0;
+    std::optional<Literal> default_value;
+    std::string check_sql;
+};
+
+struct ForeignKeyDef {
+    std::string name;
+    std::vector<std::string> columns;
+    std::string ref_table;
+    std::vector<std::string> ref_columns;
+    OnDeleteAction on_delete = OnDeleteAction::Restrict;
+};
+
 struct CreateTable {
     Name table;
     std::vector<framework::ColumnDef> columns;
     ugarit::dbms::TableStorageKind storage_kind = ugarit::dbms::TableStorageKind::Column;
+    std::vector<ColumnExtDef> column_ext{};
+    std::vector<std::string> composite_pk{};
+    std::vector<ForeignKeyDef> foreign_keys{};
+    std::vector<std::string> table_checks{};
 };
 
 struct DropTable {
@@ -57,12 +81,63 @@ struct AlterTableStorage {
     ugarit::dbms::TableStorageKind storage_kind = ugarit::dbms::TableStorageKind::Column;
 };
 
+struct AlterTableAddColumn {
+    Name table;
+    framework::ColumnDef column;
+    ColumnExtDef column_ext;
+    std::optional<ForeignKeyDef> fk;
+};
+
+struct AlterTableDropColumn {
+    Name table;
+    Name column;
+};
+
 struct CreateIndex {
     Name name;
     Name table;
     Name column;
     bool unique;
+    std::vector<Name> columns{};
 };
+
+struct CreateView {
+    Name name;
+    std::string select_sql;
+    bool replace = false;
+};
+
+struct DropView {
+    Name name;
+};
+
+enum class TriggerTiming : std::uint8_t { Before = 0, After = 1 };
+enum class TriggerEvent : std::uint8_t { Insert = 0, Update = 1, Delete = 2 };
+
+struct CreateTrigger {
+    Name name;
+    Name table;
+    TriggerTiming timing = TriggerTiming::After;
+    TriggerEvent event = TriggerEvent::Insert;
+    std::string definer;
+    std::string body;
+    bool replace = false;
+};
+
+struct DropTrigger {
+    Name name;
+    std::optional<Name> table;
+};
+
+struct CopyTable {
+    Name table;
+    std::vector<Name> columns;
+    std::string path;
+    bool from_file = true;
+    bool header = false;
+};
+
+struct ShowTables {};
 
 struct DropIndex {
     Name name;
@@ -314,7 +389,8 @@ struct ChangeRoutinePrivilege {
 using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select, Insert, RoutineSignature, DropRoutine,
                                CallRoutine, ChangeRoutinePrivilege, Update, Delete, CreateIndex, DropIndex, CreateUser,
                                CreateRole, ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole,
-                               Explain>;
+                               Explain, AlterTableAddColumn, AlterTableDropColumn, CreateView, DropView,
+                               CreateTrigger, DropTrigger, CopyTable, ShowTables>;
 
 // Parses one statement. The output is replaced only on success.
 [[nodiscard]] framework::Status parse(std::string_view input, Statement &out);

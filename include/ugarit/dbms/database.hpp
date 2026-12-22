@@ -275,6 +275,49 @@ private:
     framework::Status stage_drop_table(framework::MvccTransaction &tx, const sql::DropTable &drop);
     framework::Status stage_create_index(framework::MvccTransaction &tx, const sql::CreateIndex &index);
     framework::Status stage_drop_index(framework::MvccTransaction &tx, const sql::DropIndex &index);
+    framework::Status stage_alter_add_column(framework::MvccTransaction &tx, const sql::AlterTableAddColumn &alter);
+    framework::Status stage_alter_drop_column(framework::MvccTransaction &tx, const sql::AlterTableDropColumn &alter);
+    framework::Status stage_create_view(framework::MvccTransaction &tx, const sql::CreateView &view);
+    framework::Status stage_drop_view(framework::MvccTransaction &tx, const sql::DropView &view);
+    framework::Status stage_create_trigger(framework::MvccTransaction &tx, const sql::CreateTrigger &trig);
+    framework::Status stage_drop_trigger(framework::MvccTransaction &tx, const sql::DropTrigger &trig);
+    framework::Status execute_copy_locked(framework::MvccTransaction &tx,
+                                          const sql::CopyTable &copy,
+                                          sql::QueryResult &out,
+                                          std::string_view caller_user,
+                                          bool caller_is_admin);
+    framework::Status fire_triggers_locked(framework::MvccTransaction &tx,
+                                           std::string_view table_name,
+                                           sql::TriggerTiming timing,
+                                           sql::TriggerEvent event,
+                                           const framework::TableSchema &schema,
+                                           const std::vector<sql::Value> *old_row,
+                                           const std::vector<sql::Value> *new_row,
+                                           std::string_view caller_user,
+                                           bool caller_is_admin,
+                                           std::size_t depth);
+    framework::Status check_write_constraints_locked(framework::MvccTransaction &tx,
+                                                     const framework::TableSchema &table,
+                                                     std::vector<sql::Value> &row,
+                                                     std::string_view self_rid,
+                                                     bool is_update);
+    framework::Status enforce_parent_fk_locked(framework::MvccTransaction &tx,
+                                               const framework::TableSchema &parent,
+                                               const std::vector<sql::Value> &old_row,
+                                               bool is_delete,
+                                               std::string_view caller_user,
+                                               bool caller_is_admin,
+                                               std::size_t depth);
+    framework::Status update_composite_indexes_locked(framework::MvccTransaction &tx,
+                                                      const framework::TableSchema &table,
+                                                      std::string_view rid,
+                                                      const std::vector<sql::Value> *old_row,
+                                                      const std::vector<sql::Value> *new_row);
+    framework::Status eval_row_check_locked(framework::MvccTransaction &tx,
+                                            const framework::TableSchema &table,
+                                            const std::vector<sql::Value> &row,
+                                            std::string_view check_sql,
+                                            bool &out_passed);
 
     framework::Status reclaim_dropped_tables_locked(std::size_t max_batches, std::size_t *out_batches);
     void run_reclamation(std::stop_token stop);

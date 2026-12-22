@@ -2,6 +2,7 @@
 #include "ugarit/dbms/ugaritscript.hpp"
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
+#include "sql_table_meta.hpp"
 
 #include <algorithm>
 #include <array>
@@ -469,7 +470,9 @@ void collect_row_accesses(const sql::Statement &statement, std::vector<RowAccess
 }
 
 Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
-                      std::string_view username, const std::vector<RowAccess> &accesses) {
+                      std::string_view username, const std::vector<RowAccess> &accesses,
+                      std::size_t depth = 0) {
+    if (depth > 8U) return error(UGARIT_ERR_PERMISSION_DENIED, "View authorization depth exceeded");
     const auto prefix = member_prefix(username);
     std::vector<framework::MvccRow> memberships;
     auto status = store.scan_prefix(tx, prefix, &memberships);
@@ -477,8 +480,28 @@ Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const f
 
     for (const auto &access : accesses) {
         if (access.table == nullptr) continue;
+        if (access.table->text.starts_with("information_schema.")) continue;
         framework::TableSchema table;
         status = catalog.get_table(tx, access.table->text, &table);
+        if (status.code == UGARIT_ERR_NOT_FOUND) {
+            bool vfound = false;
+            Bytes vbytes;
+            auto vst = store.get(tx, sql_meta::view_key(access.table->text), &vfound, &vbytes);
+            if (!vst.ok()) return vst;
+            if (vfound) {
+                sql_meta::StoredView sv;
+                vst = sql_meta::decode_view(vbytes, access.table->text, sv);
+                if (!vst.ok()) return vst;
+                sql::Statement vstmt;
+                vst = sql::parse(sv.select_sql, vstmt);
+                if (!vst.ok()) return vst;
+                std::vector<RowAccess> view_accesses;
+                collect_select_accesses(std::get<sql::Select>(vstmt), {}, view_accesses);
+                vst = authorize_rows(store, tx, catalog, username, view_accesses, depth + 1);
+                if (!vst.ok()) return vst;
+                continue;
+            }
+        }
         if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_INVALID_ARG) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
         }
@@ -659,7 +682,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         return error(UGARIT_ERR_INVALID_ARG, "A password may only accompany CREATE USER or ALTER USER");
     }
     const bool is_read_query = std::holds_alternative<sql::Select>(statement) ||
-                               std::holds_alternative<sql::Explain>(statement);
+                               std::holds_alternative<sql::Explain>(statement) ||
+                               std::holds_alternative<sql::ShowTables>(statement);
     std::vector<RowAccess> accesses;
     collect_row_accesses(statement, accesses);
     if (accesses.empty() && !is_read_query) {
@@ -748,8 +772,14 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         status = change_privileges(*store_, tx, *catalog_, *grant);
     } else if (const auto *rgrant = std::get_if<sql::ChangeRoutinePrivilege>(&statement)) {
         status = change_routine_privilege(*store_, tx, *rgrant);
+    } else if (const auto *copy = std::get_if<sql::CopyTable>(&statement)) {
+        status = execute_copy_locked(tx, *copy, result, session.username_, user.admin);
+        if (!status.ok()) store_->abort(tx);
     } else if (auto *routine_sig = std::get_if<sql::RoutineSignature>(&statement)) {
         routine_sig->definer = session.username_;
+        status = execute_ddl_locked(tx, statement);
+    } else if (auto *trig_sig = std::get_if<sql::CreateTrigger>(&statement)) {
+        trig_sig->definer = session.username_;
         status = execute_ddl_locked(tx, statement);
     } else {
         status = execute_ddl_locked(tx, statement);
@@ -758,7 +788,10 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     status = store_->commit(tx);
     if (status.ok()) {
         out = std::move(result);
-        if (std::holds_alternative<sql::DropTable>(statement) || std::holds_alternative<sql::DropIndex>(statement)) {
+        if (std::holds_alternative<sql::DropTable>(statement) ||
+            std::holds_alternative<sql::DropIndex>(statement) ||
+            std::holds_alternative<sql::AlterTableAddColumn>(statement) ||
+            std::holds_alternative<sql::AlterTableDropColumn>(statement)) {
             (void)reclaim_dropped_tables_locked(1U, nullptr);
         }
     }

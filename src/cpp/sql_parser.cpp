@@ -294,6 +294,44 @@ private:
         return result;
     }
 
+    ColumnType parse_column_type(ColumnExtDef &ext) {
+        if (accept("decimal") || accept("numeric")) {
+            std::uint8_t prec = 18U;
+            std::uint8_t sc = 2U;
+            if (accept(Kind::Left)) {
+                const auto p = row_count("DECIMAL precision");
+                if (p < 1U || p > 18U) {
+                    throw ParseError{current_.offset, "DECIMAL precision must be between 1 and 18"};
+                }
+                prec = static_cast<std::uint8_t>(p);
+                if (accept(Kind::Comma)) {
+                    const auto s = row_count("DECIMAL scale");
+                    if (s > p) {
+                        throw ParseError{current_.offset, "DECIMAL scale cannot exceed precision"};
+                    }
+                    sc = static_cast<std::uint8_t>(s);
+                } else {
+                    sc = 0U;
+                }
+                expect(Kind::Right, "')'");
+            }
+            ext.logical_type = LogicalType::Decimal;
+            ext.precision = prec;
+            ext.scale = sc;
+            return ColumnType::TEXT;
+        }
+        if (accept("date")) {
+            ext.logical_type = LogicalType::Date;
+            return ColumnType::TEXT;
+        }
+        if (accept("timestamp")) {
+            ext.logical_type = LogicalType::Timestamp;
+            return ColumnType::TEXT;
+        }
+        ext.logical_type = LogicalType::Native;
+        return type();
+    }
+
     ColumnType type() {
         if (accept("bigint") || accept("integer")) return ColumnType::INT64;
         if (accept("double")) {
@@ -361,6 +399,11 @@ private:
         if (accept("grant")) return change_grant(false);
         if (accept("revoke")) return change_grant(true);
         if (accept("call")) return call_routine();
+        if (accept("show")) {
+            expect("tables");
+            return ShowTables{};
+        }
+        if (accept("copy")) return copy_table();
         if (accept("explain")) return Explain{std::make_shared<Select>(explain_target())};
         if (accept("with")) return with_select();
         if (accept("select")) return select();
@@ -382,6 +425,13 @@ private:
             if (accept("role")) return DropRole{name()};
             if (accept("procedure")) return DropRoutine{RoutineKind::Procedure, name()};
             if (accept("function")) return DropRoutine{RoutineKind::Function, name()};
+            if (accept("view")) return DropView{name()};
+            if (accept("trigger")) {
+                auto tname = name();
+                std::optional<Name> tbl;
+                if (accept("on")) tbl = name();
+                return DropTrigger{std::move(tname), std::move(tbl)};
+            }
             if (accept("index")) {
                 auto index = name();
                 expect("on");
@@ -398,8 +448,10 @@ private:
             }
             if (accept("procedure")) return routine(RoutineKind::Procedure, replace);
             if (accept("function")) return routine(RoutineKind::Function, replace);
+            if (accept("view")) return create_view(replace);
+            if (accept("trigger")) return create_trigger(replace);
             if (replace) {
-                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE and FUNCTION"};
+                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, and TRIGGER"};
             }
             if (accept("user")) {
                 auto user = declared_name();
@@ -415,9 +467,13 @@ private:
                 expect("on");
                 auto table = name();
                 expect(Kind::Left, "'('");
-                auto column = name();
+                std::vector<Name> cols;
+                do {
+                    cols.push_back(name());
+                } while (accept(Kind::Comma));
                 expect(Kind::Right, "')'");
-                return CreateIndex{std::move(index), std::move(table), std::move(column), unique};
+                Name first_col = cols.front();
+                return CreateIndex{std::move(index), std::move(table), std::move(first_col), unique, std::move(cols)};
             }
             auto storage_kind = ugarit::dbms::TableStorageKind::Column;
             if (accept("row")) {
@@ -431,11 +487,26 @@ private:
         if (accept("alter")) {
             if (accept("table")) {
                 auto table = name();
+                if (accept("add")) {
+                    (void)accept("column");
+                    auto col = declared_name();
+                    ColumnExtDef ext;
+                    ext.name = col.text;
+                    auto ctype = parse_column_type(ext);
+                    framework::ColumnDef def{std::move(col.text), ctype};
+                    std::optional<ForeignKeyDef> fk;
+                    parse_column_modifiers(def, ext, fk, table.text);
+                    return AlterTableAddColumn{std::move(table), std::move(def), std::move(ext), std::move(fk)};
+                }
+                if (accept("drop")) {
+                    (void)accept("column");
+                    return AlterTableDropColumn{std::move(table), name()};
+                }
                 expect("convert");
                 expect("to");
                 if (accept("row")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Row};
                 if (accept("column")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Column};
-                expected("ROW or COLUMN");
+                expected("ROW, COLUMN, ADD, or DROP");
             }
             expect("user");
             auto user = name();
@@ -482,32 +553,246 @@ private:
         return ChangeTablePrivileges{std::move(table), name(), privileges, revoke};
     }
 
+    void parse_column_modifiers(framework::ColumnDef &def,
+                                ColumnExtDef &ext,
+                                std::optional<ForeignKeyDef> &fk_out,
+                                std::string_view /*table_name*/) {
+        while (current_.kind == Kind::Word) {
+            if (accept("not")) {
+                expect("null");
+                def.nullable = false;
+            } else if (accept("primary")) {
+                expect("key");
+                def.primary_key = true;
+                def.nullable = false;
+            } else if (accept("default")) {
+                ext.default_value = literal();
+            } else if (accept("check")) {
+                const auto lp = current_.offset;
+                expect(Kind::Left, "'('");
+                const std::size_t expr_start = lp + 1U;
+                (void)parse_expr();
+                if (current_.kind != Kind::Right) expected("')'");
+                const std::size_t expr_end = current_.offset;
+                (void)take();
+                ext.check_sql = std::string(lexer_.input().substr(expr_start, expr_end - expr_start));
+            } else if (accept("references")) {
+                ForeignKeyDef fk;
+                fk.columns.push_back(def.name);
+                fk.ref_table = name().text;
+                if (accept(Kind::Left)) {
+                    fk.ref_columns.push_back(name().text);
+                    expect(Kind::Right, "')'");
+                }
+                if (accept("on")) {
+                    expect("delete");
+                    if (accept("cascade")) fk.on_delete = OnDeleteAction::Cascade;
+                    else {
+                        expect("restrict");
+                        fk.on_delete = OnDeleteAction::Restrict;
+                    }
+                }
+                fk_out = std::move(fk);
+            } else {
+                break;
+            }
+        }
+    }
+
     CreateTable create_table(ugarit::dbms::TableStorageKind storage_kind) {
         CreateTable result{declared_name(), {}, storage_kind};
         expect(Kind::Left, "'('");
         std::unordered_set<std::string> seen;
         bool have_primary_key = false;
         do {
+            if (current_.kind == Kind::Word &&
+                (current_.text == "constraint" || current_.text == "primary" ||
+                 current_.text == "foreign" || current_.text == "check")) {
+                std::string cname;
+                if (accept("constraint")) cname = declared_name().text;
+                if (accept("primary")) {
+                    expect("key");
+                    if (have_primary_key || !result.composite_pk.empty()) {
+                        throw ParseError{current_.offset, "Multiple primary keys"};
+                    }
+                    expect(Kind::Left, "'('");
+                    std::vector<std::string> pk_cols;
+                    do {
+                        pk_cols.push_back(name().text);
+                    } while (accept(Kind::Comma));
+                    expect(Kind::Right, "')'");
+                    if (pk_cols.size() == 1U) {
+                        bool matched = false;
+                        for (auto &c : result.columns) {
+                            if (c.name == pk_cols[0]) {
+                                c.primary_key = true;
+                                c.nullable = false;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if (!matched) throw ParseError{current_.offset, "Unknown PRIMARY KEY column " + pk_cols[0]};
+                        have_primary_key = true;
+                    } else {
+                        for (const auto &pkc : pk_cols) {
+                            bool matched = false;
+                            for (auto &c : result.columns) {
+                                if (c.name == pkc) {
+                                    c.nullable = false;
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                            if (!matched) throw ParseError{current_.offset, "Unknown PRIMARY KEY column " + pkc};
+                        }
+                        result.composite_pk = std::move(pk_cols);
+                        have_primary_key = true;
+                    }
+                } else if (accept("foreign")) {
+                    expect("key");
+                    ForeignKeyDef fk;
+                    fk.name = std::move(cname);
+                    expect(Kind::Left, "'('");
+                    do {
+                        fk.columns.push_back(name().text);
+                    } while (accept(Kind::Comma));
+                    expect(Kind::Right, "')'");
+                    expect("references");
+                    fk.ref_table = name().text;
+                    if (accept(Kind::Left)) {
+                        do {
+                            fk.ref_columns.push_back(name().text);
+                        } while (accept(Kind::Comma));
+                        expect(Kind::Right, "')'");
+                    }
+                    if (accept("on")) {
+                        expect("delete");
+                        if (accept("cascade")) fk.on_delete = OnDeleteAction::Cascade;
+                        else {
+                            expect("restrict");
+                            fk.on_delete = OnDeleteAction::Restrict;
+                        }
+                    }
+                    result.foreign_keys.push_back(std::move(fk));
+                } else if (accept("check")) {
+                    const auto lp = current_.offset;
+                    expect(Kind::Left, "'('");
+                    const std::size_t expr_start = lp + 1U;
+                    (void)parse_expr();
+                    if (current_.kind != Kind::Right) expected("')'");
+                    const std::size_t expr_end = current_.offset;
+                    (void)take();
+                    result.table_checks.push_back(std::string(lexer_.input().substr(expr_start, expr_end - expr_start)));
+                } else {
+                    expected("PRIMARY KEY, FOREIGN KEY, or CHECK");
+                }
+                continue;
+            }
+
             auto column = declared_name();
             if (!seen.insert(column.text).second) {
                 throw ParseError{column.offset, "Duplicate column " + column.text};
             }
-            framework::ColumnDef definition{std::move(column.text), type()};
-            if (accept("not")) {
-                expect("null");
-                definition.nullable = false;
-            }
-            if (accept("primary")) {
-                expect("key");
-                if (have_primary_key) throw ParseError{column.offset, "Multiple primary keys"};
+            ColumnExtDef ext;
+            ext.name = column.text;
+            const auto ctype = parse_column_type(ext);
+            framework::ColumnDef definition{std::move(column.text), ctype};
+            std::optional<ForeignKeyDef> col_fk;
+            parse_column_modifiers(definition, ext, col_fk, result.table.text);
+            if (definition.primary_key) {
+                if (have_primary_key || !result.composite_pk.empty()) {
+                    throw ParseError{column.offset, "Multiple primary keys"};
+                }
                 have_primary_key = true;
-                definition.primary_key = true;
-                definition.nullable = false;
             }
+            if (col_fk) result.foreign_keys.push_back(std::move(*col_fk));
             result.columns.push_back(std::move(definition));
+            result.column_ext.push_back(std::move(ext));
         } while (accept(Kind::Comma));
         expect(Kind::Right, "')'");
         return result;
+    }
+
+    CreateView create_view(bool replace) {
+        auto vname = declared_name();
+        expect("as");
+        const std::size_t sel_start = current_.offset;
+        if (accept("with")) (void)with_select();
+        else {
+            expect("select");
+            (void)select();
+        }
+        const std::size_t sel_end = (current_.kind == Kind::Semicolon || current_.kind == Kind::End)
+                                        ? current_.offset
+                                        : lexer_.input().size();
+        return CreateView{std::move(vname), std::string(lexer_.input().substr(sel_start, sel_end - sel_start)), replace};
+    }
+
+    CreateTrigger create_trigger(bool replace) {
+        CreateTrigger trig;
+        trig.name = declared_name();
+        trig.replace = replace;
+        if (accept("before")) trig.timing = TriggerTiming::Before;
+        else {
+            expect("after");
+            trig.timing = TriggerTiming::After;
+        }
+        if (accept("insert")) trig.event = TriggerEvent::Insert;
+        else if (accept("update")) trig.event = TriggerEvent::Update;
+        else {
+            expect("delete");
+            trig.event = TriggerEvent::Delete;
+        }
+        expect("on");
+        trig.table = name();
+        if (accept("for")) {
+            expect("each");
+            expect("row");
+        }
+        if (accept("language")) expect("ugaritscript");
+        (void)accept("as");
+        if (current_.kind != Kind::Word || current_.text != "begin") expected("BEGIN");
+        const auto begin_tok = take();
+        const std::size_t body_start = begin_tok.offset + 5U;
+        std::size_t body_end = 0;
+        std::size_t after_end = 0;
+        (void)scan_script_body(lexer_.input(), body_start, body_end, after_end);
+        trig.body = std::string(lexer_.input().substr(body_start, body_end - body_start));
+        lexer_.reset_at(after_end);
+        current_ = lexer_.next();
+        return trig;
+    }
+
+    CopyTable copy_table() {
+        CopyTable cp;
+        cp.table = name();
+        if (accept(Kind::Left)) {
+            do {
+                cp.columns.push_back(name());
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        }
+        if (accept("from")) cp.from_file = true;
+        else {
+            expect("to");
+            cp.from_file = false;
+        }
+        if (current_.kind != Kind::String) expected("a file path string");
+        cp.path = take().text;
+        (void)accept("with");
+        if (accept(Kind::Left)) {
+            do {
+                if (accept("format")) expect("csv");
+                else if (accept("csv")) {}
+                else if (accept("header")) cp.header = true;
+                else expected("FORMAT CSV or HEADER");
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        } else {
+            (void)accept("csv");
+            if (accept("header")) cp.header = true;
+        }
+        return cp;
     }
 
     std::pair<std::optional<Name>, Name> qualified_name() {
@@ -1133,6 +1418,10 @@ private:
                 else result.table = Name{"__subquery", current_.offset};
             } else {
                 result.table = name();
+                if (accept(Kind::Dot)) {
+                    auto sub = name();
+                    result.table.text += "." + sub.text;
+                }
                 result.table_alias = optional_alias(true);
             }
 
@@ -1165,6 +1454,10 @@ private:
                     jc.table = jc.alias ? *jc.alias : Name{"__subquery", current_.offset};
                 } else {
                     jc.table = name();
+                    if (accept(Kind::Dot)) {
+                        auto sub = name();
+                        jc.table.text += "." + sub.text;
+                    }
                     jc.alias = optional_alias(true);
                 }
                 if (jc.kind != JoinKind::Cross) {
