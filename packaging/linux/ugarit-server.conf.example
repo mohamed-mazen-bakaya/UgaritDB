@@ -12,8 +12,9 @@ key = /etc/ugarit-dbms/tls/server.key
 client_cert_mode = none
 # client_ca = /etc/ugarit-dbms/tls/ca.crt
 
-# Operator account used to authorize the listener (pass password via --admin-password-stdin)
+# Operator account used to authorize the listener (mode 0600 owner-only secret file for systemd)
 admin_user = operator
+admin_password_file = /etc/ugarit-dbms/admin.secret
 
 # Keystore protection: auto | file0600
 keystore_mode = file0600

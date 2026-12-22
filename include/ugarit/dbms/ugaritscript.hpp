@@ -33,6 +33,8 @@ struct ScriptContext {
     std::function<framework::Status(sql::RoutineKind kind, std::string_view name,
                                     const std::vector<sql::Value> &args,
                                     sql::QueryResult &out, std::size_t depth)> call_nested;
+    std::function<framework::Status(sql::RoutineKind kind, std::string_view name,
+                                    sql::RoutineSignature &out)> get_routine_sig = nullptr;
 };
 
 [[nodiscard]] framework::Status execute_ugaritscript(

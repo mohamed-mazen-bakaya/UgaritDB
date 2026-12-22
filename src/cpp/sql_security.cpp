@@ -383,6 +383,7 @@ struct RowAccess {
 RowAccess row_access(const sql::Statement &statement) {
     constexpr auto select = static_cast<std::uint8_t>(TablePrivilege::Select);
     if (const auto *read = std::get_if<sql::Select>(&statement)) {
+        if (!read->has_from) return {};
         return {&read->table, select, false, read->join ? &read->join->table : nullptr};
     }
     if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
@@ -589,8 +590,10 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     if (!new_user_password.empty() && account == nullptr) {
         return error(UGARIT_ERR_INVALID_ARG, "A password may only accompany CREATE USER or ALTER USER");
     }
+    const auto *read_stmt = std::get_if<sql::Select>(&statement);
+    const bool tableless_select = (read_stmt != nullptr && !read_stmt->has_from);
     const auto access = row_access(statement);
-    if (access.table == nullptr) {
+    if (access.table == nullptr && !tableless_select) {
         read_lock.unlock();
         write_lock.lock();
         if (!open_ || session.database_scope_.lock() != session_scope_) {
@@ -606,12 +609,12 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     if (!status.ok()) return status;
 
     sql::QueryResult result;
-    if (access.table != nullptr) {
-        if (!user.admin) {
+    if (access.table != nullptr || tableless_select) {
+        if (access.table != nullptr && !user.admin) {
             status = authorize_rows(*store_, tx, *catalog_, session.username_, access);
             if (!status.ok()) return status;
         }
-        status = execute_dml_locked(tx, statement, result, result_budget);
+        status = execute_dml_locked(tx, statement, result, result_budget, session.username_, user.admin);
     } else if (const auto *call = std::get_if<sql::CallRoutine>(&statement)) {
         sql::RoutineSignature sig;
         status = get_routine_locked(tx, sql::RoutineKind::Procedure, call->routine.text, sig);
@@ -693,6 +696,13 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     return status;
 }
 
+Status Database::authorize_routine_execute_locked(const MvccTransaction &tx,
+                                                  std::string_view username,
+                                                  sql::RoutineKind kind,
+                                                  std::string_view routine_name) const {
+    return authorize_routine_execute(*store_, tx, username, kind, routine_name);
+}
+
 Status Database::call_routine_as(MvccTransaction &tx,
                                  sql::RoutineKind kind,
                                  std::string_view name,
@@ -718,26 +728,35 @@ Status Database::call_routine_as(MvccTransaction &tx,
         eff_admin = definer_rec.admin;
     }
 
-    ScriptContext ctx{*this, tx, eff_user, eff_admin, depth, 0U, ScriptLimits{}, nullptr, nullptr};
+    ScriptContext ctx{*this, tx, eff_user, eff_admin, depth, 0U, ScriptLimits{}, nullptr, nullptr, nullptr};
     ctx.limits.max_result_bytes = result_budget;
     ctx.exec_sql = [&](std::string_view stmt_sql, sql::QueryResult &stmt_out) -> Status {
         sql::Statement parsed;
         auto st = sql::parse(stmt_sql, parsed);
         if (!st.ok()) return st;
+        const auto *rsel = std::get_if<sql::Select>(&parsed);
+        const bool is_tableless = (rsel != nullptr && !rsel->has_from);
         const auto stmt_access = row_access(parsed);
-        if (stmt_access.table == nullptr) {
+        if (stmt_access.table == nullptr && !is_tableless) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Only SQL DML statements are permitted inside UgaritScript");
         }
-        if (!eff_admin) {
+        if (stmt_access.table != nullptr && !eff_admin) {
             st = authorize_rows(*store_, tx, *catalog_, eff_user, stmt_access);
             if (!st.ok()) return st;
         }
-        return execute_dml_locked(tx, parsed, stmt_out, result_budget);
+        return execute_dml_locked(tx, parsed, stmt_out, result_budget, eff_user, eff_admin);
     };
     ctx.call_nested = [&](sql::RoutineKind nkind, std::string_view nname,
                           const std::vector<sql::Value> &nargs, sql::QueryResult &nout,
                           std::size_t ndepth) -> Status {
+        if (!eff_admin) {
+            auto ast = authorize_routine_execute(*store_, tx, eff_user, nkind, nname);
+            if (!ast.ok()) return ast;
+        }
         return call_routine_as(tx, nkind, nname, nargs, eff_user, eff_admin, ndepth, nout, result_budget);
+    };
+    ctx.get_routine_sig = [&](sql::RoutineKind rkind, std::string_view rname, sql::RoutineSignature &out_sig) -> Status {
+        return get_routine_locked(tx, rkind, rname, out_sig);
     };
     return execute_ugaritscript(ctx, sig, args, out);
 }

@@ -402,18 +402,22 @@ Status Database::execute_dml(MvccTransaction &tx, std::string_view input, sql::Q
 }
 
 Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &statement, sql::QueryResult &out,
-                                    std::size_t result_budget) {
+                                    std::size_t result_budget,
+                                    std::string_view caller_user,
+                                    bool caller_is_admin) {
     Status status;
     if (const auto *select = std::get_if<sql::Select>(&statement)) {
         const bool needs_analytics =
+            !select->has_from ||
             select->join.has_value() ||
             !select->group_by.empty() ||
             (select->where && select->where->qualifier.has_value()) ||
             std::any_of(select->items.begin(), select->items.end(), [](const sql::SelectItem &item) {
-                return item.agg != sql::AggregateFunc::None || item.qualifier.has_value() || item.alias.has_value();
+                return item.agg != sql::AggregateFunc::None || item.qualifier.has_value() ||
+                       item.alias.has_value() || item.is_func_call;
             });
         if (needs_analytics) {
-            return execute_analytics_select_locked(tx, *select, out, result_budget);
+            return execute_analytics_select_locked(tx, *select, out, result_budget, caller_user, caller_is_admin);
         }
         sql::BoundSelect bound;
         status = sql::bind_select(*select, *catalog_, tx, bound);

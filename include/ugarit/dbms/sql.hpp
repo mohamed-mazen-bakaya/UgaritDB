@@ -107,11 +107,20 @@ struct ChangeTablePrivileges {
 enum class JoinKind { Inner, Left };
 enum class AggregateFunc { None, CountStar, Count, Sum, Min, Max, Avg };
 
+struct SelectArg {
+    bool is_column = false;
+    std::optional<Name> qualifier;
+    Name column;
+    Literal literal;
+};
+
 struct SelectItem {
     AggregateFunc agg = AggregateFunc::None;
     std::optional<Name> qualifier;
     Name column;
     std::optional<Name> alias;
+    bool is_func_call = false;
+    std::vector<SelectArg> func_args{};
 };
 
 struct JoinClause {
@@ -135,6 +144,7 @@ struct Select {
     std::vector<SelectItem> items{};
     std::optional<JoinClause> join = std::nullopt;
     std::vector<SelectItem> group_by{};
+    bool has_from = true;
 };
 
 struct Insert {
@@ -185,6 +195,7 @@ struct RoutineSignature {
     RoutineSecurity security = RoutineSecurity::Invoker;
     std::string definer;
     std::string body;
+    bool replace = false;
 };
 
 struct DropRoutine {

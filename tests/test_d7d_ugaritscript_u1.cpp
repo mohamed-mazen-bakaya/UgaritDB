@@ -238,12 +238,152 @@ void check_security_limits_and_recovery() {
     CHECK(reopened.close().ok());
 }
 
+void check_standard_sql_stdlib_and_inline_functions() {
+    fw::FaultFileSystem fs;
+    const auto cfg = make_fault_config(fs, "/d7d_stdlib");
+    CHECK(Database::init_fresh(cfg).ok());
+
+    Database db;
+    CHECK(db.open(cfg).ok());
+    CHECK(db.bootstrap_admin("admin", "AdminPass123!").ok());
+
+    SqlSession admin;
+    CHECK(db.authenticate("admin", "AdminPass123!", admin).ok());
+    sql::QueryResult res;
+
+    CHECK(db.execute_sql(admin, "CREATE USER bob", res, "BobPass12345!").ok());
+    CHECK(db.execute_sql(admin, "CREATE ROLE reader", res).ok());
+    CHECK(db.execute_sql(admin, "GRANT reader TO bob", res).ok());
+    CHECK(db.execute_sql(admin, "CREATE COLUMN TABLE orders (id BIGINT PRIMARY KEY, customer TEXT, amount BIGINT)", res).ok());
+    CHECK(db.execute_sql(admin, "INSERT INTO orders VALUES (1, '  Alice ', 100), (2, 'Bob', 250), (3, 'Charlie', 50)", res).ok());
+
+    // 1. String, Math, NULL, CASE, LIKE, Date/System functions
+    CHECK(db.execute_sql(admin,
+        "CREATE FUNCTION fmt_label (IN raw TEXT, IN amt BIGINT) RETURNS TEXT LANGUAGE UGARITSCRIPT AS "
+        "BEGIN "
+        "    DECLARE cleaned TEXT := UPPER(TRIM(COALESCE(raw, 'unknown'))); "
+        "    DECLARE tier TEXT := CASE "
+        "        WHEN amt >= 200 THEN 'VIP' "
+        "        WHEN amt >= 100 THEN 'STD' "
+        "        ELSE 'LOW' "
+        "    END; "
+        "    RETURN CONCAT_WS('-', cleaned, tier, LPAD(CAST(amt AS TEXT), 4, '0')); "
+        "END", res).ok());
+
+    // Test CREATE OR REPLACE FUNCTION + GRANT EXECUTE persistence
+    CHECK(db.execute_sql(admin, "GRANT EXECUTE ON FUNCTION fmt_label TO reader", res).ok());
+    CHECK(db.execute_sql(admin, "GRANT SELECT ON TABLE orders TO reader", res).ok());
+    CHECK(db.execute_sql(admin,
+        "CREATE OR REPLACE FUNCTION fmt_label (IN raw TEXT, IN amt BIGINT) RETURNS TEXT LANGUAGE UGARITSCRIPT AS "
+        "BEGIN "
+        "    DECLARE cleaned TEXT := UPPER(TRIM(COALESCE(NULLIF(raw, ''), 'unknown'))); "
+        "    DECLARE tier TEXT := CASE WHEN amt >= 200 THEN 'VIP' WHEN amt >= 100 THEN 'STD' ELSE 'LOW' END; "
+        "    RETURN CONCAT_WS(':', cleaned, tier, LPAD(CAST(amt AS TEXT), 4, '0')); "
+        "END", res).ok());
+
+    // Table-less SELECT fn(...) and table-backed SELECT id, fn(...) FROM orders
+    CHECK(db.execute_sql(admin, "SELECT fmt_label('  test ', 250) AS lbl", res).ok());
+    CHECK(res.rows.size() == 1 && std::get<std::string>(res.rows[0][0]) == "TEST:VIP:0250");
+
+    SqlSession bob;
+    CHECK(db.authenticate("bob", "BobPass12345!", bob).ok());
+    CHECK(db.execute_sql(bob, "SELECT id, fmt_label(customer, amount) AS tag FROM orders", res).ok());
+    CHECK(res.rows.size() == 3);
+    CHECK(std::get<std::string>(res.rows[0][1]) == "ALICE:STD:0100");
+    CHECK(std::get<std::string>(res.rows[1][1]) == "BOB:VIP:0250");
+    CHECK(std::get<std::string>(res.rows[2][1]) == "CHARLIE:LOW:0050");
+
+    // Non-admin denied for function without GRANT EXECUTE
+    CHECK(db.execute_sql(admin,
+        "CREATE FUNCTION priv_fn (IN x BIGINT) RETURNS BIGINT LANGUAGE UGARITSCRIPT AS BEGIN RETURN x * 2; END", res).ok());
+    CHECK(db.execute_sql(bob, "SELECT priv_fn(5)", res).code == UGARIT_ERR_PERMISSION_DENIED);
+
+    // 2. Comprehensive built-in library + SELECT...INTO + FOR cursor + BREAK/CONTINUE + INOUT + nested UDF
+    CHECK(db.execute_sql(admin,
+        "CREATE PROCEDURE p_inout (IN mul BIGINT, INOUT acc BIGINT, OUT tag TEXT) LANGUAGE UGARITSCRIPT AS "
+        "BEGIN "
+        "    acc := acc * mul; "
+        "    tag := REPEAT('x', 3); "
+        "END", res).ok());
+
+    CHECK(db.execute_sql(admin,
+        "CREATE OR REPLACE PROCEDURE test_stdlib ("
+        "    IN target_id BIGINT,"
+        "    OUT s_ok BOOLEAN,"
+        "    OUT m_ok BOOLEAN,"
+        "    OUT d_ok BOOLEAN,"
+        "    OUT into_name TEXT,"
+        "    OUT loop_sum BIGINT,"
+        "    OUT empty_flag BOOLEAN,"
+        "    OUT row_cnt BIGINT,"
+        "    OUT inout_val BIGINT"
+        ") LANGUAGE UGARITSCRIPT AS "
+        "BEGIN "
+        "    DECLARE lt TABLE (id BIGINT, customer TEXT, amount BIGINT); "
+        "    lt = SELECT id, customer, amount FROM orders; "
+        "    empty_flag := IS_EMPTY(:lt); "
+        "    row_cnt := RECORD_COUNT(:lt); "
+        "    s_ok := (LENGTH('abc') = 3) AND (LOWER('AB') = 'ab') AND (LTRIM('  x') = 'x') AND (RTRIM('x  ') = 'x') "
+        "            AND (SUBSTRING('ugarit', 2, 3) = 'gar') AND (REPLACE('a-b-c', '-', ':') = 'a:b:c') "
+        "            AND (INSTR('hello', 'll') = 3) AND (POSITION('lo' IN 'hello') = 4) "
+        "            AND (LEFT('hello', 2) = 'he') AND (RIGHT('hello', 2) = 'lo') "
+        "            AND (REVERSE('abc') = 'cba') AND (RPAD('a', 3, '.') = 'a..') "
+        "            AND (ASCII('A') = 65) AND (CHR(66) = 'B') "
+        "            AND ('hello_world' LIKE 'hello%d') AND ('abc' NOT LIKE 'z%'); "
+        "    m_ok := (ABS(-7) = 7) AND (ROUND(3.14159, 2) = 3.14) AND (FLOOR(2.9) = 2.0) AND (CEIL(2.1) = 3.0) "
+        "            AND (TRUNC(2.987, 1) = 2.9) AND (SQRT(9) = 3.0) AND (POWER(2, 3) = 8.0) "
+        "            AND (MOD(10, 3) = 1) AND (SIGN(-5) = -1) AND (LEAST(5, 2, 9) = 2) AND (GREATEST(5, 2, 9) = 9) "
+        "            AND (EXP(0) = 1.0) AND (LOG10(100) = 2.0) AND (LN(1) = 0.0) AND (PI() > 3.14) "
+        "            AND (IFNULL(NULL, 9) = 9) AND (priv_fn(4) = 8); "
+        "    d_ok := (LENGTH(CURRENT_DATE) = 10) AND (LENGTH(CURRENT_TIMESTAMP) = 19) "
+        "            AND (UNIX_TIMESTAMP() > 0) AND (CURRENT_USER = 'admin') AND (VERSION() LIKE 'Ugarit-DBMS%'); "
+        "    SELECT customer INTO :into_name FROM orders WHERE id = :target_id; "
+        "    into_name := TRIM(into_name); "
+        "    loop_sum := 0; "
+        "    FOR rec AS SELECT id, amount FROM orders DO "
+        "        IF rec.id = 3 THEN CONTINUE; END IF; "
+        "        loop_sum := loop_sum + rec.amount; "
+        "        IF loop_sum >= 350 THEN BREAK; END IF; "
+        "    END FOR; "
+        "    DECLARE tmp_tag TEXT; "
+        "    inout_val := 5; "
+        "    CALL p_inout(4, :inout_val, :tmp_tag); "
+        "    IF tmp_tag <> 'xxx' THEN inout_val := -1; END IF; "
+        "END", res).ok());
+
+    CHECK(db.execute_sql(admin, "CALL test_stdlib(1)", res).ok());
+    CHECK(res.rows.size() == 1 && res.rows[0].size() == 8);
+    CHECK(std::get<bool>(res.rows[0][0]) == true);
+    CHECK(std::get<bool>(res.rows[0][1]) == true);
+    CHECK(std::get<bool>(res.rows[0][2]) == true);
+    CHECK(std::get<std::string>(res.rows[0][3]) == "Alice");
+    CHECK(std::get<std::int64_t>(res.rows[0][4]) == 350);
+    CHECK(std::get<bool>(res.rows[0][5]) == false);
+    CHECK(std::get<std::int64_t>(res.rows[0][6]) == 3);
+    CHECK(std::get<std::int64_t>(res.rows[0][7]) == 20);
+
+    // SELECT INTO with 0 rows caught by EXIT HANDLER
+    CHECK(db.execute_sql(admin,
+        "CREATE PROCEDURE test_into_miss (OUT msg TEXT) LANGUAGE UGARITSCRIPT AS "
+        "BEGIN "
+        "    DECLARE x TEXT; "
+        "    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN msg := 'no_data'; END; "
+        "    SELECT customer INTO x FROM orders WHERE id = 999; "
+        "    msg := x; "
+        "END", res).ok());
+    CHECK(db.execute_sql(admin, "CALL test_into_miss()", res).ok());
+    CHECK(std::get<std::string>(res.rows[0][0]) == "no_data");
+
+    CHECK(db.close().ok());
+}
+
 } // namespace
 
 int main() {
     check_mixed_row_column_and_table_vars();
     check_control_flow_functions_and_exceptions();
     check_security_limits_and_recovery();
+    check_standard_sql_stdlib_and_inline_functions();
     std::cout << "D7d UgaritScript U1 runtime checks passed\n";
     return 0;
 }

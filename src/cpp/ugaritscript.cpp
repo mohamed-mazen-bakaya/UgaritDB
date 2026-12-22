@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <ctime>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -41,6 +44,14 @@ std::string lower_ascii(std::string_view sv) {
     return out;
 }
 
+std::string upper_ascii(std::string_view sv) {
+    std::string out(sv);
+    for (char &c : out) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    }
+    return out;
+}
+
 std::string format_sql_literal(const Value &val) {
     if (std::holds_alternative<std::monostate>(val)) return "NULL";
     if (const auto *b = std::get_if<bool>(&val)) return *b ? "TRUE" : "FALSE";
@@ -63,9 +74,56 @@ std::string format_sql_literal(const Value &val) {
     return "NULL";
 }
 
+bool match_sql_like(std::string_view text, std::string_view pat) {
+    const std::size_t n = text.size();
+    const std::size_t m = pat.size();
+    std::vector<bool> prev(n + 1U, false);
+    std::vector<bool> curr(n + 1U, false);
+    prev[0] = true;
+    for (std::size_t j = 1; j <= m; ++j) {
+        std::fill(curr.begin(), curr.end(), false);
+        const char pc = pat[j - 1U];
+        if (pc == '%') {
+            curr[0] = prev[0];
+            for (std::size_t i = 1; i <= n; ++i) {
+                curr[i] = prev[i] || curr[i - 1U];
+            }
+        } else {
+            for (std::size_t i = 1; i <= n; ++i) {
+                if (prev[i - 1U] && (pc == '_' || pc == text[i - 1U])) {
+                    curr[i] = true;
+                }
+            }
+        }
+        std::swap(prev, curr);
+    }
+    return prev[n];
+}
+
+std::string format_utc_now(bool date_only) {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &tt);
+#else
+    gmtime_r(&tt, &tm_utc);
+#endif
+    char buf[32]{};
+    if (date_only) {
+        std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+                      tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+                      tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+                      tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+    }
+    return std::string(buf);
+}
+
 enum class TokKind {
     End, Word, Ident, String, Number,
-    LParen, RParen, Comma, Semi, Colon, Assign, DotDot,
+    LParen, RParen, Comma, Semi, Colon, Assign, Dot, DotDot,
     Plus, Minus, Star, Slash, Percent, Concat,
     Eq, Ne, Lt, Le, Gt, Ge
 };
@@ -83,6 +141,9 @@ struct ScriptError : std::runtime_error {
     ScriptError(ugarit_status_t c, std::string msg, bool is_catchable = true)
         : std::runtime_error(std::move(msg)), code(c), catchable(is_catchable) {}
 };
+
+struct LoopBreak {};
+struct LoopContinue {};
 
 class ScriptLexer {
 public:
@@ -111,7 +172,7 @@ public:
             return {TokKind::Colon, start, pos_, ":"};
         case '.':
             if (peek() == '.') { ++pos_; return {TokKind::DotDot, start, pos_, ".."}; }
-            throw ScriptError(UGARIT_ERR_INVALID_ARG, "Unexpected '.' in UgaritScript", false);
+            return {TokKind::Dot, start, pos_, "."};
         case '|':
             if (peek() == '|') { ++pos_; return {TokKind::Concat, start, pos_, "||"}; }
             throw ScriptError(UGARIT_ERR_INVALID_ARG, "Unexpected '|' in UgaritScript", false);
@@ -197,17 +258,22 @@ private:
 
 struct Expr {
     enum class Op {
-        Literal, Var, Neg, Not,
+        Literal, Var, FieldAccess, Neg, Not,
         Add, Sub, Mul, Div, Mod, Concat,
-        Eq, Ne, Lt, Le, Gt, Ge,
-        IsNull, IsNotNull, And, Or, Cast
+        Eq, Ne, Lt, Le, Gt, Ge, Like, NotLike,
+        IsNull, IsNotNull, And, Or, Cast,
+        CallFunc, Case, TableFunc
     };
     Op op = Op::Literal;
     Value literal{};
     std::string name;
+    std::string field;
     ColumnType cast_type = ColumnType::INT64;
     std::shared_ptr<Expr> lhs;
     std::shared_ptr<Expr> rhs;
+    std::vector<std::shared_ptr<Expr>> args;
+    std::vector<std::pair<std::shared_ptr<Expr>, std::shared_ptr<Expr>>> case_whens;
+    std::shared_ptr<Expr> case_else;
 };
 
 struct VarSlot {
@@ -224,7 +290,8 @@ using StmtPtr = std::shared_ptr<Stmt>;
 struct Stmt {
     enum class Kind {
         DeclareVar, DeclareHandler, AssignScalar, AssignSelect,
-        ExecSql, If, While, For, Call, Signal, Return, Block
+        ExecSql, SelectInto, If, While, For, ForCursor, Break, Continue,
+        Call, Signal, Return, Block
     };
     Kind kind = Kind::ExecSql;
     std::string name;
@@ -232,6 +299,7 @@ struct Stmt {
     std::shared_ptr<Expr> expr;
     std::shared_ptr<Expr> expr2;
     std::string raw_sql;
+    std::vector<std::string> into_vars;
     std::vector<std::pair<std::shared_ptr<Expr>, std::vector<StmtPtr>>> branches;
     std::vector<StmtPtr> body;
     std::vector<std::shared_ptr<Expr>> args;
@@ -325,6 +393,69 @@ private:
         return std::string(lexer_.input().substr(start, end - start));
     }
 
+    std::string capture_raw_until_do() {
+        const std::size_t start = cur_.offset;
+        while (cur_.kind != TokKind::End && !is_word("do")) {
+            (void)take();
+        }
+        if (!is_word("do")) {
+            throw ScriptError(UGARIT_ERR_INVALID_ARG, "Expected 'DO' in FOR cursor loop", false);
+        }
+        const std::size_t end = cur_.offset;
+        (void)take();
+        return std::string(lexer_.input().substr(start, end - start));
+    }
+
+    StmtPtr parse_select_or_into() {
+        const std::size_t sql_start = cur_.offset;
+        int paren_depth = 0;
+        std::optional<std::size_t> into_start;
+        std::optional<std::size_t> into_end;
+        std::vector<std::string> into_vars;
+
+        while (cur_.kind != TokKind::End && cur_.kind != TokKind::Semi) {
+            if (cur_.kind == TokKind::LParen) {
+                ++paren_depth;
+                (void)take();
+                continue;
+            }
+            if (cur_.kind == TokKind::RParen) {
+                if (paren_depth > 0) --paren_depth;
+                (void)take();
+                continue;
+            }
+            if (paren_depth == 0 && is_word("into") && !into_start) {
+                into_start = cur_.offset;
+                (void)take();
+                do {
+                    (void)accept(TokKind::Colon);
+                    into_vars.push_back(parse_ident());
+                } while (accept(TokKind::Comma));
+                into_end = cur_.offset;
+                continue;
+            }
+            (void)take();
+        }
+        if (cur_.kind != TokKind::Semi) {
+            throw ScriptError(UGARIT_ERR_INVALID_ARG, "Expected ';' after SELECT statement in UgaritScript", false);
+        }
+        const std::size_t sql_end = cur_.offset;
+        (void)take();
+
+        auto s = std::make_shared<Stmt>();
+        if (into_start) {
+            s->kind = Stmt::Kind::SelectInto;
+            s->into_vars = std::move(into_vars);
+            const std::string_view full = lexer_.input();
+            s->raw_sql = std::string(full.substr(sql_start, *into_start - sql_start)) + " " +
+                         std::string(full.substr(*into_end, sql_end - *into_end));
+        } else {
+            s->kind = Stmt::Kind::ExecSql;
+            s->raw_sql = std::string(lexer_.input().substr(sql_start, sql_end - sql_start));
+        }
+        return s;
+    }
+
     StmtPtr parse_stmt() {
         if (accept_word("declare")) {
             if (accept_word("exit")) {
@@ -392,8 +523,17 @@ private:
         }
         if (accept_word("for")) {
             auto s = std::make_shared<Stmt>();
-            s->kind = Stmt::Kind::For;
             s->name = parse_ident();
+            if (accept_word("as")) {
+                s->kind = Stmt::Kind::ForCursor;
+                s->raw_sql = capture_raw_until_do();
+                s->body = parse_block_until_end(false);
+                expect_word("end");
+                expect_word("for");
+                expect(TokKind::Semi, "';'");
+                return s;
+            }
+            s->kind = Stmt::Kind::For;
             expect_word("in");
             s->expr = parse_expr();
             expect(TokKind::DotDot, "'..'");
@@ -403,6 +543,18 @@ private:
             expect_word("end");
             expect_word("for");
             expect(TokKind::Semi, "';'");
+            return s;
+        }
+        if (accept_word("break")) {
+            expect(TokKind::Semi, "';'");
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::Break;
+            return s;
+        }
+        if (accept_word("continue")) {
+            expect(TokKind::Semi, "';'");
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::Continue;
             return s;
         }
         if (accept_word("call")) {
@@ -421,7 +573,8 @@ private:
                         s->args.push_back(std::move(ex));
                         s->arg_var_names.push_back(std::move(vname));
                     } else if ((cur_.kind == TokKind::Word || cur_.kind == TokKind::Ident) &&
-                               !(is_word("true") || is_word("false") || is_word("null") || is_word("not") || is_word("cast"))) {
+                               !(is_word("true") || is_word("false") || is_word("null") || is_word("not") ||
+                                 is_word("cast") || is_word("case"))) {
                         auto ex = parse_expr();
                         std::string vname = (ex->op == Expr::Op::Var) ? ex->name : std::string{};
                         s->args.push_back(std::move(ex));
@@ -459,7 +612,10 @@ private:
             }
             return s;
         }
-        if (is_word("insert") || is_word("update") || is_word("delete") || is_word("select")) {
+        if (is_word("select")) {
+            return parse_select_or_into();
+        }
+        if (is_word("insert") || is_word("update") || is_word("delete")) {
             auto s = std::make_shared<Stmt>();
             s->kind = Stmt::Kind::ExecSql;
             s->raw_sql = capture_raw_until_semi();
@@ -531,6 +687,21 @@ private:
             node->lhs = std::move(left);
             return node;
         }
+        if (accept_word("not")) {
+            expect_word("like");
+            auto node = std::make_shared<Expr>();
+            node->op = Expr::Op::NotLike;
+            node->lhs = std::move(left);
+            node->rhs = parse_add();
+            return node;
+        }
+        if (accept_word("like")) {
+            auto node = std::make_shared<Expr>();
+            node->op = Expr::Op::Like;
+            node->lhs = std::move(left);
+            node->rhs = parse_add();
+            return node;
+        }
         std::optional<Expr::Op> op;
         if (accept(TokKind::Eq)) op = Expr::Op::Eq;
         else if (accept(TokKind::Ne)) op = Expr::Op::Ne;
@@ -593,6 +764,29 @@ private:
         return parse_primary();
     }
 
+    std::shared_ptr<Expr> parse_case_expr() {
+        auto node = std::make_shared<Expr>();
+        node->op = Expr::Op::Case;
+        if (!is_word("when")) {
+            node->lhs = parse_expr();
+        }
+        while (accept_word("when")) {
+            auto w = parse_expr();
+            expect_word("then");
+            auto t = parse_expr();
+            node->case_whens.push_back({std::move(w), std::move(t)});
+        }
+        if (node->case_whens.empty()) {
+            throw ScriptError(UGARIT_ERR_INVALID_ARG, "CASE requires at least one WHEN clause", false);
+        }
+        if (accept_word("else")) {
+            node->case_else = parse_expr();
+        }
+        expect_word("end");
+        (void)accept_word("case");
+        return node;
+    }
+
     std::shared_ptr<Expr> parse_primary() {
         if (accept(TokKind::LParen)) {
             auto inner = parse_expr();
@@ -616,6 +810,9 @@ private:
             node->op = Expr::Op::Literal;
             node->literal = false;
             return node;
+        }
+        if (accept_word("case")) {
+            return parse_case_expr();
         }
         if (accept_word("cast")) {
             expect(TokKind::LParen, "'('");
@@ -660,12 +857,63 @@ private:
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Var;
             node->name = parse_ident();
+            if (accept(TokKind::Dot)) {
+                node->op = Expr::Op::FieldAccess;
+                node->field = parse_ident();
+            }
             return node;
         }
         if (cur_.kind == TokKind::Word || cur_.kind == TokKind::Ident) {
+            const bool was_word = (cur_.kind == TokKind::Word);
+            const std::string ident = take().text;
+            if (was_word && (ident == "current_timestamp" || ident == "current_date" || ident == "current_user")) {
+                if (accept(TokKind::LParen)) expect(TokKind::RParen, "')'");
+                auto node = std::make_shared<Expr>();
+                node->op = Expr::Op::CallFunc;
+                node->name = ident;
+                return node;
+            }
+            if (accept(TokKind::LParen)) {
+                if (was_word && (ident == "is_empty" || ident == "record_count")) {
+                    (void)accept(TokKind::Colon);
+                    std::string tname = parse_ident();
+                    expect(TokKind::RParen, "')'");
+                    auto node = std::make_shared<Expr>();
+                    node->op = Expr::Op::TableFunc;
+                    node->name = ident;
+                    node->field = std::move(tname);
+                    return node;
+                }
+                if (was_word && ident == "position") {
+                    auto sub = parse_expr();
+                    expect_word("in");
+                    auto str = parse_expr();
+                    expect(TokKind::RParen, "')'");
+                    auto node = std::make_shared<Expr>();
+                    node->op = Expr::Op::CallFunc;
+                    node->name = "position";
+                    node->args.push_back(std::move(sub));
+                    node->args.push_back(std::move(str));
+                    return node;
+                }
+                auto node = std::make_shared<Expr>();
+                node->op = Expr::Op::CallFunc;
+                node->name = ident;
+                if (!accept(TokKind::RParen)) {
+                    do {
+                        node->args.push_back(parse_expr());
+                    } while (accept(TokKind::Comma));
+                    expect(TokKind::RParen, "')'");
+                }
+                return node;
+            }
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Var;
-            node->name = take().text;
+            node->name = ident;
+            if (accept(TokKind::Dot)) {
+                node->op = Expr::Op::FieldAccess;
+                node->field = parse_ident();
+            }
             return node;
         }
         throw ScriptError(UGARIT_ERR_INVALID_ARG, "Expected expression in UgaritScript", false);
@@ -688,7 +936,6 @@ public:
             return make_error(UGARIT_ERR_INVALID_ARG, "Routine has no UgaritScript body: " + routine_.name.text);
         }
 
-        // Bind parameters in routine scope
         if (args.size() > routine_.parameters.size()) {
             return make_error(UGARIT_ERR_INVALID_ARG, "Too many arguments for routine " + routine_.name.text);
         }
@@ -717,11 +964,14 @@ public:
             ScriptParser parser(routine_.body);
             auto stmts = parser.parse_block_until_end(true);
             exec_block(stmts);
+        } catch (const LoopBreak &) {
+            return make_error(UGARIT_ERR_INVALID_ARG, "BREAK used outside of loop in UgaritScript");
+        } catch (const LoopContinue &) {
+            return make_error(UGARIT_ERR_INVALID_ARG, "CONTINUE used outside of loop in UgaritScript");
         } catch (const ScriptError &err) {
             return make_error(err.code, err.what());
         }
 
-        // Build output QueryResult
         if (routine_.kind == RoutineKind::Function) {
             if (!returned_) {
                 return make_error(UGARIT_ERR_INVALID_ARG, "Function did not execute RETURN: " + routine_.name.text);
@@ -736,8 +986,6 @@ public:
             return Status::Ok();
         }
 
-        // Procedure output: if there is a single OUT/INOUT TABLE parameter, return it;
-        // otherwise return a single-row result of scalar OUT/INOUT parameters (if any).
         std::vector<std::size_t> out_scalars;
         std::optional<std::size_t> out_table;
         for (std::size_t i = 0; i < routine_.parameters.size(); ++i) {
@@ -765,8 +1013,6 @@ public:
         return Status::Ok();
     }
 
-    const std::unordered_map<std::string, VarSlot> &vars() const noexcept { return vars_; }
-
 private:
     void tick() {
         if (++ctx_.steps > ctx_.limits.max_steps) {
@@ -790,11 +1036,21 @@ private:
         case ColumnType::DOUBLE:
             if (const auto *d = std::get_if<double>(&val)) return *d;
             if (const auto *i = std::get_if<std::int64_t>(&val)) return static_cast<double>(*i);
+            if (const auto *s = std::get_if<std::string>(&val)) {
+                double out_v = 0.0;
+                const auto [ptr, ec] = std::from_chars(s->data(), s->data() + s->size(), out_v);
+                if (ec == std::errc{} && ptr == s->data() + s->size() && std::isfinite(out_v)) return out_v;
+            }
             throw ScriptError(UGARIT_ERR_INVALID_ARG, "Cannot coerce value to DOUBLE");
         case ColumnType::TEXT:
             if (const auto *s = std::get_if<std::string>(&val)) return *s;
             if (const auto *i = std::get_if<std::int64_t>(&val)) return std::to_string(*i);
-            if (const auto *d = std::get_if<double>(&val)) return std::to_string(*d);
+            if (const auto *d = std::get_if<double>(&val)) {
+                char buf[64]{};
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), *d);
+                if (ec == std::errc{}) return std::string(buf, static_cast<std::size_t>(ptr - buf));
+                return std::to_string(*d);
+            }
             if (const auto *b = std::get_if<bool>(&val)) return std::string(*b ? "TRUE" : "FALSE");
             throw ScriptError(UGARIT_ERR_INVALID_ARG, "Cannot coerce value to TEXT");
         case ColumnType::BOOL:
@@ -808,6 +1064,401 @@ private:
         return val;
     }
 
+    int compare_values(Value lv, Value rv) {
+        if (lv.index() != rv.index() &&
+            ((std::holds_alternative<std::int64_t>(lv) && std::holds_alternative<double>(rv)) ||
+             (std::holds_alternative<double>(lv) && std::holds_alternative<std::int64_t>(rv)))) {
+            lv = coerce_to_type(lv, ColumnType::DOUBLE);
+            rv = coerce_to_type(rv, ColumnType::DOUBLE);
+        }
+        if (std::holds_alternative<std::int64_t>(lv) && std::holds_alternative<std::int64_t>(rv)) {
+            const auto a = std::get<std::int64_t>(lv), b = std::get<std::int64_t>(rv);
+            return (a < b) ? -1 : (a > b ? 1 : 0);
+        }
+        if (std::holds_alternative<double>(lv) && std::holds_alternative<double>(rv)) {
+            const auto a = std::get<double>(lv), b = std::get<double>(rv);
+            return (a < b) ? -1 : (a > b ? 1 : 0);
+        }
+        if (std::holds_alternative<std::string>(lv) && std::holds_alternative<std::string>(rv)) {
+            const auto &a = std::get<std::string>(lv), &b = std::get<std::string>(rv);
+            return (a < b) ? -1 : (a > b ? 1 : 0);
+        }
+        if (std::holds_alternative<bool>(lv) && std::holds_alternative<bool>(rv)) {
+            const auto a = std::get<bool>(lv), b = std::get<bool>(rv);
+            return (a == b) ? 0 : (a ? 1 : -1);
+        }
+        throw ScriptError(UGARIT_ERR_INVALID_ARG, "Incompatible types in comparison");
+    }
+
+    Value eval_builtin_or_udf(const Expr &e) {
+        const std::string &fn = e.name;
+        auto require_args = [&](std::size_t min_a, std::size_t max_a) {
+            if (e.args.size() < min_a || e.args.size() > max_a) {
+                throw ScriptError(UGARIT_ERR_INVALID_ARG, "Invalid argument count for function " + fn);
+            }
+        };
+        auto as_str = [&](const Value &v) -> std::string {
+            return std::get<std::string>(coerce_to_type(v, ColumnType::TEXT));
+        };
+        auto as_i64 = [&](const Value &v) -> std::int64_t {
+            return std::get<std::int64_t>(coerce_to_type(v, ColumnType::INT64));
+        };
+        auto as_f64 = [&](const Value &v) -> double {
+            return std::get<double>(coerce_to_type(v, ColumnType::DOUBLE));
+        };
+
+        // NULL / Conditional functions (special NULL handling)
+        if (fn == "coalesce") {
+            require_args(1, 64);
+            for (const auto &a : e.args) {
+                auto v = eval_expr(*a);
+                if (!std::holds_alternative<std::monostate>(v)) return v;
+            }
+            return std::monostate{};
+        }
+        if (fn == "ifnull" || fn == "nvl") {
+            require_args(2, 2);
+            auto v0 = eval_expr(*e.args[0]);
+            if (!std::holds_alternative<std::monostate>(v0)) return v0;
+            return eval_expr(*e.args[1]);
+        }
+        if (fn == "nullif") {
+            require_args(2, 2);
+            auto v0 = eval_expr(*e.args[0]);
+            auto v1 = eval_expr(*e.args[1]);
+            if (std::holds_alternative<std::monostate>(v0)) return std::monostate{};
+            if (std::holds_alternative<std::monostate>(v1)) return v0;
+            return compare_values(v0, v1) == 0 ? Value{std::monostate{}} : v0;
+        }
+
+        // Evaluate all arguments eagerly for remaining functions
+        std::vector<Value> av;
+        av.reserve(e.args.size());
+        for (const auto &a : e.args) av.push_back(eval_expr(*a));
+
+        if (fn == "concat") {
+            std::string out;
+            for (const auto &v : av) {
+                if (!std::holds_alternative<std::monostate>(v)) out += as_str(v);
+            }
+            return out;
+        }
+        if (fn == "concat_ws") {
+            require_args(1, 64);
+            if (std::holds_alternative<std::monostate>(av[0])) return std::monostate{};
+            const std::string sep = as_str(av[0]);
+            std::string out;
+            bool first = true;
+            for (std::size_t i = 1; i < av.size(); ++i) {
+                if (std::holds_alternative<std::monostate>(av[i])) continue;
+                if (!first) out += sep;
+                out += as_str(av[i]);
+                first = false;
+            }
+            return out;
+        }
+        if (fn == "least" || fn == "greatest") {
+            require_args(1, 64);
+            for (const auto &v : av) {
+                if (std::holds_alternative<std::monostate>(v)) return std::monostate{};
+            }
+            Value best = av[0];
+            for (std::size_t i = 1; i < av.size(); ++i) {
+                const int cmp = compare_values(av[i], best);
+                if ((fn == "least" && cmp < 0) || (fn == "greatest" && cmp > 0)) best = av[i];
+            }
+            return best;
+        }
+
+        // Zero-arg system/date/math constants
+        if (fn == "current_timestamp" || fn == "now") {
+            require_args(0, 0);
+            return format_utc_now(false);
+        }
+        if (fn == "current_date") {
+            require_args(0, 0);
+            return format_utc_now(true);
+        }
+        if (fn == "unix_timestamp" || fn == "epoch_seconds") {
+            require_args(0, 0);
+            const auto s = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            return static_cast<std::int64_t>(s);
+        }
+        if (fn == "current_user") {
+            require_args(0, 0);
+            return ctx_.effective_user;
+        }
+        if (fn == "version") {
+            require_args(0, 0);
+            return std::string("Ugarit-DBMS 1.0.0");
+        }
+        if (fn == "pi") {
+            require_args(0, 0);
+            return 3.14159265358979323846;
+        }
+
+        // Helper for standard NULL-propagating scalar built-ins
+        auto any_null = [&]() {
+            for (const auto &v : av) {
+                if (std::holds_alternative<std::monostate>(v)) return true;
+            }
+            return false;
+        };
+
+        // String functions
+        if (fn == "length" || fn == "char_length" || fn == "character_length") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            return static_cast<std::int64_t>(as_str(av[0]).size());
+        }
+        if (fn == "upper" || fn == "ucase") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            return upper_ascii(as_str(av[0]));
+        }
+        if (fn == "lower" || fn == "lcase") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            return lower_ascii(as_str(av[0]));
+        }
+        if (fn == "trim" || fn == "ltrim" || fn == "rtrim") {
+            require_args(1, 2);
+            if (any_null()) return std::monostate{};
+            std::string s = as_str(av[0]);
+            std::string chars = (av.size() == 2) ? as_str(av[1]) : std::string(" \t\r\n");
+            if (fn == "trim" || fn == "ltrim") {
+                const auto p = s.find_first_not_of(chars);
+                s = (p == std::string::npos) ? std::string{} : s.substr(p);
+            }
+            if (fn == "trim" || fn == "rtrim") {
+                const auto p = s.find_last_not_of(chars);
+                s = (p == std::string::npos) ? std::string{} : s.substr(0, p + 1U);
+            }
+            return s;
+        }
+        if (fn == "substring" || fn == "substr") {
+            require_args(2, 3);
+            if (any_null()) return std::monostate{};
+            const std::string s = as_str(av[0]);
+            const std::int64_t pos1 = as_i64(av[1]);
+            std::size_t idx = (pos1 <= 1) ? 0U : static_cast<std::size_t>(pos1 - 1);
+            if (idx >= s.size()) return std::string{};
+            if (av.size() == 2) return s.substr(idx);
+            const std::int64_t len = as_i64(av[2]);
+            if (len <= 0) return std::string{};
+            return s.substr(idx, static_cast<std::size_t>(len));
+        }
+        if (fn == "replace") {
+            require_args(3, 3);
+            if (any_null()) return std::monostate{};
+            std::string s = as_str(av[0]);
+            const std::string from = as_str(av[1]);
+            const std::string to = as_str(av[2]);
+            if (from.empty()) return s;
+            std::size_t p = 0;
+            while ((p = s.find(from, p)) != std::string::npos) {
+                s.replace(p, from.size(), to);
+                p += to.size();
+            }
+            return s;
+        }
+        if (fn == "instr" || fn == "strpos" || fn == "position") {
+            require_args(2, 2);
+            if (any_null()) return std::monostate{};
+            const std::string hay = (fn == "position") ? as_str(av[1]) : as_str(av[0]);
+            const std::string needle = (fn == "position") ? as_str(av[0]) : as_str(av[1]);
+            if (needle.empty()) return std::int64_t{1};
+            const auto p = hay.find(needle);
+            return (p == std::string::npos) ? std::int64_t{0} : static_cast<std::int64_t>(p + 1U);
+        }
+        if (fn == "left" || fn == "right") {
+            require_args(2, 2);
+            if (any_null()) return std::monostate{};
+            const std::string s = as_str(av[0]);
+            const std::int64_t n = as_i64(av[1]);
+            if (n <= 0) return std::string{};
+            const auto un = static_cast<std::size_t>(n);
+            if (un >= s.size()) return s;
+            return (fn == "left") ? s.substr(0, un) : s.substr(s.size() - un);
+        }
+        if (fn == "reverse") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            std::string s = as_str(av[0]);
+            std::reverse(s.begin(), s.end());
+            return s;
+        }
+        if (fn == "lpad" || fn == "rpad") {
+            require_args(2, 3);
+            if (any_null()) return std::monostate{};
+            const std::string s = as_str(av[0]);
+            const std::int64_t target = as_i64(av[1]);
+            if (target <= 0) return std::string{};
+            const auto utarget = static_cast<std::size_t>(target);
+            if (s.size() >= utarget) return s.substr(0, utarget);
+            std::string pad = (av.size() == 3) ? as_str(av[2]) : std::string(" ");
+            if (pad.empty()) return s;
+            const std::size_t need = utarget - s.size();
+            std::string fill;
+            fill.reserve(need);
+            while (fill.size() < need) {
+                const std::size_t take_n = std::min(pad.size(), need - fill.size());
+                fill.append(pad.data(), take_n);
+            }
+            return (fn == "lpad") ? (fill + s) : (s + fill);
+        }
+        if (fn == "repeat") {
+            require_args(2, 2);
+            if (any_null()) return std::monostate{};
+            const std::string s = as_str(av[0]);
+            const std::int64_t cnt = as_i64(av[1]);
+            if (cnt <= 0 || s.empty()) return std::string{};
+            if (static_cast<std::size_t>(cnt) > 1024U * 1024U / std::max<std::size_t>(1U, s.size())) {
+                throw ScriptError(UGARIT_ERR_LIMIT_EXCEEDED, "REPEAT result exceeds size limit", false);
+            }
+            std::string out;
+            out.reserve(s.size() * static_cast<std::size_t>(cnt));
+            for (std::int64_t i = 0; i < cnt; ++i) out += s;
+            return out;
+        }
+        if (fn == "ascii") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            const std::string s = as_str(av[0]);
+            if (s.empty()) return std::int64_t{0};
+            return static_cast<std::int64_t>(static_cast<unsigned char>(s[0]));
+        }
+        if (fn == "chr") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            const std::int64_t code = as_i64(av[0]);
+            if (code < 0 || code > 255) throw ScriptError(UGARIT_ERR_INVALID_ARG, "CHR argument out of 0..255 range");
+            return std::string(1U, static_cast<char>(static_cast<unsigned char>(code)));
+        }
+
+        // Math functions
+        if (fn == "abs") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            if (const auto *iv = std::get_if<std::int64_t>(&av[0])) {
+                if (*iv == std::numeric_limits<std::int64_t>::min()) {
+                    throw ScriptError(UGARIT_ERR_INVALID_ARG, "Integer overflow in ABS");
+                }
+                return static_cast<std::int64_t>(*iv < 0 ? -*iv : *iv);
+            }
+            return std::fabs(as_f64(av[0]));
+        }
+        if (fn == "round") {
+            require_args(1, 2);
+            if (any_null()) return std::monostate{};
+            const double x = as_f64(av[0]);
+            const std::int64_t dec = (av.size() == 2) ? as_i64(av[1]) : 0;
+            if (dec == 0) return std::round(x);
+            const double scale = std::pow(10.0, static_cast<double>(dec));
+            if (!std::isfinite(scale) || scale == 0.0) return x;
+            return std::round(x * scale) / scale;
+        }
+        if (fn == "floor") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            return std::floor(as_f64(av[0]));
+        }
+        if (fn == "ceil" || fn == "ceiling") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            return std::ceil(as_f64(av[0]));
+        }
+        if (fn == "trunc" || fn == "truncate") {
+            require_args(1, 2);
+            if (any_null()) return std::monostate{};
+            const double x = as_f64(av[0]);
+            const std::int64_t dec = (av.size() == 2) ? as_i64(av[1]) : 0;
+            if (dec == 0) return std::trunc(x);
+            const double scale = std::pow(10.0, static_cast<double>(dec));
+            if (!std::isfinite(scale) || scale == 0.0) return x;
+            return std::trunc(x * scale) / scale;
+        }
+        if (fn == "sqrt") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            const double x = as_f64(av[0]);
+            if (x < 0.0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "SQRT domain error");
+            return std::sqrt(x);
+        }
+        if (fn == "power" || fn == "pow") {
+            require_args(2, 2);
+            if (any_null()) return std::monostate{};
+            return std::pow(as_f64(av[0]), as_f64(av[1]));
+        }
+        if (fn == "mod") {
+            require_args(2, 2);
+            if (any_null()) return std::monostate{};
+            if (std::holds_alternative<std::int64_t>(av[0]) && std::holds_alternative<std::int64_t>(av[1])) {
+                const auto b = std::get<std::int64_t>(av[1]);
+                if (b == 0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Division by zero in MOD");
+                return static_cast<std::int64_t>(std::get<std::int64_t>(av[0]) % b);
+            }
+            const double b = as_f64(av[1]);
+            if (b == 0.0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Division by zero in MOD");
+            return std::fmod(as_f64(av[0]), b);
+        }
+        if (fn == "sign") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            if (const auto *iv = std::get_if<std::int64_t>(&av[0])) {
+                return std::int64_t{*iv > 0 ? 1 : (*iv < 0 ? -1 : 0)};
+            }
+            const double x = as_f64(av[0]);
+            return std::int64_t{x > 0.0 ? 1 : (x < 0.0 ? -1 : 0)};
+        }
+        if (fn == "ln") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            const double x = as_f64(av[0]);
+            if (x <= 0.0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "LN domain error");
+            return std::log(x);
+        }
+        if (fn == "log10") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            const double x = as_f64(av[0]);
+            if (x <= 0.0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "LOG10 domain error");
+            return std::log10(x);
+        }
+        if (fn == "log") {
+            require_args(1, 2);
+            if (any_null()) return std::monostate{};
+            if (av.size() == 1) {
+                const double x = as_f64(av[0]);
+                if (x <= 0.0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "LOG domain error");
+                return std::log(x);
+            }
+            const double base = as_f64(av[0]);
+            const double x = as_f64(av[1]);
+            if (base <= 0.0 || base == 1.0 || x <= 0.0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "LOG domain error");
+            return std::log(x) / std::log(base);
+        }
+        if (fn == "exp") {
+            require_args(1, 1);
+            if (any_null()) return std::monostate{};
+            return std::exp(as_f64(av[0]));
+        }
+
+        // Fall back to stored user-defined UgaritScript scalar FUNCTION
+        if (!ctx_.call_nested) {
+            throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown function: " + fn);
+        }
+        QueryResult fn_out;
+        auto st = ctx_.call_nested(RoutineKind::Function, fn, av, fn_out, ctx_.depth + 1U);
+        if (!st.ok()) {
+            const bool catchable = (st.code != UGARIT_ERR_PERMISSION_DENIED && st.code != UGARIT_ERR_LIMIT_EXCEEDED);
+            throw ScriptError(st.code, st.message, catchable);
+        }
+        if (fn_out.rows.empty() || fn_out.rows[0].empty()) return std::monostate{};
+        return fn_out.rows[0][0];
+    }
+
     Value eval_expr(const Expr &e) {
         switch (e.op) {
         case Expr::Op::Literal: return e.literal;
@@ -817,6 +1468,43 @@ private:
                 throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown scalar variable: " + e.name);
             }
             return it->second.scalar_val;
+        }
+        case Expr::Op::FieldAccess: {
+            const std::string key = e.name + "." + e.field;
+            const auto it = vars_.find(key);
+            if (it == vars_.end() || it->second.is_table) {
+                throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown record field: " + key);
+            }
+            return it->second.scalar_val;
+        }
+        case Expr::Op::TableFunc: {
+            const auto it = vars_.find(e.field);
+            if (it == vars_.end() || !it->second.is_table) {
+                throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown table variable: " + e.field);
+            }
+            const auto cnt = static_cast<std::int64_t>(it->second.table_val.rows.size());
+            if (e.name == "is_empty") return cnt == 0;
+            return cnt;
+        }
+        case Expr::Op::CallFunc:
+            return eval_builtin_or_udf(e);
+        case Expr::Op::Case: {
+            if (e.lhs) {
+                const auto target = eval_expr(*e.lhs);
+                if (!std::holds_alternative<std::monostate>(target)) {
+                    for (const auto &[w, t] : e.case_whens) {
+                        const auto wv = eval_expr(*w);
+                        if (!std::holds_alternative<std::monostate>(wv) && compare_values(target, wv) == 0) {
+                            return eval_expr(*t);
+                        }
+                    }
+                }
+            } else {
+                for (const auto &[w, t] : e.case_whens) {
+                    if (eval_cond(*w)) return eval_expr(*t);
+                }
+            }
+            return e.case_else ? eval_expr(*e.case_else) : Value{std::monostate{}};
         }
         case Expr::Op::Neg: {
             auto v = eval_expr(*e.lhs);
@@ -865,6 +1553,12 @@ private:
         if (std::holds_alternative<std::monostate>(lv) || std::holds_alternative<std::monostate>(rv)) {
             return std::monostate{};
         }
+        if (e.op == Expr::Op::Like || e.op == Expr::Op::NotLike) {
+            const auto ls = std::get<std::string>(coerce_to_type(lv, ColumnType::TEXT));
+            const auto rs = std::get<std::string>(coerce_to_type(rv, ColumnType::TEXT));
+            const bool matched = match_sql_like(ls, rs);
+            return (e.op == Expr::Op::Like) ? matched : !matched;
+        }
         if (e.op == Expr::Op::Concat) {
             return std::get<std::string>(coerce_to_type(lv, ColumnType::TEXT)) +
                    std::get<std::string>(coerce_to_type(rv, ColumnType::TEXT));
@@ -891,29 +1585,7 @@ private:
             return std::fmod(a, b);
         }
 
-        // Comparisons
-        if (lv.index() != rv.index() &&
-            ((std::holds_alternative<std::int64_t>(lv) && std::holds_alternative<double>(rv)) ||
-             (std::holds_alternative<double>(lv) && std::holds_alternative<std::int64_t>(rv)))) {
-            lv = coerce_to_type(lv, ColumnType::DOUBLE);
-            rv = coerce_to_type(rv, ColumnType::DOUBLE);
-        }
-        int cmp = 0;
-        if (std::holds_alternative<std::int64_t>(lv) && std::holds_alternative<std::int64_t>(rv)) {
-            const auto a = std::get<std::int64_t>(lv), b = std::get<std::int64_t>(rv);
-            cmp = (a < b) ? -1 : (a > b ? 1 : 0);
-        } else if (std::holds_alternative<double>(lv) && std::holds_alternative<double>(rv)) {
-            const auto a = std::get<double>(lv), b = std::get<double>(rv);
-            cmp = (a < b) ? -1 : (a > b ? 1 : 0);
-        } else if (std::holds_alternative<std::string>(lv) && std::holds_alternative<std::string>(rv)) {
-            const auto &a = std::get<std::string>(lv), &b = std::get<std::string>(rv);
-            cmp = (a < b) ? -1 : (a > b ? 1 : 0);
-        } else if (std::holds_alternative<bool>(lv) && std::holds_alternative<bool>(rv)) {
-            const auto a = std::get<bool>(lv), b = std::get<bool>(rv);
-            cmp = (a == b) ? 0 : (a ? 1 : -1);
-        } else {
-            throw ScriptError(UGARIT_ERR_INVALID_ARG, "Incompatible types in comparison");
-        }
+        const int cmp = compare_values(std::move(lv), std::move(rv));
         switch (e.op) {
         case Expr::Op::Eq: return cmp == 0;
         case Expr::Op::Ne: return cmp != 0;
@@ -957,7 +1629,14 @@ private:
                 const std::size_t start = pos + 1;
                 std::size_t end = start + 1;
                 while (end < raw.size() && (ascii_alpha(raw[end]) || ascii_digit(raw[end]))) ++end;
-                const auto vname = lower_ascii(raw.substr(start, end - start));
+                std::string vname = lower_ascii(raw.substr(start, end - start));
+                if (end < raw.size() && raw[end] == '.' && end + 1 < raw.size() && ascii_alpha(raw[end + 1])) {
+                    const std::size_t fstart = end + 1;
+                    std::size_t fend = fstart + 1;
+                    while (fend < raw.size() && (ascii_alpha(raw[fend]) || ascii_digit(raw[fend]))) ++fend;
+                    vname += "." + lower_ascii(raw.substr(fstart, fend - fstart));
+                    end = fend;
+                }
                 const auto it = vars_.find(vname);
                 if (it == vars_.end() || it->second.is_table) {
                     throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown SQL bind variable :" + vname);
@@ -972,8 +1651,21 @@ private:
         return out;
     }
 
+    QueryResult run_select_query(std::string_view raw_sql) {
+        if (auto local = try_eval_local_table_select(raw_sql)) {
+            return std::move(*local);
+        }
+        const auto resolved_sql = substitute_vars_in_sql(raw_sql);
+        QueryResult qres;
+        auto st = ctx_.exec_sql(resolved_sql, qres);
+        if (!st.ok()) {
+            const bool catchable = (st.code != UGARIT_ERR_PERMISSION_DENIED && st.code != UGARIT_ERR_LIMIT_EXCEEDED);
+            throw ScriptError(st.code, st.message, catchable);
+        }
+        return qres;
+    }
+
     std::optional<QueryResult> try_eval_local_table_select(std::string_view raw) {
-        // Detect "SELECT <cols> FROM :<table_var> [WHERE <col> <op> <lit>] [LIMIT n [OFFSET m]]"
         ScriptLexer lex(raw);
         Tok t = lex.next();
         if (t.kind != TokKind::Word || t.text != "select") return std::nullopt;
@@ -1105,10 +1797,10 @@ private:
                 else if (where_is_not_null) { if (is_n) continue; }
                 else {
                     if (is_n || std::holds_alternative<std::monostate>(where_val)) continue;
-                    Expr lhs_e{Expr::Op::Literal, cv, {}, ColumnType::INT64, nullptr, nullptr};
-                    Expr rhs_e{Expr::Op::Literal, where_val, {}, ColumnType::INT64, nullptr, nullptr};
-                    Expr cmp_e{Expr::Op::Eq, {}, {}, ColumnType::INT64,
-                               std::make_shared<Expr>(lhs_e), std::make_shared<Expr>(rhs_e)};
+                    Expr lhs_e{Expr::Op::Literal, cv, {}, {}, ColumnType::INT64, nullptr, nullptr, {}, {}, nullptr};
+                    Expr rhs_e{Expr::Op::Literal, where_val, {}, {}, ColumnType::INT64, nullptr, nullptr, {}, {}, nullptr};
+                    Expr cmp_e{Expr::Op::Eq, {}, {}, {}, ColumnType::INT64,
+                               std::make_shared<Expr>(lhs_e), std::make_shared<Expr>(rhs_e), {}, {}, nullptr};
                     if (where_op == TokKind::Ne) cmp_e.op = Expr::Op::Ne;
                     else if (where_op == TokKind::Lt) cmp_e.op = Expr::Op::Lt;
                     else if (where_op == TokKind::Le) cmp_e.op = Expr::Op::Le;
@@ -1142,7 +1834,6 @@ private:
             }
         } catch (const ScriptError &err) {
             if (!err.catchable || handlers.empty()) throw;
-            // Execute the declared EXIT HANDLER and exit this block cleanly.
             for (const auto &hs : handlers.back()->body) {
                 if (returned_) return;
                 exec_stmt(*hs);
@@ -1181,18 +1872,27 @@ private:
             if (it == vars_.end() || !it->second.is_table) {
                 throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown table variable: " + s.name);
             }
-            QueryResult qres;
-            if (auto local = try_eval_local_table_select(s.raw_sql)) {
-                qres = std::move(*local);
-            } else {
-                const auto resolved_sql = substitute_vars_in_sql(s.raw_sql);
-                auto st = ctx_.exec_sql(resolved_sql, qres);
-                if (!st.ok()) {
-                    const bool catchable = (st.code != UGARIT_ERR_PERMISSION_DENIED && st.code != UGARIT_ERR_LIMIT_EXCEEDED);
-                    throw ScriptError(st.code, st.message, catchable);
-                }
+            it->second.table_val = run_select_query(s.raw_sql);
+            return;
+        }
+        case Stmt::Kind::SelectInto: {
+            auto qres = run_select_query(s.raw_sql);
+            if (qres.rows.empty()) {
+                throw ScriptError(UGARIT_ERR_NOT_FOUND, "SELECT INTO returned no rows", true);
             }
-            it->second.table_val = std::move(qres);
+            if (qres.rows.size() > 1U) {
+                throw ScriptError(UGARIT_ERR_INVALID_ARG, "SELECT INTO returned more than one row", true);
+            }
+            if (qres.rows[0].size() != s.into_vars.size()) {
+                throw ScriptError(UGARIT_ERR_INVALID_ARG, "SELECT INTO column count does not match variable count", true);
+            }
+            for (std::size_t i = 0; i < s.into_vars.size(); ++i) {
+                auto it = vars_.find(s.into_vars[i]);
+                if (it == vars_.end() || it->second.is_table) {
+                    throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown scalar variable in SELECT INTO: " + s.into_vars[i]);
+                }
+                it->second.scalar_val = coerce_to_type(qres.rows[0][i], it->second.scalar_type);
+            }
             return;
         }
         case Stmt::Kind::ExecSql: {
@@ -1223,7 +1923,13 @@ private:
                 if (++iters > ctx_.limits.max_loop_iterations) {
                     throw ScriptError(UGARIT_ERR_LIMIT_EXCEEDED, "UgaritScript loop iteration limit exceeded", false);
                 }
-                exec_block(s.body);
+                try {
+                    exec_block(s.body);
+                } catch (const LoopContinue &) {
+                    continue;
+                } catch (const LoopBreak &) {
+                    break;
+                }
             }
             return;
         }
@@ -1240,10 +1946,50 @@ private:
                     throw ScriptError(UGARIT_ERR_LIMIT_EXCEEDED, "UgaritScript FOR loop iteration limit exceeded", false);
                 }
                 vars_[s.name].scalar_val = i;
-                exec_block(s.body);
+                try {
+                    exec_block(s.body);
+                } catch (const LoopContinue &) {
+                    continue;
+                } catch (const LoopBreak &) {
+                    break;
+                }
             }
             return;
         }
+        case Stmt::Kind::ForCursor: {
+            auto qres = run_select_query(s.raw_sql);
+            std::size_t iters = 0;
+            std::vector<std::string> field_keys;
+            field_keys.reserve(qres.columns.size());
+            for (const auto &c : qres.columns) {
+                field_keys.push_back(s.name + "." + c.name);
+            }
+            for (const auto &row : qres.rows) {
+                if (returned_) break;
+                if (++iters > ctx_.limits.max_loop_iterations) {
+                    throw ScriptError(UGARIT_ERR_LIMIT_EXCEEDED, "UgaritScript cursor loop iteration limit exceeded", false);
+                }
+                for (std::size_t ci = 0; ci < qres.columns.size(); ++ci) {
+                    VarSlot fs;
+                    fs.scalar_type = qres.columns[ci].type;
+                    fs.scalar_val = row[ci];
+                    vars_[field_keys[ci]] = std::move(fs);
+                }
+                try {
+                    exec_block(s.body);
+                } catch (const LoopContinue &) {
+                    continue;
+                } catch (const LoopBreak &) {
+                    break;
+                }
+            }
+            for (const auto &fk : field_keys) vars_.erase(fk);
+            return;
+        }
+        case Stmt::Kind::Break:
+            throw LoopBreak{};
+        case Stmt::Kind::Continue:
+            throw LoopContinue{};
         case Stmt::Kind::Call: {
             if (!ctx_.call_nested) {
                 throw ScriptError(UGARIT_ERR_INVALID_ARG, "Nested CALL not configured", false);
@@ -1258,10 +2004,20 @@ private:
                 throw ScriptError(st.code, st.message, catchable);
             }
             if (!nested_out.rows.empty()) {
+                RoutineSignature callee_sig;
+                const bool have_sig = ctx_.get_routine_sig &&
+                                      ctx_.get_routine_sig(RoutineKind::Procedure, s.name, callee_sig).ok();
                 std::size_t out_col = 0;
                 for (std::size_t i = 0; i < s.arg_var_names.size() && out_col < nested_out.rows[0].size(); ++i) {
+                    if (have_sig && i < callee_sig.parameters.size()) {
+                        if (callee_sig.parameters[i].mode == ParameterMode::In) continue;
+                        if (std::holds_alternative<TableType>(callee_sig.parameters[i].type)) continue;
+                    }
                     const auto &vn = s.arg_var_names[i];
-                    if (vn.empty()) continue;
+                    if (vn.empty()) {
+                        if (have_sig) ++out_col;
+                        continue;
+                    }
                     auto vit = vars_.find(vn);
                     if (vit != vars_.end() && !vit->second.is_table) {
                         vit->second.scalar_val = coerce_to_type(nested_out.rows[0][out_col++], vit->second.scalar_type);

@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=ugarit
 Group=ugarit
+# Requires /etc/ugarit-dbms/admin.secret (chmod 0600, chown ugarit:ugarit) referenced by admin_password_file
 ExecStart=/usr/bin/ugarit-server --config /etc/ugarit-dbms/ugarit-server.conf
 Restart=on-failure
 RestartSec=3
@@ -14,6 +15,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
+ReadOnlyPaths=/etc/ugarit-dbms
 ReadWritePaths=/var/lib/ugarit-dbms
 
 [Install]

@@ -251,10 +251,12 @@ NativeFilterDiagnostics Database::native_filter_diagnostics() const {
     return diag;
 }
 
-Status Database::execute_analytics_select_locked(const MvccTransaction &tx,
+Status Database::execute_analytics_select_locked(MvccTransaction &tx,
                                                  const Select &select,
                                                  QueryResult &out,
-                                                 std::size_t result_budget) {
+                                                 std::size_t result_budget,
+                                                 std::string_view caller_user,
+                                                 bool caller_is_admin) {
     auto load_source = [&](const sql::Name &tname,
                            const std::optional<sql::Name> &alias_opt,
                            TableSource &src) -> Status {
@@ -297,11 +299,16 @@ Status Database::execute_analytics_select_locked(const MvccTransaction &tx,
         return Status::Ok();
     };
 
+    Status status = Status::Ok();
+    std::vector<CombinedCol> combined_cols;
+    std::vector<std::vector<Value>> filtered_rows;
+    if (!select.has_from) {
+        filtered_rows.emplace_back();
+    } else {
     TableSource left;
-    auto status = load_source(select.table, select.table_alias, left);
+    status = load_source(select.table, select.table_alias, left);
     if (!status.ok()) return status;
 
-    std::vector<CombinedCol> combined_cols;
     for (const auto &c : left.schema.columns) {
         combined_cols.push_back({left.alias, left.table_name, c});
     }
@@ -367,7 +374,6 @@ Status Database::execute_analytics_select_locked(const MvccTransaction &tx,
     }
 
     // Apply WHERE filter (with AVX2 INT64 equality fast-path when applicable)
-    std::vector<std::vector<Value>> filtered_rows;
     if (select.where) {
         std::size_t wcol = 0;
         status = resolve_combined_column(combined_cols, select.where->qualifier, select.where->column, wcol);
@@ -407,6 +413,7 @@ Status Database::execute_analytics_select_locked(const MvccTransaction &tx,
         }
     } else {
         filtered_rows = std::move(joined_rows);
+    }
     }
 
     // Determine projection / aggregation
@@ -550,34 +557,95 @@ Status Database::execute_analytics_select_locked(const MvccTransaction &tx,
             final_rows.push_back(std::move(out_row));
         }
     } else {
-        std::vector<std::size_t> proj_idx;
+        struct ProjSpec {
+            bool is_func = false;
+            std::size_t col_idx = 0;
+            std::string func_name;
+            std::vector<std::pair<bool, std::size_t>> arg_col_idx;
+            std::vector<Value> arg_lits;
+        };
+        std::vector<ProjSpec> specs;
         if (select.all_columns) {
             for (std::size_t i = 0; i < combined_cols.size(); ++i) {
                 if (!charge(6U) || !charge(combined_cols[i].def.name.size())) {
                     return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
                 }
                 result.columns.push_back(combined_cols[i].def);
-                proj_idx.push_back(i);
+                specs.push_back({false, i, {}, {}, {}});
             }
         } else {
             for (const auto &item : select.items) {
-                std::size_t idx = 0;
-                status = resolve_combined_column(combined_cols, item.qualifier, item.column, idx);
-                if (!status.ok()) return status;
-                auto col_def = combined_cols[idx].def;
-                if (item.alias) col_def.name = item.alias->text;
-                if (!charge(6U) || !charge(col_def.name.size())) {
-                    return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
+                if (item.is_func_call) {
+                    if (!caller_is_admin) {
+                        status = authorize_routine_execute_locked(tx, caller_user, sql::RoutineKind::Function, item.column.text);
+                        if (!status.ok()) return status;
+                    }
+                    sql::RoutineSignature fn_sig;
+                    status = get_routine_locked(tx, sql::RoutineKind::Function, item.column.text, fn_sig);
+                    if (!status.ok()) return status;
+                    if (!fn_sig.returns || !std::holds_alternative<ColumnType>(*fn_sig.returns)) {
+                        return error(UGARIT_ERR_INVALID_ARG, "SQL SELECT requires a scalar-returning FUNCTION: " + item.column.text);
+                    }
+                    ColumnDef col_def{item.alias ? item.alias->text : item.column.text,
+                                      std::get<ColumnType>(*fn_sig.returns), true, false};
+                    if (!charge(6U) || !charge(col_def.name.size())) {
+                        return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
+                    }
+                    ProjSpec spec;
+                    spec.is_func = true;
+                    spec.func_name = item.column.text;
+                    for (const auto &arg : item.func_args) {
+                        if (arg.is_column) {
+                            std::size_t aidx = 0;
+                            status = resolve_combined_column(combined_cols, arg.qualifier, arg.column, aidx);
+                            if (!status.ok()) return status;
+                            spec.arg_col_idx.push_back({true, aidx});
+                            spec.arg_lits.emplace_back();
+                        } else {
+                            spec.arg_col_idx.push_back({false, 0});
+                            spec.arg_lits.push_back(arg.literal.value);
+                        }
+                    }
+                    result.columns.push_back(std::move(col_def));
+                    specs.push_back(std::move(spec));
+                } else {
+                    std::size_t idx = 0;
+                    status = resolve_combined_column(combined_cols, item.qualifier, item.column, idx);
+                    if (!status.ok()) return status;
+                    auto col_def = combined_cols[idx].def;
+                    if (item.alias) col_def.name = item.alias->text;
+                    if (!charge(6U) || !charge(col_def.name.size())) {
+                        return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
+                    }
+                    result.columns.push_back(std::move(col_def));
+                    specs.push_back({false, idx, {}, {}, {}});
                 }
-                result.columns.push_back(std::move(col_def));
-                proj_idx.push_back(idx);
             }
         }
         final_rows.reserve(filtered_rows.size());
         for (const auto &fr : filtered_rows) {
             std::vector<Value> row;
-            row.reserve(proj_idx.size());
-            for (const auto pi : proj_idx) row.push_back(fr[pi]);
+            row.reserve(specs.size());
+            for (const auto &sp : specs) {
+                if (!sp.is_func) {
+                    row.push_back(fr[sp.col_idx]);
+                } else {
+                    std::vector<Value> fargs;
+                    fargs.reserve(sp.arg_col_idx.size());
+                    for (std::size_t ai = 0; ai < sp.arg_col_idx.size(); ++ai) {
+                        fargs.push_back(sp.arg_col_idx[ai].first ? fr[sp.arg_col_idx[ai].second] : sp.arg_lits[ai]);
+                    }
+                    QueryResult fn_out;
+                    status = call_routine_as(tx, sql::RoutineKind::Function, sp.func_name, fargs,
+                                             caller_user, caller_is_admin, 0U, fn_out, result_budget);
+                    if (!status.ok()) return status;
+                    if (fn_out.rows.empty() || fn_out.rows[0].empty()) {
+                        row.emplace_back(std::monostate{});
+                    } else {
+                        row.push_back(fn_out.rows[0][0]);
+                    }
+                }
+            }
             final_rows.push_back(std::move(row));
         }
     }

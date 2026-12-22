@@ -8,7 +8,9 @@
 #include <aclapi.h>
 #include <filesystem>
 #else
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -72,6 +74,7 @@ struct ServerOptions {
     std::string client_ca;
     std::string admin_user;
     std::string dpapi_pw_file;
+    std::string pw_file;
     std::string service_name = "UgaritDBMS";
     bool admin_pw_stdin = false;
     bool exit_on_eof = false;
@@ -170,6 +173,7 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "client_ca") opts.client_ca = std::string(val);
         else if (key == "admin_user") opts.admin_user = std::string(val);
         else if (key == "admin_password_dpapi_file") opts.dpapi_pw_file = std::string(val);
+        else if (key == "admin_password_file") opts.pw_file = std::string(val);
         else if (key == "service_name") opts.service_name = std::string(val);
         else if (key == "port") {
             if (!parse_u32(val, opts.port) || opts.port > UINT16_MAX) {
@@ -283,11 +287,47 @@ bool read_dpapi_password_file(const std::string &path, SecretString &out_secret)
     out_secret.value.assign(reinterpret_cast<const char *>(out_blob.pbData), out_blob.cbData);
     return !out_secret.value.empty();
 }
+#else
+bool read_posix_password_file(const std::string &path, SecretString &out_secret) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct FdGuard {
+        int f;
+        ~FdGuard() { if (f >= 0) ::close(f); }
+    } fg{fd};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != ::geteuid() || (st.st_mode & 0077) != 0 ||
+        st.st_size <= 0 || st.st_size > 4096) {
+        return false;
+    }
+    std::string buf(static_cast<std::size_t>(st.st_size), '\0');
+    std::size_t total = 0;
+    while (total < buf.size()) {
+        const ssize_t n = ::read(fd, buf.data() + total, buf.size() - total);
+        if (n <= 0) break;
+        total += static_cast<std::size_t>(n);
+    }
+    if (total != buf.size()) {
+        ugarit_crypto_cleanse(buf.data(), buf.size());
+        return false;
+    }
+    const auto nl = buf.find('\n');
+    if (nl != std::string::npos) buf.resize(nl);
+    if (!buf.empty() && buf.back() == '\r') buf.pop_back();
+    if (buf.empty()) {
+        ugarit_crypto_cleanse(buf.data(), buf.size());
+        return false;
+    }
+    out_secret.value = buf;
+    ugarit_crypto_cleanse(buf.data(), buf.size());
+    return true;
+}
 #endif
 
 int usage() {
     std::cerr
-        << "Usage: ugarit-server [--config <path>] --data-dir <dir> --cert <pem> --key <pem> --admin-user <u> (--admin-password-stdin | --admin-password-dpapi-file <path>) [options]\n"
+        << "Usage: ugarit-server [--config <path>] --data-dir <dir> --cert <pem> --key <pem> --admin-user <u> (--admin-password-stdin | --admin-password-file <path> | --admin-password-dpapi-file <path>) [options]\n"
         << "Options:\n"
         << "  --config <path>                 Load key=value settings file\n"
         << "  --listen <ip>                   IPv4/IPv6 listen address (default: 127.0.0.1)\n"
@@ -297,6 +337,7 @@ int usage() {
         << "  --workers <n>                   Connection worker threads (default: 8)\n"
         << "  --queue <n>                     Queued connections (default: 16)\n"
         << "  --keystore-mode auto|dpapi|file0600\n"
+        << "  --admin-password-file <path>    Read mode-0600 owner-only admin password file (POSIX/systemd)\n"
         << "  --admin-password-dpapi-file <p> Read DPAPI-encrypted admin password file (Windows)\n"
         << "  --windows-service               Run as a Windows Service (requires DPAPI password file)\n"
         << "  --service-name <name>           Windows Service name (default: UgaritDBMS)\n"
@@ -316,6 +357,16 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
             std::cerr << "ERROR: admin password must not be empty\n";
             return 2;
         }
+    } else if (!opts.pw_file.empty()) {
+#ifndef _WIN32
+        if (!read_posix_password_file(opts.pw_file, admin_pw)) {
+            std::cerr << "ERROR: failed to read or verify mode-0600 admin password file\n";
+            return 1;
+        }
+#else
+        std::cerr << "ERROR: --admin-password-file is only supported on POSIX; use --admin-password-dpapi-file on Windows\n";
+        return 2;
+#endif
     } else {
 #ifdef _WIN32
         if (!read_dpapi_password_file(opts.dpapi_pw_file, admin_pw)) {
@@ -495,6 +546,7 @@ int main(int argc, char **argv) {
         else if (arg == "--key") { if (!need_val(opts.key_file)) return usage(); }
         else if (arg == "--client-ca") { if (!need_val(opts.client_ca)) return usage(); }
         else if (arg == "--admin-user") { if (!need_val(opts.admin_user)) return usage(); }
+        else if (arg == "--admin-password-file") { if (!need_val(opts.pw_file)) return usage(); }
         else if (arg == "--admin-password-dpapi-file") { if (!need_val(opts.dpapi_pw_file)) return usage(); }
         else if (arg == "--service-name") { if (!need_val(opts.service_name)) return usage(); }
         else if (arg == "--admin-password-stdin") { opts.admin_pw_stdin = true; }
@@ -523,7 +575,10 @@ int main(int argc, char **argv) {
     if (opts.data_dir.empty() || opts.cert_file.empty() || opts.key_file.empty() || opts.admin_user.empty()) {
         return usage();
     }
-    if (opts.admin_pw_stdin != opts.dpapi_pw_file.empty()) {
+    const int pw_sources = (opts.admin_pw_stdin ? 1 : 0) +
+                           (!opts.dpapi_pw_file.empty() ? 1 : 0) +
+                           (!opts.pw_file.empty() ? 1 : 0);
+    if (pw_sources != 1) {
         return usage();
     }
     if (opts.workers == 0U || opts.workers > 64U || opts.queue_cap == 0U || opts.queue_cap > 256U) {

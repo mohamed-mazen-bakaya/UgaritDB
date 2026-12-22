@@ -339,6 +339,16 @@ private:
             return DropTable{name()};
         }
         if (accept("create")) {
+            bool replace = false;
+            if (accept("or")) {
+                expect("replace");
+                replace = true;
+            }
+            if (accept("procedure")) return routine(RoutineKind::Procedure, replace);
+            if (accept("function")) return routine(RoutineKind::Function, replace);
+            if (replace) {
+                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE and FUNCTION"};
+            }
             if (accept("user")) {
                 auto user = declared_name();
                 const bool admin = accept("as");
@@ -346,8 +356,6 @@ private:
                 return CreateUser{std::move(user), admin};
             }
             if (accept("role")) return CreateRole{declared_name()};
-            if (accept("procedure")) return routine(RoutineKind::Procedure);
-            if (accept("function")) return routine(RoutineKind::Function);
             const bool unique = accept("unique");
             if (unique || accept("index")) {
                 if (unique) expect("index");
@@ -508,6 +516,30 @@ private:
         SelectItem item;
         item.qualifier = std::move(q);
         item.column = std::move(c);
+        if (!item.qualifier && accept(Kind::Left)) {
+            item.is_func_call = true;
+            if (!accept(Kind::Right)) {
+                do {
+                    SelectArg arg;
+                    const bool is_lit =
+                        current_.kind == Kind::String ||
+                        current_.kind == Kind::Number ||
+                        (current_.kind == Kind::Word &&
+                         (current_.text == "true" || current_.text == "false" || current_.text == "null"));
+                    if (is_lit) {
+                        arg.is_column = false;
+                        arg.literal = literal();
+                    } else {
+                        auto [aq, ac] = qualified_name();
+                        arg.is_column = true;
+                        arg.qualifier = std::move(aq);
+                        arg.column = std::move(ac);
+                    }
+                    item.func_args.push_back(std::move(arg));
+                } while (accept(Kind::Comma));
+                expect(Kind::Right, "')'");
+            }
+        }
         if (accept("as")) item.alias = declared_name();
         return item;
     }
@@ -551,43 +583,48 @@ private:
                 result.items.push_back(std::move(item));
             } while (accept(Kind::Comma));
         }
-        expect("from");
-        result.table = name();
-        result.table_alias = optional_alias(true);
+        if (accept("from")) {
+            result.has_from = true;
+            result.table = name();
+            result.table_alias = optional_alias(true);
 
-        if (current_.kind == Kind::Word &&
-            (current_.text == "inner" || current_.text == "left" || current_.text == "join")) {
-            JoinClause jc;
-            if (accept("inner")) {
-                jc.kind = JoinKind::Inner;
-            } else if (accept("left")) {
-                jc.kind = JoinKind::Left;
-                (void)accept("outer");
+            if (current_.kind == Kind::Word &&
+                (current_.text == "inner" || current_.text == "left" || current_.text == "join")) {
+                JoinClause jc;
+                if (accept("inner")) {
+                    jc.kind = JoinKind::Inner;
+                } else if (accept("left")) {
+                    jc.kind = JoinKind::Left;
+                    (void)accept("outer");
+                }
+                expect("join");
+                jc.table = name();
+                jc.alias = optional_alias(true);
+                expect("on");
+                auto [lq, lc] = qualified_name();
+                expect(Kind::Equal, "'='");
+                auto [rq, rc] = qualified_name();
+                jc.left_qualifier = std::move(lq);
+                jc.left_column = std::move(lc);
+                jc.right_qualifier = std::move(rq);
+                jc.right_column = std::move(rc);
+                result.join = std::move(jc);
             }
-            expect("join");
-            jc.table = name();
-            jc.alias = optional_alias(true);
-            expect("on");
-            auto [lq, lc] = qualified_name();
-            expect(Kind::Equal, "'='");
-            auto [rq, rc] = qualified_name();
-            jc.left_qualifier = std::move(lq);
-            jc.left_column = std::move(lc);
-            jc.right_qualifier = std::move(rq);
-            jc.right_column = std::move(rc);
-            result.join = std::move(jc);
-        }
 
-        result.where = where_clause();
-        if (accept("group")) {
-            expect("by");
-            do {
-                auto [q, c] = qualified_name();
-                SelectItem gi;
-                gi.qualifier = std::move(q);
-                gi.column = std::move(c);
-                result.group_by.push_back(std::move(gi));
-            } while (accept(Kind::Comma));
+            result.where = where_clause();
+            if (accept("group")) {
+                expect("by");
+                do {
+                    auto [q, c] = qualified_name();
+                    SelectItem gi;
+                    gi.qualifier = std::move(q);
+                    gi.column = std::move(c);
+                    result.group_by.push_back(std::move(gi));
+                } while (accept(Kind::Comma));
+            }
+        } else {
+            if (result.all_columns || result.items.empty()) expected("FROM");
+            result.has_from = false;
         }
         result.limit = limit_clause();
         if (result.limit && accept("offset")) result.offset = row_count("OFFSET");
@@ -689,7 +726,7 @@ private:
                 const std::size_t wstart = pos++;
                 while (pos < input.size() && (name_start(input[pos]) || digit(input[pos]))) ++pos;
                 const auto word = lower_ascii(input.substr(wstart, pos - wstart));
-                if (word == "begin") {
+                if (word == "begin" || word == "case") {
                     ++depth;
                 } else if (word == "end") {
                     const std::size_t after_end = pos;
@@ -701,6 +738,16 @@ private:
                         const auto next_word = lower_ascii(input.substr(nstart, nend - nstart));
                         if (next_word == "if" || next_word == "while" || next_word == "for") {
                             pos = nend;
+                            continue;
+                        }
+                        if (next_word == "case") {
+                            pos = nend;
+                            --depth;
+                            if (depth == 0) {
+                                out_body_end = wstart;
+                                out_after_end = pos;
+                                return wstart;
+                            }
                             continue;
                         }
                     }
@@ -718,8 +765,8 @@ private:
         throw ParseError{body_start, "Unterminated BEGIN ... END routine body"};
     }
 
-    RoutineSignature routine(RoutineKind kind) {
-        RoutineSignature result{kind, declared_name(), {}, {}, RoutineSecurity::Invoker, {}, {}};
+    RoutineSignature routine(RoutineKind kind, bool replace = false) {
+        RoutineSignature result{kind, declared_name(), {}, {}, RoutineSecurity::Invoker, {}, {}, replace};
         expect(Kind::Left, "'('");
         if (!accept(Kind::Right)) {
             std::unordered_set<std::string> seen;

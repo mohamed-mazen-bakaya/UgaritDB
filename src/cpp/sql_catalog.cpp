@@ -278,7 +278,7 @@ Status create_routine(framework::MvccStore &store, framework::MvccTransaction &t
     std::vector<std::uint8_t> existing;
     auto status = store.get(tx, key, &found, &existing);
     if (!status.ok()) return status;
-    if (found) {
+    if (found && !routine.replace) {
         return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE,
                              "Routine already exists: " + routine.name.text);
     }

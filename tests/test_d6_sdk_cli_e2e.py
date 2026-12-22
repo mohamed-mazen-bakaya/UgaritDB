@@ -375,6 +375,39 @@ def main(admin_bin: str, server_bin: str, cli_bin: str, c17_e2e_bin: str) -> int
             finally:
                 stop_server(srv_cfg)
 
+            # Also verify POSIX mode-0600 admin_password_file (used by systemd) & permission enforcement
+            pw_file = root / "admin.secret"
+            pw_file.write_text(admin_pw + "\n", encoding="utf-8")
+            os.chmod(pw_file, 0o600)
+            pw_conf_path = root / "ugarit-server-pwfile.conf"
+            pw_conf_path.write_text(
+                "\n".join(conf_lines + [f"admin_password_file = {pw_file}"]) + "\n",
+                encoding="utf-8",
+            )
+            srv_pwf = subprocess.Popen(
+                [server_bin, "--config", str(pw_conf_path), "--exit-on-stdin-eof"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                ready = srv_pwf.stdout.readline().strip()
+                assert ready.startswith("READY "), f"Password-file server failed: {ready!r}"
+                pwf_port = int(ready.split()[1])
+                r_pwf_cli = run_cmd([
+                    cli_bin, "--port", str(pwf_port), "--ca", str(ca_cert),
+                    "--user", "operator", "--password-stdin",
+                    "--sql", "SELECT id, label FROM items WHERE id = 7",
+                ], stdin_text=admin_pw + "\n")
+                assert "7\twidget" in r_pwf_cli.stdout
+            finally:
+                stop_server(srv_pwf)
+
+            os.chmod(pw_file, 0o644)
+            bad_pwf = run_cmd([server_bin, "--config", str(pw_conf_path), "--exit-on-stdin-eof"], check=False)
+            assert bad_pwf.returncode != 0
+
         # 6. Emergency recovery when keystore.dat is missing
         emerg_dir = root / "emerg_data"
         shutil.copytree(data_dir, emerg_dir)

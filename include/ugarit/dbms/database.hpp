@@ -227,11 +227,19 @@ private:
     framework::Status execute_ddl_locked(framework::MvccTransaction &tx, const sql::Statement &statement);
     framework::Status execute_dml_locked(framework::MvccTransaction &tx, const sql::Statement &statement,
                                         sql::QueryResult &out,
-                                        std::size_t result_budget = std::numeric_limits<std::size_t>::max());
-    framework::Status execute_analytics_select_locked(const framework::MvccTransaction &tx,
+                                        std::size_t result_budget = std::numeric_limits<std::size_t>::max(),
+                                        std::string_view caller_user = {},
+                                        bool caller_is_admin = true);
+    framework::Status execute_analytics_select_locked(framework::MvccTransaction &tx,
                                                       const sql::Select &select,
                                                       sql::QueryResult &out,
-                                                      std::size_t result_budget);
+                                                      std::size_t result_budget,
+                                                      std::string_view caller_user = {},
+                                                      bool caller_is_admin = true);
+    framework::Status authorize_routine_execute_locked(const framework::MvccTransaction &tx,
+                                                       std::string_view username,
+                                                       sql::RoutineKind kind,
+                                                       std::string_view routine_name) const;
     framework::Status get_table_storage_kind_locked(const framework::MvccTransaction &tx,
                                                     std::string_view table_name,
                                                     TableStorageKind &out_kind) const;
