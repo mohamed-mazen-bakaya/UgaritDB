@@ -68,6 +68,9 @@ bytes, including names with control characters or older non-UTF-8 encodings.
 Older persisted values remain readable through the existing decoding path.
 The SQL parser has an optional Linux Clang sanitizer fuzz target. Configure with
 UGARIT_DBMS_BUILD_FUZZER=ON and run fuzz_sql_parser.
+Queries may join up to 73 tables per statement (1 FROM table + 72 JOIN clauses,
+enforced by `kMaxJoinedTables = 73` in `src/cpp/sql_parser.cpp`). Intermediate join
+execution enforces a memory-safety cell budget (`UGARIT_ERR_LIMIT_EXCEEDED`).
 
 The binder resolves SELECT and INSERT columns against a supplied catalog
 transaction and checks literal types and required INSERT values.

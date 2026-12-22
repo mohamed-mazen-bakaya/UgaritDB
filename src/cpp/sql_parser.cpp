@@ -1667,11 +1667,13 @@ private:
                 result.table_alias = optional_alias(true);
             }
 
+            constexpr std::size_t kMaxJoinedTables = 73U;
             while (current_.kind == Kind::Word &&
                    (current_.text == "inner" || current_.text == "left" || current_.text == "right" ||
                     current_.text == "full" || current_.text == "cross" || current_.text == "join")) {
-                if (result.joins.size() >= 31U) {
-                    throw ParseError{current_.offset, "Query exceeds maximum of 32 joined tables"};
+                if (result.joins.size() >= kMaxJoinedTables - 1U) {
+                    throw ParseError{current_.offset,
+                                     "Query exceeds maximum of " + std::to_string(kMaxJoinedTables) + " joined tables"};
                 }
                 JoinClause jc;
                 if (accept("inner")) {

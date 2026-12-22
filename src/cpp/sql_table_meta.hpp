@@ -349,15 +349,20 @@ inline Status decode_trigger(const Bytes &b, std::string_view table, std::string
     return Status::Ok();
 }
 
-inline __int128 pow10_i128(std::uint8_t exp) {
-    __int128 v = 1;
+#if defined(__GNUC__) || defined(__clang__)
+__extension__ using i128 = __int128;
+__extension__ using u128 = unsigned __int128;
+#endif
+
+inline i128 pow10_i128(std::uint8_t exp) {
+    i128 v = 1;
     for (std::uint8_t i = 0; i < exp; ++i) v *= 10;
     return v;
 }
 
-inline std::string format_decimal(__int128 scaled, std::uint8_t scale) {
+inline std::string format_decimal(i128 scaled, std::uint8_t scale) {
     const bool neg = scaled < 0;
-    unsigned __int128 mag = neg ? static_cast<unsigned __int128>(-scaled) : static_cast<unsigned __int128>(scaled);
+    u128 mag = neg ? static_cast<u128>(-scaled) : static_cast<u128>(scaled);
     std::string digits;
     if (mag == 0) {
         digits = "0";
@@ -374,7 +379,7 @@ inline std::string format_decimal(__int128 scaled, std::uint8_t scale) {
     return (neg ? "-" : "") + digits.substr(0, split) + "." + digits.substr(split);
 }
 
-inline Status parse_decimal(const sql::Value &val, std::uint8_t precision, std::uint8_t scale, __int128 &out_scaled) {
+inline Status parse_decimal(const sql::Value &val, std::uint8_t precision, std::uint8_t scale, i128 &out_scaled) {
     std::string text;
     if (const auto *iv = std::get_if<std::int64_t>(&val)) {
         text = std::to_string(*iv);
@@ -426,7 +431,7 @@ inline Status parse_decimal(const sql::Value &val, std::uint8_t precision, std::
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "DECIMAL precision overflow");
     }
 
-    __int128 scaled = 0;
+    i128 scaled = 0;
     for (char c : int_part) scaled = scaled * 10 + (c - '0');
     for (std::uint8_t i = 0; i < scale; ++i) {
         const int d = (i < frac_part.size()) ? (frac_part[i] - '0') : 0;
@@ -512,7 +517,7 @@ inline Status normalize_logical_value(const sql::ColumnExtDef &ext, const sql::V
         out = in;
         return Status::Ok();
     case sql::LogicalType::Decimal: {
-        __int128 scaled = 0;
+        i128 scaled = 0;
         auto st = parse_decimal(in, ext.precision, ext.scale, scaled);
         if (!st.ok()) return st;
         out = format_decimal(scaled, ext.scale);

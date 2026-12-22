@@ -109,7 +109,7 @@ std::string format_utc_now(bool date_only) {
 #else
     gmtime_r(&tt, &tm_utc);
 #endif
-    char buf[32]{};
+    char buf[80]{};
     if (date_only) {
         std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
                       tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday);

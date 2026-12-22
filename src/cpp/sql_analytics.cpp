@@ -1251,7 +1251,7 @@ Status eval_expr(QueryContext &qctx,
         };
         std::uint8_t dp = 18U, ds = 2U;
         if (find_dec(expr.lhs.get(), dp, ds) || find_dec(expr.rhs.get(), dp, ds)) {
-            __int128 da = 0, db = 0;
+            sql_meta::i128 da = 0, db = 0;
             if (sql_meta::parse_decimal(lv, 18U, ds, da).ok() &&
                 sql_meta::parse_decimal(rv, 18U, ds, db).ok()) {
                 if (expr.binary_op == BinaryOp::Add) { out = sql_meta::format_decimal(da + db, ds); return Status::Ok(); }
@@ -2123,12 +2123,25 @@ Status execute_select_single(QueryContext &qctx,
         }
         joined_rows = std::move(left.rows);
 
+        constexpr std::size_t kMaxIntermediateJoinCells = 24000000U;
         for (const auto &jc : select.joins) {
             TableSource right;
             status = load_table_source(local_ctx, jc.table, jc.alias, jc.derived_subquery, outer, depth, right);
             if (!status.ok()) return status;
             const std::size_t left_width = combined_cols.size();
             const std::size_t right_width = right.schema.columns.size();
+            const std::size_t out_width = left_width + right_width;
+            const std::size_t max_rows_for_width = (out_width == 0U)
+                                                       ? std::numeric_limits<std::size_t>::max()
+                                                       : (kMaxIntermediateJoinCells / out_width);
+            auto ensure_join_budget = [&](std::size_t projected_rows) -> Status {
+                if (projected_rows > max_rows_for_width) {
+                    return error(UGARIT_ERR_LIMIT_EXCEEDED,
+                                 "Intermediate join result exceeds memory safety limit (" +
+                                     std::to_string(kMaxIntermediateJoinCells) + " cells)");
+                }
+                return Status::Ok();
+            };
             for (std::size_t ci = 0; ci < right.schema.columns.size(); ++ci) {
                 sql::ColumnExtDef ext = ci < right.col_exts.size() ? right.col_exts[ci] : sql::ColumnExtDef{};
                 combined_cols.push_back({right.alias, right.table_name, right.schema.columns[ci], std::move(ext)});
@@ -2136,10 +2149,17 @@ Status execute_select_single(QueryContext &qctx,
 
             std::vector<std::vector<Value>> next_rows;
             if (jc.kind == JoinKind::Cross) {
+                if (!joined_rows.empty() && right.rows.size() > max_rows_for_width / joined_rows.size()) {
+                    return error(UGARIT_ERR_LIMIT_EXCEEDED,
+                                 "Intermediate join result exceeds memory safety limit (" +
+                                     std::to_string(kMaxIntermediateJoinCells) + " cells)");
+                }
                 next_rows.reserve(joined_rows.size() * right.rows.size());
-                for (const auto &lrow : joined_rows) {
+                for (auto &lrow : joined_rows) {
                     for (const auto &rrow : right.rows) {
-                        auto row = lrow;
+                        std::vector<Value> row;
+                        row.reserve(out_width);
+                        row.insert(row.end(), lrow.begin(), lrow.end());
                         row.insert(row.end(), rrow.begin(), rrow.end());
                         next_rows.push_back(std::move(row));
                     }
@@ -2174,41 +2194,60 @@ Status execute_select_single(QueryContext &qctx,
                         if (!is_null_val(rv)) hash_right[value_key(rv)].push_back(ri);
                     }
                     std::vector<bool> right_matched(right.rows.size(), false);
-                    for (const auto &lrow : joined_rows) {
+                    for (auto &lrow : joined_rows) {
                         const auto &lv = lrow[left_join_col];
                         bool matched_any = false;
                         if (!is_null_val(lv)) {
                             const auto hit = hash_right.find(value_key(lv));
                             if (hit != hash_right.end()) {
-                                for (const auto ri : hit->second) {
-                                    auto row = lrow;
-                                    row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
-                                    next_rows.push_back(std::move(row));
+                                const auto &matches = hit->second;
+                                status = ensure_join_budget(next_rows.size() + matches.size());
+                                if (!status.ok()) return status;
+                                for (std::size_t mi = 0; mi < matches.size(); ++mi) {
+                                    const auto ri = matches[mi];
+                                    if (mi + 1U == matches.size()) {
+                                        lrow.reserve(out_width);
+                                        lrow.insert(lrow.end(), right.rows[ri].begin(), right.rows[ri].end());
+                                        next_rows.push_back(std::move(lrow));
+                                    } else {
+                                        std::vector<Value> row;
+                                        row.reserve(out_width);
+                                        row.insert(row.end(), lrow.begin(), lrow.end());
+                                        row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
+                                        next_rows.push_back(std::move(row));
+                                    }
                                     matched_any = true;
                                     right_matched[ri] = true;
                                 }
                             }
                         }
                         if (!matched_any && (jc.kind == JoinKind::Left || jc.kind == JoinKind::Full)) {
-                            auto row = lrow;
-                            row.resize(left_width + right_width, std::monostate{});
-                            next_rows.push_back(std::move(row));
+                            status = ensure_join_budget(next_rows.size() + 1U);
+                            if (!status.ok()) return status;
+                            lrow.resize(out_width, std::monostate{});
+                            next_rows.push_back(std::move(lrow));
                         }
                     }
                     if (jc.kind == JoinKind::Right || jc.kind == JoinKind::Full) {
                         for (std::size_t ri = 0; ri < right.rows.size(); ++ri) {
                             if (right_matched[ri]) continue;
-                            std::vector<Value> row(left_width, std::monostate{});
+                            status = ensure_join_budget(next_rows.size() + 1U);
+                            if (!status.ok()) return status;
+                            std::vector<Value> row;
+                            row.reserve(out_width);
+                            row.resize(left_width, std::monostate{});
                             row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
                             next_rows.push_back(std::move(row));
                         }
                     }
                 } else {
                     std::vector<bool> right_matched(right.rows.size(), false);
-                    for (const auto &lrow : joined_rows) {
+                    for (auto &lrow : joined_rows) {
                         bool matched_any = false;
                         for (std::size_t ri = 0; ri < right.rows.size(); ++ri) {
-                            auto candidate = lrow;
+                            std::vector<Value> candidate;
+                            candidate.reserve(out_width);
+                            candidate.insert(candidate.end(), lrow.begin(), lrow.end());
                             candidate.insert(candidate.end(), right.rows[ri].begin(), right.rows[ri].end());
                             EvalScope sc{&combined_cols, &candidate, outer, nullptr, nullptr};
                             Value cond;
@@ -2216,21 +2255,28 @@ Status execute_select_single(QueryContext &qctx,
                             if (!status.ok()) return status;
                             bool b = false;
                             if (!is_null_val(cond) && to_bool(cond, b).ok() && b) {
+                                status = ensure_join_budget(next_rows.size() + 1U);
+                                if (!status.ok()) return status;
                                 next_rows.push_back(std::move(candidate));
                                 matched_any = true;
                                 right_matched[ri] = true;
                             }
                         }
                         if (!matched_any && (jc.kind == JoinKind::Left || jc.kind == JoinKind::Full)) {
-                            auto row = lrow;
-                            row.resize(left_width + right_width, std::monostate{});
-                            next_rows.push_back(std::move(row));
+                            status = ensure_join_budget(next_rows.size() + 1U);
+                            if (!status.ok()) return status;
+                            lrow.resize(out_width, std::monostate{});
+                            next_rows.push_back(std::move(lrow));
                         }
                     }
                     if (jc.kind == JoinKind::Right || jc.kind == JoinKind::Full) {
                         for (std::size_t ri = 0; ri < right.rows.size(); ++ri) {
                             if (right_matched[ri]) continue;
-                            std::vector<Value> row(left_width, std::monostate{});
+                            status = ensure_join_budget(next_rows.size() + 1U);
+                            if (!status.ok()) return status;
+                            std::vector<Value> row;
+                            row.reserve(out_width);
+                            row.resize(left_width, std::monostate{});
                             row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
                             next_rows.push_back(std::move(row));
                         }
@@ -2432,8 +2478,8 @@ Status execute_select_single(QueryContext &qctx,
                         dec_scale = combined_cols[aidx].ext_def.scale;
                     }
                 }
-                __int128 dec_sum = 0;
-                std::optional<__int128> dec_best;
+                sql_meta::i128 dec_sum = 0;
+                std::optional<sql_meta::i128> dec_best;
                 std::optional<Value> best;
                 for (const std::size_t ri : grp) {
                     EvalScope sc{&combined_cols, &filtered_rows[ri], outer, nullptr, nullptr};
@@ -2444,7 +2490,7 @@ Status execute_select_single(QueryContext &qctx,
                     if (ae->distinct && !distinct_keys.insert(value_key(v)).second) continue;
                     ++cnt;
                     if (is_dec_agg) {
-                        __int128 dv = 0;
+                        sql_meta::i128 dv = 0;
                         status = sql_meta::parse_decimal(v, 18U, dec_scale, dv);
                         if (!status.ok()) return status;
                         if (fn == AggregateFunc::Sum || fn == AggregateFunc::Avg) dec_sum += dv;
@@ -2756,7 +2802,7 @@ Status execute_select_single(QueryContext &qctx,
                         if (resolve_combined_column(combined_cols, select.order_by[k].expr->qualifier,
                                                     select.order_by[k].expr->column, oidx).ok() &&
                             combined_cols[oidx].ext_def.logical_type == sql::LogicalType::Decimal) {
-                            __int128 da = 0, db = 0;
+                            sql_meta::i128 da = 0, db = 0;
                             if (sql_meta::parse_decimal(va, 18U, combined_cols[oidx].ext_def.scale, da).ok() &&
                                 sql_meta::parse_decimal(vb, 18U, combined_cols[oidx].ext_def.scale, db).ok()) {
                                 cmp = (da < db) ? -1 : (da > db ? 1 : 0);

@@ -375,6 +375,17 @@ if(UGARIT_BUILD_TESTS)
     target_compile_options(v1_metadata_monitor_json_matview_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
     add_test(NAME v1_metadata_monitor_json_matview_test COMMAND v1_metadata_monitor_json_matview_test)
     set_tests_properties(v1_metadata_monitor_json_matview_test PROPERTIES TIMEOUT 180)
+
+    add_executable(v1_join_limit_73_test tests/test_v1_join_limit_73.cpp)
+    set_target_properties(v1_join_limit_73_test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(v1_join_limit_73_test PRIVATE ugarit::dbms)
+    target_compile_options(v1_join_limit_73_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME v1_join_limit_73_test COMMAND v1_join_limit_73_test)
+    set_tests_properties(v1_join_limit_73_test PROPERTIES TIMEOUT 180)
 endif()
 
 if(UGARIT_DBMS_BUILD_FUZZER)
