@@ -163,6 +163,41 @@ void test_group_having_windows_cte_subquery(Database &db, const SqlSession &admi
         "  SELECT n + 1 FROM cnt WHERE n < 5"
         ") SELECT n FROM cnt ORDER BY n ASC");
     CHECK(rrec.rows.size() == 5);
+
+    // Qualified ORDER BY after GROUP BY (across JOIN + alias + DISTINCT + aggregate)
+    auto rgo_asc = exec_ok(db, admin,
+        "SELECT d.dname, COUNT(*) AS cnt, SUM(e.salary) AS total "
+        "FROM emps e INNER JOIN depts d ON e.dept_id = d.id "
+        "GROUP BY d.dname ORDER BY d.dname ASC");
+    CHECK(rgo_asc.rows.size() == 2);
+    CHECK(std::get<std::string>(rgo_asc.rows[0][0]) == "Eng");
+    CHECK(std::get<std::int64_t>(rgo_asc.rows[0][1]) == 2);
+    CHECK(std::get<std::int64_t>(rgo_asc.rows[0][2]) == 210);
+    CHECK(std::get<std::string>(rgo_asc.rows[1][0]) == "Sales");
+
+    auto rgo_desc = exec_ok(db, admin,
+        "SELECT d.dname AS dept_name, COUNT(*) AS cnt "
+        "FROM emps e INNER JOIN depts d ON e.dept_id = d.id "
+        "GROUP BY d.dname ORDER BY d.dname DESC");
+    CHECK(rgo_desc.rows.size() == 2);
+    CHECK(std::get<std::string>(rgo_desc.rows[0][0]) == "Sales");
+    CHECK(std::get<std::string>(rgo_desc.rows[1][0]) == "Eng");
+
+    auto rgo_agg = exec_ok(db, admin,
+        "SELECT d.dname AS dept_name, SUM(e.salary) AS total "
+        "FROM emps e INNER JOIN depts d ON e.dept_id = d.id "
+        "GROUP BY d.dname ORDER BY SUM(e.salary) ASC");
+    CHECK(rgo_agg.rows.size() == 2);
+    CHECK(std::get<std::string>(rgo_agg.rows[0][0]) == "Sales");
+    CHECK(std::get<std::string>(rgo_agg.rows[1][0]) == "Eng");
+
+    auto rgo_dist = exec_ok(db, admin,
+        "SELECT DISTINCT d.dname "
+        "FROM emps e INNER JOIN depts d ON e.dept_id = d.id "
+        "GROUP BY d.dname ORDER BY d.dname ASC");
+    CHECK(rgo_dist.rows.size() == 2);
+    CHECK(std::get<std::string>(rgo_dist.rows[0][0]) == "Eng");
+    CHECK(std::get<std::string>(rgo_dist.rows[1][0]) == "Sales");
     CHECK(std::get<std::int64_t>(rrec.rows[4][0]) == 5);
 
     // Subqueries: derived table, IN (SELECT ...), correlated EXISTS, scalar (SELECT ...)
@@ -235,6 +270,19 @@ void test_dml_mutations_and_rbac(Database &db, const SqlSession &admin) {
              UGARIT_ERR_PERMISSION_DENIED);
     exec_err(db, analyst, "INSERT INTO archive_emps SELECT id, ename, salary FROM emps",
              UGARIT_ERR_PERMISSION_DENIED);
+
+    // Anti-existence-leak for non-admin: existing ungranted vs nonexistent table & procedure
+    exec_ok(db, admin, "CREATE PROCEDURE secret_proc(OUT r BIGINT) LANGUAGE UGARITSCRIPT AS BEGIN r = 1; END");
+    sql::QueryResult r_tex, r_tmiss, r_pex, r_pmiss;
+    const auto st_tex = db.execute_sql(analyst, "SELECT * FROM orgs", r_tex);
+    const auto st_tmiss = db.execute_sql(analyst, "SELECT * FROM nonexistent_tbl_999", r_tmiss);
+    CHECK(st_tex.code == UGARIT_ERR_PERMISSION_DENIED && st_tmiss.code == UGARIT_ERR_PERMISSION_DENIED);
+    CHECK(st_tex.message == st_tmiss.message);
+
+    const auto st_pex = db.execute_sql(analyst, "CALL secret_proc()", r_pex);
+    const auto st_pmiss = db.execute_sql(analyst, "CALL nonexistent_proc_999()", r_pmiss);
+    CHECK(st_pex.code == UGARIT_ERR_PERMISSION_DENIED && st_pmiss.code == UGARIT_ERR_PERMISSION_DENIED);
+    CHECK(st_pex.message == st_pmiss.message);
 }
 
 } // namespace

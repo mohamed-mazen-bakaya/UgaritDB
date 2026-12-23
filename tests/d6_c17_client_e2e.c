@@ -131,6 +131,10 @@ int main(int argc, char **argv) {
         ugarit_client_close(client);
         return fail("last_error status mismatch", st);
     }
+    if (err_buf[0] == '\0' || strcmp(err_buf, "Server returned error") == 0) {
+        ugarit_client_close(client);
+        return fail("last_error message not propagated from server", st);
+    }
     st = ugarit_client_execute(client, "SELECT id FROM items WHERE id = 7", 0U, &res);
     if (st != UGARIT_OK || !res || ugarit_result_row_count(res) != 1U) {
         if (res) ugarit_result_free(res);

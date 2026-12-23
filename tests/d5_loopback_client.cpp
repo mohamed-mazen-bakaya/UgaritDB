@@ -177,9 +177,22 @@ private:
     std::unique_ptr<SSL, decltype(&SSL_free)> tls_{nullptr, SSL_free};
 };
 
+bool is_error_frame(const ReceivedFrame &frame, std::uint32_t expected_code) {
+    if (frame.kind != UGARIT_WIRE_MSG_ERROR || frame.payload.size() < 8U) return false;
+    const auto u32 = [&](std::size_t off) -> std::uint32_t {
+        return (static_cast<std::uint32_t>(static_cast<unsigned char>(frame.payload[off])) << 24U) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(frame.payload[off + 1U])) << 16U) |
+               (static_cast<std::uint32_t>(static_cast<unsigned char>(frame.payload[off + 2U])) << 8U) |
+               static_cast<std::uint32_t>(static_cast<unsigned char>(frame.payload[off + 3U]));
+    };
+    if (u32(0) != expected_code || u32(4) != 0U) return false;
+    if (frame.payload.size() == 8U) return true;
+    if (frame.payload.size() < 12U) return false;
+    return 12U + static_cast<std::size_t>(u32(8)) == frame.payload.size();
+}
+
 bool permission_denied(const ReceivedFrame &frame) {
-    const std::string_view denied("\x00\x00\x00\x06\x00\x00\x00\x00", 8);
-    return frame.kind == UGARIT_WIRE_MSG_ERROR && frame.payload == denied;
+    return is_error_frame(frame, 6U);
 }
 
 void check_account(Client &client, std::string_view mode, std::string password) {
@@ -224,8 +237,7 @@ void check_account(Client &client, std::string_view mode, std::string password) 
         auto result = client.receive();
         if (permission_denied(result)) {
             std::cout << "denied" << std::endl;
-        } else if (result.kind == UGARIT_WIRE_MSG_ERROR &&
-                   result.payload == std::string_view("\x00\x00\x00\x0a\x00\x00\x00\x00", 8)) {
+        } else if (is_error_frame(result, 10U)) {
             std::cout << "result limit" << std::endl;
         } else if (result.kind == UGARIT_WIRE_MSG_RESULT && input == "SELECT note FROM statements") {
             require(result.payload.size() > 1024U * 1024U, "expected a multi-megabyte query result");

@@ -2027,7 +2027,8 @@ Status execute_select_single(QueryContext &qctx,
                              const EvalScope *outer,
                              std::size_t depth,
                              QueryResult &out,
-                             bool *already_sorted = nullptr) {
+                             bool *already_sorted = nullptr,
+                             std::vector<CombinedCol> *out_col_meta = nullptr) {
     if (depth > 16U) return error(UGARIT_ERR_LIMIT_EXCEEDED, "Subquery recursion depth exceeded");
 
     // Materialize CTEs if present on this SELECT
@@ -2187,45 +2188,93 @@ Status execute_select_single(QueryContext &qctx,
                 }
 
                 if (use_hash) {
-                    std::unordered_map<std::string, std::vector<std::size_t>> hash_right;
-                    hash_right.reserve(right.rows.size());
-                    for (std::size_t ri = 0; ri < right.rows.size(); ++ri) {
-                        const auto &rv = right.rows[ri][right_local_col];
-                        if (!is_null_val(rv)) hash_right[value_key(rv)].push_back(ri);
-                    }
                     std::vector<bool> right_matched(right.rows.size(), false);
-                    for (auto &lrow : joined_rows) {
-                        const auto &lv = lrow[left_join_col];
-                        bool matched_any = false;
-                        if (!is_null_val(lv)) {
-                            const auto hit = hash_right.find(value_key(lv));
-                            if (hit != hash_right.end()) {
-                                const auto &matches = hit->second;
-                                status = ensure_join_budget(next_rows.size() + matches.size());
-                                if (!status.ok()) return status;
-                                for (std::size_t mi = 0; mi < matches.size(); ++mi) {
-                                    const auto ri = matches[mi];
-                                    if (mi + 1U == matches.size()) {
-                                        lrow.reserve(out_width);
-                                        lrow.insert(lrow.end(), right.rows[ri].begin(), right.rows[ri].end());
-                                        next_rows.push_back(std::move(lrow));
-                                    } else {
-                                        std::vector<Value> row;
-                                        row.reserve(out_width);
-                                        row.insert(row.end(), lrow.begin(), lrow.end());
-                                        row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
-                                        next_rows.push_back(std::move(row));
-                                    }
-                                    matched_any = true;
-                                    right_matched[ri] = true;
+                    if (combined_cols[left_join_col].def.type == ColumnType::INT64 &&
+                        right.schema.columns[right_local_col].type == ColumnType::INT64) {
+                        constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+                        std::unordered_map<std::int64_t, std::pair<std::size_t, std::size_t>> hash_right;
+                        hash_right.reserve(right.rows.size());
+                        std::vector<std::size_t> next_row(right.rows.size(), kNone);
+                        for (std::size_t ri = 0; ri < right.rows.size(); ++ri) {
+                            if (const auto *iv = std::get_if<std::int64_t>(&right.rows[ri][right_local_col])) {
+                                auto [it, inserted] = hash_right.emplace(*iv, std::pair<std::size_t, std::size_t>{ri, ri});
+                                if (!inserted) {
+                                    next_row[it->second.second] = ri;
+                                    it->second.second = ri;
                                 }
                             }
                         }
-                        if (!matched_any && (jc.kind == JoinKind::Left || jc.kind == JoinKind::Full)) {
-                            status = ensure_join_budget(next_rows.size() + 1U);
-                            if (!status.ok()) return status;
-                            lrow.resize(out_width, std::monostate{});
-                            next_rows.push_back(std::move(lrow));
+                        for (auto &lrow : joined_rows) {
+                            bool matched_any = false;
+                            if (const auto *liv = std::get_if<std::int64_t>(&lrow[left_join_col])) {
+                                const auto hit = hash_right.find(*liv);
+                                if (hit != hash_right.end()) {
+                                    std::size_t match_cnt = 0;
+                                    for (std::size_t ri = hit->second.first; ri != kNone; ri = next_row[ri]) ++match_cnt;
+                                    status = ensure_join_budget(next_rows.size() + match_cnt);
+                                    if (!status.ok()) return status;
+                                    for (std::size_t ri = hit->second.first; ri != kNone; ri = next_row[ri]) {
+                                        if (next_row[ri] == kNone) {
+                                            lrow.insert(lrow.end(), right.rows[ri].begin(), right.rows[ri].end());
+                                            next_rows.push_back(std::move(lrow));
+                                        } else {
+                                            std::vector<Value> row;
+                                            row.reserve(out_width);
+                                            row.insert(row.end(), lrow.begin(), lrow.end());
+                                            row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
+                                            next_rows.push_back(std::move(row));
+                                        }
+                                        matched_any = true;
+                                        right_matched[ri] = true;
+                                    }
+                                }
+                            }
+                            if (!matched_any && (jc.kind == JoinKind::Left || jc.kind == JoinKind::Full)) {
+                                status = ensure_join_budget(next_rows.size() + 1U);
+                                if (!status.ok()) return status;
+                                lrow.resize(out_width, std::monostate{});
+                                next_rows.push_back(std::move(lrow));
+                            }
+                        }
+                    } else {
+                        std::unordered_map<std::string, std::vector<std::size_t>> hash_right;
+                        hash_right.reserve(right.rows.size());
+                        for (std::size_t ri = 0; ri < right.rows.size(); ++ri) {
+                            const auto &rv = right.rows[ri][right_local_col];
+                            if (!is_null_val(rv)) hash_right[value_key(rv)].push_back(ri);
+                        }
+                        for (auto &lrow : joined_rows) {
+                            const auto &lv = lrow[left_join_col];
+                            bool matched_any = false;
+                            if (!is_null_val(lv)) {
+                                const auto hit = hash_right.find(value_key(lv));
+                                if (hit != hash_right.end()) {
+                                    const auto &matches = hit->second;
+                                    status = ensure_join_budget(next_rows.size() + matches.size());
+                                    if (!status.ok()) return status;
+                                    for (std::size_t mi = 0; mi < matches.size(); ++mi) {
+                                        const auto ri = matches[mi];
+                                        if (mi + 1U == matches.size()) {
+                                            lrow.insert(lrow.end(), right.rows[ri].begin(), right.rows[ri].end());
+                                            next_rows.push_back(std::move(lrow));
+                                        } else {
+                                            std::vector<Value> row;
+                                            row.reserve(out_width);
+                                            row.insert(row.end(), lrow.begin(), lrow.end());
+                                            row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
+                                            next_rows.push_back(std::move(row));
+                                        }
+                                        matched_any = true;
+                                        right_matched[ri] = true;
+                                    }
+                                }
+                            }
+                            if (!matched_any && (jc.kind == JoinKind::Left || jc.kind == JoinKind::Full)) {
+                                status = ensure_join_budget(next_rows.size() + 1U);
+                                if (!status.ok()) return status;
+                                lrow.resize(out_width, std::monostate{});
+                                next_rows.push_back(std::move(lrow));
+                            }
                         }
                     }
                     if (jc.kind == JoinKind::Right || jc.kind == JoinKind::Full) {
@@ -2346,6 +2395,7 @@ Status execute_select_single(QueryContext &qctx,
     std::vector<const Expr *> agg_exprs;
     for (const auto &it : select.items) collect_aggregates(it.expr.get(), agg_exprs);
     collect_aggregates(select.having_expr.get(), agg_exprs);
+    for (const auto &ob : select.order_by) collect_aggregates(ob.expr.get(), agg_exprs);
     const bool is_grouped = !agg_exprs.empty() || !select.group_by_exprs.empty() ||
                             !select.group_by.empty() || select.having_expr != nullptr;
 
@@ -2364,7 +2414,10 @@ Status execute_select_single(QueryContext &qctx,
     // Expand output columns
     struct OutItem {
         std::string name;
+        std::string source_alias;
+        std::string source_table;
         ColumnDef def;
+        sql::ColumnExtDef ext_def{};
         std::size_t star_col_idx = 0;
         bool is_star_col = false;
         std::shared_ptr<Expr> expr;
@@ -2373,7 +2426,10 @@ Status execute_select_single(QueryContext &qctx,
     if (select.all_columns) {
         for (std::size_t i = 0; i < combined_cols.size(); ++i) {
             OutItem oi;
+            oi.source_alias = combined_cols[i].source_alias;
+            oi.source_table = combined_cols[i].source_table;
             oi.def = combined_cols[i].def;
+            oi.ext_def = combined_cols[i].ext_def;
             oi.name = oi.def.name;
             oi.star_col_idx = i;
             oi.is_star_col = true;
@@ -2390,7 +2446,10 @@ Status execute_select_single(QueryContext &qctx,
                     }
                     any = true;
                     OutItem oi;
+                    oi.source_alias = combined_cols[i].source_alias;
+                    oi.source_table = combined_cols[i].source_table;
                     oi.def = combined_cols[i].def;
+                    oi.ext_def = combined_cols[i].ext_def;
                     oi.name = oi.def.name;
                     oi.star_col_idx = i;
                     oi.is_star_col = true;
@@ -2409,6 +2468,14 @@ Status execute_select_single(QueryContext &qctx,
                     oi.name = item.expr->func_name;
                 } else {
                     oi.name = item.column.text;
+                }
+                if (item.expr && item.expr->kind == Expr::Kind::ColumnRef) {
+                    std::size_t cidx = 0;
+                    if (resolve_combined_column(combined_cols, item.expr->qualifier, item.expr->column, cidx).ok()) {
+                        oi.source_alias = combined_cols[cidx].source_alias;
+                        oi.source_table = combined_cols[cidx].source_table;
+                        oi.ext_def = combined_cols[cidx].ext_def;
+                    }
                 }
                 ColumnType ctype = infer_expr_type(item.expr.get(), combined_cols);
                 oi.def = {oi.name, ctype, true, false};
@@ -2449,6 +2516,10 @@ Status execute_select_single(QueryContext &qctx,
         if (groups.empty() && select.group_by_exprs.empty()) {
             groups.emplace_back();
         }
+
+        const bool sort_in_grouped = select.unions.empty() && !select.distinct && !select.order_by.empty();
+        std::vector<std::optional<std::size_t>> kept_rep_idx;
+        std::vector<std::unordered_map<const Expr *, Value>> kept_agg_maps;
 
         for (const auto &grp : groups) {
             std::unordered_map<const Expr *, Value> agg_map;
@@ -2558,6 +2629,76 @@ Status execute_select_single(QueryContext &qctx,
                 prow.push_back(std::move(pv));
             }
             projected_rows.push_back(std::move(prow));
+            if (sort_in_grouped) {
+                kept_rep_idx.push_back(grp.empty() ? std::optional<std::size_t>{} : std::optional<std::size_t>{grp.front()});
+                kept_agg_maps.push_back(std::move(agg_map));
+            }
+        }
+        if (sort_in_grouped) {
+            std::vector<CombinedCol> out_cols;
+            out_cols.reserve(out_items.size());
+            for (const auto &oi : out_items) out_cols.push_back({oi.source_alias, oi.source_table, oi.def, oi.ext_def});
+
+            const std::vector<Value> empty_row;
+            std::vector<std::vector<Value>> sort_keys(projected_rows.size());
+            for (std::size_t ri = 0; ri < projected_rows.size(); ++ri) {
+                const std::vector<Value> &rep_row = kept_rep_idx[ri] ? filtered_rows[*kept_rep_idx[ri]] : empty_row;
+                EvalScope group_sc{&combined_cols, &rep_row, outer, &kept_agg_maps[ri], nullptr};
+                EvalScope out_sc{&out_cols, &projected_rows[ri], &group_sc, &kept_agg_maps[ri], nullptr};
+                for (const auto &ob : select.order_by) {
+                    Value kv;
+                    if (ob.expr->kind == Expr::Kind::Literal &&
+                        std::holds_alternative<std::int64_t>(ob.expr->literal.value)) {
+                        const auto ord = std::get<std::int64_t>(ob.expr->literal.value);
+                        if (ord < 1 || static_cast<std::size_t>(ord) > result.columns.size()) {
+                            return error(UGARIT_ERR_INVALID_ARG, "ORDER BY column ordinal out of range");
+                        }
+                        kv = projected_rows[ri][static_cast<std::size_t>(ord - 1)];
+                    } else {
+                        status = eval_expr(local_ctx, out_sc, *ob.expr, depth, kv);
+                        if (!status.ok()) return status;
+                    }
+                    sort_keys[ri].push_back(std::move(kv));
+                }
+            }
+            std::vector<std::size_t> perm(projected_rows.size());
+            for (std::size_t i = 0; i < perm.size(); ++i) perm[i] = i;
+            std::stable_sort(perm.begin(), perm.end(), [&](std::size_t a, std::size_t b) {
+                for (std::size_t k = 0; k < select.order_by.size(); ++k) {
+                    const auto &va = sort_keys[a][k];
+                    const auto &vb = sort_keys[b][k];
+                    const bool na = is_null_val(va);
+                    const bool nb = is_null_val(vb);
+                    if (na != nb) {
+                        const bool nf = select.order_by[k].nulls_first.value_or(select.order_by[k].desc);
+                        return nf ? na : nb;
+                    }
+                    if (na && nb) continue;
+                    int cmp = 0;
+                    bool dec_compared = false;
+                    if (select.order_by[k].expr && select.order_by[k].expr->kind == Expr::Kind::ColumnRef) {
+                        std::size_t oidx = 0;
+                        if (resolve_combined_column(combined_cols, select.order_by[k].expr->qualifier,
+                                                    select.order_by[k].expr->column, oidx).ok() &&
+                            combined_cols[oidx].ext_def.logical_type == sql::LogicalType::Decimal) {
+                            sql_meta::i128 da = 0, db = 0;
+                            if (sql_meta::parse_decimal(va, 18U, combined_cols[oidx].ext_def.scale, da).ok() &&
+                                sql_meta::parse_decimal(vb, 18U, combined_cols[oidx].ext_def.scale, db).ok()) {
+                                cmp = (da < db) ? -1 : (da > db ? 1 : 0);
+                                dec_compared = true;
+                            }
+                        }
+                    }
+                    if (!dec_compared) cmp = compare_values_order(va, vb);
+                    if (cmp != 0) return select.order_by[k].desc ? (cmp > 0) : (cmp < 0);
+                }
+                return false;
+            });
+            std::vector<std::vector<Value>> sorted;
+            sorted.reserve(perm.size());
+            for (const auto p : perm) sorted.push_back(std::move(projected_rows[p]));
+            projected_rows = std::move(sorted);
+            if (already_sorted) *already_sorted = true;
         }
     } else {
         // Compute window functions if present
@@ -2833,6 +2974,13 @@ Status execute_select_single(QueryContext &qctx,
         projected_rows = std::move(dedup);
     }
 
+    if (out_col_meta) {
+        out_col_meta->clear();
+        out_col_meta->reserve(out_items.size());
+        for (const auto &oi : out_items) {
+            out_col_meta->push_back({oi.source_alias, oi.source_table, oi.def, oi.ext_def});
+        }
+    }
     result.rows = std::move(projected_rows);
     out = std::move(result);
     return Status::Ok();
@@ -2845,7 +2993,8 @@ Status execute_select_internal(QueryContext &qctx,
                                QueryResult &out) {
     QueryResult base_res;
     bool already_sorted = false;
-    auto status = execute_select_single(qctx, select, outer, depth, base_res, &already_sorted);
+    std::vector<CombinedCol> base_col_meta;
+    auto status = execute_select_single(qctx, select, outer, depth, base_res, &already_sorted, &base_col_meta);
     if (!status.ok()) return status;
 
     if (!select.unions.empty()) {
@@ -2874,8 +3023,12 @@ Status execute_select_internal(QueryContext &qctx,
 
     if (!select.order_by.empty() && !already_sorted) {
         std::vector<CombinedCol> out_cols;
-        out_cols.reserve(base_res.columns.size());
-        for (const auto &c : base_res.columns) out_cols.push_back({{}, {}, c});
+        if (select.unions.empty() && base_col_meta.size() == base_res.columns.size()) {
+            out_cols = std::move(base_col_meta);
+        } else {
+            out_cols.reserve(base_res.columns.size());
+            for (const auto &c : base_res.columns) out_cols.push_back({{}, {}, c});
+        }
 
         std::vector<std::vector<Value>> sort_keys(base_res.rows.size());
         for (std::size_t ri = 0; ri < base_res.rows.size(); ++ri) {

@@ -94,7 +94,7 @@ bool execute_one(ugarit_client_t *client, const std::string &sql) {
     const ugarit_status_t st = ugarit_client_execute(client, sql.data(), sql.size(), &res);
     if (st != UGARIT_OK) {
         std::uint32_t detail = 0;
-        char msg[256]{};
+        char msg[513]{};
         (void)ugarit_client_last_error(client, &detail, msg, sizeof(msg));
         std::cerr << "SQL ERROR code=" << st << " detail=" << detail << " message=" << msg << '\n';
         return false;

@@ -92,7 +92,12 @@ def check_tls(port, cert):
 
 def expect_denied(connection):
     kind, body = receive(connection)
-    assert kind == ERROR and struct.unpack("!II", body) == (PERMISSION_DENIED, 0)
+    assert kind == ERROR and len(body) >= 8
+    assert struct.unpack("!II", body[:8]) == (PERMISSION_DENIED, 0)
+    if len(body) > 8:
+        assert len(body) >= 12
+        (mlen,) = struct.unpack("!I", body[8:12])
+        assert 12 + mlen == len(body)
 
 
 def check_admission_queue(port, cert):

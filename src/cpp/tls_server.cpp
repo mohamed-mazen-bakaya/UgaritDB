@@ -28,6 +28,7 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <cctype>
 
 #include <algorithm>
 #include <array>
@@ -395,10 +396,77 @@ private:
     std::size_t limit_ = packet_limit;
 };
 
-bool send_error(TlsStream &stream, const Status &status) {
+std::string sanitize_wire_error_message(const Status &status, bool pre_auth) {
+    if (pre_auth) return "Authentication failed";
+    auto safe_client_message = [&](std::string_view fallback) -> std::string {
+        if (status.message.empty()) return std::string(fallback);
+        std::string cleaned;
+        cleaned.reserve(status.message.size());
+        std::string lower;
+        lower.reserve(status.message.size());
+        for (char ch : status.message) {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            const char safe = (uch < 0x20U || uch == 0x7FU) ? ' ' : ch;
+            cleaned.push_back(safe);
+            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(safe))));
+        }
+        static constexpr std::string_view kForbidden[] = {
+            ":\\", "/tmp/", "/var/", "/etc/", "/home/", ".ugarit", "manifest.json", "keystore"
+        };
+        for (const auto marker : kForbidden) {
+            if (lower.find(marker) != std::string_view::npos) {
+                return std::string(fallback);
+            }
+        }
+        if (cleaned.size() > 512U) {
+            cleaned.resize(509U);
+            cleaned += "...";
+        }
+        return cleaned;
+    };
+
+    switch (status.code) {
+    case UGARIT_ERR_PERMISSION_DENIED:
+        if (status.message == "Database session expired" || status.message == "Database session required") {
+            return "Authentication required";
+        }
+        return "Permission denied";
+    case UGARIT_ERR_IO:
+        return "Internal I/O error";
+    case UGARIT_ERR_CORRUPTION:
+        return "Internal storage error";
+    case UGARIT_ERR_POISONED:
+        return "Database unavailable";
+    case UGARIT_ERR_TLS:
+        return "Transport error";
+    case UGARIT_ERR_KEY_MISMATCH:
+        return "Key error";
+    case UGARIT_ERR_STALE_GENERATION:
+        return "Database state changed";
+    case UGARIT_ERR_WRITE_BUSY:
+        return "Database is busy; retry the statement";
+    case UGARIT_ERR_STALE_SNAPSHOT:
+        return "Transaction conflict; retry the transaction";
+    case UGARIT_ERR_INVALID_ARG:
+        return safe_client_message("Invalid SQL or argument");
+    case UGARIT_ERR_NOT_FOUND:
+        return safe_client_message("Object not found");
+    case UGARIT_ERR_ALREADY_EXISTS:
+        return safe_client_message("Object already exists");
+    case UGARIT_ERR_LIMIT_EXCEEDED:
+        return safe_client_message("Resource limit exceeded");
+    default:
+        return "Server error";
+    }
+}
+
+bool send_error(TlsStream &stream, const Status &status, bool pre_auth = false) {
+    const std::string msg = sanitize_wire_error_message(status, pre_auth);
     ResultPacket body;
     body.number(static_cast<std::uint32_t>(status.code), 4);
     body.number(static_cast<std::uint32_t>(status.detail), 4);
+    body.number(static_cast<std::uint32_t>(msg.size()), 4);
+    body.bytes.insert(body.bytes.end(), msg.begin(), msg.end());
     return stream.send_frame(UGARIT_WIRE_MSG_ERROR, body.bytes);
 }
 
@@ -650,7 +718,7 @@ private:
         stream.begin_authentication();
         auto status = login(stream, source, session);
         if (!status.ok()) {
-            (void)send_error(stream, status);
+            (void)send_error(stream, status, true);
             return;
         }
         stream.end_authentication();

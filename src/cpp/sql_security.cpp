@@ -968,14 +968,14 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             }
             st = execute_dml_locked(tx, stmt, result, result_budget, session.username_, user.admin, input);
         } else if (const auto *call = std::get_if<sql::CallRoutine>(&stmt)) {
+            if (!user.admin) {
+                st = authorize_routine_execute(*store_, tx, session.username_,
+                                               sql::RoutineKind::Procedure, call->routine.text);
+                if (!st.ok()) return st;
+            }
             sql::RoutineSignature sig;
             st = get_routine_locked(tx, sql::RoutineKind::Procedure, call->routine.text, sig);
             if (!st.ok()) return st;
-            if (!user.admin) {
-                st = authorize_routine_execute(*store_, tx, session.username_,
-                                               sql::RoutineKind::Procedure, sig.name.text);
-                if (!st.ok()) return st;
-            }
             std::vector<sql::Value> arg_vals;
             arg_vals.reserve(call->args.size());
             for (const auto &lit : call->args) arg_vals.push_back(lit.value);

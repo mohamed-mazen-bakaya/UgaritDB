@@ -240,6 +240,45 @@ def main(admin_bin: str, server_bin: str, cli_bin: str, c17_e2e_bin: str) -> int
             ], stdin_text=admin_pw + "\nSELECT id FROM items WHERE id = 7\nSELECT label FROM items WHERE id = 7\n")
             assert "7" in r_cli_multi.stdout and "widget" in r_cli_multi.stdout
 
+            # Qualified ORDER BY after GROUP BY via ugarit-cli
+            run_cmd([
+                cli_bin, "--port", str(port), "--ca", str(ca_cert),
+                "--user", "operator", "--password-stdin",
+            ], stdin_text=(
+                admin_pw + "\n"
+                "CREATE ROW TABLE depts_e2e (dept BIGINT PRIMARY KEY, name TEXT)\n"
+                "CREATE TABLE sales_e2e (id BIGINT PRIMARY KEY, dept BIGINT, amount BIGINT)\n"
+                "INSERT INTO depts_e2e VALUES (10, 'Engineering'), (20, 'Sales')\n"
+                "INSERT INTO sales_e2e VALUES (1, 10, 250), (2, 10, 150), (3, 20, 100)\n"
+            ))
+            r_group_ord = run_cmd([
+                cli_bin, "--port", str(port), "--ca", str(ca_cert),
+                "--user", "operator", "--password-stdin",
+                "--sql", "SELECT d.name, COUNT(*), SUM(s.amount) FROM sales_e2e s INNER JOIN depts_e2e d ON s.dept = d.dept GROUP BY d.name ORDER BY d.name ASC",
+            ], stdin_text=admin_pw + "\n")
+            assert "Engineering\t2\t400" in r_group_ord.stdout and "Sales\t1\t100" in r_group_ord.stdout, r_group_ord.stdout
+
+            # 74-table join must propagate exact server limit error to ugarit-cli
+            q74 = "SELECT t0.id FROM items t0" + "".join(
+                f" INNER JOIN items t{i} ON t{i-1}.id = t{i}.id" for i in range(1, 74)
+            )
+            r_74 = run_cmd([
+                cli_bin, "--port", str(port), "--ca", str(ca_cert),
+                "--user", "operator", "--password-stdin",
+                "--sql", q74,
+            ], stdin_text=admin_pw + "\n", check=False)
+            assert r_74.returncode != 0
+            assert "Query exceeds maximum of 73 joined tables" in r_74.stderr, r_74.stderr
+            assert "Server returned error" not in r_74.stderr, r_74.stderr
+
+            # Unknown user login must not leak account existence
+            r_bad_user = run_cmd([
+                cli_bin, "--port", str(port), "--ca", str(ca_cert),
+                "--user", "nonexistent_user_999", "--password-stdin",
+                "--sql", "SELECT 1",
+            ], stdin_text="WrongPass-D6-2026!\n", check=False)
+            assert r_bad_user.returncode != 0 and "CONNECT ERROR code=6" in r_bad_user.stderr, r_bad_user.stderr
+
             r_lock_purge = run_cmd([
                 admin_bin, "quarantine", "purge", "--data-dir", str(data_dir),
             ], check=False)
