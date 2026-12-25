@@ -401,7 +401,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_access_cases recursive_name column_grants row_policies masking role_and_column_grants audit_log
         savepoints catalog_visibility)
     set(audit_limits_cases text_size statement_time statement_memory unicode_text self_joins)
-    set(UGARIT_AUDIT_TESTS critical data access limits)
+    set(audit_log_cases checkpoint_by_size checkpoint_by_time log_limit idle_proof)
+    set(UGARIT_AUDIT_TESTS critical data access limits log)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

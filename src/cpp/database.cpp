@@ -3,9 +3,15 @@
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/auth.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
+#include <limits>
+#include <string>
 #include <system_error>
+#include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -47,9 +53,9 @@ Database::~Database() {
 }
 
 void Database::reset_components_locked() noexcept {
-    if (reclamation_worker_.joinable()) {
-        reclamation_worker_.request_stop();
-        reclamation_worker_.join();
+    if (maintenance_worker_.joinable()) {
+        maintenance_worker_.request_stop();
+        maintenance_worker_.join();
     }
     reclamation_status_ = UGARIT_OK;
     session_scope_.reset();
@@ -167,7 +173,12 @@ framework::Status Database::open(
     ks_ = std::make_unique<framework::LocalKeyStore>(fs_, data_dir_, cfg.keystore_protection);
     wal_ = std::make_unique<framework::WalEngine>();
     framework::WalRecoveryResult wrec{};
-    framework::Status st = wal_->open(fs_, ks_.get(), data_dir_, cfg.wal_config, &wrec);
+    // The engine counts every byte written since it was opened. The limit here
+    // compares the log that is on disk.
+    if (cfg.wal_config.max_total_wal_bytes == framework::WalConfig{}.max_total_wal_bytes) {
+        wal_config_.max_total_wal_bytes = std::numeric_limits<std::uint64_t>::max() / 2U;
+    }
+    framework::Status st = wal_->open(fs_, ks_.get(), data_dir_, wal_config_, &wrec);
     if (!st.ok()) {
         reset_components_locked();
         return st;
@@ -234,13 +245,31 @@ framework::Status Database::open(
     }
     session_scope_ = std::make_shared<const int>(0);
     open_ = true;
-    if (cfg.automatic_reclamation.value_or(cfg.filesystem == nullptr)) {
+    max_log_bytes_ = cfg.max_log_bytes;
+    if (cfg.wal_config.max_total_wal_bytes != wal_config_.max_total_wal_bytes && max_log_bytes_ == 0U) {
+        max_log_bytes_ = framework::WalConfig{}.max_total_wal_bytes;
+        std::error_code failed;
+        const auto disk = std::filesystem::space(data_dir_, failed);
+        if (cfg.filesystem == nullptr && !failed) {
+            max_log_bytes_ = std::min<std::uint64_t>(
+                max_log_bytes_, std::max<std::uint64_t>(disk.capacity / 4U, 4U * wal_config_.wal_segment_size_bytes));
+        }
+    }
+    reclaims_ = cfg.automatic_reclamation.value_or(cfg.filesystem == nullptr);
+    checkpoints_ = cfg.automatic_checkpoints.value_or(cfg.filesystem == nullptr);
+    checkpoint_log_bytes_ = cfg.checkpoint_log_bytes;
+    checkpoint_interval_ = cfg.checkpoint_interval;
+    reclamation_status_ = UGARIT_OK;
+    checkpoint_status_ = UGARIT_OK;
+    automatic_checkpoints_ = 0;
+    measure_log();
+    if (reclaims_ || checkpoints_) {
         try {
-            reclamation_worker_ = std::jthread([this](std::stop_token stop) { run_reclamation(stop); });
+            maintenance_worker_ = std::jthread([this](std::stop_token stop) { run_maintenance(stop); });
         } catch (const std::system_error &) {
             reset_components_locked();
             return framework::Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE,
-                                            "Could not start reclamation worker");
+                                            "Could not start the maintenance worker");
         }
     }
     if (out_info != nullptr) {
@@ -255,30 +284,140 @@ framework::Status Database::open(
     return framework::Status::Ok();
 }
 
-void Database::run_reclamation(std::stop_token stop) {
+struct Database::Maintenance {
+    using Clock = std::chrono::steady_clock;
+
+    bool reclaims = true;
+    Clock::time_point next_check = Clock::now();
+    Clock::time_point last_checkpoint = Clock::now();
+    Clock::time_point not_before = Clock::now(); // Of the next try
+    Clock::duration last_duration{};
+    std::uint64_t checkpoint_lsn = 0; // Last record when the checkpoint ended
+    std::uint64_t seen_lsn = 0;
+    Clock::time_point seen_at = Clock::now();
+    bool attested = true;
+};
+
+void Database::run_maintenance(std::stop_token stop) {
     std::condition_variable_any wake;
     std::mutex sleep_mu;
     std::unique_lock sleeper(sleep_mu);
+    Maintenance state;
+    state.reclaims = reclaims_;
+    state.checkpoint_lsn = wal_->manifest().checkpoint_lsn;
+    state.seen_lsn = wal_->last_lsn();
     while (!stop.stop_requested()) {
         wake.wait_for(sleeper, stop, std::chrono::milliseconds(250), [] { return false; });
         if (stop.stop_requested()) break;
         // Close can stop and join this worker while holding the lifecycle lock.
-        std::unique_lock lock(lifecycle_mu_, std::try_to_lock);
-        if (!lock.owns_lock()) continue;
-        const auto status = reclaim_dropped_tables_locked(1U, nullptr);
-        reclamation_status_ = status.code;
-        if (!status.ok() && status.code != UGARIT_ERR_LIMIT_EXCEEDED &&
-            status.code != UGARIT_ERR_WRITE_BUSY && status.code != UGARIT_ERR_STALE_SNAPSHOT) {
+        if (state.reclaims) {
+            const std::unique_lock lock(lifecycle_mu_, std::try_to_lock);
+            if (lock.owns_lock()) {
+                const auto status = reclaim_dropped_tables_locked(1U, nullptr);
+                reclamation_status_ = status.code;
+                state.reclaims = status.ok() || status.code == UGARIT_ERR_LIMIT_EXCEEDED ||
+                                 status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT;
+            }
+        }
+        if (Maintenance::Clock::now() < state.next_check) continue;
+        state.next_check = Maintenance::Clock::now() + std::min<Maintenance::Clock::duration>(std::chrono::seconds(1), checkpoint_interval_);
+        maintain_log(state, stop);
+    }
+}
+
+void Database::maintain_log(Maintenance &state, std::stop_token stop) {
+    if (wal_->is_poisoned()) return;
+    measure_log();
+    const auto now = Maintenance::Clock::now();
+    const auto last_lsn = wal_->last_lsn();
+    if (last_lsn != state.seen_lsn) {
+        state.seen_lsn = last_lsn;
+        state.seen_at = now;
+        state.attested = false;
+    } else if (!state.attested && wal_config_.durability_mode == framework::DurabilityMode::RELAXED_SINGLE_FSYNC &&
+               now - state.seen_at >= std::chrono::milliseconds(wal_config_.idle_attestation_timeout_ms)) {
+        // Proves that the last batch is whole while no other batch follows it.
+        state.attested = true;
+        if (!wal_->write_attestation_batch().ok()) return;
+    }
+    if (!checkpoints_ || last_lsn <= state.checkpoint_lsn || now < state.not_before) return;
+
+    const std::uint64_t log_bytes = log_bytes_;
+    const bool large = log_bytes >= checkpoint_log_bytes_;
+    // Checkpoints by time use at most a twentieth of the time.
+    const auto interval = std::max<Maintenance::Clock::duration>(checkpoint_interval_, 20 * state.last_duration);
+    if (!large && now - state.last_checkpoint < interval) return;
+
+    // Wait for the running statements, longer when the log is much too large.
+    const std::lock_guard gate(gate_);
+    std::unique_lock lock(lifecycle_mu_, std::defer_lock);
+    const auto patience = std::chrono::seconds(log_bytes / 4U >= checkpoint_log_bytes_ ? 10 : 1);
+    while (!lock.try_lock()) {
+        if (stop.stop_requested()) return;
+        if (Maintenance::Clock::now() - now >= patience) {
+            state.not_before = Maintenance::Clock::now() + std::chrono::seconds(10);
             return;
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    const auto start = Maintenance::Clock::now();
+    const auto status = checkpoint_locked(nullptr, 0U, true);
+    checkpoint_status_ = status.code;
+    const auto end = Maintenance::Clock::now();
+    if (!status.ok()) {
+        state.not_before = end + std::chrono::seconds(10);
+        return;
+    }
+    ++automatic_checkpoints_;
+    state.last_checkpoint = end;
+    state.last_duration = end - start;
+    state.checkpoint_lsn = wal_->last_lsn();
+}
+
+void Database::measure_log() {
+    // Whole segments that the checkpoint does not cover. The one that grows is not counted.
+    const auto manifest = wal_->manifest();
+    const auto newer = std::count_if(manifest.sealed_segments.begin(), manifest.sealed_segments.end(),
+                                     [&](const auto &segment) { return segment.end_lsn > manifest.checkpoint_lsn; });
+    log_bytes_ = static_cast<std::uint64_t>(newer) * wal_config_.wal_segment_size_bytes;
+}
+
+framework::Status Database::remove_old_log_locked() {
+    const auto manifest = wal_->manifest();
+    if (manifest.sealed_segments.empty()) return framework::Status::Ok();
+    std::vector<std::string> files;
+    auto status = fs_->list_dir(data_dir_, &files);
+    if (!status.ok()) return status;
+    const std::unordered_set<std::string> present(files.begin(), files.end());
+    // Oldest first, so that a crash leaves no gap. The newest sealed segment stays:
+    // recovery numbers the records of an empty last segment after it.
+    auto segments = manifest.sealed_segments;
+    std::sort(segments.begin(), segments.end(), [](const auto &a, const auto &b) { return a.seg_num < b.seg_num; });
+    segments.pop_back();
+    bool removed = false;
+    for (const auto &segment : segments) {
+        if (segment.end_lsn > manifest.checkpoint_lsn) break;
+        const auto name = framework::WalEngine::format_segment_filename(manifest.generation_id, segment.seg_num);
+        if (!present.contains(name)) continue;
+        status = fs_->remove_file(data_dir_ + "/" + name);
+        if (!status.ok()) return status;
+        removed = true;
+    }
+    return removed ? fs_->sync_dir(data_dir_) : framework::Status::Ok();
 }
 
 framework::Status Database::checkpoint(
     CheckpointResult *out_result,
     std::uint64_t now_epoch_s,
     bool sweep_after) {
-    std::lock_guard lk(lifecycle_mu_);
+    const std::lock_guard lock(lifecycle_mu_);
+    return checkpoint_locked(out_result, now_epoch_s, sweep_after);
+}
+
+framework::Status Database::checkpoint_locked(
+    CheckpointResult *out_result,
+    std::uint64_t now_epoch_s,
+    bool sweep_after) {
     if (!open_ || !wal_ || !store_) {
         return framework::Status::Error(
             UGARIT_ERR_INVALID_ARG,
@@ -318,6 +457,7 @@ framework::Status Database::checkpoint(
         return st;
     }
 
+    measure_log();
     framework::OrphanSweepResult sweep_res{};
     if (sweep_after) {
         st = framework::CheckpointStore::sweep_orphans(
@@ -326,6 +466,10 @@ framework::Status Database::checkpoint(
             leases_,
             resolve_epoch_s(now_epoch_s),
             &sweep_res);
+        if (!st.ok()) {
+            return st;
+        }
+        st = remove_old_log_locked();
         if (!st.ok()) {
             return st;
         }
@@ -496,6 +640,30 @@ bool Database::is_poisoned() const {
 
 DatabaseStats Database::stats() const {
     std::shared_lock lk(lifecycle_mu_);
+    return stats_locked();
+}
+
+sql::QueryResult Database::health_locked() const {
+    const auto state = stats_locked();
+    const auto queries = monitor_.snapshot();
+    sql::QueryResult out;
+    for (const char *column : {"component", "status", "detail"}) {
+        out.columns.push_back({column, framework::ColumnType::TEXT, false, false});
+    }
+    const auto add = [&](const char *component, const char *status, std::string detail) {
+        out.rows.push_back({std::string(component), std::string(status), std::move(detail)});
+    };
+    add("storage", state.is_poisoned ? "DEGRADED" : "OK", "checkpoint_lsn=" + std::to_string(state.checkpoint_lsn));
+    add("wal", state.is_poisoned ? "POISONED" : "OK",
+        "last_lsn=" + std::to_string(state.last_lsn) + " log_bytes=" + std::to_string(state.log_bytes));
+    add("checkpoints", state.checkpoint_status == UGARIT_OK ? "OK" : "FAILED",
+        "automatic=" + std::to_string(state.automatic_checkpoints));
+    add("query_engine", "OK", "queries_total=" + std::to_string(queries.queries_total) +
+                                  " cache_hits=" + std::to_string(queries.plan_cache_hits));
+    return out;
+}
+
+DatabaseStats Database::stats_locked() const {
     DatabaseStats out{};
     if (!open_ || !wal_ || !store_) {
         return out;
@@ -513,6 +681,10 @@ DatabaseStats Database::stats() const {
     out.active_snapshots = store_->active_snapshot_count();
     out.total_versions = store_->total_version_count();
     out.reclamation_status = reclamation_status_;
+    out.checkpoint_status = checkpoint_status_;
+    out.automatic_checkpoints = automatic_checkpoints_;
+    out.log_bytes = log_bytes_;
+    out.max_log_bytes = max_log_bytes_;
     return out;
 }
 

@@ -1217,22 +1217,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
                                     std::string_view raw_sql) {
     Status status;
     if (std::holds_alternative<sql::ShowHealth>(statement)) {
-        const auto st_db = stats();
-        const auto ms = monitor_.snapshot();
-        sql::QueryResult res;
-        res.columns = {
-            {"component", ColumnType::TEXT, false, false},
-            {"status", ColumnType::TEXT, false, false},
-            {"detail", ColumnType::TEXT, false, false},
-        };
-        res.rows.push_back({std::string("storage"), std::string(st_db.is_poisoned ? "DEGRADED" : "OK"),
-                            std::string("checkpoint_lsn=") + std::to_string(st_db.checkpoint_lsn)});
-        res.rows.push_back({std::string("wal"), std::string(st_db.is_poisoned ? "POISONED" : "OK"),
-                            std::string("last_lsn=") + std::to_string(st_db.last_lsn)});
-        res.rows.push_back({std::string("query_engine"), std::string("OK"),
-                            std::string("queries_total=") + std::to_string(ms.queries_total) +
-                            " cache_hits=" + std::to_string(ms.plan_cache_hits)});
-        out = std::move(res);
+        out = health_locked();
         return Status::Ok();
     }
     if (std::holds_alternative<sql::ShowTables>(statement)) {

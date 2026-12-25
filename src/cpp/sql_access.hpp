@@ -28,6 +28,8 @@ struct SqlAccess {
     // NEXTVAL when advance is set, otherwise CURRVAL.
     static framework::Status sequence_value(Database &db, framework::MvccTransaction &tx, const std::string &name,
                                             bool advance, std::string_view username, bool admin, std::int64_t &out);
+
+    static sql::QueryResult health(const Database &db) { return db.health_locked(); }
 };
 
 } // namespace ugarit::dbms

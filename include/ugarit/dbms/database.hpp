@@ -61,6 +61,13 @@ struct DatabaseConfig {
     std::size_t mvcc_auto_prune_threshold = 1024U;
     // Default on for host storage. Custom filesystems must opt in to concurrent callbacks.
     std::optional<bool> automatic_reclamation;
+    // Checkpoints by log size and by time. On or off like automatic_reclamation.
+    std::optional<bool> automatic_checkpoints;
+    std::uint64_t checkpoint_log_bytes = 256ULL * 1024ULL * 1024ULL;
+    std::chrono::milliseconds checkpoint_interval{std::chrono::minutes{5}}; // When there is something new
+    // Statements that write fail while the log is larger. 0 = the smaller of 32 GiB
+    // and a quarter of the disk. Used unless wal_config sets a limit of its own.
+    std::uint64_t max_log_bytes = 0U;
     std::size_t provisioning_queue_capacity = 16;
     std::uint64_t slow_query_threshold_ms = 100U;
     std::size_t max_query_rows = 0U; // 0 = unlimited (Resource Governor)
@@ -98,6 +105,10 @@ struct DatabaseStats {
     std::size_t active_snapshots = 0;
     std::size_t total_versions = 0;
     ugarit_status_t reclamation_status = UGARIT_OK;
+    ugarit_status_t checkpoint_status = UGARIT_OK; // Of the last automatic checkpoint
+    std::uint64_t automatic_checkpoints = 0;
+    std::uint64_t log_bytes = 0;     // Size of the log in whole segments
+    std::uint64_t max_log_bytes = 0; // 0 = left to wal_config
 };
 
 struct NativeFilterDiagnostics {
@@ -394,9 +405,22 @@ private:
     void discard_locked(framework::MvccTransaction &tx);
 
     framework::Status reclaim_dropped_tables_locked(std::size_t max_batches, std::size_t *out_batches);
-    void run_reclamation(std::stop_token stop);
+    [[nodiscard]] framework::Status checkpoint_locked(CheckpointResult *out_result, std::uint64_t now_epoch_s,
+                                                      bool sweep_after);
+    // Deletes the parts of the log that the last checkpoint covers.
+    [[nodiscard]] framework::Status remove_old_log_locked();
+    void measure_log();
+    [[nodiscard]] DatabaseStats stats_locked() const;
+    [[nodiscard]] sql::QueryResult health_locked() const; // SHOW HEALTH and information_schema.health
+
+    struct Maintenance;
+    void run_maintenance(std::stop_token stop);
+    void maintain_log(Maintenance &state, std::stop_token stop);
 
     mutable std::shared_mutex lifecycle_mu_;
+    // Statements pass through before they lock lifecycle_mu_. Whoever holds it
+    // gets the exclusive lock once the running statements end.
+    std::mutex gate_;
     framework::WalConfig wal_config_{};
     std::string data_dir_;
     framework::CheckpointLeaseManager leases_;
@@ -412,8 +436,16 @@ private:
     std::unique_ptr<framework::MvccStore> store_;
     std::unique_ptr<framework::Catalog> catalog_;
     ugarit_status_t reclamation_status_ = UGARIT_OK;
+    std::atomic<ugarit_status_t> checkpoint_status_{UGARIT_OK};
+    std::atomic<std::uint64_t> automatic_checkpoints_{0};
+    std::atomic<std::uint64_t> log_bytes_{0}; // Kept current by the worker and by checkpoints
+    std::uint64_t checkpoint_log_bytes_ = 0;
+    std::chrono::milliseconds checkpoint_interval_{0};
+    std::uint64_t max_log_bytes_ = 0;
+    bool reclaims_ = false;
+    bool checkpoints_ = false;
     std::shared_ptr<framework::PasswordDerivationQueue> provisioning_;
-    std::jthread reclamation_worker_;
+    std::jthread maintenance_worker_;
     SqlMonitor monitor_;
     mutable sql::SqlPlanCache plan_cache_{256U};
     std::atomic<std::uint64_t> schema_epoch_{1U};

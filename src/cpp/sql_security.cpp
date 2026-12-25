@@ -472,6 +472,12 @@ constexpr auto select_privilege = static_cast<std::uint8_t>(TablePrivilege::Sele
 
 // Statements whose permissions depend on the tables and columns they use. All
 // other statements need an administrator, or the rights of a routine.
+bool reads_only(const sql::Statement &statement) {
+    return std::holds_alternative<sql::Select>(statement) || std::holds_alternative<sql::Explain>(statement) ||
+           std::holds_alternative<sql::ShowHealth>(statement) || std::holds_alternative<sql::ShowTables>(statement) ||
+           std::holds_alternative<sql::TxControl>(statement);
+}
+
 bool is_data_statement(const sql::Statement &statement) {
     return std::holds_alternative<sql::Select>(statement) || std::holds_alternative<sql::Explain>(statement) ||
            std::holds_alternative<sql::Insert>(statement) || std::holds_alternative<sql::Update>(statement) ||
@@ -1407,6 +1413,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         }
     }
 
+    { const std::lock_guard gate(gate_); }
     std::shared_lock read_lock(lifecycle_mu_);
     std::unique_lock write_lock(lifecycle_mu_, std::defer_lock);
     if (!open_ || session.database_scope_.lock() != session_scope_) {
@@ -1629,6 +1636,11 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         }
         }
         return Status::Ok();
+    }
+
+    if (max_log_bytes_ != 0U && !reads_only(statement) && log_bytes_ > max_log_bytes_) {
+        return record_and_return(error(UGARIT_ERR_LIMIT_EXCEEDED,
+                                       "The log has reached its size limit, so nothing can be written until a checkpoint succeeds"));
     }
 
     {

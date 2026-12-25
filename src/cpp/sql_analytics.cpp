@@ -1995,19 +1995,9 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         return Status::Ok();
     }
     if (tname.text == "information_schema.health") {
-        src.schema.columns = {
-            {"component", ColumnType::TEXT, false, false},
-            {"status", ColumnType::TEXT, false, false},
-            {"detail", ColumnType::TEXT, false, false},
-        };
-        const auto st_db = qctx.db.stats();
-        const auto ms = qctx.db.monitor().snapshot();
-        src.rows.push_back({std::string("storage"), std::string(st_db.is_poisoned ? "DEGRADED" : "OK"),
-                            std::string("checkpoint_lsn=") + std::to_string(st_db.checkpoint_lsn)});
-        src.rows.push_back({std::string("wal"), std::string(st_db.is_poisoned ? "POISONED" : "OK"),
-                            std::string("last_lsn=") + std::to_string(st_db.last_lsn)});
-        src.rows.push_back({std::string("query_engine"), std::string("OK"),
-                            std::string("queries_total=") + std::to_string(ms.queries_total)});
+        auto health = SqlAccess::health(qctx.db);
+        src.schema.columns = std::move(health.columns);
+        src.rows = std::move(health.rows);
         return Status::Ok();
     }
     if (tname.text == "information_schema.schemata") {
