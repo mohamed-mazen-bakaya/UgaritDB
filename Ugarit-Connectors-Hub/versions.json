@@ -4,10 +4,7 @@
   "phase": "K1",
   "phase_status": "implemented",
   "dbms": {
-    "repo": "https://git.intelligent-business-solutions.com/ugarit-admin/Ugarit-DBMS.git",
-    "sibling_path": "../Ugarit-DBMS",
-    "tag": "v1",
-    "commit": "d70d59e22c2e01f48dbe672ce4e7e7689b030a22",
+    "path": "..",
     "abi_version": "1.0.0"
   },
   "connectors": [

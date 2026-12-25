@@ -10,34 +10,11 @@ if(UGARIT_WERROR)
     list(APPEND UGARIT_COMMON_WARNING_FLAGS -Werror)
 endif()
 
-set(UGARIT_DBMS_DIR "" CACHE PATH "Path to Ugarit-DBMS source tree")
-if(NOT UGARIT_DBMS_DIR)
-    foreach(_dbms_cand IN ITEMS
-        "${CMAKE_CURRENT_SOURCE_DIR}/../Ugarit-DBMS"
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Ugarit-DBMS")
-        if(EXISTS "${_dbms_cand}/CMakeLists.txt")
-            set(UGARIT_DBMS_DIR "${_dbms_cand}")
-            break()
-        endif()
-    endforeach()
-endif()
-if(NOT EXISTS "${UGARIT_DBMS_DIR}/CMakeLists.txt")
+# The hub lives inside the UgaritDB tree and builds as its own package.
+get_filename_component(UGARIT_DBMS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+if(NOT EXISTS "${UGARIT_DBMS_DIR}/include/ugarit/libugarit.h")
     message(FATAL_ERROR
-        "Missing Ugarit-DBMS at '${UGARIT_DBMS_DIR}'. Place Ugarit-DBMS alongside Ugarit-Connectors-Hub or pass -DUGARIT_DBMS_DIR=...")
-endif()
-
-if(NOT UGARIT_FRAMEWORK_DIR)
-    foreach(_fw_cand IN ITEMS
-        "${CMAKE_CURRENT_SOURCE_DIR}/../Ugarit-Framwork"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../IBS-Ugarit-Framwork"
-        "${UGARIT_DBMS_DIR}/../Ugarit-Framwork"
-        "${UGARIT_DBMS_DIR}/../IBS-Ugarit-Framwork"
-        "${UGARIT_DBMS_DIR}/third_party/Ugarit-Framwork")
-        if(EXISTS "${_fw_cand}/CMakeLists.txt")
-            set(UGARIT_FRAMEWORK_DIR "${_fw_cand}" CACHE PATH "Path to Ugarit-Framwork source tree" FORCE)
-            break()
-        endif()
-    endforeach()
+        "Missing UgaritDB at '${UGARIT_DBMS_DIR}'. Build Ugarit-Connectors-Hub from inside the UgaritDB source tree.")
 endif()
 
 set(UGARIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -55,9 +32,9 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
     add_custom_target(k1_test_deps ALL DEPENDS ugarit-admin ugarit-server)
 
     add_test(
-        NAME k1_dbms_pin_check
+        NAME k1_dbms_abi_check
         COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_dbms_pin.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_dbms_abi.py
     )
 
     add_test(
@@ -70,3 +47,6 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
     )
     set_tests_properties(k1_pgproxy_e2e_test PROPERTIES TIMEOUT 180)
 endif()
+
+install(FILES LICENSE DESTINATION .)
+install(FILES connectors/pgproxy/README.md DESTINATION .)

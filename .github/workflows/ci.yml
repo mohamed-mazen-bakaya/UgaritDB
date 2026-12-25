@@ -73,6 +73,14 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }}
       - name: Test
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
+      - name: Connectors package
+        if: matrix.preset == 'linux-clang-debug' || matrix.preset == 'linux-gcc-debug'
+        working-directory: Ugarit-Connectors-Hub
+        run: |
+          cmake --preset ${{ matrix.preset }} \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake --build --preset ${{ matrix.preset }}
+          ctest --preset ${{ matrix.preset }} --output-on-failure
 
   windows:
     runs-on: windows-latest
@@ -128,6 +136,20 @@ jobs:
           PREFIX_WIN="$(cygpath -m "$MINGW_PREFIX")"
           export UGARIT_MSYS2_BIN="${PREFIX_WIN}/bin"
           export PATH="$(cygpath -u "$UGARIT_CHECKOUT_GIT_DIR"):$PATH"
+          cmake --preset ${{ matrix.preset }} \
+            -DCMAKE_C_COMPILER="${PREFIX_WIN}/bin/${{ matrix.cc }}" \
+            -DCMAKE_CXX_COMPILER="${PREFIX_WIN}/bin/${{ matrix.cxx }}" \
+            -DOPENSSL_ROOT_DIR="${PREFIX_WIN}" \
+            -DPython3_EXECUTABLE="${PREFIX_WIN}/bin/python.exe"
+          cmake --build --preset ${{ matrix.preset }}
+          ctest --preset ${{ matrix.preset }} --output-on-failure
+      - name: Connectors package
+        if: matrix.preset == 'windows-clang-debug'
+        shell: msys2 {0}
+        working-directory: Ugarit-Connectors-Hub
+        run: |
+          PREFIX_WIN="$(cygpath -m "$MINGW_PREFIX")"
+          export UGARIT_MSYS2_BIN="${PREFIX_WIN}/bin"
           cmake --preset ${{ matrix.preset }} \
             -DCMAKE_C_COMPILER="${PREFIX_WIN}/bin/${{ matrix.cc }}" \
             -DCMAKE_CXX_COMPILER="${PREFIX_WIN}/bin/${{ matrix.cxx }}" \

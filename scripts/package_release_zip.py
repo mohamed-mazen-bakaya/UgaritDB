@@ -53,7 +53,8 @@ def main() -> int:
 
     entries: list[tuple[str, bytes]] = []
     for rel in git_ls_files(root):
-        if rel == sub_rel:
+        # The connectors hub ships as its own package.
+        if rel == sub_rel or rel.startswith("Ugarit-Connectors-Hub/"):
             continue
         with open(os.path.join(root, rel), "rb") as f:
             data = f.read()

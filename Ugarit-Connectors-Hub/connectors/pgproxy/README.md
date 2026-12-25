@@ -1,7 +1,7 @@
 # K1: PostgreSQL Wire v3 Adapter (`ugarit-pgproxy`)
 
 - **Target Clients:** **DBeaver Community**, **DbGate Community**, **HeidiSQL**, `psql`
-- **Protocol:** PostgreSQL v3 wire protocol (`127.0.0.1` loopback listener by default) translating `pg_catalog` / `information_schema` introspection and Simple/Extended Query messages to `Ugarit-DBMS` over TLS 1.3 + SCRAM-SHA-256-PLUS (`libugarit.h`).
+- **Protocol:** PostgreSQL v3 wire protocol (`127.0.0.1` loopback listener by default) translating `pg_catalog` / `information_schema` introspection and Simple/Extended Query messages to `UgaritDB` over TLS 1.3 + SCRAM-SHA-256-PLUS (`libugarit.h`).
 - **Status:** Implemented & verified on Windows + Linux
 
 ## Quickstart (DBeaver, DbGate, HeidiSQL)
@@ -14,5 +14,5 @@
    - **Host:** `127.0.0.1`
    - **Port:** `5432`
    - **Database:** `ugarit`
-   - **Username / Password:** your Ugarit-DBMS user (e.g. `operator`)
+   - **Username / Password:** your UgaritDB user (e.g. `operator`)
    - **SSL mode:** Disabled on local loopback (`ugarit-pgproxy` secures the upstream link to `ugarit-server` with TLS 1.3 + SCRAM-SHA-256-PLUS)

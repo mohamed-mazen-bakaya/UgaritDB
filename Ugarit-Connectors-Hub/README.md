@@ -1,23 +1,36 @@
 # Ugarit Connectors Hub
 
-Monorepo for all official **Ugarit-DBMS** database client connectors, wire bridges, and language drivers.
+Client connectors, wire bridges and language drivers for **UgaritDB**. The hub
+lives in the UgaritDB repository and builds as a separate package. The UgaritDB
+build and its installers do not include it.
 
-## Dependency Pin
-- Consumes `../Ugarit-DBMS` (pinned to tag `v2`, commit `becc0e659991d71fc832e48104d05d88a448ccbe`, C17 Client SDK ABI `1.0.0`).
-- Verify the pin anytime:
-  ```bash
-  python3 scripts/verify_dbms_pin.py
-  ```
+## Build and test
+UgaritDB is taken from the parent folder, so there is no commit to pin.
+Run these from `Ugarit-Connectors-Hub/`:
+```bash
+cmake --preset windows-clang-debug
+cmake --build --preset windows-clang-debug
+ctest --preset windows-clang-debug
+```
+On Linux, use a `linux-*` preset. The Framework is found the same way as for
+UgaritDB. To choose another copy, pass `-DUGARIT_FRAMEWORK_DIR=...`.
 
-## Connector Modules (`K1`–`K4`)
-| Phase | Directory | Target Clients / Ecosystem | Status |
+## Package
+```bash
+python scripts/package_release.py --label v1
+```
+This writes `releases-zips/Ugarit-Connectors-v1-win64.zip` on Windows, or
+`Ugarit-Connectors-v1-linux-x86_64.tar.gz` on Linux, with a SHA-256 file.
+
+## Connectors
+| Phase | Directory | Clients | Status |
 |---|---|---|---|
-| **K1** | `connectors/pgproxy/` | **DBeaver Community**, **DbGate Community**, **HeidiSQL**, `psql` (PGWire v3) | Next |
-| **K2** | `connectors/jdbc/` | **DBeaver Community**, DataGrip, Java/JVM 17+ (`jdbc:ugarit://...`) | Planned |
-| **K3** | `connectors/odbc/` | **Windows ODBC**, Excel, Power BI, `pyodbc`, unixODBC / iODBC | Planned |
-| **K4** | `connectors/dbgate-plugin/` | **DbGate Community** (native Node.js plugin) | Planned |
-| **K4** | `connectors/python/` | **Python 3** (`cffi` DB-API 2.0 over `libugarit.h`) | Planned |
+| **K1** | `connectors/pgproxy/` | DBeaver Community, DbGate Community, HeidiSQL, `psql` (PGWire v3) | Implemented |
+| **K2** | `connectors/jdbc/` | DBeaver Community, DataGrip, Java/JVM 17+ (`jdbc:ugarit://...`) | Planned |
+| **K3** | `connectors/odbc/` | Windows ODBC, Excel, Power BI, `pyodbc`, unixODBC / iODBC | Planned |
+| **K4** | `connectors/dbgate-plugin/` | DbGate Community (native Node.js plugin) | Planned |
+| **K4** | `connectors/python/` | Python 3 (`cffi` DB-API 2.0 over `libugarit.h`) | Planned |
 
-## Security & Protocol Rules
-- All connectors authenticate upstream to `ugarit-server` over **TLS 1.3 (no 0-RTT)** and **SCRAM-SHA-256-PLUS**.
-- Zero embedded admin credentials; strict CA verification and optional client mTLS certificates.
+## Security
+- Connectors authenticate to `ugarit-server` over TLS 1.3 (no 0-RTT) with SCRAM-SHA-256-PLUS.
+- There are no embedded admin credentials. CA verification is strict and client mTLS certificates are optional.
