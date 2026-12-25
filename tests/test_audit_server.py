@@ -15,14 +15,15 @@ LIMIT_EXCEEDED = 8
 
 
 class Server:
-    def __init__(self, programs, root, name, *settings):
+    def __init__(self, programs, root, name, *settings, fresh=True):
         self.admin, self.server, self.cli = programs
         self.ca, self.cert, self.key = root / "ca.crt", root / "server.crt", root / "server.key"
         if not self.ca.exists():
             generate_self_signed_tls(root)
         self.data = root / name
-        run_cmd([self.admin, "init", "--data-dir", str(self.data), "--admin-user", "operator",
-                 "--admin-password-stdin", "--keystore-mode", "file0600"], stdin_text=ADMIN + "\n")
+        if fresh:
+            run_cmd([self.admin, "init", "--data-dir", str(self.data), "--admin-user", "operator",
+                     "--admin-password-stdin", "--keystore-mode", "file0600"], stdin_text=ADMIN + "\n")
         self.config = root / f"{name}.conf"
         self.config.write_text("\n".join([
             f"data_dir = {self.data}", "listen = 127.0.0.1", "port = 0", f"cert = {self.cert}", f"key = {self.key}",
@@ -115,7 +116,34 @@ def statement_limits(programs, root):
         assert "300" in server.run("SELECT count(*) FROM n").stdout
 
 
-CASES = {case.__name__: case for case in (quick_replies, idle_connections, statement_limits)}
+def create_users(programs, root):
+    """H8: users could only be created by a program that embeds the database."""
+    app, chief = "application password 1", "chief's \\ password \u00fc"
+    with Server(programs, root, "users") as server:
+        assert "OK" in server.run(app, options=("--create-user", 'App "one"')).stdout
+        assert "OK" in server.run(chief, options=("--create-user", "chief", "--admin")).stdout
+        assert "1" in server.run("SELECT 1", user='App "one"', password=app).stdout
+        for user, password, target, new in (("operator", ADMIN, "short", "short"), ("operator", ADMIN, "chief", app),
+                                            ('App "one"', app, "other", app)):
+            result = server.run(new, user=user, password=password, options=("--create-user", target), check=False)
+            assert result.returncode == 1 and "SQL ERROR" in result.stderr, result.stderr
+        newer = app + " newer"
+        assert "OK" in server.run(newer, user="chief", password=chief, options=("--change-password", 'App "one"')).stdout
+        assert server.run("SELECT 1", user='App "one"', password=app, check=False).returncode == 1
+        time.sleep(1)  # A failed login delays the next one
+        assert "1" in server.run("SELECT 1", user='App "one"', password=newer).stdout
+        assert "SCRAM" not in server.run("SELECT * FROM information_schema.slow_queries").stdout
+
+    offline = [programs[0], "create-user", "--data-dir", str(root / "users"), "--keystore-mode", "file0600",
+               "--admin-user", "operator", "--admin-password-stdin", "--user", "offline"]
+    run_cmd(offline, stdin_text=f"{ADMIN}\n{app}\n")
+    assert run_cmd(offline, stdin_text=f"{ADMIN}\n{app}\n", check=False).returncode == 1
+    assert run_cmd(offline[:-1] + ["more"], stdin_text=f"{app}\n{app}\n", check=False).returncode == 1
+    with Server(programs, root, "users", fresh=False) as server:
+        assert "1" in server.run("SELECT 1", user="offline", password=app).stdout
+
+
+CASES = {case.__name__: case for case in (quick_replies, idle_connections, statement_limits, create_users)}
 
 
 def main(case, *programs):

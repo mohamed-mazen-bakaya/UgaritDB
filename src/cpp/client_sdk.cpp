@@ -20,6 +20,8 @@
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/wire_frame.h"
 
+#include "scram_verifier.hpp"
+
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
@@ -476,6 +478,39 @@ bool decode_result_packet(std::span<const std::uint8_t> payload, ugarit_result &
     return pos == payload.size();
 }
 
+ugarit_status_t send_verifier(ugarit_client_t *client, std::string_view command, const char *username,
+                              std::string_view options, const char *password) {
+    namespace scram = ugarit::dbms::scram;
+    if (!client || !username || !password) return UGARIT_ERR_INVALID_ARG;
+    const std::string_view secret(password);
+    if (*username == '\0' || secret.size() < scram::min_password_bytes || secret.size() > scram::max_password_bytes) {
+        client->set_error(UGARIT_ERR_INVALID_ARG, 0, "Provide a username and a password of 12 to 1024 bytes");
+        return UGARIT_ERR_INVALID_ARG;
+    }
+    try {
+        scram::Verifier verifier;
+        if (ugarit_crypto_random_bytes(verifier.salt.data(), verifier.salt.size()) != UGARIT_OK ||
+            !scram::derive(secret, verifier)) {
+            client->set_error(UGARIT_ERR_IO, 0, "Could not derive the password verifier");
+            return UGARIT_ERR_IO;
+        }
+        std::string sql(command);
+        sql += '"';
+        for (const char c : std::string_view(username)) sql.append(c == '"' ? 2U : 1U, c);
+        sql += '"';
+        sql += options;
+        sql += " VERIFIER '" + scram::to_text(verifier) + "'";
+        ugarit_result_t *result = nullptr;
+        const auto status = ugarit_client_execute(client, sql.data(), sql.size(), &result);
+        ugarit_result_free(result);
+        ugarit_crypto_cleanse(sql.data(), sql.size());
+        return status;
+    } catch (const std::exception &) {
+        client->set_error(UGARIT_ERR_LIMIT_EXCEEDED, 0, "Out of memory");
+        return UGARIT_ERR_LIMIT_EXCEEDED;
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -727,6 +762,21 @@ ugarit_status_t ugarit_client_execute(
         client->set_error(UGARIT_ERR_IO, 0, "Unexpected client error");
         return UGARIT_ERR_IO;
     }
+}
+
+ugarit_status_t ugarit_client_create_user(
+    ugarit_client_t *client,
+    const char *username,
+    const char *password,
+    int is_admin) {
+    return send_verifier(client, "CREATE USER ", username, is_admin != 0 ? " AS ADMIN" : "", password);
+}
+
+ugarit_status_t ugarit_client_change_password(
+    ugarit_client_t *client,
+    const char *username,
+    const char *new_password) {
+    return send_verifier(client, "ALTER USER ", username, "", new_password);
 }
 
 ugarit_status_t ugarit_client_last_error(

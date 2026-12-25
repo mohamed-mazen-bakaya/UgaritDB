@@ -266,7 +266,7 @@ if(UGARIT_BUILD_TESTS)
             $<TARGET_FILE:d6_c17_client_e2e>
     )
     set_tests_properties(d6_sdk_cli_e2e_test PROPERTIES TIMEOUT 180)
-    foreach(_case IN ITEMS quick_replies idle_connections statement_limits)
+    foreach(_case IN ITEMS quick_replies idle_connections statement_limits create_users)
         add_test(NAME audit_server_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
@@ -399,7 +399,7 @@ if(UGARIT_BUILD_TESTS)
     set(audit_data_cases unique_keys keys_from_1_0_0 orphans shifting_keys parameters mixed_type_joins
         recursive_queries)
     set(audit_access_cases recursive_name column_grants row_policies masking role_and_column_grants audit_log
-        savepoints catalog_visibility)
+        savepoints catalog_visibility verifier_users)
     set(audit_limits_cases text_size statement_time statement_memory unicode_text self_joins)
     set(audit_log_cases checkpoint_by_size checkpoint_by_time log_limit idle_proof)
     set(UGARIT_AUDIT_TESTS critical data access limits log)

@@ -43,7 +43,10 @@ int usage() {
         << "  --key <pem>         Optional client mTLS private key\n"
         << "  --alpn <proto>      ALPN protocol (default: ugarit-dbms-v1)\n"
         << "  --timeout-ms <n>    I/O timeout in ms (default: 30000)\n"
-        << "  --sql <stmt>        Execute one SQL statement and exit (otherwise read lines from stdin)\n";
+        << "  --sql <stmt>        Execute one SQL statement and exit (otherwise read lines from stdin)\n"
+        << "  --create-user <name> [--admin]  Create a database user, or an administrator, and exit\n"
+        << "  --change-password <name>        Give a database user a new password and exit\n"
+        << "The password of the new user is the next line of stdin, or env UGARIT_NEW_PASSWORD.\n";
     return 2;
 }
 
@@ -89,16 +92,24 @@ void print_result(const ugarit_result_t *res) {
     }
 }
 
+bool report(const ugarit_client_t *client, ugarit_status_t st) {
+    if (st == UGARIT_OK) return true;
+    std::uint32_t detail = 0;
+    char msg[513]{};
+    (void)ugarit_client_last_error(client, &detail, msg, sizeof(msg));
+    std::cerr << "SQL ERROR code=" << st << " detail=" << detail << " message=" << msg << '\n';
+    return false;
+}
+
+bool read_line(std::string &out) {
+    if (!std::getline(std::cin, out)) return false;
+    if (!out.empty() && out.back() == '\r') out.pop_back();
+    return true;
+}
+
 bool execute_one(ugarit_client_t *client, const std::string &sql) {
     ugarit_result_t *res = nullptr;
-    const ugarit_status_t st = ugarit_client_execute(client, sql.data(), sql.size(), &res);
-    if (st != UGARIT_OK) {
-        std::uint32_t detail = 0;
-        char msg[513]{};
-        (void)ugarit_client_last_error(client, &detail, msg, sizeof(msg));
-        std::cerr << "SQL ERROR code=" << st << " detail=" << detail << " message=" << msg << '\n';
-        return false;
-    }
+    if (!report(client, ugarit_client_execute(client, sql.data(), sql.size(), &res))) return false;
     print_result(res);
     ugarit_result_free(res);
     return true;
@@ -116,6 +127,9 @@ int main(int argc, char **argv) {
     std::string single_sql;
     bool has_single_sql = false;
     bool password_stdin = false;
+    std::string create_user;
+    std::string change_password;
+    bool new_admin = false;
     std::uint32_t port = 0;
     std::uint32_t timeout_ms = 30000U;
 
@@ -141,6 +155,12 @@ int main(int argc, char **argv) {
         } else if (arg == "--sql") {
             if (!need_val(single_sql)) return usage();
             has_single_sql = true;
+        } else if (arg == "--create-user") {
+            if (!need_val(create_user) || create_user.empty()) return usage();
+        } else if (arg == "--change-password") {
+            if (!need_val(change_password) || change_password.empty()) return usage();
+        } else if (arg == "--admin") {
+            new_admin = true;
         } else if (arg == "--password-stdin") {
             password_stdin = true;
         } else {
@@ -150,18 +170,30 @@ int main(int argc, char **argv) {
 
     if (port == 0U || ca_file.empty() || user.empty()) return usage();
     if (cert_file.empty() != key_file.empty()) return usage();
+    const bool sets_password = !create_user.empty() || !change_password.empty();
+    if (has_single_sql + !create_user.empty() + !change_password.empty() > 1) return usage();
+    if (new_admin && create_user.empty()) return usage();
 
     SecretString password;
     if (password_stdin) {
-        if (!std::getline(std::cin, password.value)) {
+        if (!read_line(password.value)) {
             std::cerr << "ERROR: failed to read password from stdin\n";
             return 2;
         }
-        if (!password.value.empty() && password.value.back() == '\r') password.value.pop_back();
     } else if (const char *env_pw = std::getenv("UGARIT_PASSWORD")) {
         password.value = env_pw;
     } else {
         return usage();
+    }
+
+    SecretString new_password;
+    if (sets_password) {
+        if (const char *env_pw = std::getenv("UGARIT_NEW_PASSWORD")) {
+            new_password.value = env_pw;
+        } else if (!read_line(new_password.value)) {
+            std::cerr << "ERROR: failed to read the new password from stdin\n";
+            return 2;
+        }
     }
 
     ugarit_connect_options_t opts{};
@@ -184,7 +216,13 @@ int main(int argc, char **argv) {
     }
 
     bool ok = true;
-    if (has_single_sql) {
+    if (sets_password) {
+        ok = report(client, create_user.empty()
+            ? ugarit_client_change_password(client, change_password.c_str(), new_password.value.c_str())
+            : ugarit_client_create_user(client, create_user.c_str(), new_password.value.c_str(), new_admin ? 1 : 0));
+        new_password.clear_now();
+        if (ok) std::cout << "OK\n";
+    } else if (has_single_sql) {
         ok = execute_one(client, single_sql);
     } else {
         std::string line;

@@ -465,6 +465,40 @@ void catalog_visibility(Fixture &f) {
 
 } // namespace
 
+void verifier_users(Fixture &f) {
+    // Verifiers of "app-password-2026", made with Python's hashlib.
+    const std::string first = "SCRAM-SHA-256$100000:AQIDBAUGBwgJCgsMDQ4PEA==$YpncEmBtLormd5CJWbkcx5Y3gmfiDN5yPuOvXrLUKhE=:eG0TkrfYDyYXyHirTaeCKzCUvZvybNUaGbLsazK4Ukk=";
+    const std::string second = "SCRAM-SHA-256$100000:AgMEBQYHCAkKCwwNDg8QEQ==$Zv74iG4wMeEkciF0cKL+IpeNJhMMeMoBifWvFHcilBs=:IQyp/HAO1GIyu2cGHhJcGnPFXWpFy7Kf3+uiUND5xsA=";
+    f.ok("CREATE USER app VERIFIER '" + first + "'");
+    SqlSession session;
+    CHECK(f.db.authenticate("app", "app-password-2026", session).ok());
+    CHECK(!f.db.authenticate("app", "app-password-2027", session).ok());
+    CHECK(f.db.authenticate("app", "app-password-2026", session).ok());
+    sql::QueryResult result;
+    CHECK(!f.db.execute_sql(session, "CREATE USER other VERIFIER '" + first + "'", result).ok());
+    CHECK(!f.db.execute_sql(session, "ALTER USER app VERIFIER '" + second + "'", result).ok());
+
+    // The same salt would keep old sessions of the account alive.
+    f.refused("ALTER USER app VERIFIER '" + first + "'");
+    f.ok("ALTER USER app VERIFIER '" + second + "'");
+    CHECK(!f.db.execute_sql(session, "SELECT 1", result).ok());
+    CHECK(f.db.authenticate("app", "app-password-2026", session).ok());
+
+    f.ok("CREATE USER boss AS ADMIN VERIFIER '" + first + "'");
+    CHECK(f.db.authenticate("boss", "app-password-2026", session).ok());
+    CHECK(f.db.execute_sql(session, "CREATE USER third VERIFIER '" + first + "'", result).ok());
+
+    for (const std::string &wrong : {std::string("x"), std::string("SCRAM-SHA-256$"), first.substr(0, first.size() - 1U),
+                                    first + "A", "SCRAM-SHA-256$1000" + first.substr(20U),
+                                    "SCRAM-SHA-256$9000000" + first.substr(20U), "SCRAM-SHA-256$+100000" + first.substr(20U)}) {
+        f.refused("CREATE USER wrong VERIFIER '" + wrong + "'");
+    }
+    f.refused("CREATE USER wrong");
+    f.refused("CREATE USER wrong VERIFIER ''");
+    f.refused("CREATE USER app VERIFIER '" + first + "'");
+    CHECK(!f.db.execute_sql(f.admin, "CREATE USER wrong VERIFIER '" + first + "'", result, "a-password-too").ok());
+}
+
 int main(int argc, char **argv) {
     return run_case(argc, argv, {{"recursive_name", recursive_name},
                                  {"column_grants", column_grants},
@@ -473,5 +507,6 @@ int main(int argc, char **argv) {
                                  {"role_and_column_grants", role_and_column_grants},
                                  {"audit_log", audit_log},
                                  {"savepoints", savepoints},
-                                 {"catalog_visibility", catalog_visibility}});
+                                 {"catalog_visibility", catalog_visibility},
+                                 {"verifier_users", verifier_users}});
 }

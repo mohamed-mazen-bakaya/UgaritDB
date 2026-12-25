@@ -1,4 +1,5 @@
 #include "ugarit/dbms/database.hpp"
+#include "ugarit/dbms/sql.hpp"
 #include "ugarit/framework/backup_store.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/filesystem.hpp"
@@ -101,6 +102,9 @@ int usage() {
         << "Usage: ugarit-admin <command> [options]\n"
         << "Commands:\n"
         << "  init --data-dir <dir> [--admin-user <u> --admin-password-stdin] [--keystore-mode auto|dpapi|file0600]\n"
+        << "  create-user --data-dir <dir> --admin-user <u> --admin-password-stdin --user <name> [--admin] [--keystore-mode ...]\n"
+        << "  change-password --data-dir <dir> --admin-user <u> --admin-password-stdin --user <name> [--keystore-mode ...]\n"
+        << "    (the server must be stopped; the new password is the second line of stdin)\n"
         << "  checkpoint --data-dir <dir> [--no-sweep] [--keystore-mode ...]\n"
         << "  rotate-wal-key --data-dir <dir> [--keystore-mode ...]\n"
         << "  backup create --data-dir <dir> --backup-dir <dir> --kek-file <path> --kek-id <id> [--keystore-mode ...]\n"
@@ -229,6 +233,8 @@ int main(int argc, char **argv) {
     std::string new_kek_id;
     std::string admin_user;
     std::string segment;
+    std::string user;
+    bool as_admin = false;
     std::string out_file;
     bool admin_pw_stdin = false;
     bool no_sweep = false;
@@ -256,6 +262,8 @@ int main(int argc, char **argv) {
         else if (arg == "--kek-id") { if (!need_val(kek_id)) return usage(); }
         else if (arg == "--new-kek-id") { if (!need_val(new_kek_id)) return usage(); }
         else if (arg == "--admin-user") { if (!need_val(admin_user)) return usage(); }
+        else if (arg == "--user") { if (!need_val(user)) return usage(); }
+        else if (arg == "--admin") { as_admin = true; }
         else if (arg == "--segment") { if (!need_val(segment)) return usage(); }
         else if (arg == "--out") { if (!need_val(out_file)) return usage(); }
         else if (arg == "--admin-password-stdin") { admin_pw_stdin = true; }
@@ -317,6 +325,38 @@ int main(int argc, char **argv) {
             if (!st.ok()) return fail_status(st);
         }
         std::cout << "INIT OK db_uuid=" << uuid_hex(uuid) << '\n';
+        return 0;
+    }
+
+    if (cmd == "create-user" || cmd == "change-password") {
+        if (data_dir.empty() || admin_user.empty() || !admin_pw_stdin || user.empty()) return usage();
+        SecretString admin_password;
+        SecretString password;
+        if (!read_password_stdin(admin_password.value) || !read_password_stdin(password.value)) {
+            std::cerr << "ERROR: stdin must hold the administrator password and the new password, one on each line\n";
+            return 2;
+        }
+        DatabaseConfig cfg;
+        cfg.data_dir = data_dir;
+        cfg.keystore_protection = ks_mode;
+        Database db;
+        auto st = db.open(cfg, nullptr, epoch);
+        if (!st.ok()) return fail_status(st);
+        {
+            ugarit::dbms::SqlSession session;
+            st = db.authenticate(admin_user, admin_password.value, session);
+            std::string name;
+            for (const char c : user) name.append(c == '"' ? 2U : 1U, c);
+            const std::string statement = cmd == "create-user"
+                ? "CREATE USER \"" + name + "\"" + (as_admin ? " AS ADMIN" : "")
+                : "ALTER USER \"" + name + "\" PASSWORD";
+            ugarit::dbms::sql::QueryResult result;
+            if (st.ok()) st = db.execute_sql(session, statement, result, password.value);
+        }
+        const auto closed = db.close();
+        if (!st.ok()) return fail_status(st);
+        if (!closed.ok()) return fail_status(closed);
+        std::cout << (cmd == "create-user" ? "CREATE_USER OK\n" : "CHANGE_PASSWORD OK\n");
         return 0;
     }
 

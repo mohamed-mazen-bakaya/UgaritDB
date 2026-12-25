@@ -626,7 +626,7 @@ private:
                 auto user = declared_name();
                 const bool admin = accept("as");
                 if (admin) expect("admin");
-                return CreateUser{std::move(user), admin};
+                return CreateUser{std::move(user), admin, accept("verifier") ? verifier() : std::string{}};
             }
             if (accept("role")) return CreateRole{declared_name()};
             const bool unique = accept("unique");
@@ -679,10 +679,16 @@ private:
             }
             expect("user");
             auto user = name();
+            if (accept("verifier")) return AlterUserPassword{std::move(user), verifier()};
             expect("password");
-            return AlterUserPassword{std::move(user)};
+            return AlterUserPassword{std::move(user), {}};
         }
         expected("CREATE, ALTER, DROP, SELECT, INSERT, UPDATE, DELETE, GRANT, or REVOKE");
+    }
+
+    std::string verifier() {
+        if (current_.kind != Kind::String || current_.text.empty()) expected("a verifier string");
+        return take().text;
     }
 
     std::uint8_t table_privilege() {

@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #define UGARIT_CLIENT_ABI_VERSION_MAJOR 1U
-#define UGARIT_CLIENT_ABI_VERSION_MINOR 0U
+#define UGARIT_CLIENT_ABI_VERSION_MINOR 1U
 #define UGARIT_CLIENT_ABI_VERSION_PATCH 0U
 
 typedef struct ugarit_client ugarit_client_t;
@@ -66,6 +66,21 @@ UGARIT_API ugarit_status_t ugarit_client_execute(
     const char *sql,
     size_t sql_len,
     ugarit_result_t **out_result);
+
+/*
+ * Create a user, or give a user a new password of 12 to 1024 bytes. The
+ * connected user must be an administrator. The password stays in this process:
+ * the server receives a SCRAM-SHA-256 verifier. Since client ABI 1.1.
+ */
+UGARIT_API ugarit_status_t ugarit_client_create_user(
+    ugarit_client_t *client,
+    const char *username,
+    const char *password,
+    int is_admin);
+UGARIT_API ugarit_status_t ugarit_client_change_password(
+    ugarit_client_t *client,
+    const char *username,
+    const char *new_password);
 
 UGARIT_API ugarit_status_t ugarit_client_last_error(
     const ugarit_client_t *client,

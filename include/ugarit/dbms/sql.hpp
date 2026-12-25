@@ -164,10 +164,12 @@ struct DropIndex {
 struct CreateUser {
     Name user;
     bool admin = false;
+    std::string verifier; // Empty when the password comes beside the statement
 };
 
 struct AlterUserPassword {
     Name user;
+    std::string verifier;
 };
 
 struct DropUser {

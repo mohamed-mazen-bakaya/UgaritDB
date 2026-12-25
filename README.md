@@ -29,6 +29,15 @@ Repeat DELETE FROM table LIMIT n in separate transactions to empty a large
 table. Choose n based on the row keys, indexes, and configured WAL budget.
 A commit rejected for its size leaves the database contents intact.
 
+While a database is open on host storage, it writes a checkpoint when the log has
+grown by 256 MiB, and every 5 minutes when there is something new. It waits up to a
+second for running statements and tries again later if they take longer. A checkpoint
+deletes the log files that it covers. `DatabaseConfig::automatic_checkpoints`,
+`checkpoint_log_bytes` and `checkpoint_interval` change this. If the log still
+reaches `max_log_bytes` (by default 32 GiB, or a quarter of a smaller disk),
+statements that write fail until a checkpoint succeeds. `SHOW HEALTH` has the size of
+the log and the state of the checkpoints.
+
 DROP TABLE and DROP INDEX retire the catalog object and record a durable
 cleanup marker in the same transaction. Old snapshots retain their view.
 A replacement table receives a fresh ID. A same-name index created while its
@@ -140,7 +149,12 @@ permissions and commits one statement.
 
 Administrators can use `CREATE USER`, `CREATE USER name AS ADMIN`, `ALTER USER name PASSWORD`,
 `DROP USER`, and `CREATE ROLE` or `DROP ROLE`. Supply passwords for user
-creation and reset as the separate `execute_sql()` argument. A password reset
+creation and reset as the separate `execute_sql()` argument. Over the network,
+use `ugarit-cli --create-user name [--admin]` and `--change-password name`, or
+`ugarit_client_create_user()` and `ugarit_client_change_password()`. They keep the
+password on the client and send `CREATE USER name VERIFIER 'SCRAM-SHA-256$...'` or
+`ALTER USER name VERIFIER '...'`. While the server is stopped, `ugarit-admin
+create-user` and `change-password` do the same. A password reset
 or user deletion invalidates that account's existing sessions, including open
 TLS connections. Dropping a user removes its memberships. Dropping a role
 removes its memberships and table grants in the same commit. Reusing the name

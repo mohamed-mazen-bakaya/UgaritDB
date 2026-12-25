@@ -5,6 +5,7 @@
 #include "recursion_guard.hpp"
 #include "sql_access.hpp"
 #include "sql_table_meta.hpp"
+#include "scram_verifier.hpp"
 #include "statement_context.hpp"
 #include "checked_arithmetic.hpp"
 
@@ -45,12 +46,8 @@ constexpr std::uint32_t legacy_verifier_iterations = 600000U;
 constexpr std::size_t legacy_verifier_size = 82U;
 constexpr std::uint8_t all_table_privileges = 15;
 
-struct UserRecord {
+struct UserRecord : scram::Verifier {
     bool admin = false;
-    std::uint32_t iterations = framework::UGARIT_SCRAM_DEFAULT_ITERATIONS;
-    std::array<std::uint8_t, 16> salt{};
-    std::array<std::uint8_t, 32> stored_key{};
-    std::array<std::uint8_t, 32> server_key{};
     ~UserRecord() {
         ugarit_crypto_cleanse(stored_key.data(), stored_key.size());
         ugarit_crypto_cleanse(server_key.data(), server_key.size());
@@ -60,15 +57,6 @@ struct UserRecord {
 struct VerifierBytes {
     Bytes data;
     ~VerifierBytes() { if (!data.empty()) ugarit_crypto_cleanse(data.data(), data.size()); }
-};
-
-struct PasswordDerivation {
-    std::array<std::uint8_t, 32> salted{};
-    std::array<std::uint8_t, 32> client_key{};
-    ~PasswordDerivation() {
-        ugarit_crypto_cleanse(salted.data(), salted.size());
-        ugarit_crypto_cleanse(client_key.data(), client_key.size());
-    }
 };
 
 Status error(ugarit_status_t code, std::string_view message) {
@@ -93,24 +81,7 @@ std::string user_key(std::string_view username) {
 }
 
 Status derive_verifier(std::string_view password, UserRecord &record) {
-    constexpr std::string_view client_label = "Client Key";
-    constexpr std::string_view server_label = "Server Key";
-    PasswordDerivation derived;
-    if (ugarit_crypto_pbkdf2_hmac_sha256(password.data(), password.size(),
-                                        record.salt.data(), record.salt.size(),
-                                        record.iterations,
-                                        derived.salted.data(), derived.salted.size()) != UGARIT_OK ||
-        ugarit_crypto_hmac_sha256(derived.salted.data(), derived.salted.size(),
-                                 reinterpret_cast<const std::uint8_t *>(client_label.data()),
-                                 client_label.size(), derived.client_key.data()) != UGARIT_OK ||
-        ugarit_crypto_sha256(derived.client_key.data(), derived.client_key.size(),
-                             record.stored_key.data()) != UGARIT_OK ||
-        ugarit_crypto_hmac_sha256(derived.salted.data(), derived.salted.size(),
-                                 reinterpret_cast<const std::uint8_t *>(server_label.data()),
-                                 server_label.size(), record.server_key.data()) != UGARIT_OK) {
-        return error(UGARIT_ERR_IO, "Could not derive password verifier");
-    }
-    return Status::Ok();
+    return scram::derive(password, record) ? Status::Ok() : error(UGARIT_ERR_IO, "Could not derive password verifier");
 }
 
 Status read_user(const MvccStore &store, const MvccTransaction &tx, std::string_view username,
@@ -156,7 +127,7 @@ Status read_session_user(const MvccStore &store, const MvccTransaction &tx, std:
 }
 
 Status prepare_user(framework::PasswordDerivationQueue &queue, std::string_view username, std::string_view password, UserRecord &record) {
-    if (!valid_name(username) || password.size() < 12 || password.size() > 1024) {
+    if (!valid_name(username) || password.size() < scram::min_password_bytes || password.size() > scram::max_password_bytes) {
         return error(UGARIT_ERR_INVALID_ARG, "Provide a valid username and a password of 12 to 1024 bytes");
     }
     std::future<Status> result;
@@ -1301,7 +1272,9 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - q_start)
                 .count());
-        monitor_.record_query(session.username_, input, dur_us, st.ok());
+        // A verifier is a secret, also in a statement that failed.
+        const auto secret = input.find(scram::verifier_prefix);
+        monitor_.record_query(session.username_, input.substr(0, secret), dur_us, st.ok());
         return st;
     };
 
@@ -1501,7 +1474,17 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             const auto queue = provisioning_;
             write_lock.unlock();
             UserRecord record;
-            st = prepare_user(*queue, account->text, new_user_password, record);
+            const auto &verifier = create ? create->verifier : reset->verifier;
+            if (verifier.empty()) {
+                if (new_user_password.empty()) {
+                    return error(UGARIT_ERR_INVALID_ARG, "Give a VERIFIER with the statement, or a password beside it. "
+                                                         "ugarit-cli --create-user and --change-password do this");
+                }
+                st = prepare_user(*queue, account->text, new_user_password, record);
+            } else if (!new_user_password.empty() || !valid_name(account->text) || !scram::from_text(verifier, record)) {
+                st = error(UGARIT_ERR_INVALID_ARG, "Provide a valid username and a verifier of the form "
+                                                   "SCRAM-SHA-256$<iterations>:<salt>$<stored key>:<server key>");
+            }
             if (!st.ok()) return st;
             write_lock.lock();
             if (scope != session_scope_) return error(UGARIT_ERR_PERMISSION_DENIED, "Database session expired");
