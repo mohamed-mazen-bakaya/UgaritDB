@@ -1,0 +1,71 @@
+#!/bin/sh
+# Prepares this computer for the ugarit-dbms service: the system user, the
+# folders and, unless there is a configuration already, a TLS certificate, an
+# administrator with a random password, an empty database and the configuration.
+# The .deb and .rpm run it. It never changes a file that exists.
+set -eu
+
+bin=${1:-/usr/bin}
+example=${2:-/etc/ugarit-dbms/ugarit-server.conf.example}
+etc=/etc/ugarit-dbms
+var=/var/lib/ugarit-dbms
+user=ugarit
+
+[ "$(id -u)" = 0 ] || { echo "Run this as root" >&2; exit 1; }
+umask 077
+
+getent group "$user" >/dev/null || groupadd --system "$user"
+if ! getent passwd "$user" >/dev/null; then
+    shell=/usr/sbin/nologin
+    [ -x "$shell" ] || shell=/sbin/nologin
+    useradd --system --gid "$user" --home-dir "$var" --no-create-home --shell "$shell" "$user"
+fi
+
+is_empty() { [ -z "$(ls -A "$1")" ]; }
+
+[ -d "$etc" ] || mkdir -m 0755 -p "$etc"
+[ -d "$var" ] || mkdir -m 0755 -p "$var"
+for dir in "$etc/tls" "$var/data"; do
+    [ -d "$dir" ] || mkdir "$dir"
+    # A folder with files keeps its owner: something may run on them already.
+    if is_empty "$dir"; then
+        chown "$user:$user" "$dir"
+        chmod 0700 "$dir"
+    fi
+done
+
+if [ -e "$etc/ugarit-server.conf" ]; then
+    echo "UgaritDB: kept the configuration in $etc/ugarit-server.conf"
+    exit 0
+fi
+if [ ! -e "$var/data/manifest.json" ] && ! is_empty "$var/data"; then
+    echo "UgaritDB: $var/data has files but no database, so the service was not configured" >&2
+    exit 0
+fi
+
+if [ ! -e "$etc/tls/server.crt" ] && [ ! -e "$etc/tls/server.key" ]; then
+    name=$(uname -n)
+    openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 3650 -subj "/CN=UgaritDB" \
+        -addext "subjectAltName=DNS:localhost,DNS:$name,IP:127.0.0.1,IP:::1" \
+        -keyout "$etc/tls/server.key" -out "$etc/tls/server.crt" 2>/dev/null
+    chown "$user:$user" "$etc/tls/server.key" "$etc/tls/server.crt"
+    # Clients need the certificate to check the server.
+    [ -e "$etc/ca.crt" ] || install -m 0644 "$etc/tls/server.crt" "$etc/ca.crt"
+fi
+
+if [ ! -e "$var/data/manifest.json" ]; then
+    if [ ! -e "$etc/admin.secret" ]; then
+        openssl rand -hex 24 > "$etc/admin.secret"
+        chown "$user:$user" "$etc/admin.secret"
+    fi
+    runuser -u "$user" -- "$bin/ugarit-admin" init --data-dir "$var/data" --admin-user operator \
+        --admin-password-stdin --keystore-mode file0600 < "$etc/admin.secret" >/dev/null
+fi
+
+install -m 0644 "$example" "$etc/ugarit-server.conf"
+if [ -e "$etc/admin.secret" ]; then
+    echo "UgaritDB: the password of the administrator 'operator' is in $etc/admin.secret"
+else
+    echo "UgaritDB: put the password of the administrator 'operator' in $etc/admin.secret (owner $user, mode 0600)"
+fi
+echo "UgaritDB: start the server with: systemctl enable --now ugarit-dbms"

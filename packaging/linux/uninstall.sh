@@ -20,6 +20,19 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+PREFIX="$(cd "$PREFIX" && pwd)"
+UNIT=/etc/systemd/system/ugarit-dbms.service
+if [[ -f "$UNIT" ]] && grep -qF "ExecStart=$PREFIX/bin/ugarit-server " "$UNIT"; then
+    if [[ -d /run/systemd/system ]]; then
+        systemctl disable --now ugarit-dbms.service
+    fi
+    rm -f "$UNIT"
+    if [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload
+    fi
+    echo "Kept /etc/ugarit-dbms and /var/lib/ugarit-dbms"
+fi
+
 rm -f "$PREFIX/bin/ugarit-admin" "$PREFIX/bin/ugarit-server" "$PREFIX/bin/ugarit-cli"
 rm -f "$PREFIX/lib/libugarit_dbms.a" "$PREFIX/lib/libugarit_framework.a"
 rm -rf "$PREFIX/include/ugarit"

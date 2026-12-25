@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build, package, and optionally verify the Windows x64 .msi installer using WiX/wixl."""
 import argparse
-import hashlib
 import os
 import pathlib
 import re
@@ -15,6 +14,8 @@ import zipfile
 
 GUID_NS = uuid.UUID("9c0c8e90-7a12-4a45-8c8f-3a0d12a34b56")
 MSYS_BIN = pathlib.Path(os.environ.get("UGARIT_MSYS2_BIN") or r"C:\msys64\clang64\bin")
+
+import release_sums
 
 
 def run(cmd: list[str], env: dict[str, str] | None = None, input_text: str | None = None, cwd: str | None = None) -> subprocess.CompletedProcess:
@@ -259,27 +260,6 @@ def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
         verify_installed_tree(installed_root, msys_env, "win64.msi")
 
 
-def record_artifact(artifact_path: pathlib.Path, out_dir: pathlib.Path, force: bool) -> tuple[int, str]:
-    name = artifact_path.name
-    sidecar = out_dir / f"{name}.sha256"
-    if sidecar.exists() and not force:
-        raise FileExistsError(f"Refusing to overwrite existing sidecar: {sidecar}")
-    sha256 = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
-    size_bytes = artifact_path.stat().st_size
-    sidecar.write_text(f"{sha256}  {name}\n", encoding="utf-8")
-
-    sums_path = out_dir / "SHA256SUMS.txt"
-    lines = []
-    if sums_path.is_file():
-        for line in sums_path.read_text(encoding="utf-8").splitlines():
-            if line.strip() and not line.strip().endswith(name):
-                lines.append(line.strip())
-    lines.append(f"{sha256}  {name}")
-    lines.sort(key=lambda l: l.split(maxsplit=1)[1])
-    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return size_bytes, sha256
-
-
 def build_portable_zip(stage_dir: pathlib.Path, out_dir: pathlib.Path, label: str, force: bool) -> pathlib.Path:
     bundle_name = f"Ugarit-DBMS-{label}-win64"
     zip_path = out_dir / f"{bundle_name}.zip"
@@ -290,8 +270,7 @@ def build_portable_zip(stage_dir: pathlib.Path, out_dir: pathlib.Path, label: st
             if p.is_file():
                 rel = p.relative_to(stage_dir).as_posix()
                 zf.write(p, f"{bundle_name}/{rel}")
-    size_bytes, sha256 = record_artifact(zip_path, out_dir, force)
-    print(f"WIN PORTABLE ZIP PACKAGED: {zip_path} | bytes={size_bytes} | sha256={sha256}")
+    release_sums.record(zip_path, force)
     return zip_path
 
 
@@ -363,8 +342,7 @@ def main() -> int:
 
     run([str(MSYS_BIN / "wixl.exe"), "-a", "x64", "--ext", "ui", "-o", str(msi_path), str(wxs_path)], env=env)
 
-    size_bytes, sha256 = record_artifact(msi_path, out_dir, args.force)
-    print(f"MSI PACKAGED: {msi_path} | bytes={size_bytes} | sha256={sha256}")
+    release_sums.record(msi_path, args.force)
     if args.verify:
         verify_msi(msi_path, env)
     if args.portable_zip:

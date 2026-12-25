@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build, package, and optionally verify Linux x86_64 installers (.deb, .rpm, .tar.gz)."""
 import argparse
-import hashlib
 import os
 import pathlib
 import re
@@ -9,6 +8,8 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+
+import release_sums
 
 
 def run(cmd: list[str], cwd: str | None = None, input_text: str | None = None) -> subprocess.CompletedProcess:
@@ -18,26 +19,86 @@ def run(cmd: list[str], cwd: str | None = None, input_text: str | None = None) -
     return p
 
 
-def record_artifact(path: pathlib.Path, out_dir: pathlib.Path, force: bool) -> tuple[int, str]:
-    name = path.name
-    sidecar = out_dir / f"{name}.sha256"
-    if sidecar.exists() and not force:
-        raise FileExistsError(f"Refusing to overwrite existing sidecar: {sidecar}")
-    sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-    size_bytes = path.stat().st_size
-    sidecar.write_text(f"{sha256}  {name}\n", encoding="utf-8")
+# Scripts of the .deb and the .rpm.
+RELOAD = "if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi\n"
+STOP = "if [ -d /run/systemd/system ]; then systemctl disable --now ugarit-dbms.service || true; fi\n"
+RESTART = "if [ -d /run/systemd/system ]; then systemctl try-restart ugarit-dbms.service || true; fi\n"
+SETUP = "/usr/lib/ugarit-dbms/ugarit-dbms-setup"
 
-    sums_path = out_dir / "SHA256SUMS.txt"
-    lines = []
-    if sums_path.is_file():
-        for line in sums_path.read_text(encoding="utf-8").splitlines():
-            if line.strip() and not line.strip().endswith(name):
-                lines.append(line.strip())
-    lines.append(f"{sha256}  {name}")
-    lines.sort(key=lambda l: l.split(maxsplit=1)[1])
-    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"PACKAGED: {path} | bytes={size_bytes} | sha256={sha256}")
-    return size_bytes, sha256
+
+def shared_library_packages(programs: list[pathlib.Path]) -> str:
+    """The Debian packages, with the oldest version that has every symbol version the programs use."""
+    needed: dict[str, set[str]] = {}
+    for program in programs:
+        headers = run(["objdump", "-p", str(program)]).stdout
+        for library in re.findall(r"^\s+NEEDED\s+(\S+)$", headers, re.MULTILINE):
+            needed.setdefault(library, set())
+        for library, versions in re.findall(r"required from (\S+):\n((?:\s+0x.*\n)+)", headers):
+            needed.setdefault(library, set()).update(line.split()[-1] for line in versions.splitlines())
+
+    newest: dict[str, str] = {}
+    for symbols in pathlib.Path("/var/lib/dpkg/info").glob("*:amd64.symbols"):
+        library = package = ""
+        for line in symbols.read_text(encoding="utf-8").splitlines():
+            if line and line[0] not in " |*#":
+                library, package = line.split()[:2]
+                if library in needed:
+                    newest.setdefault(package, "0")
+            elif library in needed and (match := re.match(r" (\S+)@\1 (\S+)", line)) and match[1] in needed[library]:
+                if subprocess.run(["dpkg", "--compare-versions", match[2], "gt", newest[package]]).returncode == 0:
+                    newest[package] = match[2]
+    assert re.fullmatch(r"2\.\d+", newest.get("libc6", "")) and "libstdc++6" in newest and len(newest) > 2, newest
+    return ", ".join(package if version == "0" else f"{package} (>= {version})" for package, version in sorted(newest.items()))
+
+
+INSTALL_CHECK = r"""
+set -eu
+[ "$(stat -c '%U %a' /var/lib/ugarit-dbms/data)" = "ugarit 700" ]
+[ "$(stat -c '%U %a' /etc/ugarit-dbms/admin.secret)" = "ugarit 600" ]
+command=$(sed -n 's/^ExecStart=//p' "$1")
+[ -x "${command%% *}" ]
+runuser -u ugarit -- $command >/tmp/server.log 2>&1 &
+for i in $(seq 100); do grep -q READY /tmp/server.log && break; sleep 0.1; done
+cat /tmp/server.log
+cli=$(dirname "${command%% *}")/ugarit-cli
+$cli --port 5433 --ca /etc/ugarit-dbms/ca.crt --user operator --password-stdin --sql "SELECT 40 + 2" \
+    < /etc/ugarit-dbms/admin.secret | grep -qx 42
+kill $!
+wait $! || true
+# Installing again keeps everything.
+before=$(sha256sum /etc/ugarit-dbms/admin.secret /etc/ugarit-dbms/ugarit-server.conf /etc/ugarit-dbms/tls/*)
+eval "$2" >/dev/null
+[ "$before" = "$(sha256sum /etc/ugarit-dbms/admin.secret /etc/ugarit-dbms/ugarit-server.conf /etc/ugarit-dbms/tls/*)" ]
+eval "$3" >/dev/null
+[ ! -e "${command%% *}" ]
+[ -e /var/lib/ugarit-dbms/data/manifest.json ]
+echo SERVICE CHECK OK
+"""
+
+
+def check_installed_service(name: str, package: pathlib.Path, install: str, unit: str, remove: str) -> None:
+    """Installs in a copy of this system that is thrown away, and starts the server the way the service does."""
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as td:
+        base = pathlib.Path(td)
+        script = (
+            f"mount -t tmpfs tmpfs {base} && cd {base} && mkdir upper work root && "
+            f"mount -t overlay overlay -o lowerdir=/,upperdir=upper,workdir=work root && "
+            f"mount -t proc proc root/proc && mount --rbind /dev root/dev && "
+            f"rm -rf root/tmp root/etc/ugarit-dbms root/var/lib/ugarit-dbms && mkdir -m 1777 root/tmp && "
+            f"cp {package.resolve()} root/tmp/ && "
+        )
+        check = base.parent / f"{base.name}-check.sh"
+        check.write_text(INSTALL_CHECK, encoding="utf-8")
+        try:
+            script += (
+                f"cp {check} root/tmp/check.sh && ip link set lo up && "
+                f"chroot root sh -ec 'cd /tmp; {install}; sh check.sh {unit} \"{install}\" \"{remove}\"'"
+            )
+            out = run(["unshare", "--mount", "--pid", "--net", "--fork", "--kill-child", "sh", "-c", script]).stdout
+        finally:
+            check.unlink()
+        assert "SERVICE CHECK OK" in out, out
+    print(f"SERVICE VERIFY OK [{name}]: clean install, server start as user ugarit, login, second install, removal")
 
 
 def run_e2e_sql_check(bin_dir: pathlib.Path, label: str) -> None:
@@ -151,6 +212,10 @@ def build_deb(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
     shutil.copy2(root / "packaging" / "linux" / "ugarit-dbms.service", deb_root / "lib" / "systemd" / "system" / "ugarit-dbms.service")
     shutil.copy2(root / "packaging" / "linux" / "ugarit-server.conf.example", deb_root / "etc" / "ugarit-dbms" / "ugarit-server.conf.example")
 
+    shutil.copy2(root / "packaging" / "linux" / "ugarit-dbms-setup", deb_root / SETUP[1:])
+    os.chmod(deb_root / SETUP[1:], 0o755)
+
+    depends = shared_library_packages([deb_root / "usr" / "bin" / exe for exe in ("ugarit-admin", "ugarit-server", "ugarit-cli")])
     (deb_root / "DEBIAN" / "control").write_text(
         "Package: ugarit-dbms\n"
         f"Version: {version}-1\n"
@@ -158,47 +223,38 @@ def build_deb(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
         "Priority: optional\n"
         "Architecture: amd64\n"
         "Maintainer: Ugarit Project <admin@intelligent-business-solutions.com>\n"
-        "Depends: libc6, libstdc++6, libssl3t64 | libssl3\n"
+        f"Depends: {depends}, openssl, passwd, util-linux\n"
         "Description: UgaritDB Relational and Columnar Database Server\n"
         " High-assurance relational/columnar DBMS with TLS 1.3, MVCC, UgaritScript U1, and C17 SDK.\n",
         encoding="utf-8",
     )
     (deb_root / "DEBIAN" / "conffiles").write_text("/etc/ugarit-dbms/ugarit-server.conf.example\n", encoding="utf-8")
 
-    postinst = deb_root / "DEBIAN" / "postinst"
-    postinst.write_text(
-        "#!/bin/sh\nset -e\n"
-        "mkdir -p /var/lib/ugarit-dbms/data /etc/ugarit-dbms/tls\n"
-        "chmod 0700 /var/lib/ugarit-dbms/data /etc/ugarit-dbms/tls\n",
-        encoding="utf-8",
-    )
-    os.chmod(postinst, 0o755)
-
-    prerm = deb_root / "DEBIAN" / "prerm"
-    prerm.write_text("#!/bin/sh\nset -e\n", encoding="utf-8")
-    os.chmod(prerm, 0o755)
+    for script, text in (
+        ("postinst", f'if [ "$1" = configure ]; then\n{SETUP}\n{RELOAD}{RESTART}fi\n'),
+        ("prerm", f'if [ "$1" = remove ]; then\n{STOP}fi\n'),
+        ("postrm", RELOAD),
+    ):
+        path = deb_root / "DEBIAN" / script
+        path.write_text(f"#!/bin/sh\nset -e\n{text}", encoding="utf-8")
+        os.chmod(path, 0o755)
 
     deb_name = f"Ugarit-DBMS-{label}-linux-amd64.deb"
     deb_path = out_dir / deb_name
     run(["dpkg-deb", "--root-owner-group", "--build", str(deb_root), str(deb_path)])
-    record_artifact(deb_path, out_dir, force)
+    release_sums.record(deb_path, force)
 
     if verify:
         run(["dpkg-deb", "--info", str(deb_path)])
         contents = run(["dpkg-deb", "--contents", str(deb_path)]).stdout
         assert "/usr/bin/ugarit-server" in contents
         assert "/lib/systemd/system/ugarit-dbms.service" in contents
-        run(["dpkg", "-i", str(deb_path)])
-        try:
-            assert pathlib.Path("/usr/bin/ugarit-server").is_file()
-            assert pathlib.Path("/usr/include/ugarit/libugarit.h").is_file()
-            assert pathlib.Path("/lib/systemd/system/ugarit-dbms.service").is_file()
-            assert pathlib.Path("/etc/ugarit-dbms/ugarit-server.conf.example").is_file()
-            run_e2e_sql_check(pathlib.Path("/usr/bin"), ".deb")
-        finally:
-            run(["dpkg", "-P", "ugarit-dbms"])
-        assert not pathlib.Path("/usr/bin/ugarit-server").exists(), ".deb purge left binary behind"
-        print("DEB VERIFY OK: dpkg -i + E2E SQL + dpkg -P clean")
+        with tempfile.TemporaryDirectory() as td:
+            run(["dpkg-deb", "--extract", str(deb_path), td])
+            assert (pathlib.Path(td) / "usr" / "include" / "ugarit" / "libugarit.h").is_file()
+            run_e2e_sql_check(pathlib.Path(td) / "usr" / "bin", ".deb")
+        check_installed_service(".deb", deb_path, f"dpkg -i {deb_path.name}", "/lib/systemd/system/ugarit-dbms.service",
+                                "dpkg -P ugarit-dbms")
     return deb_path
 
 
@@ -217,13 +273,14 @@ def build_rpm(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
         "Summary:        UgaritDB Relational and Columnar Database Server\n"
         "License:        Proprietary\n"
         "BuildArch:      x86_64\n"
+        "Requires(post): shadow-utils, util-linux, openssl\n"
         "%define _binaries_in_noarch_packages_terminate_build 0\n"
         "%global debug_package %{nil}\n\n"
         "%description\n"
         "UgaritDB relational/columnar database server, admin CLI, and C17 SDK.\n\n"
         "%install\n"
         "mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/lib64/ugarit-dbms %{buildroot}/usr/include/ugarit/framework\n"
-        "mkdir -p %{buildroot}/usr/share/doc/ugarit-dbms %{buildroot}/usr/lib/systemd/system %{buildroot}/etc/ugarit-dbms\n"
+        "mkdir -p %{buildroot}/usr/lib/ugarit-dbms %{buildroot}/usr/share/doc/ugarit-dbms %{buildroot}/usr/lib/systemd/system %{buildroot}/etc/ugarit-dbms\n"
         f"install -m 0755 {stage_dir}/bin/ugarit-admin %{{buildroot}}/usr/bin/ugarit-admin\n"
         f"install -m 0755 {stage_dir}/bin/ugarit-server %{{buildroot}}/usr/bin/ugarit-server\n"
         f"install -m 0755 {stage_dir}/bin/ugarit-cli %{{buildroot}}/usr/bin/ugarit-cli\n"
@@ -231,8 +288,13 @@ def build_rpm(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
         f"cp -a {stage_dir}/include/ugarit/* %{{buildroot}}/usr/include/ugarit/\n"
         f"cp -a {stage_dir}/share/doc/UgaritDBMS/* %{{buildroot}}/usr/share/doc/ugarit-dbms/\n"
         f"install -m 0644 {root}/packaging/linux/ugarit-dbms.service %{{buildroot}}/usr/lib/systemd/system/ugarit-dbms.service\n"
-        f"install -m 0644 {root}/packaging/linux/ugarit-server.conf.example %{{buildroot}}/etc/ugarit-dbms/ugarit-server.conf.example\n\n"
+        f"install -m 0644 {root}/packaging/linux/ugarit-server.conf.example %{{buildroot}}/etc/ugarit-dbms/ugarit-server.conf.example\n"
+        f"install -m 0755 {root}/packaging/linux/ugarit-dbms-setup %{{buildroot}}{SETUP}\n\n"
+        f"%post\n{SETUP}\n{RELOAD}\n"
+        f'%preun\nif [ "$1" = 0 ]; then\n{STOP}fi\n\n'
+        f'%postun\n{RELOAD}if [ "$1" -ge 1 ]; then\n{RESTART}fi\n\n'
         "%files\n"
+        f"{SETUP}\n"
         "/usr/bin/ugarit-admin\n"
         "/usr/bin/ugarit-server\n"
         "/usr/bin/ugarit-cli\n"
@@ -250,7 +312,7 @@ def build_rpm(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
     rpm_name = f"Ugarit-DBMS-{label}-linux-x86_64.rpm"
     rpm_path = out_dir / rpm_name
     shutil.copy2(built_rpms[0], rpm_path)
-    record_artifact(rpm_path, out_dir, force)
+    release_sums.record(rpm_path, force)
 
     if verify:
         run(["rpm", "-qpi", str(rpm_path)])
@@ -269,6 +331,9 @@ def build_rpm(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
                 raise RuntimeError(f"rpm2cpio/cpio failed: rc1={rc1}, rc2={rc2}")
             assert (ex / "usr" / "include" / "ugarit" / "libugarit.h").is_file()
             run_e2e_sql_check(ex / "usr" / "bin", ".rpm")
+        # --nodeps, because a Debian build machine has no rpm database.
+        check_installed_service(".rpm", rpm_path, f"rpm -U --force --nodeps {rpm_path.name}",
+                                "/usr/lib/systemd/system/ugarit-dbms.service", "rpm -e ugarit-dbms")
         print("RPM VERIFY OK: rpm -qpi/-qpl + rpm2cpio + E2E SQL passed")
     return rpm_path
 
@@ -288,7 +353,7 @@ def build_tarball(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.
     tar_path = out_dir / tar_name
     with tarfile.open(tar_path, "w:gz") as tf:
         tf.add(tar_stage, arcname=bundle_name)
-    record_artifact(tar_path, out_dir, force)
+    release_sums.record(tar_path, force)
 
     if verify:
         with tempfile.TemporaryDirectory() as td:
@@ -304,6 +369,9 @@ def build_tarball(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.
             run_e2e_sql_check(prefix_dir / "bin", ".tar.gz")
             run(["bash", str(bundle_root / "uninstall.sh"), "--prefix", str(prefix_dir)])
             assert not (prefix_dir / "bin" / "ugarit-server").exists(), "uninstall.sh left binary behind"
+        check_installed_service(".tar.gz", tar_path,
+                                f"tar -xzf {tar_name}; bash {bundle_name}/install.sh --prefix /usr/local --service",
+                                "/etc/systemd/system/ugarit-dbms.service", f"bash {bundle_name}/uninstall.sh")
         print("TAR.GZ VERIFY OK: install.sh + E2E SQL + uninstall.sh clean")
     return tar_path
 

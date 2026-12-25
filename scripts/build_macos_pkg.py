@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Build, package, and optionally verify a macOS .pkg installer using pkgbuild + productbuild."""
 import argparse
-import hashlib
 import os
 import pathlib
 import platform
 import shutil
 import subprocess
 import tempfile
+
+import release_sums
 
 
 def run(cmd: list[str], cwd: str | None = None, input_text: str | None = None) -> subprocess.CompletedProcess:
@@ -177,9 +178,7 @@ def main() -> int:
     )
     run(["productbuild", "--distribution", str(dist_xml), "--resources", str(res_dir), "--package-path", str(comp_pkg.parent), str(pkg_path)])
 
-    sha256 = hashlib.sha256(pkg_path.read_bytes()).hexdigest()
-    sidecar.write_text(f"{sha256}  {pkg_name}\n", encoding="utf-8")
-    print(f"MACOS PKG PACKAGED: {pkg_path} | bytes={pkg_path.stat().st_size} | sha256={sha256}")
+    release_sums.record(pkg_path, args.force)
     if args.verify:
         verify_pkg(pkg_path)
     return 0

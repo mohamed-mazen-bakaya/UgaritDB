@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Package a clean LF-only self-contained source ZIP + SHA-256 sidecar into releases-zips/."""
 import argparse
-import hashlib
 import json
 import os
+import pathlib
 import re
 import subprocess
 import sys
 import zipfile
 
+import release_sums
 from verify_framework_pin import (
     LEGACY_TREE_FORMAT,
     LF_TREE_FORMAT,
@@ -99,26 +100,8 @@ def main() -> int:
             zi.external_attr = (0o644 << 16)
             zf.writestr(zi, data)
 
-    with open(zip_path, "rb") as f:
-        sha256 = hashlib.sha256(f.read()).hexdigest()
-    size_bytes = os.path.getsize(zip_path)
-
-    with open(zip_path + ".sha256", "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"{sha256}  {zip_name}\n")
-
-    sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
-    lines = []
-    if os.path.isfile(sums_path):
-        with open(sums_path, "r", encoding="utf-8") as f:
-            for line in f:
-                if line.strip() and not line.strip().endswith(zip_name):
-                    lines.append(line.rstrip("\r\n"))
-    lines.append(f"{sha256}  {zip_name}")
-    lines.sort(key=lambda line: line.split(maxsplit=1)[1])
-    with open(sums_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines) + "\n")
-
-    print(f"PACKAGED: {zip_path} | files={len(entries)} | bytes={size_bytes} | sha256={sha256}")
+    release_sums.record(pathlib.Path(zip_path), force=False)
+    print(f"files={len(entries)}")
     return 0
 
 
