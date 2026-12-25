@@ -14,6 +14,7 @@
 #include "ugarit/framework/wal.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -24,14 +25,18 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace ugarit::framework { struct AuthUserRecord; class PasswordDerivationQueue; }
 namespace ugarit::dbms::sql { class SqlExecutor; }
 
 namespace ugarit::dbms {
 
+struct AuditEvent;
 struct SessionTxState;
+struct SqlAccess;
 
 class SqlSession {
 public:
@@ -228,6 +233,7 @@ public:
 private:
     friend class TlsServer;
     friend class sql::SqlExecutor;
+    friend struct SqlAccess;
     framework::Status authorize_listener(const SqlSession &session, std::array<std::uint8_t, 32> &secret);
     framework::Status load_scram_verifier(std::string_view username, framework::AuthUserRecord &record,
                                          SqlSession &pending);
@@ -365,11 +371,24 @@ private:
     framework::Status stage_refresh_materialized_view(framework::MvccTransaction &tx, const sql::RefreshMaterializedView &mv,
                                                       std::string_view caller_user, bool caller_is_admin, std::size_t result_budget);
     framework::Status stage_drop_materialized_view(framework::MvccTransaction &tx, const sql::DropMaterializedView &mv);
-    framework::Status append_audit_event_locked(framework::MvccTransaction &tx,
-                                              std::string_view username,
-                                              std::string_view action,
-                                              std::string_view target,
-                                              std::string_view status_str);
+    // Leaves out events that no audit policy asks for. The numbers are unique
+    // even when the transaction is rolled back.
+    framework::Status append_audit_events_locked(framework::MvccTransaction &tx,
+                                                 std::string_view username,
+                                                 const std::vector<AuditEvent> &events,
+                                                 std::string_view status_str);
+    // For events that must stay when the audited transaction is rolled back.
+    framework::Status commit_audit_events_locked(std::string_view username,
+                                                 const std::vector<AuditEvent> &events,
+                                                 std::string_view status_str);
+    // Lists what a statement of a trigger reaches, if the statement is audited.
+    framework::Status audit_script_statement_locked(const framework::MvccTransaction &tx,
+                                                    const sql::Statement &statement);
+    // Stores the sequence numbers given out. Needed before a caller sees them.
+    framework::Status flush_sequences_locked();
+    // Gives up the transaction of a failed write, except in a session's
+    // transaction block, which ROLLBACK TO SAVEPOINT can still repair.
+    void discard_locked(framework::MvccTransaction &tx);
 
     framework::Status reclaim_dropped_tables_locked(std::size_t max_batches, std::size_t *out_batches);
     void run_reclamation(std::stop_token stop);
@@ -396,6 +415,21 @@ private:
     mutable sql::SqlPlanCache plan_cache_{256U};
     std::atomic<std::uint64_t> schema_epoch_{1U};
     std::size_t max_query_rows_ = 0U;
+
+    std::mutex audit_mu_;
+    std::uint64_t last_audit_seq_ = 0; // Zero until the log has been read
+
+    // Sequences do not follow transactions: a number is never given out twice.
+    struct LiveSequence {
+        std::vector<std::uint8_t> stored; // The record the value was read from or written to
+        std::int64_t value = 0;
+        std::int64_t increment = 1;
+        bool started = false;
+        bool dirty = false;
+    };
+    std::mutex sequence_mu_;
+    std::unordered_map<std::string, LiveSequence> sequences_;
+    std::atomic<bool> sequences_dirty_{false};
 };
 
 } // namespace ugarit::dbms

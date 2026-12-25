@@ -4,6 +4,7 @@
 #include "ugarit/framework/cpu_features.h"
 #include "checked_arithmetic.hpp"
 #include "recursion_guard.hpp"
+#include "sql_access.hpp"
 #include "sql_dependencies.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_table_meta.hpp"
@@ -930,28 +931,11 @@ Status eval_builtin_scalar(QueryContext &qctx,
         if (args.size() != 1U || !std::holds_alternative<std::string>(args[0])) {
             return error(UGARIT_ERR_INVALID_ARG, fn + " requires 1 string sequence name argument");
         }
-        const std::string &seq_name = std::get<std::string>(args[0]);
-        bool found = false;
-        Bytes raw;
-        auto st = qctx.store.get(qctx.tx, sql_meta::sequence_key(seq_name), &found, &raw);
+        std::int64_t value = 0;
+        const auto st = SqlAccess::sequence_value(qctx.db, qctx.tx, std::get<std::string>(args[0]), fn == "nextval",
+                                                  qctx.caller_user, qctx.caller_is_admin, value);
         if (!st.ok()) return st;
-        if (!found) return error(UGARIT_ERR_NOT_FOUND, "Unknown sequence " + seq_name);
-        sql_meta::StoredSequence sq;
-        st = sql_meta::decode_sequence(raw, sq);
-        if (!st.ok()) return st;
-        if (fn == "currval") {
-            if (!sq.initialized) return error(UGARIT_ERR_INVALID_ARG, "CURRVAL called before NEXTVAL on " + seq_name);
-            out = sq.current_value;
-            return Status::Ok();
-        }
-        if (!sq.initialized) {
-            sq.initialized = true;
-        } else if (!checked_add(sq.current_value, sq.increment_by, sq.current_value)) {
-            return error(UGARIT_ERR_LIMIT_EXCEEDED, "Sequence " + seq_name + " is exhausted");
-        }
-        st = qctx.store.put(qctx.tx, sql_meta::sequence_key(seq_name), sql_meta::encode_sequence(sq));
-        if (!st.ok()) return st;
-        out = sq.current_value;
+        out = value;
         return Status::Ok();
     }
     if (fn == "json_valid" || fn == "json_type" || fn == "json_extract" ||
@@ -1525,6 +1509,118 @@ Status eval_expr(QueryContext &qctx,
     return Status::Ok();
 }
 
+// The row policies and masks of one table, as they apply to the caller.
+struct RowSecurity {
+    bool hidden = false; // The table has policies, but none for this caller
+    std::vector<std::shared_ptr<Expr>> policies;
+    std::vector<std::pair<std::size_t, Value>> masks;
+
+    bool filters() const { return hidden || !policies.empty(); }
+    bool masked(std::size_t column) const {
+        return std::any_of(masks.begin(), masks.end(), [&](const auto &mask) { return mask.first == column; });
+    }
+    void mask(std::vector<Value> &row) const {
+        for (const auto &[column, value] : masks) {
+            if (!is_null_val(row[column])) row[column] = value;
+        }
+    }
+};
+
+Status load_row_security(QueryContext &qctx, const TableSchema &table, RowSecurity &out) {
+    if (qctx.caller_is_admin) return Status::Ok();
+    std::unordered_set<std::string> roles;
+    std::vector<MvccRow> entries;
+    if (!qctx.caller_user.empty()) {
+        const std::string prefix = "__sys/auth/members/" + std::string(qctx.caller_user) + "/";
+        auto st = qctx.store.scan_prefix(qctx.tx, prefix, &entries);
+        if (!st.ok()) return st;
+        for (const auto &entry : entries) roles.insert(entry.key.substr(prefix.size()));
+    }
+    const auto policy_prefix = sql_meta::rls_prefix(table.name);
+    auto st = qctx.store.scan_prefix(qctx.tx, policy_prefix, &entries);
+    if (!st.ok()) return st;
+    for (const auto &entry : entries) {
+        sql_meta::StoredPolicy policy;
+        st = sql_meta::decode_rls_policy(entry.value, table.name, entry.key.substr(policy_prefix.size()), policy);
+        if (!st.ok()) return st;
+        if (!policy.role.empty() && !roles.contains(policy.role)) continue;
+        sql::Statement statement;
+        st = sql::parse("SELECT " + policy.using_sql, statement);
+        if (!st.ok()) return st;
+        const auto *select = std::get_if<sql::Select>(&statement);
+        if (!select || select->items.size() != 1U || !select->items[0].expr) {
+            return error(UGARIT_ERR_CORRUPTION, "Invalid row policy " + policy.name + " on " + table.name);
+        }
+        out.policies.push_back(select->items[0].expr);
+    }
+    out.hidden = !entries.empty() && out.policies.empty();
+
+    const auto mask_prefix = sql_meta::mask_prefix(table.name);
+    st = qctx.store.scan_prefix(qctx.tx, mask_prefix, &entries);
+    if (!st.ok()) return st;
+    for (const auto &entry : entries) {
+        sql_meta::StoredMaskingPolicy policy;
+        st = sql_meta::decode_mask_policy(entry.value, table.name, entry.key.substr(mask_prefix.size()), policy);
+        if (!st.ok()) return st;
+        if (!policy.exempt_role.empty() && roles.contains(policy.exempt_role)) continue;
+        for (std::size_t i = 0; i < table.columns.size(); ++i) {
+            if (table.columns[i].name == policy.column) out.masks.emplace_back(i, policy.mask_value.value);
+        }
+    }
+    return Status::Ok();
+}
+
+// A query keeps the names it defines out of the policies and views it uses.
+const CteEnv no_ctes;
+
+QueryContext without_ctes(const QueryContext &qctx) {
+    return {qctx.db, qctx.store, qctx.catalog, qctx.tx, qctx.caller_user, qctx.caller_is_admin, qctx.result_budget,
+            no_ctes, qctx.get_storage_kind, qctx.call_scalar_fn};
+}
+
+Status row_visible(QueryContext &qctx, const RowSecurity &security, const std::vector<CombinedCol> &cols,
+                   const std::vector<Value> &row, std::size_t depth, bool &visible) {
+    visible = !security.hidden;
+    if (!visible || security.policies.empty()) return Status::Ok();
+    auto policy_ctx = without_ctes(qctx);
+    const EvalScope scope{&cols, &row, nullptr, nullptr, nullptr};
+    for (const auto &policy : security.policies) {
+        Value value;
+        const auto st = eval_expr(policy_ctx, scope, *policy, depth, value);
+        if (!st.ok()) return st;
+        bool allowed = false;
+        visible = !is_null_val(value) && to_bool(value, allowed).ok() && allowed;
+        if (!visible) return Status::Ok();
+    }
+    return Status::Ok();
+}
+
+// Leaves the rows about objects on which the caller holds a privilege.
+Status hide_catalog_rows(QueryContext &qctx, TableSource &src) {
+    if (qctx.caller_is_admin) return Status::Ok();
+    const auto view = std::string_view(src.table_name).substr(std::string_view("information_schema.").size());
+    if (view == "schemata") return Status::Ok();
+    SqlAccess::Visible visible;
+    const auto st = SqlAccess::visible_objects(qctx.db, qctx.tx, qctx.caller_user, visible);
+    if (!st.ok()) return st;
+    std::erase_if(src.rows, [&](const std::vector<Value> &row) {
+        const auto in = [&](std::size_t column, const SqlAccess::NameSet &names) {
+            return names.contains(std::get<std::string>(row[column]));
+        };
+        if (view == "routines") return !in(0, visible.routines);
+        if (view == "sequences") return !in(0, visible.sequences);
+        if (view == "triggers") return !in(1, visible.tables);
+        if (view == "object_dependencies") {
+            return !in(2, visible.tables) || (std::get<std::string>(row[0]) != "TRIGGER" && !in(1, visible.tables));
+        }
+        return !in(0, visible.tables);
+    });
+    return Status::Ok();
+}
+
+Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const std::optional<sql::Name> &alias_opt,
+                               TableSource &src);
+
 Status load_table_source(QueryContext &qctx,
                          const sql::Name &tname,
                          const std::optional<sql::Name> &alias_opt,
@@ -1552,373 +1648,8 @@ Status load_table_source(QueryContext &qctx,
     }
 
     if (tname.text.starts_with("information_schema.")) {
-        src.table_name = tname.text;
-        src.alias = alias_opt ? alias_opt->text : tname.text;
-        src.schema.name = src.table_name;
-        src.is_derived = true;
-        if (tname.text == "information_schema.tables") {
-            src.schema.columns = {
-                {"table_name", ColumnType::TEXT, false, false},
-                {"table_type", ColumnType::TEXT, false, false},
-                {"storage_kind", ColumnType::TEXT, false, false},
-            };
-            std::vector<TableSchema> tables;
-            auto st = qctx.catalog.list_tables(qctx.tx, &tables);
-            if (!st.ok()) return st;
-            for (const auto &t : tables) {
-                TableStorageKind k = TableStorageKind::Row;
-                st = qctx.get_storage_kind(t.name, k);
-                if (!st.ok()) return st;
-                src.rows.push_back({t.name, std::string("BASE TABLE"),
-                                    std::string(k == TableStorageKind::Column ? "COLUMN" : "ROW")});
-            }
-            std::vector<MvccRow> views;
-            st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &views);
-            if (!st.ok()) return st;
-            for (const auto &v : views) {
-                src.rows.push_back({v.key.substr(std::string_view("__sys/views/").size()),
-                                    std::string("VIEW"), std::string("VIRTUAL")});
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.columns") {
-            src.schema.columns = {
-                {"table_name", ColumnType::TEXT, false, false},
-                {"column_name", ColumnType::TEXT, false, false},
-                {"ordinal_position", ColumnType::INT64, false, false},
-                {"data_type", ColumnType::TEXT, false, false},
-                {"is_nullable", ColumnType::TEXT, false, false},
-                {"column_default", ColumnType::TEXT, true, false},
-                {"sensitivity_label", ColumnType::TEXT, true, false},
-            };
-            std::vector<TableSchema> tables;
-            auto st = qctx.catalog.list_tables(qctx.tx, &tables);
-            if (!st.ok()) return st;
-            for (const auto &t : tables) {
-                sql_meta::TableExtendedMeta meta;
-                st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
-                if (!st.ok()) return st;
-                for (std::size_t i = 0; i < t.columns.size(); ++i) {
-                    const auto &c = t.columns[i];
-                    std::string dt = c.type == ColumnType::INT64 ? "BIGINT" :
-                                     c.type == ColumnType::DOUBLE ? "DOUBLE" :
-                                     c.type == ColumnType::BOOL ? "BOOLEAN" :
-                                     c.type == ColumnType::BLOB ? "BLOB" : "TEXT";
-                    Value def_v = std::monostate{};
-                    if (i < meta.columns.size()) {
-                        const auto &ce = meta.columns[i];
-                        if (ce.logical_type == sql::LogicalType::Decimal) {
-                            dt = "DECIMAL(" + std::to_string(ce.precision) + "," + std::to_string(ce.scale) + ")";
-                        } else if (ce.logical_type == sql::LogicalType::Date) {
-                            dt = "DATE";
-                        } else if (ce.logical_type == sql::LogicalType::Timestamp) {
-                            dt = "TIMESTAMP";
-                        }
-                        if (ce.default_value) def_v = to_sql_string(ce.default_value->value);
-                    }
-                    Value lbl_v = std::monostate{};
-                    bool lfound = false;
-                    Bytes lbytes;
-                    st = qctx.store.get(qctx.tx, sql_meta::label_key(t.name, c.name), &lfound, &lbytes);
-                    if (!st.ok()) return st;
-                    if (lfound) lbl_v = std::string(lbytes.begin(), lbytes.end());
-                    src.rows.push_back({t.name, c.name, static_cast<std::int64_t>(i + 1),
-                                        std::move(dt), std::string(c.nullable ? "YES" : "NO"),
-                                        std::move(def_v), std::move(lbl_v)});
-                }
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.audit_log") {
-            if (!qctx.caller_is_admin) {
-                return error(UGARIT_ERR_PERMISSION_DENIED, "Audit log requires administrator permission");
-            }
-            src.schema.columns = {
-                {"seq", ColumnType::INT64, false, false},
-                {"event_time", ColumnType::TEXT, false, false},
-                {"username", ColumnType::TEXT, false, false},
-                {"action", ColumnType::TEXT, false, false},
-                {"target", ColumnType::TEXT, false, false},
-                {"status", ColumnType::TEXT, false, false},
-            };
-            std::vector<MvccRow> rows;
-            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/gov/audit_log/", &rows);
-            if (!st.ok()) return st;
-            for (const auto &r : rows) {
-                sql_meta::StoredAuditEntry e{};
-                st = sql_meta::decode_audit_entry(r.value, e);
-                if (!st.ok()) return st;
-                src.rows.push_back({static_cast<std::int64_t>(e.seq), e.event_time,
-                                    e.username, e.action, e.target, e.status});
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.partitions") {
-            src.schema.columns = {
-                {"table_name", ColumnType::TEXT, false, false},
-                {"partition_name", ColumnType::TEXT, false, false},
-                {"strategy", ColumnType::TEXT, false, false},
-                {"partition_column", ColumnType::TEXT, false, false},
-                {"bound_detail", ColumnType::TEXT, false, false},
-            };
-            std::vector<MvccRow> rows;
-            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/gov/partitions/", &rows);
-            if (!st.ok()) return st;
-            for (const auto &r : rows) {
-                const std::string tbl = r.key.substr(std::string_view("__sys/gov/partitions/").size());
-                sql_meta::PartitionMeta pm;
-                st = sql_meta::decode_partition_meta(r.value, pm);
-                if (!st.ok()) return st;
-                const std::string strat = (pm.kind == sql::PartitionKind::Range) ? "RANGE" : "HASH";
-                if (pm.kind == sql::PartitionKind::Hash) {
-                    for (std::uint32_t b = 0; b < pm.hash_buckets; ++b) {
-                        src.rows.push_back({tbl, tbl + "_h" + std::to_string(b), strat, pm.column,
-                                            "MODULUS " + std::to_string(pm.hash_buckets) + " REMAINDER " + std::to_string(b)});
-                    }
-                } else if (pm.ranges.empty()) {
-                    src.rows.push_back({tbl, std::string("(default)"), strat, pm.column, std::string("UNBOUNDED")});
-                } else {
-                    for (const auto &rp : pm.ranges) {
-                        src.rows.push_back({tbl, rp.name, strat, pm.column,
-                                            "FROM " + to_sql_string(rp.from_val.value) + " TO " + to_sql_string(rp.to_val.value)});
-                    }
-                }
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.routines") {
-            src.schema.columns = {
-                {"routine_name", ColumnType::TEXT, false, false},
-                {"routine_type", ColumnType::TEXT, false, false},
-            };
-            for (const char *kind_str : {"PROCEDURE", "FUNCTION"}) {
-                const std::string pfx = std::string("__sys/routines/") +
-                    (std::string_view(kind_str) == "PROCEDURE" ? "procedures/" : "functions/");
-                std::vector<MvccRow> rows;
-                auto st = qctx.store.scan_prefix(qctx.tx, pfx, &rows);
-                if (!st.ok()) return st;
-                for (const auto &r : rows) {
-                    src.rows.push_back({r.key.substr(pfx.size()), std::string(kind_str)});
-                }
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.views") {
-            src.schema.columns = {
-                {"table_name", ColumnType::TEXT, false, false},
-                {"view_definition", ColumnType::TEXT, false, false},
-            };
-            std::vector<MvccRow> rows;
-            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &rows);
-            if (!st.ok()) return st;
-            for (const auto &r : rows) {
-                const std::string vn = r.key.substr(std::string_view("__sys/views/").size());
-                sql_meta::StoredView sv;
-                st = sql_meta::decode_view(r.value, vn, sv);
-                if (!st.ok()) return st;
-                src.rows.push_back({sv.name, sv.select_sql});
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.triggers") {
-            src.schema.columns = {
-                {"trigger_name", ColumnType::TEXT, false, false},
-                {"event_object_table", ColumnType::TEXT, false, false},
-                {"action_timing", ColumnType::TEXT, false, false},
-                {"event_manipulation", ColumnType::TEXT, false, false},
-            };
-            std::vector<MvccRow> rows;
-            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/triggers/", &rows);
-            if (!st.ok()) return st;
-            for (const auto &r : rows) {
-                const std::string rest = r.key.substr(std::string_view("__sys/triggers/").size());
-                const auto slash = rest.find('/');
-                if (slash == std::string::npos) continue;
-                const std::string tbl = rest.substr(0, slash);
-                const std::string tnm = rest.substr(slash + 1);
-                sql_meta::StoredTrigger tr;
-                st = sql_meta::decode_trigger(r.value, tbl, tnm, tr);
-                if (!st.ok()) return st;
-                src.rows.push_back({tr.name, tr.table,
-                                    std::string(tr.timing == sql::TriggerTiming::Before ? "BEFORE" : "AFTER"),
-                                    std::string(tr.event == sql::TriggerEvent::Insert ? "INSERT" :
-                                                tr.event == sql::TriggerEvent::Update ? "UPDATE" : "DELETE")});
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.table_constraints") {
-            src.schema.columns = {
-                {"table_name", ColumnType::TEXT, false, false},
-                {"constraint_type", ColumnType::TEXT, false, false},
-                {"detail", ColumnType::TEXT, false, false},
-            };
-            std::vector<TableSchema> tables;
-            auto st = qctx.catalog.list_tables(qctx.tx, &tables);
-            if (!st.ok()) return st;
-            for (const auto &t : tables) {
-                for (const auto &c : t.columns) {
-                    if (c.primary_key) src.rows.push_back({t.name, std::string("PRIMARY KEY"), c.name});
-                }
-                sql_meta::TableExtendedMeta meta;
-                st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
-                if (!st.ok()) return st;
-                if (!meta.composite_pk.empty()) {
-                    src.rows.push_back({t.name, std::string("PRIMARY KEY"), std::string("COMPOSITE")});
-                }
-                for (const auto &fk : meta.foreign_keys) {
-                    src.rows.push_back({t.name, std::string("FOREIGN KEY"), fk.ref_table});
-                }
-                for (const auto &chk : meta.table_checks) {
-                    src.rows.push_back({t.name, std::string("CHECK"), chk});
-                }
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.table_statistics") {
-            src.schema.columns = {
-                {"table_name", ColumnType::TEXT, false, false},
-                {"row_count", ColumnType::INT64, false, false},
-                {"column_name", ColumnType::TEXT, false, false},
-                {"ndv", ColumnType::INT64, false, false},
-                {"null_fraction", ColumnType::DOUBLE, false, false},
-            };
-            std::vector<MvccRow> srows;
-            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/stats/", &srows);
-            if (!st.ok()) return st;
-            for (const auto &r : srows) {
-                const std::string tbl = r.key.substr(std::string_view("__sys/stats/").size());
-                sql_meta::StoredTableStats sts;
-                st = sql_meta::decode_table_stats(r.value, sts);
-                if (!st.ok()) return st;
-                for (const auto &cs : sts.columns) {
-                    src.rows.push_back({tbl, static_cast<std::int64_t>(sts.row_count), cs.name,
-                                        static_cast<std::int64_t>(cs.ndv), cs.null_fraction});
-                }
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.metrics") {
-            src.schema.columns = {
-                {"metric_name", ColumnType::TEXT, false, false},
-                {"metric_value", ColumnType::INT64, false, false},
-            };
-            const auto ms = qctx.db.monitor().snapshot();
-            src.rows.push_back({std::string("queries_total"), static_cast<std::int64_t>(ms.queries_total)});
-            src.rows.push_back({std::string("errors_total"), static_cast<std::int64_t>(ms.errors_total)});
-            src.rows.push_back({std::string("tx_commits"), static_cast<std::int64_t>(ms.tx_commits)});
-            src.rows.push_back({std::string("tx_rollbacks"), static_cast<std::int64_t>(ms.tx_rollbacks)});
-            src.rows.push_back({std::string("plan_cache_hits"), static_cast<std::int64_t>(ms.plan_cache_hits)});
-            src.rows.push_back({std::string("plan_cache_misses"), static_cast<std::int64_t>(ms.plan_cache_misses)});
-            src.rows.push_back({std::string("slow_queries_total"), static_cast<std::int64_t>(ms.slow_queries_total)});
-            src.rows.push_back({std::string("vacuum_runs"), static_cast<std::int64_t>(ms.vacuum_runs)});
-            src.rows.push_back({std::string("analyze_runs"), static_cast<std::int64_t>(ms.analyze_runs)});
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.slow_queries") {
-            src.schema.columns = {
-                {"seq", ColumnType::INT64, false, false},
-                {"timestamp_utc", ColumnType::TEXT, false, false},
-                {"username", ColumnType::TEXT, false, false},
-                {"duration_us", ColumnType::INT64, false, false},
-                {"sql_text", ColumnType::TEXT, false, false},
-            };
-            for (const auto &sq : qctx.db.monitor().slow_queries()) {
-                src.rows.push_back({static_cast<std::int64_t>(sq.seq), sq.timestamp_utc, sq.username,
-                                    static_cast<std::int64_t>(sq.duration_us), sq.sql_text});
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.health") {
-            src.schema.columns = {
-                {"component", ColumnType::TEXT, false, false},
-                {"status", ColumnType::TEXT, false, false},
-                {"detail", ColumnType::TEXT, false, false},
-            };
-            const auto st_db = qctx.db.stats();
-            const auto ms = qctx.db.monitor().snapshot();
-            src.rows.push_back({std::string("storage"), std::string(st_db.is_poisoned ? "DEGRADED" : "OK"),
-                                std::string("checkpoint_lsn=") + std::to_string(st_db.checkpoint_lsn)});
-            src.rows.push_back({std::string("wal"), std::string(st_db.is_poisoned ? "POISONED" : "OK"),
-                                std::string("last_lsn=") + std::to_string(st_db.last_lsn)});
-            src.rows.push_back({std::string("query_engine"), std::string("OK"),
-                                std::string("queries_total=") + std::to_string(ms.queries_total)});
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.schemata") {
-            src.schema.columns = {
-                {"schema_name", ColumnType::TEXT, false, false},
-                {"owner", ColumnType::TEXT, false, false},
-            };
-            src.rows.push_back({std::string("public"), std::string("system")});
-            src.rows.push_back({std::string("information_schema"), std::string("system")});
-            std::vector<MvccRow> srows;
-            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/schemas/", &srows);
-            if (!st.ok()) return st;
-            for (const auto &r : srows) {
-                src.rows.push_back({r.key.substr(std::string_view("__sys/schemas/").size()),
-                                    std::string(r.value.begin(), r.value.end())});
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.sequences") {
-            src.schema.columns = {
-                {"sequence_name", ColumnType::TEXT, false, false},
-                {"current_value", ColumnType::INT64, false, false},
-                {"increment_by", ColumnType::INT64, false, false},
-            };
-            std::vector<MvccRow> srows;
-            auto st = qctx.store.scan_prefix(qctx.tx, "__sys/sequences/", &srows);
-            if (!st.ok()) return st;
-            for (const auto &r : srows) {
-                sql_meta::StoredSequence sq;
-                st = sql_meta::decode_sequence(r.value, sq);
-                if (!st.ok()) return st;
-                src.rows.push_back({sq.name, sq.current_value, sq.increment_by});
-            }
-            return Status::Ok();
-        }
-        if (tname.text == "information_schema.object_dependencies") {
-            src.schema.columns = {
-                {"object_type", ColumnType::TEXT, false, false},
-                {"object_name", ColumnType::TEXT, false, false},
-                {"depends_on_table", ColumnType::TEXT, false, false},
-            };
-            std::vector<TableSchema> tables;
-            auto st = qctx.catalog.list_tables(qctx.tx, &tables);
-            if (!st.ok()) return st;
-            for (const auto &t : tables) {
-                sql_meta::TableExtendedMeta meta;
-                st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
-                if (!st.ok()) return st;
-                for (const auto &fk : meta.foreign_keys) {
-                    src.rows.push_back({std::string("FOREIGN_KEY"), t.name, fk.ref_table});
-                }
-            }
-            std::vector<MvccRow> trows;
-            st = qctx.store.scan_prefix(qctx.tx, "__sys/triggers/", &trows);
-            if (!st.ok()) return st;
-            for (const auto &r : trows) {
-                const std::string rest = r.key.substr(std::string_view("__sys/triggers/").size());
-                const auto slash = rest.find('/');
-                if (slash == std::string::npos) continue;
-                src.rows.push_back({std::string("TRIGGER"), rest.substr(slash + 1), rest.substr(0, slash)});
-            }
-            std::vector<MvccRow> vrows;
-            st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &vrows);
-            if (!st.ok()) return st;
-            for (const auto &r : vrows) {
-                const std::string vn = r.key.substr(std::string_view("__sys/views/").size());
-                sql_meta::StoredView sv;
-                if (sql_meta::decode_view(r.value, vn, sv).ok()) {
-                    const auto sources = sql_deps::query_sources(sv.select_sql);
-                    for (const auto &t : tables) {
-                        if (sources.contains(t.name)) src.rows.push_back({std::string("VIEW"), vn, t.name});
-                    }
-                }
-            }
-            return Status::Ok();
-        }
-        return error(UGARIT_ERR_NOT_FOUND, "Unknown information_schema table: " + tname.text);
+        const auto st = load_information_schema(qctx, tname, alias_opt, src);
+        return st.ok() ? hide_catalog_rows(qctx, src) : st;
     }
 
     src.table_name = tname.text;
@@ -1937,7 +1668,8 @@ Status load_table_source(QueryContext &qctx,
             vst = sql::parse(sv.select_sql, vstmt);
             if (!vst.ok()) return vst;
             QueryResult vres;
-            vst = execute_select_internal(qctx, std::get<sql::Select>(vstmt), outer, depth + 1, vres);
+            auto view_ctx = without_ctes(qctx);
+            vst = execute_select_internal(view_ctx, std::get<sql::Select>(vstmt), nullptr, depth + 1, vres);
             if (!vst.ok()) return vst;
             src.schema.name = src.table_name;
             src.schema.columns = std::move(vres.columns);
@@ -1983,70 +1715,401 @@ Status load_table_source(QueryContext &qctx,
             if (page.size() < 64U) break;
         }
     }
-    // Apply Row-Level Security (RLS) & Dynamic Column Masking for non-admin callers
-    if (!qctx.caller_is_admin) {
-        std::unordered_set<std::string> caller_roles;
-        if (!qctx.caller_user.empty()) {
-            std::vector<MvccRow> mrows;
-            const std::string mpfx = "__sys/auth/members/" + std::string(qctx.caller_user) + "/";
-            st = qctx.store.scan_prefix(qctx.tx, mpfx, &mrows);
+    RowSecurity security;
+    st = load_row_security(qctx, src.schema, security);
+    if (!st.ok()) return st;
+    if (security.filters()) {
+        std::vector<CombinedCol> cols;
+        for (std::size_t ci = 0; ci < src.schema.columns.size(); ++ci) {
+            sql::ColumnExtDef ext = ci < src.col_exts.size() ? src.col_exts[ci] : sql::ColumnExtDef{};
+            cols.push_back({src.schema.name, src.schema.name, src.schema.columns[ci], std::move(ext)});
+        }
+        std::vector<std::vector<Value>> kept;
+        for (auto &row : src.rows) {
+            bool visible = false;
+            st = row_visible(qctx, security, cols, row, depth + 1, visible);
             if (!st.ok()) return st;
-            for (const auto &mr : mrows) caller_roles.insert(mr.key.substr(mpfx.size()));
+            if (visible) kept.push_back(std::move(row));
         }
-
-        std::vector<MvccRow> rls_rows;
-        const std::string rpfx = sql_meta::rls_prefix(src.schema.name);
-        st = qctx.store.scan_prefix(qctx.tx, rpfx, &rls_rows);
-        if (!st.ok()) return st;
-        if (!rls_rows.empty()) {
-            std::vector<CombinedCol> scols;
-            for (std::size_t ci = 0; ci < src.schema.columns.size(); ++ci) {
-                sql::ColumnExtDef ext = ci < src.col_exts.size() ? src.col_exts[ci] : sql::ColumnExtDef{};
-                scols.push_back({src.alias, src.table_name, src.schema.columns[ci], std::move(ext)});
-            }
-            for (const auto &rr : rls_rows) {
-                sql_meta::StoredPolicy pol;
-                st = sql_meta::decode_rls_policy(rr.value, src.schema.name, rr.key.substr(rpfx.size()), pol);
-                if (!st.ok()) return st;
-                if (!pol.role.empty() && !caller_roles.contains(pol.role)) continue;
-                sql::Statement p_stmt;
-                st = sql::parse("SELECT " + pol.using_sql, p_stmt);
-                if (!st.ok()) return st;
-                const auto *psel = std::get_if<sql::Select>(&p_stmt);
-                if (!psel || psel->items.empty() || !psel->items[0].expr) continue;
-                std::vector<std::vector<Value>> kept;
-                for (auto &row : src.rows) {
-                    EvalScope rsc{&scols, &row, nullptr, nullptr, nullptr};
-                    Value v;
-                    st = eval_expr(qctx, rsc, *psel->items[0].expr, depth + 1, v);
-                    if (!st.ok()) return st;
-                    bool b = false;
-                    if (!is_null_val(v) && to_bool(v, b).ok() && b) kept.push_back(std::move(row));
-                }
-                src.rows = std::move(kept);
-            }
-        }
-
-        std::vector<MvccRow> mask_rows;
-        const std::string mpfx = sql_meta::mask_prefix(src.schema.name);
-        st = qctx.store.scan_prefix(qctx.tx, mpfx, &mask_rows);
-        if (!st.ok()) return st;
-        for (const auto &mr : mask_rows) {
-            sql_meta::StoredMaskingPolicy pol;
-            st = sql_meta::decode_mask_policy(mr.value, src.schema.name, mr.key.substr(mpfx.size()), pol);
-            if (!st.ok()) return st;
-            if (!pol.exempt_role.empty() && caller_roles.contains(pol.exempt_role)) continue;
-            for (std::size_t ci = 0; ci < src.schema.columns.size(); ++ci) {
-                if (src.schema.columns[ci].name == pol.column) {
-                    for (auto &row : src.rows) {
-                        if (!is_null_val(row[ci])) row[ci] = pol.mask_value.value;
-                    }
-                    break;
-                }
-            }
-        }
+        src.rows = std::move(kept);
+    }
+    if (!security.masks.empty()) {
+        for (auto &row : src.rows) security.mask(row);
     }
     return Status::Ok();
+}
+
+Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const std::optional<sql::Name> &alias_opt,
+                               TableSource &src) {
+    if (!qctx.caller_is_admin &&
+        (tname.text == "information_schema.audit_log" || tname.text == "information_schema.slow_queries" ||
+         tname.text == "information_schema.metrics" || tname.text == "information_schema.health")) {
+        return error(UGARIT_ERR_PERMISSION_DENIED, tname.text + " requires administrator permission");
+    }
+    src.table_name = tname.text;
+    src.alias = alias_opt ? alias_opt->text : tname.text;
+    src.schema.name = src.table_name;
+    src.is_derived = true;
+    if (tname.text == "information_schema.tables") {
+        src.schema.columns = {
+            {"table_name", ColumnType::TEXT, false, false},
+            {"table_type", ColumnType::TEXT, false, false},
+            {"storage_kind", ColumnType::TEXT, false, false},
+        };
+        std::vector<TableSchema> tables;
+        auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+        if (!st.ok()) return st;
+        for (const auto &t : tables) {
+            TableStorageKind k = TableStorageKind::Row;
+            st = qctx.get_storage_kind(t.name, k);
+            if (!st.ok()) return st;
+            src.rows.push_back({t.name, std::string("BASE TABLE"),
+                                std::string(k == TableStorageKind::Column ? "COLUMN" : "ROW")});
+        }
+        std::vector<MvccRow> views;
+        st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &views);
+        if (!st.ok()) return st;
+        for (const auto &v : views) {
+            src.rows.push_back({v.key.substr(std::string_view("__sys/views/").size()),
+                                std::string("VIEW"), std::string("VIRTUAL")});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.columns") {
+        src.schema.columns = {
+            {"table_name", ColumnType::TEXT, false, false},
+            {"column_name", ColumnType::TEXT, false, false},
+            {"ordinal_position", ColumnType::INT64, false, false},
+            {"data_type", ColumnType::TEXT, false, false},
+            {"is_nullable", ColumnType::TEXT, false, false},
+            {"column_default", ColumnType::TEXT, true, false},
+            {"sensitivity_label", ColumnType::TEXT, true, false},
+        };
+        std::vector<TableSchema> tables;
+        auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+        if (!st.ok()) return st;
+        for (const auto &t : tables) {
+            sql_meta::TableExtendedMeta meta;
+            st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
+            if (!st.ok()) return st;
+            for (std::size_t i = 0; i < t.columns.size(); ++i) {
+                const auto &c = t.columns[i];
+                std::string dt = c.type == ColumnType::INT64 ? "BIGINT" :
+                                 c.type == ColumnType::DOUBLE ? "DOUBLE" :
+                                 c.type == ColumnType::BOOL ? "BOOLEAN" :
+                                 c.type == ColumnType::BLOB ? "BLOB" : "TEXT";
+                Value def_v = std::monostate{};
+                if (i < meta.columns.size()) {
+                    const auto &ce = meta.columns[i];
+                    if (ce.logical_type == sql::LogicalType::Decimal) {
+                        dt = "DECIMAL(" + std::to_string(ce.precision) + "," + std::to_string(ce.scale) + ")";
+                    } else if (ce.logical_type == sql::LogicalType::Date) {
+                        dt = "DATE";
+                    } else if (ce.logical_type == sql::LogicalType::Timestamp) {
+                        dt = "TIMESTAMP";
+                    }
+                    if (ce.default_value) def_v = to_sql_string(ce.default_value->value);
+                }
+                Value lbl_v = std::monostate{};
+                bool lfound = false;
+                Bytes lbytes;
+                st = qctx.store.get(qctx.tx, sql_meta::label_key(t.name, c.name), &lfound, &lbytes);
+                if (!st.ok()) return st;
+                if (lfound) lbl_v = std::string(lbytes.begin(), lbytes.end());
+                src.rows.push_back({t.name, c.name, static_cast<std::int64_t>(i + 1),
+                                    std::move(dt), std::string(c.nullable ? "YES" : "NO"),
+                                    std::move(def_v), std::move(lbl_v)});
+            }
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.audit_log") {
+        src.schema.columns = {
+            {"seq", ColumnType::INT64, false, false},
+            {"event_time", ColumnType::TEXT, false, false},
+            {"username", ColumnType::TEXT, false, false},
+            {"action", ColumnType::TEXT, false, false},
+            {"target", ColumnType::TEXT, false, false},
+            {"status", ColumnType::TEXT, false, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, "__sys/gov/audit_log/", &rows);
+        if (!st.ok()) return st;
+        for (const auto &r : rows) {
+            sql_meta::StoredAuditEntry e{};
+            st = sql_meta::decode_audit_entry(r.value, e);
+            if (!st.ok()) return st;
+            src.rows.push_back({static_cast<std::int64_t>(e.seq), e.event_time,
+                                e.username, e.action, e.target, e.status});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.partitions") {
+        src.schema.columns = {
+            {"table_name", ColumnType::TEXT, false, false},
+            {"partition_name", ColumnType::TEXT, false, false},
+            {"strategy", ColumnType::TEXT, false, false},
+            {"partition_column", ColumnType::TEXT, false, false},
+            {"bound_detail", ColumnType::TEXT, false, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, "__sys/gov/partitions/", &rows);
+        if (!st.ok()) return st;
+        for (const auto &r : rows) {
+            const std::string tbl = r.key.substr(std::string_view("__sys/gov/partitions/").size());
+            sql_meta::PartitionMeta pm;
+            st = sql_meta::decode_partition_meta(r.value, pm);
+            if (!st.ok()) return st;
+            const std::string strat = (pm.kind == sql::PartitionKind::Range) ? "RANGE" : "HASH";
+            if (pm.kind == sql::PartitionKind::Hash) {
+                for (std::uint32_t b = 0; b < pm.hash_buckets; ++b) {
+                    src.rows.push_back({tbl, tbl + "_h" + std::to_string(b), strat, pm.column,
+                                        "MODULUS " + std::to_string(pm.hash_buckets) + " REMAINDER " + std::to_string(b)});
+                }
+            } else if (pm.ranges.empty()) {
+                src.rows.push_back({tbl, std::string("(default)"), strat, pm.column, std::string("UNBOUNDED")});
+            } else {
+                for (const auto &rp : pm.ranges) {
+                    src.rows.push_back({tbl, rp.name, strat, pm.column,
+                                        "FROM " + to_sql_string(rp.from_val.value) + " TO " + to_sql_string(rp.to_val.value)});
+                }
+            }
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.routines") {
+        src.schema.columns = {
+            {"routine_name", ColumnType::TEXT, false, false},
+            {"routine_type", ColumnType::TEXT, false, false},
+        };
+        for (const char *kind_str : {"PROCEDURE", "FUNCTION"}) {
+            const std::string pfx = std::string("__sys/routines/") +
+                (std::string_view(kind_str) == "PROCEDURE" ? "procedures/" : "functions/");
+            std::vector<MvccRow> rows;
+            auto st = qctx.store.scan_prefix(qctx.tx, pfx, &rows);
+            if (!st.ok()) return st;
+            for (const auto &r : rows) {
+                src.rows.push_back({r.key.substr(pfx.size()), std::string(kind_str)});
+            }
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.views") {
+        src.schema.columns = {
+            {"table_name", ColumnType::TEXT, false, false},
+            {"view_definition", ColumnType::TEXT, false, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &rows);
+        if (!st.ok()) return st;
+        for (const auto &r : rows) {
+            const std::string vn = r.key.substr(std::string_view("__sys/views/").size());
+            sql_meta::StoredView sv;
+            st = sql_meta::decode_view(r.value, vn, sv);
+            if (!st.ok()) return st;
+            src.rows.push_back({sv.name, sv.select_sql});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.triggers") {
+        src.schema.columns = {
+            {"trigger_name", ColumnType::TEXT, false, false},
+            {"event_object_table", ColumnType::TEXT, false, false},
+            {"action_timing", ColumnType::TEXT, false, false},
+            {"event_manipulation", ColumnType::TEXT, false, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, "__sys/triggers/", &rows);
+        if (!st.ok()) return st;
+        for (const auto &r : rows) {
+            const std::string rest = r.key.substr(std::string_view("__sys/triggers/").size());
+            const auto slash = rest.find('/');
+            if (slash == std::string::npos) continue;
+            const std::string tbl = rest.substr(0, slash);
+            const std::string tnm = rest.substr(slash + 1);
+            sql_meta::StoredTrigger tr;
+            st = sql_meta::decode_trigger(r.value, tbl, tnm, tr);
+            if (!st.ok()) return st;
+            src.rows.push_back({tr.name, tr.table,
+                                std::string(tr.timing == sql::TriggerTiming::Before ? "BEFORE" : "AFTER"),
+                                std::string(tr.event == sql::TriggerEvent::Insert ? "INSERT" :
+                                            tr.event == sql::TriggerEvent::Update ? "UPDATE" : "DELETE")});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.table_constraints") {
+        src.schema.columns = {
+            {"table_name", ColumnType::TEXT, false, false},
+            {"constraint_type", ColumnType::TEXT, false, false},
+            {"detail", ColumnType::TEXT, false, false},
+        };
+        std::vector<TableSchema> tables;
+        auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+        if (!st.ok()) return st;
+        for (const auto &t : tables) {
+            for (const auto &c : t.columns) {
+                if (c.primary_key) src.rows.push_back({t.name, std::string("PRIMARY KEY"), c.name});
+            }
+            sql_meta::TableExtendedMeta meta;
+            st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
+            if (!st.ok()) return st;
+            if (!meta.composite_pk.empty()) {
+                src.rows.push_back({t.name, std::string("PRIMARY KEY"), std::string("COMPOSITE")});
+            }
+            for (const auto &fk : meta.foreign_keys) {
+                src.rows.push_back({t.name, std::string("FOREIGN KEY"), fk.ref_table});
+            }
+            for (const auto &chk : meta.table_checks) {
+                src.rows.push_back({t.name, std::string("CHECK"), chk});
+            }
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.table_statistics") {
+        src.schema.columns = {
+            {"table_name", ColumnType::TEXT, false, false},
+            {"row_count", ColumnType::INT64, false, false},
+            {"column_name", ColumnType::TEXT, false, false},
+            {"ndv", ColumnType::INT64, false, false},
+            {"null_fraction", ColumnType::DOUBLE, false, false},
+        };
+        std::vector<MvccRow> srows;
+        auto st = qctx.store.scan_prefix(qctx.tx, "__sys/stats/", &srows);
+        if (!st.ok()) return st;
+        for (const auto &r : srows) {
+            const std::string tbl = r.key.substr(std::string_view("__sys/stats/").size());
+            sql_meta::StoredTableStats sts;
+            st = sql_meta::decode_table_stats(r.value, sts);
+            if (!st.ok()) return st;
+            for (const auto &cs : sts.columns) {
+                src.rows.push_back({tbl, static_cast<std::int64_t>(sts.row_count), cs.name,
+                                    static_cast<std::int64_t>(cs.ndv), cs.null_fraction});
+            }
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.metrics") {
+        src.schema.columns = {
+            {"metric_name", ColumnType::TEXT, false, false},
+            {"metric_value", ColumnType::INT64, false, false},
+        };
+        const auto ms = qctx.db.monitor().snapshot();
+        src.rows.push_back({std::string("queries_total"), static_cast<std::int64_t>(ms.queries_total)});
+        src.rows.push_back({std::string("errors_total"), static_cast<std::int64_t>(ms.errors_total)});
+        src.rows.push_back({std::string("tx_commits"), static_cast<std::int64_t>(ms.tx_commits)});
+        src.rows.push_back({std::string("tx_rollbacks"), static_cast<std::int64_t>(ms.tx_rollbacks)});
+        src.rows.push_back({std::string("plan_cache_hits"), static_cast<std::int64_t>(ms.plan_cache_hits)});
+        src.rows.push_back({std::string("plan_cache_misses"), static_cast<std::int64_t>(ms.plan_cache_misses)});
+        src.rows.push_back({std::string("slow_queries_total"), static_cast<std::int64_t>(ms.slow_queries_total)});
+        src.rows.push_back({std::string("vacuum_runs"), static_cast<std::int64_t>(ms.vacuum_runs)});
+        src.rows.push_back({std::string("analyze_runs"), static_cast<std::int64_t>(ms.analyze_runs)});
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.slow_queries") {
+        src.schema.columns = {
+            {"seq", ColumnType::INT64, false, false},
+            {"timestamp_utc", ColumnType::TEXT, false, false},
+            {"username", ColumnType::TEXT, false, false},
+            {"duration_us", ColumnType::INT64, false, false},
+            {"sql_text", ColumnType::TEXT, false, false},
+        };
+        for (const auto &sq : qctx.db.monitor().slow_queries()) {
+            src.rows.push_back({static_cast<std::int64_t>(sq.seq), sq.timestamp_utc, sq.username,
+                                static_cast<std::int64_t>(sq.duration_us), sq.sql_text});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.health") {
+        src.schema.columns = {
+            {"component", ColumnType::TEXT, false, false},
+            {"status", ColumnType::TEXT, false, false},
+            {"detail", ColumnType::TEXT, false, false},
+        };
+        const auto st_db = qctx.db.stats();
+        const auto ms = qctx.db.monitor().snapshot();
+        src.rows.push_back({std::string("storage"), std::string(st_db.is_poisoned ? "DEGRADED" : "OK"),
+                            std::string("checkpoint_lsn=") + std::to_string(st_db.checkpoint_lsn)});
+        src.rows.push_back({std::string("wal"), std::string(st_db.is_poisoned ? "POISONED" : "OK"),
+                            std::string("last_lsn=") + std::to_string(st_db.last_lsn)});
+        src.rows.push_back({std::string("query_engine"), std::string("OK"),
+                            std::string("queries_total=") + std::to_string(ms.queries_total)});
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.schemata") {
+        src.schema.columns = {
+            {"schema_name", ColumnType::TEXT, false, false},
+            {"owner", ColumnType::TEXT, false, false},
+        };
+        src.rows.push_back({std::string("public"), std::string("system")});
+        src.rows.push_back({std::string("information_schema"), std::string("system")});
+        std::vector<MvccRow> srows;
+        auto st = qctx.store.scan_prefix(qctx.tx, "__sys/schemas/", &srows);
+        if (!st.ok()) return st;
+        for (const auto &r : srows) {
+            src.rows.push_back({r.key.substr(std::string_view("__sys/schemas/").size()),
+                                std::string(r.value.begin(), r.value.end())});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.sequences") {
+        src.schema.columns = {
+            {"sequence_name", ColumnType::TEXT, false, false},
+            {"current_value", ColumnType::INT64, false, false},
+            {"increment_by", ColumnType::INT64, false, false},
+        };
+        std::vector<MvccRow> srows;
+        auto st = qctx.store.scan_prefix(qctx.tx, "__sys/sequences/", &srows);
+        if (!st.ok()) return st;
+        for (const auto &r : srows) {
+            sql_meta::StoredSequence sq;
+            st = sql_meta::decode_sequence(r.value, sq);
+            if (!st.ok()) return st;
+            src.rows.push_back({sq.name, sq.current_value, sq.increment_by});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.object_dependencies") {
+        src.schema.columns = {
+            {"object_type", ColumnType::TEXT, false, false},
+            {"object_name", ColumnType::TEXT, false, false},
+            {"depends_on_table", ColumnType::TEXT, false, false},
+        };
+        std::vector<TableSchema> tables;
+        auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+        if (!st.ok()) return st;
+        for (const auto &t : tables) {
+            sql_meta::TableExtendedMeta meta;
+            st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
+            if (!st.ok()) return st;
+            for (const auto &fk : meta.foreign_keys) {
+                src.rows.push_back({std::string("FOREIGN_KEY"), t.name, fk.ref_table});
+            }
+        }
+        std::vector<MvccRow> trows;
+        st = qctx.store.scan_prefix(qctx.tx, "__sys/triggers/", &trows);
+        if (!st.ok()) return st;
+        for (const auto &r : trows) {
+            const std::string rest = r.key.substr(std::string_view("__sys/triggers/").size());
+            const auto slash = rest.find('/');
+            if (slash == std::string::npos) continue;
+            src.rows.push_back({std::string("TRIGGER"), rest.substr(slash + 1), rest.substr(0, slash)});
+        }
+        std::vector<MvccRow> vrows;
+        st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &vrows);
+        if (!st.ok()) return st;
+        for (const auto &r : vrows) {
+            const std::string vn = r.key.substr(std::string_view("__sys/views/").size());
+            sql_meta::StoredView sv;
+            if (sql_meta::decode_view(r.value, vn, sv).ok()) {
+                const auto sources = sql_deps::query_sources(sv.select_sql);
+                for (const auto &t : tables) {
+                    if (sources.contains(t.name)) src.rows.push_back({std::string("VIEW"), vn, t.name});
+                }
+            }
+        }
+        return Status::Ok();
+    }
+    return error(UGARIT_ERR_NOT_FOUND, "Unknown information_schema table: " + tname.text);
 }
 
 // Cells one join or recursive CTE may hold.
@@ -3418,6 +3481,30 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
         }
     }
 
+    RowSecurity security;
+    status = load_row_security(qctx, table, security);
+    if (!status.ok()) return status;
+    if (is_update && !security.masks.empty()) {
+        // The caller would store the mask, not the value it hides.
+        std::function<bool(const Expr *)> reads_masked = [&](const Expr *expr) -> bool {
+            if (!expr) return false;
+            if (expr->kind == Expr::Kind::ColumnRef) {
+                std::size_t column = 0;
+                return resolve_combined_column(cols, expr->qualifier, expr->column, column).ok() && security.masked(column);
+            }
+            return reads_masked(expr->lhs.get()) || reads_masked(expr->rhs.get()) || reads_masked(expr->third.get()) ||
+                   std::any_of(expr->args.begin(), expr->args.end(), [&](const auto &arg) { return reads_masked(arg.get()); }) ||
+                   std::any_of(expr->when_clauses.begin(), expr->when_clauses.end(), [&](const auto &branch) {
+                       return reads_masked(branch.when_expr.get()) || reads_masked(branch.then_expr.get());
+                   });
+        };
+        for (const auto &assignment : std::get<sql::Update>(statement).assignments) {
+            if (reads_masked(assignment.expr.get())) {
+                return error(UGARIT_ERR_PERMISSION_DENIED, "UPDATE cannot copy from a masked column");
+            }
+        }
+    }
+
     // Read everything first: no expression sees a row this statement changed.
     struct Change {
         std::string rid;
@@ -3430,7 +3517,14 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     const auto pk = static_cast<std::size_t>(primary - table.columns.begin());
     std::vector<Change> changes;
     const auto visit = [&](std::string rid, std::vector<Value> cells) -> Status {
-        EvalScope sc{&cols, &cells, nullptr, nullptr, nullptr};
+        if (security.filters()) {
+            bool visible = false;
+            const auto st = row_visible(qctx, security, cols, cells, 0U, visible);
+            if (!st.ok() || !visible) return st;
+        }
+        std::vector<Value> shown = cells;
+        security.mask(shown);
+        EvalScope sc{&cols, &shown, nullptr, nullptr, nullptr};
         if (where_expr) {
             Value cond;
             auto st = eval_expr(qctx, sc, *where_expr, 0U, cond);
@@ -3451,6 +3545,14 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                 const auto column = targets[i];
                 auto st = coerce_cell(table.columns[column], cols[column].ext_def, value, change.after[column]);
                 if (!st.ok()) return st;
+            }
+            if (security.filters()) {
+                bool visible = false;
+                const auto st = row_visible(qctx, security, cols, change.after, 0U, visible);
+                if (!st.ok()) return st;
+                if (!visible) {
+                    return error(UGARIT_ERR_PERMISSION_DENIED, "A row policy on " + table.name + " refuses the new row");
+                }
             }
             if (primary != table.columns.end() && change.after[pk] != cells[pk]) {
                 change.new_rid = sql_storage::key_suffix(change.after[pk]);
@@ -3633,7 +3735,7 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
         status = apply(std::span(changes).subspan(next, step));
     }
     if (!status.ok()) {
-        store_->abort(tx);
+        discard_locked(tx);
         return status;
     }
     out.affected_rows = affected;

@@ -187,6 +187,12 @@ void test_alter_views_triggers_copy_catalog(Database &db, const SqlSession &admi
     std::filesystem::remove(tmp_csv);
 
     // 8. SHOW TABLES & information_schema.*
+    CHECK(exec_ok(db, viewer, "SHOW TABLES").rows.empty()); // Nothing is granted yet
+    exec_ok(db, admin, "CREATE ROLE reader");
+    exec_ok(db, admin, "GRANT reader TO viewer");
+    for (const char *name : {"ledger", "accounts", "children_cas", "audit_log", "csv_src"}) {
+        exec_ok(db, admin, std::string("GRANT SELECT ON ") + name + " TO reader");
+    }
     auto rst = exec_ok(db, viewer, "SHOW TABLES");
     CHECK(rst.rows.size() >= 6);
     auto rinf_t = exec_ok(db, viewer, "SELECT table_name, table_type FROM information_schema.tables WHERE table_name = 'ledger'");

@@ -392,7 +392,9 @@ if(UGARIT_BUILD_TESTS)
         deep_expression runaway_recursion)
     set(audit_data_cases unique_keys keys_from_1_0_0 orphans shifting_keys parameters mixed_type_joins
         recursive_queries)
-    set(UGARIT_AUDIT_TESTS critical data)
+    set(audit_access_cases recursive_name column_grants row_policies masking role_and_column_grants audit_log
+        savepoints catalog_visibility)
+    set(UGARIT_AUDIT_TESTS critical data access)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

@@ -703,6 +703,17 @@ private:
             expect(revoke ? "from" : "to");
             return ChangeRoutinePrivilege{kind, std::move(routine_name), name(), revoke};
         }
+        if (current_.kind == Kind::Word && current_.text == "usage") {
+            const auto word = take();
+            if (!accept("on")) { // A role with this name
+                expect(revoke ? "from" : "to");
+                return ChangeMembership{{word.text, word.offset}, name(), revoke};
+            }
+            expect("sequence");
+            auto sequence = name();
+            expect(revoke ? "from" : "to");
+            return ChangeSequencePrivilege{std::move(sequence), name(), revoke};
+        }
         const bool membership = accept("role");
         auto privileges = membership ? std::uint8_t{0} : table_privilege();
         if (privileges == 0) {
@@ -1552,18 +1563,21 @@ private:
     SelectItem select_item() {
         // Support t.* (qualified star)
         if (current_.kind == Kind::Word || current_.kind == Kind::Identifier) {
+            // An expression can start with a reserved word, such as TRUE.
             const auto saved_pos = current_.offset;
-            auto maybe_q = name();
-            if (accept(Kind::Dot) && accept(Kind::Star)) {
+            (void)take();
+            const bool star = accept(Kind::Dot) && accept(Kind::Star);
+            lexer_.reset_at(saved_pos);
+            current_ = lexer_.next();
+            if (star) {
                 SelectItem item;
                 item.is_star = true;
-                item.qualifier = std::move(maybe_q);
+                item.qualifier = name();
+                (void)take();
+                (void)take();
                 item.column = Name{"*", current_.offset};
                 return item;
             }
-            // Rewind to before maybe_q
-            lexer_.reset_at(saved_pos);
-            current_ = lexer_.next();
         }
 
         auto ex = parse_expr();

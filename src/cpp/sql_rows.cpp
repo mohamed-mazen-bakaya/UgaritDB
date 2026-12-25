@@ -6,7 +6,9 @@
 #include "ugarit/framework/crypto_openssl.h"
 #include "storage_reclamation.hpp"
 #include "sql_storage_helpers.hpp"
+#include "sql_access.hpp"
 #include "sql_table_meta.hpp"
+#include "statement_context.hpp"
 
 #include <algorithm>
 #include <array>
@@ -528,6 +530,9 @@ Status Database::fire_triggers_locked(MvccTransaction &tx,
     }
     if (matched.empty()) return Status::Ok();
     std::sort(matched.begin(), matched.end(), [](const auto &a, const auto &b) { return a.name < b.name; });
+    auto trigger_context = statement_context;
+    ++trigger_context.trigger_depth;
+    const StatementContextScope context(trigger_context);
 
     for (const auto &tr : matched) {
         ScriptContext ctx{*this, tx, std::string(caller_user), caller_is_admin, depth, 0U, ScriptLimits{}, nullptr, nullptr, nullptr};
@@ -546,6 +551,8 @@ Status Database::fire_triggers_locked(MvccTransaction &tx,
         ctx.exec_sql = [&](std::string_view stmt_sql, sql::QueryResult &stmt_out) -> Status {
             sql::Statement parsed;
             auto pst = sql::parse(stmt_sql, parsed);
+            if (!pst.ok()) return pst;
+            pst = audit_script_statement_locked(tx, parsed);
             if (!pst.ok()) return pst;
             return execute_dml_locked(tx, parsed, stmt_out, std::numeric_limits<std::size_t>::max(),
                                       caller_user, caller_is_admin);
@@ -1199,7 +1206,8 @@ Status Database::execute_dml(MvccTransaction &tx, std::string_view input, sql::Q
     if (!status.ok()) return status;
     std::shared_lock lock(lifecycle_mu_);
     if (!open_) return error(UGARIT_ERR_INVALID_ARG, "Database is not open");
-    return execute_dml_locked(tx, statement, out);
+    status = execute_dml_locked(tx, statement, out);
+    return status.ok() ? flush_sequences_locked() : status;
 }
 
 Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &statement, sql::QueryResult &out,
@@ -1238,7 +1246,13 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             {"table_type", ColumnType::TEXT, false, false},
             {"storage_kind", ColumnType::TEXT, false, false},
         };
+        SqlAccess::Visible visible;
+        if (!caller_is_admin) {
+            status = SqlAccess::visible_objects(*this, tx, caller_user, visible);
+            if (!status.ok()) return status;
+        }
         for (const auto &t : tables) {
+            if (!caller_is_admin && !visible.tables.contains(t.name)) continue;
             TableStorageKind k = TableStorageKind::Row;
             status = get_table_storage_kind_locked(tx, t.name, k);
             if (!status.ok()) return status;
@@ -1249,7 +1263,9 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         status = store_->scan_prefix(tx, "__sys/views/", &views);
         if (!status.ok()) return status;
         for (const auto &v : views) {
-            res.rows.push_back({v.key.substr(std::string_view("__sys/views/").size()),
+            const auto view = v.key.substr(std::string_view("__sys/views/").size());
+            if (!caller_is_admin && !visible.tables.contains(view)) continue;
+            res.rows.push_back({view,
                                 std::string("VIEW"), std::string("VIRTUAL")});
         }
         out = std::move(res);
@@ -1257,7 +1273,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
     }
     if (const auto *copy = std::get_if<sql::CopyTable>(&statement)) {
         status = execute_copy_locked(tx, *copy, out, caller_user, caller_is_admin);
-        if (!status.ok()) store_->abort(tx);
+        if (!status.ok()) discard_locked(tx);
         return status;
     }
     if (const auto *explain = std::get_if<sql::Explain>(&statement)) {
@@ -1273,7 +1289,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             sql::QueryResult sel_res;
             status = execute_analytics_select_locked(tx, *insert->select_source, sel_res,
                                                      result_budget, caller_user, caller_is_admin);
-            if (!status.ok()) { store_->abort(tx); return status; }
+            if (!status.ok()) { discard_locked(tx); return status; }
             materialized.table = insert->table;
             materialized.columns = insert->columns;
             materialized.rows.reserve(sel_res.rows.size());
@@ -1336,7 +1352,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             } else {
                 status = insert_rows(*store_, tx, bound, out);
             }
-            if (!status.ok()) store_->abort(tx);
+            if (!status.ok()) discard_locked(tx);
             return status;
         }
 
@@ -1347,13 +1363,13 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
                 full_row[bound.columns[i]] = lit_row[i].value;
             }
             status = check_write_constraints_locked(tx, bound.table, full_row);
-            if (!status.ok()) { store_->abort(tx); return status; }
+            if (!status.ok()) { discard_locked(tx); return status; }
 
             status = fire_triggers_locked(tx, bound.table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Insert,
                                           bound.table, nullptr, &full_row, caller_user, caller_is_admin, 0U);
-            if (!status.ok()) { store_->abort(tx); return status; }
+            if (!status.ok()) { discard_locked(tx); return status; }
             status = check_foreign_keys_locked(tx, bound.table, full_row);
-            if (!status.ok()) { store_->abort(tx); return status; }
+            if (!status.ok()) { discard_locked(tx); return status; }
 
             sql::BoundInsert one;
             one.table = bound.table;
@@ -1369,14 +1385,14 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             } else {
                 status = insert_rows(*store_, tx, one, one_out, &row_ids);
             }
-            if (!status.ok()) { store_->abort(tx); return status; }
+            if (!status.ok()) { discard_locked(tx); return status; }
 
             status = update_composite_indexes_locked(tx, bound.table, row_ids.front(), nullptr, &full_row);
-            if (!status.ok()) { store_->abort(tx); return status; }
+            if (!status.ok()) { discard_locked(tx); return status; }
 
             status = fire_triggers_locked(tx, bound.table.name, sql::TriggerTiming::After, sql::TriggerEvent::Insert,
                                           bound.table, nullptr, &full_row, caller_user, caller_is_admin, 0U);
-            if (!status.ok()) { store_->abort(tx); return status; }
+            if (!status.ok()) { discard_locked(tx); return status; }
             ++total_inserted;
         }
         out = sql::QueryResult{{}, {}, total_inserted};
@@ -1388,8 +1404,20 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         for (const auto &lit : call->args) arg_vals.push_back(lit.value);
         status = call_routine_as(tx, sql::RoutineKind::Procedure, call->routine.text,
                                  arg_vals, {}, true, 0U, out, result_budget);
-        if (!status.ok()) store_->abort(tx);
+        if (!status.ok()) discard_locked(tx);
         return status;
+    }
+    if (!caller_is_admin) {
+        const auto *changed = std::get_if<sql::Update>(&statement);
+        const auto *removed = std::get_if<sql::Delete>(&statement);
+        if (changed || removed) {
+            bool secured = false;
+            status = sql_meta::has_row_security(*store_, tx, changed ? changed->table.text : removed->table.text, secured);
+            if (!status.ok()) return status;
+            if (secured) {
+                return execute_expr_mutation_locked(tx, statement, out, result_budget, caller_user, caller_is_admin);
+            }
+        }
     }
     if (const auto *update = std::get_if<sql::Update>(&statement)) {
         const bool expr_where = update->where_expr && !update->where;
@@ -1456,7 +1484,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
     } else {
         status = mutate_rows(*store_, tx, bound, out);
     }
-    if (!status.ok()) store_->abort(tx);
+    if (!status.ok()) discard_locked(tx);
     return status;
 }
 

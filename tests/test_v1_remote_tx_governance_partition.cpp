@@ -109,6 +109,8 @@ void test_governance_rls_colgrant_masking_labels_audit(Database &db, const SqlSe
 
     // RLS: non-admin only sees own rows
     exec_ok(db, admin, "CREATE POLICY p_owner ON hr_records FOR SELECT TO emp_role USING (owner = CURRENT_USER)");
+    // A role that no policy names sees no rows, so the auditors need their own.
+    exec_ok(db, admin, "CREATE POLICY p_all ON hr_records FOR SELECT TO hr_exempt USING (TRUE)");
     // Masking: ssn masked unless hr_exempt
     exec_ok(db, admin, "CREATE MASKING POLICY m_ssn ON hr_records (ssn) AS '***-**' EXEMPT hr_exempt");
     // Sensitivity label

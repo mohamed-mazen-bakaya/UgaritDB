@@ -166,6 +166,24 @@ Administrator setup, user creation, and password reset derive verifiers outside
 the database lifecycle lock. Before committing, the database rechecks the open
 instance and authorization. A reset also rechecks the target credential. Temporary verifier copies are cleared after use.
 
+Row policies, masks and grants on columns hold for every way to read a table:
+joins, subqueries, views, `UPDATE`, `DELETE` and routines with invoker rights.
+Once a table has row policies, a role that none of them names sees no rows of
+it; `CREATE POLICY p ON t TO role USING (TRUE)` shows a role everything. An
+`UPDATE` cannot create a row that the policies hide from the user, or copy from
+a masked column.
+
+`nextval` and `currval` need `GRANT USAGE ON SEQUENCE sequence_name TO role`.
+Numbers do not follow transactions, so a rollback leaves a gap. The catalog
+views and `SHOW TABLES` list the objects that the user holds a privilege on.
+`SHOW HEALTH` and the `metrics`, `health`, `slow_queries` and `audit_log` views
+need an administrator.
+
+An audit policy logs every statement that reaches its table, also through a
+join, view, routine or trigger. A statement that cannot be logged fails. Entries
+stay when the transaction is rolled back. `ROLLBACK TO SAVEPOINT` restores what
+the transaction had written at the savepoint, on the same snapshot.
+
 Use the authenticated API for application SQL. The existing raw transaction
 and catalog APIs remain trusted embedding interfaces. Test with
 `d4_sql_security_test` and `d5_loopback_tls_test`.

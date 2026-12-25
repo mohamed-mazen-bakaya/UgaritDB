@@ -36,12 +36,10 @@ bool requires_analytics_path(Database &db,
                     }
                 }
                 if (!is_virtual_or_meta && !caller_is_admin) {
-                    std::vector<framework::MvccRow> gov_probe;
-                    if (db.store()->scan_prefix_page(tx, sql_meta::rls_prefix(sel.table.text), {}, 1U, &gov_probe).ok() && !gov_probe.empty()) {
-                        is_virtual_or_meta = true;
-                    } else if (db.store()->scan_prefix_page(tx, sql_meta::mask_prefix(sel.table.text), {}, 1U, &gov_probe).ok() && !gov_probe.empty()) {
-                        is_virtual_or_meta = true;
-                    }
+                    // The analytics path applies the policies, and reports the error if they cannot be read.
+                    bool secured = false;
+                    const auto st = sql_meta::has_row_security(*db.store(), tx, sel.table.text, secured);
+                    is_virtual_or_meta = secured || !st.ok();
                 }
             }
         }

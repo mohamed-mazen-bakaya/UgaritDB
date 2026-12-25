@@ -477,6 +477,32 @@ std::vector<std::uint8_t> encode_alter_row(const std::vector<sql::Value> &cells)
     return bytes;
 }
 
+// ALTER TABLE gives the table a new ID. Grants on a dropped column end.
+Status copy_column_grants(framework::MvccStore &store, framework::MvccTransaction &tx, std::uint64_t old_id,
+                          const framework::TableSchema &table) {
+    const auto prefix = sql_meta::col_grant_prefix(old_id);
+    std::vector<framework::MvccRow> grants;
+    auto st = store.scan_prefix(tx, prefix, &grants);
+    if (!st.ok()) return st;
+    for (const auto &grant : grants) {
+        std::vector<std::string> columns;
+        st = sql_meta::decode_col_grants(grant.value, columns);
+        if (!st.ok()) return st;
+        std::erase_if(columns, [&](const std::string &name) {
+            return std::none_of(table.columns.begin(), table.columns.end(),
+                                [&](const auto &column) { return column.name == name; });
+        });
+        if (!columns.empty()) {
+            st = store.put(tx, sql_meta::col_grant_key(table.table_id, grant.key.substr(prefix.size())),
+                           sql_meta::encode_col_grants(columns));
+            if (!st.ok()) return st;
+        }
+        st = store.del(tx, grant.key);
+        if (!st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
 } // namespace
 
 Status Database::execute_ddl(framework::MvccTransaction &tx, std::string_view input) {
@@ -576,7 +602,7 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
     }
     // DDL can fail after staging a write. Discard the transaction rather
     // than allowing a caller to commit a partially applied catalog change.
-    if (!status.ok()) store_->abort(tx);
+    if (!status.ok()) discard_locked(tx);
     return status;
 }
 
@@ -877,6 +903,8 @@ Status Database::stage_alter_add_column(framework::MvccTransaction &tx, const sq
         st = store_->put(tx, "__sys/auth/grants/" + std::to_string(new_schema.table_id) + "/" + role, g.value);
         if (!st.ok()) return st;
     }
+    st = copy_column_grants(*store_, tx, old_schema.table_id, new_schema);
+    if (!st.ok()) return st;
 
     for (auto &[rid, cells] : rows) {
         cells.push_back(def_val);
@@ -1016,6 +1044,8 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
         st = store_->put(tx, "__sys/auth/grants/" + std::to_string(new_schema.table_id) + "/" + role, g.value);
         if (!st.ok()) return st;
     }
+    st = copy_column_grants(*store_, tx, old_schema.table_id, new_schema);
+    if (!st.ok()) return st;
 
     for (auto &[rid, cells] : rows) {
         cells.erase(cells.begin() + static_cast<std::ptrdiff_t>(*drop_idx));
@@ -1253,6 +1283,13 @@ Status Database::stage_drop_sequence(framework::MvccTransaction &tx, const sql::
     auto st = store_->get(tx, key, &found, &dummy);
     if (!st.ok()) return st;
     if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Sequence not found: " + seq.name.text);
+    std::vector<framework::MvccRow> grants;
+    st = store_->scan_prefix(tx, "__sys/auth/sequences/" + seq.name.text + "/", &grants);
+    if (!st.ok()) return st;
+    for (const auto &grant : grants) {
+        st = store_->del(tx, grant.key);
+        if (!st.ok()) return st;
+    }
     return store_->del(tx, key);
 }
 

@@ -609,6 +609,9 @@ struct PartitionMeta {
     std::vector<RangePartitionDef> ranges;
 };
 
+inline constexpr std::string_view col_grants_root = "__sys/gov/colgrants/";
+inline constexpr std::string_view masks_root = "__sys/gov/mask/";
+
 inline std::string rls_prefix(std::string_view table_name) {
     return "__sys/gov/rls/" + std::string(table_name) + "/";
 }
@@ -616,16 +619,28 @@ inline std::string rls_key(std::string_view table_name, std::string_view name) {
     return rls_prefix(table_name) + std::string(name);
 }
 inline std::string col_grant_prefix(std::uint64_t table_id) {
-    return "__sys/gov/colgrants/" + std::to_string(table_id) + "/";
+    return std::string(col_grants_root) + std::to_string(table_id) + "/";
 }
 inline std::string col_grant_key(std::uint64_t table_id, std::string_view role) {
     return col_grant_prefix(table_id) + std::string(role);
 }
 inline std::string mask_prefix(std::string_view table_name) {
-    return "__sys/gov/mask/" + std::string(table_name) + "/";
+    return std::string(masks_root) + std::string(table_name) + "/";
 }
 inline std::string mask_key(std::string_view table_name, std::string_view name) {
     return mask_prefix(table_name) + std::string(name);
+}
+// Whether row policies or masks limit what a user sees of the table.
+inline Status has_row_security(const framework::MvccStore &store, const framework::MvccTransaction &tx,
+                               std::string_view table_name, bool &out) {
+    out = false;
+    for (const auto &prefix : {rls_prefix(table_name), mask_prefix(table_name)}) {
+        std::vector<framework::MvccRow> page;
+        const auto st = store.scan_prefix_page(tx, prefix, {}, 1U, &page);
+        if (!st.ok()) return st;
+        out = out || !page.empty();
+    }
+    return Status::Ok();
 }
 inline std::string label_prefix(std::string_view table_name) {
     return "__sys/gov/labels/" + std::string(table_name) + "/";

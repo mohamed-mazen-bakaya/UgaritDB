@@ -54,6 +54,9 @@ void Database::reset_components_locked() noexcept {
     reclamation_status_ = UGARIT_OK;
     session_scope_.reset();
     provisioning_.reset();
+    last_audit_seq_ = 0;
+    sequences_.clear();
+    sequences_dirty_ = false;
     if (store_) {
         store_->attach_wal(nullptr);
     }

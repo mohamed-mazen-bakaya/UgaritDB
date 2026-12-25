@@ -2,7 +2,11 @@
 #include "ugarit/dbms/ugaritscript.hpp"
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
+#include "recursion_guard.hpp"
+#include "sql_access.hpp"
 #include "sql_table_meta.hpp"
+#include "statement_context.hpp"
+#include "checked_arithmetic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,8 +15,12 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <map>
+#include <optional>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 
 namespace ugarit::dbms {
 namespace {
@@ -22,11 +30,13 @@ using framework::MvccTransaction;
 using framework::Status;
 using sql::TablePrivilege;
 using Bytes = std::vector<std::uint8_t>;
+using NameSet = std::unordered_set<std::string>;
 
 constexpr std::string_view bootstrap_key = "__sys/auth/bootstrap";
 constexpr std::string_view memberships_root = "__sys/auth/members/";
 constexpr std::string_view grants_root = "__sys/auth/grants/";
 constexpr std::string_view exec_grants_root = "__sys/auth/exec/";
+constexpr std::string_view sequence_grants_root = "__sys/auth/sequences/";
 constexpr std::string_view users_root = "__sys/auth/users/";
 constexpr std::uint8_t format_version = 1;
 constexpr std::uint8_t verifier_version = 2;
@@ -289,6 +299,24 @@ Status drop_role(MvccStore &store, MvccTransaction &tx, const std::string &role)
     if (!status.ok()) return status;
     status = erase_catalog_entries(store, tx, exec_grants_root, suffix);
     if (!status.ok()) return status;
+    status = erase_catalog_entries(store, tx, sequence_grants_root, suffix);
+    if (!status.ok()) return status;
+    status = erase_catalog_entries(store, tx, sql_meta::col_grants_root, suffix);
+    if (!status.ok()) return status;
+    // A later role with this name must not inherit an exemption from masking.
+    // Row policies stay: without them the table would be open to everyone.
+    std::vector<framework::MvccRow> masks;
+    status = store.scan_prefix(tx, sql_meta::masks_root, &masks);
+    if (!status.ok()) return status;
+    for (const auto &entry : masks) {
+        sql_meta::StoredMaskingPolicy policy;
+        status = sql_meta::decode_mask_policy(entry.value, {}, {}, policy);
+        if (!status.ok()) return status;
+        if (policy.exempt_role != role) continue;
+        policy.exempt_role.clear();
+        status = store.put(tx, entry.key, sql_meta::encode_mask_policy(policy));
+        if (!status.ok()) return status;
+    }
     return store.del(tx, "__sys/auth/roles/" + role);
 }
 
@@ -386,6 +414,26 @@ Status change_routine_privilege(MvccStore &store, MvccTransaction &tx,
     return found ? Status::Ok() : store.put(tx, gkey, {format_version});
 }
 
+std::string sequence_grant_key(std::string_view sequence, std::string_view role) {
+    return std::string(sequence_grants_root) + std::string(sequence) + "/" + std::string(role);
+}
+
+Status change_sequence_privilege(MvccStore &store, MvccTransaction &tx, const sql::ChangeSequencePrivilege &change) {
+    if (!valid_name(change.sequence.text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid sequence name");
+    auto status = require_role(store, tx, change.role.text);
+    if (!status.ok()) return status;
+    bool found = false;
+    Bytes sequence;
+    status = store.get(tx, sql_meta::sequence_key(change.sequence.text), &found, &sequence);
+    if (!status.ok()) return status;
+    if (!found) return error(UGARIT_ERR_NOT_FOUND, "Sequence not found: " + change.sequence.text);
+    const auto key = sequence_grant_key(change.sequence.text, change.role.text);
+    status = read_marker(store, tx, key, found);
+    if (!status.ok()) return status;
+    if (change.revoke) return found ? store.del(tx, key) : Status::Ok();
+    return found ? Status::Ok() : store.put(tx, key, {format_version});
+}
+
 Status authorize_routine_execute(const MvccStore &store, const MvccTransaction &tx,
                                  std::string_view username, sql::RoutineKind kind,
                                  std::string_view routine_name) {
@@ -413,177 +461,315 @@ Status authorize_routine_execute(const MvccStore &store, const MvccTransaction &
 }
 
 struct RowAccess {
-    const sql::Name *table = nullptr;
-    std::uint8_t mask = 0;
+    std::string table;
+    std::uint8_t mask = 0; // Zero for a view, whose own tables are listed too
     bool inserting = false;
-    bool select_all = false;
-    std::vector<std::string> select_columns{};
+    bool all_columns = false;
+    std::vector<std::string> columns{}; // Read by a SELECT access
 };
 
-void collect_expr_columns(const sql::Expr *e, std::vector<std::string> &cols) {
-    if (!e) return;
-    if (e->kind == sql::Expr::Kind::ColumnRef) {
-        cols.push_back(e->column.text);
-        return;
-    }
-    collect_expr_columns(e->lhs.get(), cols);
-    collect_expr_columns(e->rhs.get(), cols);
-    collect_expr_columns(e->third.get(), cols);
-    for (const auto &a : e->args) collect_expr_columns(a.get(), cols);
-    for (const auto &cw : e->when_clauses) {
-        collect_expr_columns(cw.when_expr.get(), cols);
-        collect_expr_columns(cw.then_expr.get(), cols);
-    }
-    if (e->window) {
-        for (const auto &pe : e->window->partition_by) collect_expr_columns(pe.get(), cols);
-        for (const auto &ob : e->window->order_by) collect_expr_columns(ob.expr.get(), cols);
-    }
+constexpr auto select_privilege = static_cast<std::uint8_t>(TablePrivilege::Select);
+
+// Statements whose permissions depend on the tables and columns they use. All
+// other statements need an administrator, or the rights of a routine.
+bool is_data_statement(const sql::Statement &statement) {
+    return std::holds_alternative<sql::Select>(statement) || std::holds_alternative<sql::Explain>(statement) ||
+           std::holds_alternative<sql::Insert>(statement) || std::holds_alternative<sql::Update>(statement) ||
+           std::holds_alternative<sql::Delete>(statement);
 }
 
-void collect_select_accesses(const sql::Select &sel,
-                             std::unordered_set<std::string> cte_names,
-                             std::vector<RowAccess> &out);
+// Lists every table and column that a statement can reach, by the same scoping
+// rules the engine resolves names with. Where a name could mean a column of an
+// enclosing query, it counts for that query's table too.
+class AccessCollector {
+public:
+    AccessCollector(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
+                    std::vector<RowAccess> &out, std::size_t depth = 0)
+        : store_(store), tx_(tx), catalog_(catalog), out_(out), depth_(depth) {}
 
-void collect_expr_accesses(const sql::Expr *e,
-                           const std::unordered_set<std::string> &cte_names,
-                           std::vector<RowAccess> &out) {
-    if (!e) return;
-    if (e->subquery) collect_select_accesses(*e->subquery, cte_names, out);
-    collect_expr_accesses(e->lhs.get(), cte_names, out);
-    collect_expr_accesses(e->rhs.get(), cte_names, out);
-    collect_expr_accesses(e->third.get(), cte_names, out);
-    for (const auto &a : e->args) collect_expr_accesses(a.get(), cte_names, out);
-    for (const auto &cw : e->when_clauses) {
-        collect_expr_accesses(cw.when_expr.get(), cte_names, out);
-        collect_expr_accesses(cw.then_expr.get(), cte_names, out);
+    Status statement(const sql::Statement &statement) {
+        if (const auto *read = std::get_if<sql::Select>(&statement)) return select(*read, {});
+        if (const auto *explain = std::get_if<sql::Explain>(&statement)) {
+            return explain->select ? select(*explain->select, {}) : Status::Ok();
+        }
+        if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
+            out_.push_back({insert->table.text, static_cast<std::uint8_t>(TablePrivilege::Insert), true});
+            return insert->select_source ? select(*insert->select_source, {}) : Status::Ok();
+        }
+        if (const auto *update = std::get_if<sql::Update>(&statement)) {
+            return change(update->table.text, TablePrivilege::Update, update->where, update->where_expr.get(),
+                          &update->assignments);
+        }
+        if (const auto *remove = std::get_if<sql::Delete>(&statement)) {
+            return change(remove->table.text, TablePrivilege::Delete, remove->where, remove->where_expr.get(), nullptr);
+        }
+        return Status::Ok();
     }
-    if (e->window) {
-        for (const auto &pe : e->window->partition_by) collect_expr_accesses(pe.get(), cte_names, out);
-        for (const auto &ob : e->window->order_by) collect_expr_accesses(ob.expr.get(), cte_names, out);
-    }
-}
 
-void collect_select_accesses(const sql::Select &sel,
-                             std::unordered_set<std::string> cte_names,
-                             std::vector<RowAccess> &out) {
-    constexpr auto select_priv = static_cast<std::uint8_t>(TablePrivilege::Select);
-    for (const auto &cte : sel.ctes) {
-        if (cte.recursive) cte_names.insert(cte.name.text);
-        if (cte.query) collect_select_accesses(*cte.query, cte_names, out);
-        cte_names.insert(cte.name.text);
-    }
-    if (sel.has_from) {
-        if (sel.from_subquery) {
-            collect_select_accesses(*sel.from_subquery, cte_names, out);
-        } else if (!cte_names.contains(sel.table.text)) {
-            RowAccess ra{&sel.table, select_priv, false, false, {}};
-            if (sel.joins.empty() && !sel.join.has_value()) {
-                if (sel.all_columns || std::any_of(sel.items.begin(), sel.items.end(),
-                                                   [](const auto &it) { return it.is_star; })) {
-                    ra.select_all = true;
-                } else {
-                    for (const auto &it : sel.items) {
-                        if (it.expr) collect_expr_columns(it.expr.get(), ra.select_columns);
-                        else if (!it.column.text.empty()) ra.select_columns.push_back(it.column.text);
-                    }
-                    collect_expr_columns(sel.where_expr.get(), ra.select_columns);
-                    for (const auto &ge : sel.group_by_exprs) collect_expr_columns(ge.get(), ra.select_columns);
-                    collect_expr_columns(sel.having_expr.get(), ra.select_columns);
-                    for (const auto &ob : sel.order_by) collect_expr_columns(ob.expr.get(), ra.select_columns);
+    Status select(const sql::Select &query, NameSet ctes) {
+        for (const auto &cte : query.ctes) {
+            if (cte.query && cte.recursive) {
+                // The first term runs before the recursive name exists, so there
+                // the name still means a stored table.
+                sql::Select anchor = *cte.query;
+                anchor.unions.clear();
+                auto status = select(anchor, ctes);
+                if (!status.ok()) return status;
+                ctes.insert(cte.name.text);
+                for (const auto &term : cte.query->unions) {
+                    if (term.right) status = select(*term.right, ctes);
+                    if (!status.ok()) return status;
                 }
-            } else {
-                ra.select_all = true;
+            } else if (cte.query) {
+                const auto status = select(*cte.query, ctes);
+                if (!status.ok()) return status;
             }
-            out.push_back(std::move(ra));
+            ctes.insert(cte.name.text);
         }
-        for (const auto &jc : sel.joins) {
-            if (jc.derived_subquery) {
-                collect_select_accesses(*jc.derived_subquery, cte_names, out);
-            } else if (!cte_names.contains(jc.table.text)) {
-                out.push_back({&jc.table, select_priv, false, true, {}});
+
+        Scope scope;
+        const auto add = [&](const sql::Name &table, const std::optional<sql::Name> &alias,
+                             const sql::Select *derived) -> Status {
+            if (derived) {
+                scope.push_back({{}, alias ? alias->text : std::string{}});
+                return select(*derived, ctes);
             }
-            collect_expr_accesses(jc.on_expr.get(), cte_names, out);
+            scope.push_back({table.text, alias ? alias->text : table.text});
+            return ctes.contains(table.text) ? Status::Ok() : source(scope.back());
+        };
+        const bool old_join = query.joins.empty() && query.join.has_value();
+        if (query.has_from) {
+            auto status = add(query.table, query.table_alias, query.from_subquery.get());
+            for (const auto &join : query.joins) {
+                if (status.ok()) status = add(join.table, join.alias, join.derived_subquery.get());
+            }
+            if (status.ok() && old_join) {
+                status = add(query.join->table, query.join->alias, query.join->derived_subquery.get());
+            }
+            if (!status.ok()) return status;
         }
-        if (sel.joins.empty() && sel.join) {
-            if (!cte_names.contains(sel.join->table.text)) {
-                out.push_back({&sel.join->table, select_priv, false, true, {}});
+
+        scopes_.push_back(std::move(scope));
+        const auto status = clauses(query, ctes, old_join);
+        scopes_.pop_back();
+        if (!status.ok()) return status;
+        for (const auto &term : query.unions) {
+            if (!term.right) continue;
+            const auto st = select(*term.right, ctes);
+            if (!st.ok()) return st;
+        }
+        return Status::Ok();
+    }
+
+private:
+    struct Source {
+        std::string name;
+        std::string alias;
+        std::optional<std::size_t> access{}; // Set for a stored table
+        std::vector<std::string> columns{};
+    };
+    using Scope = std::vector<Source>;
+
+    Status source(Source &item) {
+        if (item.name.starts_with("information_schema.")) {
+            out_.push_back({item.name, select_privilege, false, true});
+            return Status::Ok();
+        }
+        framework::TableSchema table;
+        auto status = catalog_.get_table(tx_, item.name, &table);
+        if (status.ok()) {
+            for (auto &column : table.columns) item.columns.push_back(std::move(column.name));
+            item.access = out_.size();
+            out_.push_back({item.name, select_privilege});
+            return status;
+        }
+        if (status.code != UGARIT_ERR_NOT_FOUND && status.code != UGARIT_ERR_INVALID_ARG) return status;
+        bool found = false;
+        Bytes data;
+        status = store_.get(tx_, sql_meta::view_key(item.name), &found, &data);
+        if (!status.ok()) return status;
+        if (!found) {
+            out_.push_back({item.name, select_privilege, false, true});
+            return Status::Ok();
+        }
+        if (depth_ == max_view_nesting) {
+            return error(UGARIT_ERR_LIMIT_EXCEEDED, "Views are nested too deeply");
+        }
+        out_.push_back({item.name, 0});
+        sql_meta::StoredView view;
+        status = sql_meta::decode_view(data, item.name, view);
+        if (!status.ok()) return status;
+        sql::Statement definition;
+        status = sql::parse(view.select_sql, definition);
+        if (!status.ok()) return status;
+        const auto *query = std::get_if<sql::Select>(&definition);
+        if (!query) return error(UGARIT_ERR_CORRUPTION, "Invalid view definition: " + item.name);
+        // A view sees neither the names nor the rows of the query around it.
+        return AccessCollector(store_, tx_, catalog_, out_, depth_ + 1U).select(*query, {});
+    }
+
+    Status change(const std::string &table, TablePrivilege privilege, const std::optional<sql::Predicate> &where,
+                  const sql::Expr *where_expr, const std::vector<sql::Assignment> *assignments) {
+        out_.push_back({table, static_cast<std::uint8_t>(privilege)});
+        const auto reading = out_.size();
+        Source target{table, table};
+        auto status = source(target);
+        if (!status.ok()) return status;
+        scopes_.push_back({std::move(target)});
+        if (where) column(where->qualifier, where->column.text);
+        status = expression(where_expr, {});
+        if (assignments) {
+            for (const auto &assignment : *assignments) {
+                if (status.ok()) status = expression(assignment.expr.get(), {});
             }
+        }
+        scopes_.pop_back();
+        // A change that reads nothing needs no SELECT.
+        auto &access = out_[reading];
+        if (!where && !where_expr && !access.all_columns && access.columns.empty()) access.mask = 0;
+        return status;
+    }
+
+    Status clauses(const sql::Select &query, const NameSet &ctes, bool old_join) {
+        if (query.all_columns) star(std::nullopt);
+        for (const auto &item : query.items) {
+            if (item.is_star) {
+                star(item.qualifier);
+            } else if (!item.expr) {
+                if (item.column.text != "*") column(item.qualifier, item.column.text);
+                for (const auto &arg : item.func_args) {
+                    if (arg.is_column) column(arg.qualifier, arg.column.text);
+                }
+            }
+        }
+        for (const auto &name : query.columns) column(std::nullopt, name.text);
+        if (query.where) column(query.where->qualifier, query.where->column.text);
+        for (const auto &item : query.group_by) column(item.qualifier, item.column.text);
+        const auto equality = [&](const sql::JoinClause &join) {
+            if (join.on_expr || join.kind == sql::JoinKind::Cross) return;
+            column(join.left_qualifier, join.left_column.text);
+            column(join.right_qualifier, join.right_column.text);
+        };
+        if (old_join) equality(*query.join);
+
+        std::vector<const sql::Expr *> expressions{query.where_expr.get(), query.having_expr.get()};
+        for (const auto &item : query.items) expressions.push_back(item.expr.get());
+        for (const auto &key : query.group_by_exprs) expressions.push_back(key.get());
+        for (const auto &key : query.order_by) expressions.push_back(key.expr.get());
+        for (const auto &join : query.joins) {
+            equality(join);
+            expressions.push_back(join.on_expr.get());
+        }
+        for (const auto *expr : expressions) {
+            const auto status = expression(expr, ctes);
+            if (!status.ok()) return status;
+        }
+        return Status::Ok();
+    }
+
+    Status expression(const sql::Expr *expr, const NameSet &ctes) {
+        if (!expr) return Status::Ok();
+        if (expr->kind == sql::Expr::Kind::ColumnRef) column(expr->qualifier, expr->column.text);
+        if (expr->subquery) {
+            const auto status = select(*expr->subquery, ctes);
+            if (!status.ok()) return status;
+        }
+        std::vector<const sql::Expr *> parts{expr->lhs.get(), expr->rhs.get(), expr->third.get()};
+        for (const auto &arg : expr->args) parts.push_back(arg.get());
+        for (const auto &branch : expr->when_clauses) {
+            parts.push_back(branch.when_expr.get());
+            parts.push_back(branch.then_expr.get());
+        }
+        if (expr->window) {
+            for (const auto &key : expr->window->partition_by) parts.push_back(key.get());
+            for (const auto &key : expr->window->order_by) parts.push_back(key.expr.get());
+        }
+        for (const auto *part : parts) {
+            const auto status = expression(part, ctes);
+            if (!status.ok()) return status;
+        }
+        return Status::Ok();
+    }
+
+    void star(const std::optional<sql::Name> &qualifier) {
+        for (const auto &item : scopes_.back()) {
+            if (qualifier && qualifier->text != item.alias && qualifier->text != item.name) continue;
+            if (item.access) out_[*item.access].all_columns = true;
         }
     }
-    collect_expr_accesses(sel.where_expr.get(), cte_names, out);
-    collect_expr_accesses(sel.having_expr.get(), cte_names, out);
-    for (const auto &it : sel.items) collect_expr_accesses(it.expr.get(), cte_names, out);
-    for (const auto &ge : sel.group_by_exprs) collect_expr_accesses(ge.get(), cte_names, out);
-    for (const auto &ob : sel.order_by) collect_expr_accesses(ob.expr.get(), cte_names, out);
-    for (const auto &u : sel.unions) {
-        if (u.right) collect_select_accesses(*u.right, cte_names, out);
+
+    void column(const std::optional<sql::Name> &qualifier, const std::string &name) {
+        for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+            bool found = false;
+            for (const auto &item : *scope) {
+                if (qualifier && qualifier->text != item.alias && qualifier->text != item.name) continue;
+                if (!item.access || std::ranges::find(item.columns, name) == item.columns.end()) continue;
+                out_[*item.access].columns.push_back(name);
+                found = true;
+            }
+            if (found) return;
+        }
     }
+
+    const MvccStore &store_;
+    const MvccTransaction &tx_;
+    const framework::Catalog &catalog_;
+    std::vector<RowAccess> &out_;
+    std::size_t depth_;
+    std::vector<Scope> scopes_;
+};
+
+Status read_memberships(const MvccStore &store, const MvccTransaction &tx, std::string_view username,
+                        std::vector<std::string> &roles) {
+    const auto prefix = member_prefix(username);
+    std::vector<framework::MvccRow> memberships;
+    const auto status = store.scan_prefix(tx, prefix, &memberships);
+    if (!status.ok()) return status;
+    for (const auto &membership : memberships) {
+        auto role = membership.key.substr(prefix.size());
+        if (!valid_name(role) || membership.value != Bytes{format_version}) {
+            return error(UGARIT_ERR_CORRUPTION, "Invalid role membership record");
+        }
+        roles.push_back(std::move(role));
+    }
+    return Status::Ok();
 }
 
-void collect_row_accesses(const sql::Statement &statement, std::vector<RowAccess> &out) {
-    constexpr auto select_priv = static_cast<std::uint8_t>(TablePrivilege::Select);
-    std::unordered_set<std::string> empty_ctes;
-    if (const auto *read = std::get_if<sql::Select>(&statement)) {
-        collect_select_accesses(*read, empty_ctes, out);
-    } else if (const auto *explain = std::get_if<sql::Explain>(&statement)) {
-        if (explain->select) collect_select_accesses(*explain->select, empty_ctes, out);
-    } else if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
-        out.push_back({&insert->table, static_cast<std::uint8_t>(TablePrivilege::Insert), true, true, {}});
-        if (insert->select_source) collect_select_accesses(*insert->select_source, empty_ctes, out);
-    } else if (const auto *update = std::get_if<sql::Update>(&statement)) {
-        const bool has_where = update->where.has_value() || update->where_expr != nullptr;
-        out.push_back({&update->table,
-                       static_cast<std::uint8_t>(static_cast<std::uint8_t>(TablePrivilege::Update) |
-                                                 (has_where ? select_priv : 0)),
-                       false, true, {}});
-        for (const auto &a : update->assignments) collect_expr_accesses(a.expr.get(), empty_ctes, out);
-        collect_expr_accesses(update->where_expr.get(), empty_ctes, out);
-    } else if (const auto *remove = std::get_if<sql::Delete>(&statement)) {
-        const bool has_where = remove->where.has_value() || remove->where_expr != nullptr;
-        out.push_back({&remove->table,
-                       static_cast<std::uint8_t>(static_cast<std::uint8_t>(TablePrivilege::Delete) |
-                                                 (has_where ? select_priv : 0)),
-                       false, true, {}});
-        collect_expr_accesses(remove->where_expr.get(), empty_ctes, out);
+Status read_table_grants(const MvccStore &store, const MvccTransaction &tx, std::uint64_t table_id,
+                         const std::vector<std::string> &roles, std::uint8_t &privileges, NameSet &columns) {
+    for (const auto &role : roles) {
+        std::uint8_t mask = 0;
+        auto status = read_privileges(store, tx, privilege_prefix(table_id) + role, mask);
+        if (!status.ok()) return status;
+        privileges = static_cast<std::uint8_t>(privileges | mask);
+        bool found = false;
+        Bytes data;
+        status = store.get(tx, sql_meta::col_grant_key(table_id, role), &found, &data);
+        if (!status.ok()) return status;
+        if (!found) continue;
+        std::vector<std::string> granted;
+        status = sql_meta::decode_col_grants(data, granted);
+        if (!status.ok()) return status;
+        columns.insert(granted.begin(), granted.end());
     }
+    return Status::Ok();
 }
 
 Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
-                      std::string_view username, const std::vector<RowAccess> &accesses,
-                      std::size_t depth = 0) {
-    if (depth > 8U) return error(UGARIT_ERR_PERMISSION_DENIED, "View authorization depth exceeded");
-    const auto prefix = member_prefix(username);
-    std::vector<framework::MvccRow> memberships;
-    auto status = store.scan_prefix(tx, prefix, &memberships);
-    if (!status.ok()) return status;
-
+                      const std::vector<std::string> &roles, const std::vector<RowAccess> &accesses) {
+    static constexpr std::array<std::string_view, 4> monitoring{"audit_log", "slow_queries", "metrics", "health"};
+    constexpr std::string_view catalog_schema = "information_schema.";
     for (const auto &access : accesses) {
-        if (access.table == nullptr) continue;
-        if (access.table->text == "information_schema.audit_log") {
-            return error(UGARIT_ERR_PERMISSION_DENIED, "Audit log requires administrator permission");
-        }
-        if (access.table->text.starts_with("information_schema.")) continue;
-        framework::TableSchema table;
-        status = catalog.get_table(tx, access.table->text, &table);
-        if (status.code == UGARIT_ERR_NOT_FOUND) {
-            bool vfound = false;
-            Bytes vbytes;
-            auto vst = store.get(tx, sql_meta::view_key(access.table->text), &vfound, &vbytes);
-            if (!vst.ok()) return vst;
-            if (vfound) {
-                sql_meta::StoredView sv;
-                vst = sql_meta::decode_view(vbytes, access.table->text, sv);
-                if (!vst.ok()) return vst;
-                sql::Statement vstmt;
-                vst = sql::parse(sv.select_sql, vstmt);
-                if (!vst.ok()) return vst;
-                std::vector<RowAccess> view_accesses;
-                collect_select_accesses(std::get<sql::Select>(vstmt), {}, view_accesses);
-                vst = authorize_rows(store, tx, catalog, username, view_accesses, depth + 1);
-                if (!vst.ok()) return vst;
-                continue;
+        if (access.mask == 0) continue;
+        if (access.table.starts_with(catalog_schema)) {
+            if (std::ranges::find(monitoring, std::string_view(access.table).substr(catalog_schema.size())) !=
+                monitoring.end()) {
+                return error(UGARIT_ERR_PERMISSION_DENIED, access.table + " requires administrator permission");
             }
+            continue;
         }
+        framework::TableSchema table;
+        auto status = catalog.get_table(tx, access.table, &table);
         if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_INVALID_ARG) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
         }
@@ -593,45 +779,126 @@ Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const f
             (std::ranges::any_of(table.columns, &framework::ColumnDef::primary_key) ||
              std::ranges::any_of(table.indexes, &framework::IndexDef::unique))) {
             // A uniqueness violation would disclose the existence of a row.
-            required |= static_cast<std::uint8_t>(TablePrivilege::Select);
+            required |= select_privilege;
         }
-        const auto grants = privilege_prefix(table.table_id);
         std::uint8_t allowed = 0;
-        for (const auto &membership : memberships) {
-            const auto role = std::string_view(membership.key).substr(prefix.size());
-            if (!valid_name(role) || membership.value != Bytes{format_version}) {
-                return error(UGARIT_ERR_CORRUPTION, "Invalid role membership record");
-            }
-            std::uint8_t mask = 0;
-            status = read_privileges(store, tx, grants + std::string(role), mask);
-            if (!status.ok()) return status;
-            allowed = static_cast<std::uint8_t>(allowed | mask);
+        NameSet columns;
+        status = read_table_grants(store, tx, table.table_id, roles, allowed, columns);
+        if (!status.ok()) return status;
+        if ((allowed & required) == required) continue;
+        const bool covered = required == select_privilege && !access.all_columns && !columns.empty() &&
+                             std::ranges::all_of(access.columns, [&](const auto &name) { return columns.contains(name); });
+        if (!covered) return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
+    }
+    return Status::Ok();
+}
+
+Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
+                      std::string_view username, const std::vector<RowAccess> &accesses) {
+    std::vector<std::string> roles;
+    const auto status = read_memberships(store, tx, username, roles);
+    return status.ok() ? authorize_rows(store, tx, catalog, roles, accesses) : status;
+}
+
+// One event for each object that a data statement reaches.
+void add_events(const std::vector<RowAccess> &accesses, bool explain, std::vector<AuditEvent> &events) {
+    std::string changed;
+    for (const auto &access : accesses) {
+        AuditEvent event{explain ? "EXPLAIN" : "SELECT", access.table};
+        if ((access.mask & ~select_privilege) != 0) {
+            changed = access.table;
+            if (access.mask == static_cast<std::uint8_t>(TablePrivilege::Insert)) event.action = "INSERT";
+            else if (access.mask == static_cast<std::uint8_t>(TablePrivilege::Update)) event.action = "UPDATE";
+            else event.action = "DELETE";
+        } else if (access.table == changed) {
+            continue; // The event for the change stands for reading its own table.
         }
-        if ((allowed & required) != required) {
-            if (required == static_cast<std::uint8_t>(TablePrivilege::Select) &&
-                !access.select_all && !access.select_columns.empty()) {
-                std::unordered_set<std::string> col_allowed;
-                for (const auto &membership : memberships) {
-                    const auto role = std::string_view(membership.key).substr(prefix.size());
-                    bool cg_found = false;
-                    Bytes cg_raw;
-                    status = store.get(tx, sql_meta::col_grant_key(table.table_id, role), &cg_found, &cg_raw);
-                    if (!status.ok()) return status;
-                    if (cg_found) {
-                        std::vector<std::string> cols;
-                        status = sql_meta::decode_col_grants(cg_raw, cols);
-                        if (!status.ok()) return status;
-                        for (auto &c : cols) col_allowed.insert(std::move(c));
-                    }
-                }
-                bool all_covered = !col_allowed.empty();
-                for (const auto &sc : access.select_columns) {
-                    if (!col_allowed.contains(sc)) { all_covered = false; break; }
-                }
-                if (all_covered) continue;
-            }
-            return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
+        if (std::ranges::find(events, event) == events.end()) events.push_back(std::move(event));
+    }
+}
+
+AuditEvent describe(const sql::Statement &statement) {
+    const auto on = [](std::string_view action, const std::string &target) {
+        return AuditEvent{std::string(action), target};
+    };
+    return std::visit([&](const auto &s) -> AuditEvent {
+        using S = std::decay_t<decltype(s)>;
+        if constexpr (std::is_same_v<S, sql::CreateTable>) return on("CREATE_TABLE", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::DropTable>) return on("DROP_TABLE", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::AlterTableStorage> || std::is_same_v<S, sql::AlterTableAddColumn> ||
+                           std::is_same_v<S, sql::AlterTableDropColumn>) return on("ALTER_TABLE", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::CreatePartition>) return on("CREATE_PARTITION", s.parent_table.text);
+        else if constexpr (std::is_same_v<S, sql::CopyTable>) return on(s.from_file ? "COPY_FROM" : "COPY_TO", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::AnalyzeTable>) return on("ANALYZE", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::CreateIndex>) return on("CREATE_INDEX", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::DropIndex>) return on("DROP_INDEX", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::CreateView>) return on("CREATE_VIEW", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropView>) return on("DROP_VIEW", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::CreateMaterializedView>) return on("CREATE_MATERIALIZED_VIEW", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::RefreshMaterializedView>) return on("REFRESH_MATERIALIZED_VIEW", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropMaterializedView>) return on("DROP_MATERIALIZED_VIEW", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::CreateTrigger>) return on("CREATE_TRIGGER", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::DropTrigger>) return on("DROP_TRIGGER", s.table ? s.table->text : "");
+        else if constexpr (std::is_same_v<S, sql::CreatePolicy>) return on("CREATE_POLICY", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::DropPolicy>) return on("DROP_POLICY", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::CreateMaskingPolicy>) return on("CREATE_MASKING_POLICY", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::DropMaskingPolicy>) return on("DROP_MASKING_POLICY", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::LabelColumn>) return on("LABEL_COLUMN", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::CreateAuditPolicy>) return on("CREATE_AUDIT_POLICY", s.table ? s.table->text : "");
+        else if constexpr (std::is_same_v<S, sql::DropAuditPolicy>) return on("DROP_AUDIT_POLICY", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::ChangeTablePrivileges>) return on(s.revoke ? "REVOKE" : "GRANT", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::ChangeRoutinePrivilege>) return on(s.revoke ? "REVOKE" : "GRANT", s.routine.text);
+        else if constexpr (std::is_same_v<S, sql::ChangeSequencePrivilege>) return on(s.revoke ? "REVOKE" : "GRANT", s.sequence.text);
+        else if constexpr (std::is_same_v<S, sql::ChangeMembership>) return on(s.revoke ? "REVOKE_ROLE" : "GRANT_ROLE", s.role.text);
+        else if constexpr (std::is_same_v<S, sql::CreateUser>) return on("CREATE_USER", s.user.text);
+        else if constexpr (std::is_same_v<S, sql::AlterUserPassword>) return on("ALTER_USER", s.user.text);
+        else if constexpr (std::is_same_v<S, sql::DropUser>) return on("DROP_USER", s.user.text);
+        else if constexpr (std::is_same_v<S, sql::CreateRole>) return on("CREATE_ROLE", s.role.text);
+        else if constexpr (std::is_same_v<S, sql::DropRole>) return on("DROP_ROLE", s.role.text);
+        else if constexpr (std::is_same_v<S, sql::CallRoutine>) return on("CALL", s.routine.text);
+        else return on("SQL", "");
+    }, statement);
+}
+
+// A copy of what a transaction has written. The core library has no savepoints
+// and does not list the writes of a transaction, so this reaches its map with
+// an explicit instantiation, which may name a private member.
+auto &pending_writes(MvccTransaction &tx);
+template <auto Member>
+struct PendingWritesAccess {
+    friend auto &pending_writes(MvccTransaction &tx) { return tx.*Member; }
+};
+template struct PendingWritesAccess<&MvccTransaction::write_set_>;
+
+using SavedWrites = std::map<std::string, std::optional<Bytes>>; // No value for a deleted key
+
+SavedWrites save_writes(MvccTransaction &tx) {
+    SavedWrites saved;
+    for (const auto &[key, write] : pending_writes(tx)) {
+        saved.emplace_hint(saved.end(), key, write.deleted ? std::nullopt : std::optional<Bytes>(write.value));
+    }
+    return saved;
+}
+
+// The snapshot stays, and so do the locks: a key first written after the
+// savepoint gets the value it has in the snapshot, which reader sees.
+Status restore_writes(MvccStore &store, MvccTransaction &tx, const MvccTransaction &reader, const SavedWrites &saved) {
+    SavedWrites restore;
+    for (const auto &[key, write] : pending_writes(tx)) {
+        const auto before = saved.find(key);
+        if (before != saved.end()) {
+            restore.emplace(key, before->second);
+            continue;
         }
+        bool found = false;
+        Bytes value;
+        const auto status = store.get(reader, key, &found, &value);
+        if (!status.ok()) return status;
+        restore.emplace(key, found ? std::optional<Bytes>(std::move(value)) : std::nullopt);
+    }
+    for (const auto &[key, value] : restore) {
+        const auto status = value ? store.put(tx, key, *value) : store.del(tx, key);
+        if (!status.ok()) return status;
     }
     return Status::Ok();
 }
@@ -639,14 +906,174 @@ Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const f
 } // namespace
 
 struct SessionTxState {
+    struct Savepoint {
+        std::string name;
+        SavedWrites writes;
+    };
+
     std::mutex mu;
     bool active = false;
     bool failed = false;
     framework::MvccTransaction tx;
-    std::vector<std::string> tx_log;
-    std::vector<std::pair<std::string, std::size_t>> savepoints;
+    framework::MvccTransaction reader; // Same snapshot as tx, without its writes
+    std::vector<Savepoint> savepoints;
     std::unordered_map<std::string, std::string> prepared_statements;
+    std::unordered_map<std::string, std::int64_t> sequence_values;
 };
+
+void Database::discard_locked(MvccTransaction &tx) {
+    if (!statement_context.keep_transaction) store_->abort(tx);
+}
+
+Status SqlAccess::visible_objects(Database &db, const MvccTransaction &tx, std::string_view username, Visible &out) {
+    const auto &store = *db.store_;
+    std::vector<std::string> roles;
+    auto status = read_memberships(store, tx, username, roles);
+    if (!status.ok()) return status;
+    std::vector<framework::TableSchema> tables;
+    status = db.catalog_->list_tables(tx, &tables);
+    if (!status.ok()) return status;
+    for (const auto &table : tables) {
+        std::uint8_t privileges = 0;
+        NameSet columns;
+        status = read_table_grants(store, tx, table.table_id, roles, privileges, columns);
+        if (!status.ok()) return status;
+        if (privileges != 0 || !columns.empty()) out.tables.insert(table.name);
+    }
+    constexpr std::string_view views_root = "__sys/views/";
+    std::vector<framework::MvccRow> rows;
+    status = store.scan_prefix(tx, views_root, &rows);
+    if (!status.ok()) return status;
+    for (const auto &row : rows) {
+        // A view is visible to those who can read it.
+        sql::Select select;
+        select.table = {row.key.substr(views_root.size())};
+        select.all_columns = true;
+        std::vector<RowAccess> accesses;
+        status = AccessCollector(store, tx, *db.catalog_, accesses).select(select, {});
+        if (status.ok()) status = authorize_rows(store, tx, *db.catalog_, roles, accesses);
+        if (status.ok()) out.tables.insert(select.table.text);
+        else if (status.code == UGARIT_ERR_IO || status.code == UGARIT_ERR_CORRUPTION) return status;
+    }
+    const auto granted = [&](std::string_view root, std::size_t skip, NameSet &names) {
+        std::vector<framework::MvccRow> grants;
+        const auto st = store.scan_prefix(tx, root, &grants);
+        for (const auto &grant : grants) {
+            const auto role = grant.key.rfind('/');
+            if (std::ranges::find(roles, grant.key.substr(role + 1U)) == roles.end()) continue;
+            auto name = grant.key.substr(root.size(), role - root.size());
+            names.insert(skip != 0U ? name.substr(name.find('/') + 1U) : name);
+        }
+        return st;
+    };
+    status = granted(exec_grants_root, 1U, out.routines);
+    return status.ok() ? granted(sequence_grants_root, 0U, out.sequences) : status;
+}
+
+Status SqlAccess::sequence_value(Database &db, MvccTransaction &tx, const std::string &name, bool advance,
+                                 std::string_view username, bool admin, std::int64_t &out) {
+    auto &store = *db.store_;
+    const auto key = sql_meta::sequence_key(name);
+    bool found = false;
+    Bytes own;
+    auto status = store.get(tx, key, &found, &own);
+    if (!status.ok()) return status;
+    if (!admin && statement_context.trigger_depth == 0U) {
+        std::vector<std::string> roles;
+        status = read_memberships(store, tx, username, roles);
+        if (!status.ok()) return status;
+        bool granted = false;
+        for (const auto &role : roles) {
+            status = read_marker(store, tx, sequence_grant_key(name, role), granted);
+            if (!status.ok()) return status;
+            if (granted) break;
+        }
+        if (!granted) return error(UGARIT_ERR_PERMISSION_DENIED, "Sequence access denied");
+    }
+    if (!found) return error(UGARIT_ERR_NOT_FOUND, "Unknown sequence " + name);
+
+    auto *session = statement_context.sequence_values;
+    if (!advance && session) {
+        if (const auto last = session->find(name); last != session->end()) {
+            out = last->second;
+            return Status::Ok();
+        }
+    }
+
+    std::lock_guard lock(db.sequence_mu_);
+    MvccTransaction latest;
+    status = store.begin(&latest);
+    if (!status.ok()) return status;
+    bool committed = false;
+    Bytes current;
+    status = store.get(latest, key, &committed, &current);
+    store.abort(latest);
+    if (!status.ok()) return status;
+
+    sql_meta::StoredSequence record;
+    status = sql_meta::decode_sequence(committed ? current : own, record);
+    if (!status.ok()) return status;
+    Database::LiveSequence created; // By this transaction, which alone can use it
+    auto &live = committed ? db.sequences_[name] : created;
+    if (!committed || live.stored != current) {
+        live = {current, record.current_value, record.increment_by, record.initialized, false};
+    }
+    if (advance) {
+        if (live.started && !checked_add(live.value, live.increment, live.value)) {
+            return error(UGARIT_ERR_LIMIT_EXCEEDED, "Sequence " + name + " is exhausted");
+        }
+        live.started = true;
+        if (committed) {
+            live.dirty = true;
+            db.sequences_dirty_ = true;
+        } else {
+            record.current_value = live.value;
+            record.initialized = true;
+            status = store.put(tx, key, sql_meta::encode_sequence(record));
+            if (!status.ok()) return status;
+        }
+        if (session) (*session)[name] = live.value;
+    } else if (!live.started) {
+        return error(UGARIT_ERR_INVALID_ARG, "CURRVAL called before NEXTVAL on " + name);
+    }
+    out = live.value;
+    return Status::Ok();
+}
+
+Status Database::flush_sequences_locked() {
+    if (!sequences_dirty_) return Status::Ok();
+    std::lock_guard lock(sequence_mu_);
+    MvccTransaction tx;
+    auto status = store_->begin(&tx);
+    if (!status.ok()) return status;
+    std::vector<std::pair<LiveSequence *, Bytes>> written;
+    for (auto entry = sequences_.begin(); entry != sequences_.end();) {
+        auto &live = entry->second;
+        if (!live.dirty) { ++entry; continue; }
+        const auto key = sql_meta::sequence_key(entry->first);
+        bool found = false;
+        Bytes current;
+        status = store_->get(tx, key, &found, &current);
+        if (!status.ok()) return status;
+        if (!found || current != live.stored) { // Dropped or created again meanwhile
+            entry = sequences_.erase(entry);
+            continue;
+        }
+        auto data = sql_meta::encode_sequence({entry->first, live.value, live.increment, true});
+        status = store_->put(tx, key, data);
+        if (!status.ok()) return status;
+        written.emplace_back(&live, std::move(data));
+        ++entry;
+    }
+    status = store_->commit(tx);
+    if (!status.ok()) return status;
+    for (auto &[live, data] : written) {
+        live->stored = std::move(data);
+        live->dirty = false;
+    }
+    sequences_dirty_ = false;
+    return Status::Ok();
+}
 
 Status Database::bootstrap_admin(std::string_view username, std::string_view password) {
     std::unique_lock lock(lifecycle_mu_);
@@ -781,33 +1208,15 @@ Status Database::execute_sql(const SqlSession &session, std::string_view input,
                                std::numeric_limits<std::size_t>::max());
 }
 
-Status Database::append_audit_event_locked(MvccTransaction &tx,
-                                             std::string_view username,
-                                             std::string_view action,
-                                             std::string_view target,
-                                             std::string_view status_str) {
+Status Database::append_audit_events_locked(MvccTransaction &tx, std::string_view username,
+                                            const std::vector<AuditEvent> &events, std::string_view status_str) {
+    if (events.empty()) return Status::Ok();
     std::vector<framework::MvccRow> policies;
     auto st = store_->scan_prefix(tx, "__sys/gov/audit_policies/", &policies);
-    if (!st.ok() || policies.empty()) return st;
-    bool matched = false;
-    for (const auto &p : policies) {
-        std::string ptbl(p.value.begin(), p.value.end());
-        if (ptbl.empty() || ptbl == target) { matched = true; break; }
-    }
-    if (!matched) return Status::Ok();
-
-    std::uint64_t next_seq = 1U;
-    std::vector<framework::MvccRow> existing;
-    st = store_->scan_prefix(tx, "__sys/gov/audit_log/", &existing);
     if (!st.ok()) return st;
-    if (!existing.empty()) {
-        sql_meta::StoredAuditEntry last{};
-        if (sql_meta::decode_audit_entry(existing.back().value, last).ok()) {
-            next_seq = last.seq + 1U;
-        } else {
-            next_seq = existing.size() + 1U;
-        }
-    }
+    NameSet watched;
+    for (const auto &policy : policies) watched.emplace(policy.value.begin(), policy.value.end());
+
     const std::time_t now = std::time(nullptr);
     std::tm tm_utc{};
 #if defined(_WIN32)
@@ -817,12 +1226,53 @@ Status Database::append_audit_event_locked(MvccTransaction &tx,
 #endif
     char tbuf[32]{};
     std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_utc);
-    char kbuf[64]{};
-    std::snprintf(kbuf, sizeof(kbuf), "__sys/gov/audit_log/%016llu",
-                  static_cast<unsigned long long>(next_seq));
-    sql_meta::StoredAuditEntry entry{next_seq, tbuf, std::string(username),
-                                     std::string(action), std::string(target), std::string(status_str)};
-    return store_->put(tx, kbuf, sql_meta::encode_audit_entry(entry));
+    for (const auto &event : events) {
+        if (event.target == "information_schema.audit_log") continue;
+        const bool about_audit = event.action.ends_with("_AUDIT_POLICY");
+        if (!about_audit && !watched.contains("") && !watched.contains(event.target)) continue;
+        std::uint64_t seq = 0;
+        {
+            std::lock_guard lock(audit_mu_);
+            if (last_audit_seq_ == 0) {
+                MvccTransaction latest;
+                st = store_->begin(&latest);
+                if (!st.ok()) return st;
+                std::vector<framework::MvccRow> existing;
+                st = store_->scan_prefix(latest, "__sys/gov/audit_log/", &existing);
+                if (!st.ok()) return st;
+                if (!existing.empty()) {
+                    sql_meta::StoredAuditEntry last{};
+                    st = sql_meta::decode_audit_entry(existing.back().value, last);
+                    if (!st.ok()) return st;
+                    last_audit_seq_ = last.seq;
+                }
+            }
+            seq = ++last_audit_seq_;
+        }
+        char kbuf[64]{};
+        std::snprintf(kbuf, sizeof(kbuf), "__sys/gov/audit_log/%016llu", static_cast<unsigned long long>(seq));
+        st = store_->put(tx, kbuf, sql_meta::encode_audit_entry({seq, tbuf, std::string(username), event.action,
+                                                                 event.target, std::string(status_str)}));
+        if (!st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
+Status Database::audit_script_statement_locked(const MvccTransaction &tx, const sql::Statement &statement) {
+    if (!statement_context.audit) return Status::Ok();
+    std::vector<RowAccess> accesses;
+    const auto status = AccessCollector(*store_, tx, *catalog_, accesses).statement(statement);
+    add_events(accesses, std::holds_alternative<sql::Explain>(statement), *statement_context.audit);
+    return status;
+}
+
+Status Database::commit_audit_events_locked(std::string_view username, const std::vector<AuditEvent> &events,
+                                            std::string_view status_str) {
+    if (events.empty()) return Status::Ok();
+    MvccTransaction tx;
+    auto status = store_->begin(&tx);
+    if (status.ok()) status = append_audit_events_locked(tx, username, events, status_str);
+    return status.ok() ? store_->commit(tx) : status;
 }
 
 Status Database::execute_sql_bounded(const SqlSession &session, std::string_view input, sql::QueryResult &out,
@@ -951,6 +1401,16 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
     }
 
+    const auto end_transaction = [&] {
+        if (tx_state->tx.is_active()) store_->abort(tx_state->tx);
+        if (tx_state->reader.is_active()) store_->abort(tx_state->reader);
+        tx_state->active = false;
+        tx_state->failed = false;
+        tx_state->savepoints.clear();
+    };
+
+    bool audited = false;
+    std::vector<AuditEvent> events;
     auto run_statement_in_tx = [&](MvccTransaction &tx, const sql::Statement &stmt,
                                    sql::QueryResult &result, bool allow_pw_provision) -> Status {
         const auto *create = std::get_if<sql::CreateUser>(&stmt);
@@ -962,13 +1422,9 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         if (account != nullptr && !allow_pw_provision) {
             return error(UGARIT_ERR_INVALID_ARG, "CREATE/ALTER USER cannot run inside a transaction block");
         }
-        const bool is_read_query = std::holds_alternative<sql::Select>(stmt) ||
-                                   std::holds_alternative<sql::Explain>(stmt) ||
-                                   std::holds_alternative<sql::ShowTables>(stmt) ||
-                                   std::holds_alternative<sql::ShowHealth>(stmt);
-        std::vector<RowAccess> accesses;
-        collect_row_accesses(stmt, accesses);
-        if (accesses.empty() && !is_read_query && read_lock.owns_lock()) {
+        const bool show_health = std::holds_alternative<sql::ShowHealth>(stmt);
+        const bool is_data = is_data_statement(stmt) || show_health || std::holds_alternative<sql::ShowTables>(stmt);
+        if (!is_data && read_lock.owns_lock()) {
             read_lock.unlock();
             write_lock.lock();
             if (!open_ || session.database_scope_.lock() != session_scope_) {
@@ -979,9 +1435,18 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         UserRecord user;
         Status st = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
         if (!st.ok()) return st;
+        if (audited && !is_data) events.push_back(describe(stmt));
 
-        if (!accesses.empty() || is_read_query) {
-            if (!accesses.empty() && !user.admin) {
+        if (is_data) {
+            if (show_health && !user.admin) {
+                return error(UGARIT_ERR_PERMISSION_DENIED, "SHOW HEALTH requires administrator permission");
+            }
+            std::vector<RowAccess> accesses;
+            if (!user.admin || audited) st = AccessCollector(*store_, tx, *catalog_, accesses).statement(stmt);
+            if (audited && accesses.empty()) events.push_back(describe(stmt));
+            else if (audited) add_events(accesses, std::holds_alternative<sql::Explain>(stmt), events);
+            if (!st.ok()) return st;
+            if (!user.admin) {
                 st = authorize_rows(*store_, tx, *catalog_, session.username_, accesses);
                 if (!st.ok()) return st;
             }
@@ -1000,7 +1465,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             for (const auto &lit : call->args) arg_vals.push_back(lit.value);
             st = call_routine_as(tx, sql::RoutineKind::Procedure, sig.name.text, arg_vals,
                                  session.username_, user.admin, 0U, result, result_budget);
-            if (!st.ok()) store_->abort(tx);
+            if (!st.ok()) discard_locked(tx);
         } else if (!user.admin) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
         } else if (account != nullptr) {
@@ -1050,16 +1515,18 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             st = change_privileges(*store_, tx, *catalog_, *grant);
         } else if (const auto *rgrant = std::get_if<sql::ChangeRoutinePrivilege>(&stmt)) {
             st = change_routine_privilege(*store_, tx, *rgrant);
+        } else if (const auto *sgrant = std::get_if<sql::ChangeSequencePrivilege>(&stmt)) {
+            st = change_sequence_privilege(*store_, tx, *sgrant);
         } else if (const auto *copy = std::get_if<sql::CopyTable>(&stmt)) {
             st = execute_copy_locked(tx, *copy, result, session.username_, user.admin);
-            if (!st.ok()) store_->abort(tx);
+            if (!st.ok()) discard_locked(tx);
         } else if (const auto *cmv = std::get_if<sql::CreateMaterializedView>(&stmt)) {
             st = stage_create_materialized_view(tx, *cmv, session.username_, user.admin, result_budget);
             if (st.ok()) schema_epoch_.fetch_add(1U, std::memory_order_release);
-            else store_->abort(tx);
+            else discard_locked(tx);
         } else if (const auto *rmv = std::get_if<sql::RefreshMaterializedView>(&stmt)) {
             st = stage_refresh_materialized_view(tx, *rmv, session.username_, user.admin, result_budget);
-            if (!st.ok()) store_->abort(tx);
+            if (!st.ok()) discard_locked(tx);
         } else if (std::holds_alternative<sql::VacuumStmt>(stmt)) {
             store_->abort(tx);
             st = reclaim_dropped_tables_locked(16U, nullptr);
@@ -1082,29 +1549,26 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         switch (txc->kind) {
         case sql::TxControlKind::Begin:
             if (tx_state->active) return error(UGARIT_ERR_INVALID_ARG, "Transaction already active");
-            status = store_->begin(&tx_state->tx);
-            if (!status.ok()) return status;
+            do {
+                status = store_->begin(&tx_state->tx);
+                if (status.ok()) status = store_->begin(&tx_state->reader);
+                if (!status.ok()) {
+                    end_transaction();
+                    return status;
+                }
+            } while (tx_state->tx.snapshot_ts() != tx_state->reader.snapshot_ts());
             tx_state->active = true;
-            tx_state->failed = false;
-            tx_state->tx_log.clear();
-            tx_state->savepoints.clear();
             out = {};
             return Status::Ok();
         case sql::TxControlKind::Commit:
             if (!tx_state->active) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "No active transaction"));
             if (tx_state->failed) {
-                store_->abort(tx_state->tx);
-                tx_state->active = false;
-                tx_state->failed = false;
-                tx_state->tx_log.clear();
-                tx_state->savepoints.clear();
+                end_transaction();
                 monitor_.record_tx_rollback();
                 return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Transaction was aborted; rolled back"));
             }
             status = store_->commit(tx_state->tx);
-            tx_state->active = false;
-            tx_state->tx_log.clear();
-            tx_state->savepoints.clear();
+            end_transaction();
             if (status.ok()) {
                 out = {};
                 monitor_.record_tx_commit();
@@ -1112,11 +1576,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             return record_and_return(status);
         case sql::TxControlKind::Rollback:
             if (!tx_state->active) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "No active transaction"));
-            store_->abort(tx_state->tx);
-            tx_state->active = false;
-            tx_state->failed = false;
-            tx_state->tx_log.clear();
-            tx_state->savepoints.clear();
+            end_transaction();
             out = {};
             monitor_.record_tx_rollback();
             return record_and_return(Status::Ok());
@@ -1124,7 +1584,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             if (!tx_state->active || tx_state->failed) {
                 return error(UGARIT_ERR_INVALID_ARG, "SAVEPOINT requires an active healthy transaction");
             }
-            tx_state->savepoints.emplace_back(txc->savepoint_name, tx_state->tx_log.size());
+            tx_state->savepoints.push_back({txc->savepoint_name, save_writes(tx_state->tx)});
             out = {};
             return Status::Ok();
         case sql::TxControlKind::Release: {
@@ -1132,7 +1592,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 return error(UGARIT_ERR_INVALID_ARG, "RELEASE SAVEPOINT requires an active healthy transaction");
             }
             auto it = std::find_if(tx_state->savepoints.rbegin(), tx_state->savepoints.rend(),
-                                   [&](const auto &sp) { return sp.first == txc->savepoint_name; });
+                                   [&](const auto &sp) { return sp.name == txc->savepoint_name; });
             if (it == tx_state->savepoints.rend()) {
                 return error(UGARIT_ERR_NOT_FOUND, "Unknown savepoint: " + txc->savepoint_name);
             }
@@ -1143,28 +1603,15 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         case sql::TxControlKind::RollbackTo: {
             if (!tx_state->active) return error(UGARIT_ERR_INVALID_ARG, "No active transaction");
             auto it = std::find_if(tx_state->savepoints.rbegin(), tx_state->savepoints.rend(),
-                                   [&](const auto &sp) { return sp.first == txc->savepoint_name; });
+                                   [&](const auto &sp) { return sp.name == txc->savepoint_name; });
             if (it == tx_state->savepoints.rend()) {
                 return error(UGARIT_ERR_NOT_FOUND, "Unknown savepoint: " + txc->savepoint_name);
             }
-            const std::size_t target_len = it->second;
             tx_state->savepoints.erase(it.base(), tx_state->savepoints.end());
-            tx_state->tx_log.resize(target_len);
-            store_->abort(tx_state->tx);
-            status = store_->begin(&tx_state->tx);
-            if (!status.ok()) {
-                tx_state->active = false;
-                return status;
-            }
-            tx_state->failed = false;
-            for (const auto &replay_sql : tx_state->tx_log) {
-                sql::Statement rstmt;
-                status = sql::parse(replay_sql, rstmt);
-                if (!status.ok()) { tx_state->failed = true; return status; }
-                sql::QueryResult ignored;
-                status = run_statement_in_tx(tx_state->tx, rstmt, ignored, false);
-                if (!status.ok()) { tx_state->failed = true; return status; }
-            }
+            status = restore_writes(*store_, tx_state->tx, tx_state->reader, tx_state->savepoints.back().writes);
+            tx_state->failed = !status.ok();
+            if (!status.ok()) return status;
+            schema_epoch_.fetch_add(1U, std::memory_order_release);
             out = {};
             return Status::Ok();
         }
@@ -1172,37 +1619,36 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         return Status::Ok();
     }
 
-    auto audit_action_target = [&](const sql::Statement &stmt, std::string &act, std::string &tgt) {
-        if (const auto *s = std::get_if<sql::Select>(&stmt)) { act = "SELECT"; tgt = s->table.text; }
-        else if (const auto *i = std::get_if<sql::Insert>(&stmt)) { act = "INSERT"; tgt = i->table.text; }
-        else if (const auto *u = std::get_if<sql::Update>(&stmt)) { act = "UPDATE"; tgt = u->table.text; }
-        else if (const auto *d = std::get_if<sql::Delete>(&stmt)) { act = "DELETE"; tgt = d->table.text; }
-        else if (const auto *c = std::get_if<sql::CreateTable>(&stmt)) { act = "CREATE_TABLE"; tgt = c->table.text; }
-        else if (const auto *dr = std::get_if<sql::DropTable>(&stmt)) { act = "DROP_TABLE"; tgt = dr->table.text; }
-        else { act = "SQL"; tgt = ""; }
-    };
+    {
+        MvccTransaction latest;
+        std::vector<framework::MvccRow> policy;
+        status = store_->begin(&latest);
+        if (status.ok()) status = store_->scan_prefix_page(latest, "__sys/gov/audit_policies/", {}, 1U, &policy);
+        if (!status.ok()) return record_and_return(status);
+        audited = !policy.empty();
+    }
+    const bool in_block = tx_state && tx_state->active;
+    const StatementContextScope context(
+        {audited ? &events : nullptr, tx_state ? &tx_state->sequence_values : nullptr, in_block, 0U});
 
-    if (tx_state && tx_state->active) {
+    if (in_block) {
         if (tx_state->failed) {
             return error(UGARIT_ERR_INVALID_ARG, "Current transaction is aborted; ROLLBACK or ROLLBACK TO SAVEPOINT required");
         }
+        if (std::holds_alternative<sql::VacuumStmt>(statement)) {
+            return record_and_return(error(UGARIT_ERR_INVALID_ARG, "VACUUM cannot run inside a transaction"));
+        }
         sql::QueryResult result;
         status = run_statement_in_tx(tx_state->tx, statement, result, false);
+        // Logged at once, because the transaction may be rolled back.
+        const auto logged = commit_audit_events_locked(session.username_, events, status.ok() ? "ALLOW" : "DENY");
+        if (status.ok()) status = logged;
+        if (status.ok()) status = flush_sequences_locked();
         if (!status.ok()) {
             tx_state->failed = true;
-            return status;
-        }
-        const bool is_mutating = !std::holds_alternative<sql::Select>(statement) &&
-                                 !std::holds_alternative<sql::Explain>(statement) &&
-                                 !std::holds_alternative<sql::ShowTables>(statement) &&
-                                 !std::holds_alternative<sql::ShowHealth>(statement);
-        if (is_mutating) {
-            tx_state->tx_log.emplace_back(input);
-        }
-        std::string act, tgt;
-        audit_action_target(statement, act, tgt);
-        if (tgt != "information_schema.audit_log") {
-            (void)append_audit_event_locked(tx_state->tx, session.username_, act, tgt, "ALLOW");
+            // Without a savepoint nothing can use the writes again.
+            if (tx_state->savepoints.empty()) store_->abort(tx_state->tx);
+            return record_and_return(status);
         }
         out = std::move(result);
         return record_and_return(Status::Ok());
@@ -1224,31 +1670,14 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     if (!status.ok()) return record_and_return(status);
     sql::QueryResult result;
     status = run_statement_in_tx(tx, statement, result, true);
-    std::string act, tgt;
-    audit_action_target(statement, act, tgt);
+    if (status.ok()) status = flush_sequences_locked();
+    if (status.ok()) status = append_audit_events_locked(tx, session.username_, events, "ALLOW");
+    if (status.ok()) status = store_->commit(tx);
     if (!status.ok()) {
         if (tx.is_active()) store_->abort(tx);
-        if (tgt != "information_schema.audit_log" &&
-            !std::holds_alternative<sql::CreateAuditPolicy>(statement) &&
-            !std::holds_alternative<sql::DropAuditPolicy>(statement)) {
-            MvccTransaction atx;
-            if (store_->begin(&atx).ok()) {
-                if (append_audit_event_locked(atx, session.username_, act, tgt, "DENY").ok()) {
-                    (void)store_->commit(atx);
-                } else {
-                    store_->abort(atx);
-                }
-            }
-        }
+        (void)commit_audit_events_locked(session.username_, events, "DENY");
         return record_and_return(status);
     }
-    if (tgt != "information_schema.audit_log" &&
-        !std::holds_alternative<sql::CreateAuditPolicy>(statement) &&
-        !std::holds_alternative<sql::DropAuditPolicy>(statement)) {
-        status = append_audit_event_locked(tx, session.username_, act, tgt, "ALLOW");
-        if (!status.ok()) { store_->abort(tx); return record_and_return(status); }
-    }
-    status = store_->commit(tx);
     if (status.ok()) {
         out = std::move(result);
         if (std::holds_alternative<sql::DropTable>(statement) ||
@@ -1299,14 +1728,18 @@ Status Database::call_routine_as(MvccTransaction &tx,
         sql::Statement parsed;
         auto st = sql::parse(stmt_sql, parsed);
         if (!st.ok()) return st;
-        const bool is_read = std::holds_alternative<sql::Select>(parsed) ||
-                             std::holds_alternative<sql::Explain>(parsed);
-        std::vector<RowAccess> stmt_accesses;
-        collect_row_accesses(parsed, stmt_accesses);
-        if (stmt_accesses.empty() && !is_read) {
+        if (!is_data_statement(parsed)) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Only SQL DML statements are permitted inside UgaritScript");
         }
-        if (!stmt_accesses.empty() && !eff_admin) {
+        std::vector<RowAccess> stmt_accesses;
+        if (!eff_admin || statement_context.audit) {
+            st = AccessCollector(*store_, tx, *catalog_, stmt_accesses).statement(parsed);
+            if (statement_context.audit) {
+                add_events(stmt_accesses, std::holds_alternative<sql::Explain>(parsed), *statement_context.audit);
+            }
+            if (!st.ok()) return st;
+        }
+        if (!eff_admin) {
             st = authorize_rows(*store_, tx, *catalog_, eff_user, stmt_accesses);
             if (!st.ok()) return st;
         }

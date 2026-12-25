@@ -511,6 +511,12 @@ struct ChangeRoutinePrivilege {
     bool revoke = false;
 };
 
+struct ChangeSequencePrivilege {
+    Name sequence;
+    Name role;
+    bool revoke = false;
+};
+
 using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select, Insert, RoutineSignature, DropRoutine,
                                CallRoutine, ChangeRoutinePrivilege, Update, Delete, CreateIndex, DropIndex, CreateUser,
                                CreateRole, ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole,
@@ -520,7 +526,8 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition,
                                PrepareStmt, ExecuteStmt, DeallocateStmt, AnalyzeTable, VacuumStmt, ShowHealth,
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
-                               CreateMaterializedView, RefreshMaterializedView, DropMaterializedView>;
+                               CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
+                               ChangeSequencePrivilege>;
 
 // Parses one statement. The output is replaced only on success.
 [[nodiscard]] framework::Status parse(std::string_view input, Statement &out);
