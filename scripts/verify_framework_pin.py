@@ -30,6 +30,7 @@ def resolve_framework_dir(root: str, configured_rel: str, override: str | None =
     if configured_rel:
         candidates.append(os.path.join(root, configured_rel))
     candidates.extend([
+        os.path.join(root, "..", "ugarit-framework"),
         os.path.join(root, "..", "Ugarit-Framwork"),
         os.path.join(root, "..", "IBS-Ugarit-Framwork"),
         os.path.join(root, "third_party", "Ugarit-Framwork"),

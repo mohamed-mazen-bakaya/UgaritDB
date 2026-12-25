@@ -65,6 +65,7 @@ endif()
 set(UGARIT_FRAMEWORK_DIR "" CACHE PATH "Path to Ugarit-Framwork source tree")
 if(NOT UGARIT_FRAMEWORK_DIR)
     foreach(_fw_candidate IN ITEMS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../ugarit-framework"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Ugarit-Framwork"
         "${CMAKE_CURRENT_SOURCE_DIR}/../IBS-Ugarit-Framwork"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Ugarit-Framwork")
