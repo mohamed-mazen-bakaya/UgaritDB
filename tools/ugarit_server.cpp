@@ -82,6 +82,8 @@ struct ServerOptions {
     std::uint32_t port = 0;
     std::uint32_t workers = 8;
     std::uint32_t queue_cap = 16;
+    std::uint32_t statement_timeout_s = 300;
+    std::uint32_t statement_memory_mb = 1024;
     fw::KeyStoreProtection ks_mode = fw::KeyStoreProtection::AUTO;
     ClientCertificateMode cert_mode = ClientCertificateMode::none;
 };
@@ -188,6 +190,16 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         } else if (key == "queue") {
             if (!parse_u32(val, opts.queue_cap)) {
                 std::cerr << "ERROR: invalid queue in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "statement_timeout_seconds") {
+            if (!parse_u32(val, opts.statement_timeout_s)) {
+                std::cerr << "ERROR: invalid statement_timeout_seconds in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "statement_memory_mb") {
+            if (!parse_u32(val, opts.statement_memory_mb)) {
+                std::cerr << "ERROR: invalid statement_memory_mb in config line " << line_no << '\n';
                 return false;
             }
         } else if (key == "keystore_mode") {
@@ -334,8 +346,10 @@ int usage() {
         << "  --port <n>                      TCP port (default: 0 = ephemeral)\n"
         << "  --client-ca <pem>               Optional CA for client certificates\n"
         << "  --client-cert-mode none|optional|required\n"
-        << "  --workers <n>                   Connection worker threads (default: 8)\n"
-        << "  --queue <n>                     Queued connections (default: 16)\n"
+        << "  --workers <n>                   Most sessions of logged-in clients (default: 8)\n"
+        << "  --queue <n>                     Most clients that log in or wait for a session (default: 16)\n"
+        << "  --statement-timeout-seconds <n> Longest run of one statement (default: 300, 0 = no limit)\n"
+        << "  --statement-memory-mb <n>       Most memory for the rows of one statement (default: 1024, 0 = no limit)\n"
         << "  --keystore-mode auto|dpapi|file0600\n"
         << "  --admin-password-file <path>    Read mode-0600 owner-only admin password file (POSIX/systemd)\n"
         << "  --admin-password-dpapi-file <p> Read DPAPI-encrypted admin password file (Windows)\n"
@@ -382,6 +396,8 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     DatabaseConfig db_cfg;
     db_cfg.data_dir = opts.data_dir;
     db_cfg.keystore_protection = opts.ks_mode;
+    db_cfg.statement_timeout = std::chrono::seconds(opts.statement_timeout_s);
+    db_cfg.max_statement_memory_bytes = static_cast<std::size_t>(opts.statement_memory_mb) * 1024U * 1024U;
     Database db;
     auto st = db.open(db_cfg);
     if (!st.ok()) {
@@ -561,6 +577,12 @@ int main(int argc, char **argv) {
         } else if (arg == "--queue") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, opts.queue_cap)) return usage();
+        } else if (arg == "--statement-timeout-seconds") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.statement_timeout_s)) return usage();
+        } else if (arg == "--statement-memory-mb") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.statement_memory_mb)) return usage();
         } else if (arg == "--keystore-mode") {
             std::string tmp;
             if (!need_val(tmp) || !parse_protection(tmp, opts.ks_mode)) return usage();

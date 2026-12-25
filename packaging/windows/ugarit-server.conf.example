@@ -19,6 +19,10 @@ admin_password_dpapi_file = C:\ProgramData\Ugarit-DBMS\config\admin.dpapi
 # Keystore protection: auto | dpapi | file0600
 keystore_mode = dpapi
 
-# Connection pool bounds
+# Most sessions of logged-in clients, and most clients that log in or wait for one
 workers = 8
 queue = 16
+
+# Longest run (seconds) and most memory (MiB) of one statement, 0 = no limit
+statement_timeout_seconds = 300
+statement_memory_mb = 1024

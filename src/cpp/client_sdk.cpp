@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -284,8 +285,16 @@ struct ugarit_client {
         std::array<std::uint8_t, UGARIT_WIRE_HEADER_BYTES> hdr{};
         const ugarit_wire_header_t h{kWireVersion, type, static_cast<std::uint32_t>(payload.size())};
         if (ugarit_wire_encode_header(&h, hdr.data()) != UGARIT_OK) return false;
+        // The header leaves with the first bytes of the payload. In a packet of
+        // its own it would delay the rest until the server acknowledges it.
         const auto deadline = Clock::now() + io_timeout;
-        return write_all(hdr, deadline) && write_all(payload, deadline);
+        constexpr std::size_t first_record = 16384U;
+        const auto first = payload.first(std::min(payload.size(), first_record - hdr.size()));
+        std::vector<std::uint8_t> record(hdr.begin(), hdr.end());
+        record.insert(record.end(), first.begin(), first.end());
+        const bool sent = write_all(record, deadline) && write_all(payload.subspan(first.size()), deadline);
+        ugarit_crypto_cleanse(record.data(), record.size());
+        return sent;
     }
 
     bool send_text(std::uint16_t type, std::string_view text) {
@@ -357,6 +366,8 @@ ugarit_status_t connect_socket(const char *host, std::uint16_t port, std::chrono
         if constexpr (sizeof(NativeSocket) > sizeof(int)) {
             if (s.get() > static_cast<NativeSocket>(std::numeric_limits<int>::max())) continue;
         }
+        const int no_delay = 1;
+        (void)setsockopt(s.get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&no_delay), sizeof(no_delay));
         out_sock.reset(s.release());
         return UGARIT_OK;
     }

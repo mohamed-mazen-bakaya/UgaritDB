@@ -100,14 +100,16 @@ def expect_denied(connection):
         assert 12 + mlen == len(body)
 
 
-def check_admission_queue(port, cert):
+def check_admission(client, port, cert, password):
+    """Clients that do not log in lose their place, sessions keep theirs."""
     context = context_for(cert)
-    with connect(context, port), connect(context, port):
-        with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT):
+    with client_connection(client, port, cert, password):
+        with connect(context, port) as first, socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT):
             try:
-                with connect(context, port):
-                    raise AssertionError("Listener exceeded two workers and one queued connection")
+                assert first.recv(1) == b"", "Listener exceeded one connection without a login"
             except (ssl.SSLError, ConnectionError):
+                pass
+            with client_connection(client, port, cert, password):
                 pass
 
 
@@ -294,8 +296,7 @@ def main(executable, client, mode="loopback"):
                     check_deployment(address, port, cert, server, client, credential, wrong_eku)
                 else:
                     check_tls(port, cert)
-                    check_admission_queue(port, cert)
-                    # Join the saturated worker pool before exercising SQL on a fresh listener.
+                    check_admission(client, port, cert, "fixture-only server reader")
                     server.stdin.write("restart\n")
                     server.stdin.flush()
                     check_queries(int(server.stdout.readline()), cert, server, client)

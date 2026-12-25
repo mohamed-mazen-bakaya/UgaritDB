@@ -20,8 +20,8 @@ struct TlsServerConfig {
     std::string certificate_file;
     std::string private_key_file;
     std::uint16_t port = 0; // Zero requests an available port.
-    std::size_t connection_workers = 8;
-    std::size_t queued_connections = 16;
+    std::size_t connection_workers = 8;  // Most sessions of logged-in clients
+    std::size_t queued_connections = 16; // Most clients that log in or wait for a session
     std::chrono::seconds io_timeout{30};
     std::chrono::seconds session_timeout{0}; // Optional absolute lifetime.
     std::chrono::seconds handshake_timeout{10};
