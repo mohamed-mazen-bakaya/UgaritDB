@@ -33,8 +33,7 @@ struct Fixture {
     Database db;
     SqlSession admin;
 
-    Fixture() {
-        DatabaseConfig cfg;
+    explicit Fixture(DatabaseConfig cfg = {}) {
         cfg.data_dir = "/audit";
         cfg.filesystem = &fs;
         cfg.keystore_protection = fw::KeyStoreProtection::FILE_0600;

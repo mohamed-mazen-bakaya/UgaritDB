@@ -3,8 +3,12 @@
 // State of the statement that this thread runs for a session. Routines and
 // triggers run on the same thread, so the SQL inside them sees it too.
 
+#include "ugarit/framework/status.hpp"
+
+#include <chrono>
 #include <cstdint>
 #include <string>
+#include <variant>
 #include <unordered_map>
 #include <vector>
 
@@ -41,5 +45,86 @@ public:
 private:
     StatementContext previous_;
 };
+
+// Time and memory that the statement of this thread may still use. Work without
+// a statement, such as maintenance, has no limits.
+struct StatementLimits {
+    using Clock = std::chrono::steady_clock;
+
+    Clock::time_point deadline = Clock::time_point::max();
+    std::size_t max_memory = 0U; // 0 = unlimited
+    std::size_t memory = 0U;     // Estimated size of the rows and texts it holds
+    std::uint32_t checks = 0U;
+
+    [[nodiscard]] bool out_of_time() const {
+        return deadline != Clock::time_point::max() && Clock::now() >= deadline;
+    }
+
+    // Reads the clock on every 256th call only.
+    [[nodiscard]] framework::Status check() {
+        return (++checks & 255U) == 0U ? check_now() : framework::Status::Ok();
+    }
+
+    [[nodiscard]] framework::Status check_now() const {
+        if (!out_of_time()) return framework::Status::Ok();
+        return framework::Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, framework::StatusDetail::NONE,
+                                        "Statement stopped at its time limit");
+    }
+
+    [[nodiscard]] framework::Status charge(std::size_t bytes) {
+        memory += bytes;
+        if (max_memory != 0U && memory > max_memory) {
+            return framework::Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, framework::StatusDetail::NONE,
+                                            "Statement needs more memory than its limit of " +
+                                                std::to_string(max_memory) + " bytes");
+        }
+        return check();
+    }
+};
+
+inline thread_local StatementLimits statement_limits;
+
+class StatementLimitsScope {
+public:
+    explicit StatementLimitsScope(StatementLimits next) : previous_(statement_limits) { statement_limits = next; }
+    ~StatementLimitsScope() { statement_limits = previous_; }
+    StatementLimitsScope(const StatementLimitsScope &) = delete;
+    StatementLimitsScope &operator=(const StatementLimitsScope &) = delete;
+
+private:
+    StatementLimits previous_;
+};
+
+// Gives back at its end the memory that was charged inside it.
+class MemoryScope {
+public:
+    MemoryScope() : before_(statement_limits.memory) {}
+    ~MemoryScope() { statement_limits.memory = before_ + kept_; }
+    MemoryScope(const MemoryScope &) = delete;
+    MemoryScope &operator=(const MemoryScope &) = delete;
+
+    // What outlives the scope, such as a result.
+    void keep(std::size_t bytes) { kept_ = bytes; }
+
+private:
+    std::size_t before_;
+    std::size_t kept_ = 0U;
+};
+
+template <typename Row>
+[[nodiscard]] std::size_t row_bytes(const Row &row) {
+    std::size_t bytes = sizeof(Row) + row.size() * sizeof(typename Row::value_type);
+    for (const auto &value : row) {
+        if (const auto *text = std::get_if<std::string>(&value)) bytes += text->size();
+    }
+    return bytes;
+}
+
+template <typename Rows>
+[[nodiscard]] std::size_t rows_bytes(const Rows &rows) {
+    std::size_t bytes = 0;
+    for (const auto &row : rows) bytes += row_bytes(row);
+    return bytes;
+}
 
 } // namespace ugarit::dbms

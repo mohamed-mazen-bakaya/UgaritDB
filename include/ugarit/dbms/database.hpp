@@ -15,6 +15,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -63,6 +64,8 @@ struct DatabaseConfig {
     std::size_t provisioning_queue_capacity = 16;
     std::uint64_t slow_query_threshold_ms = 100U;
     std::size_t max_query_rows = 0U; // 0 = unlimited (Resource Governor)
+    std::chrono::milliseconds statement_timeout{0}; // 0 = unlimited
+    std::size_t max_statement_memory_bytes = 0U;    // 0 = unlimited; an estimate of the rows held
 };
 
 struct DatabaseOpenInfo {
@@ -415,6 +418,8 @@ private:
     mutable sql::SqlPlanCache plan_cache_{256U};
     std::atomic<std::uint64_t> schema_epoch_{1U};
     std::size_t max_query_rows_ = 0U;
+    std::chrono::milliseconds statement_timeout_{0};
+    std::size_t max_statement_memory_bytes_ = 0U;
 
     std::mutex audit_mu_;
     std::uint64_t last_audit_seq_ = 0; // Zero until the log has been read

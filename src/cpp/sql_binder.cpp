@@ -315,6 +315,13 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
     return false;
 }
 
+// What a qualifier names: an alias, or else the table behind one.
+std::string BoundSource::*source_naming(const std::vector<BoundSource> &sources, const std::optional<Name> &qualifier) {
+    const bool alias = qualifier && std::any_of(sources.begin(), sources.end(),
+                                                [&](const auto &source) { return source.alias == qualifier->text; });
+    return alias ? &BoundSource::alias : &BoundSource::name;
+}
+
 Status resolve_source_column(const std::vector<BoundSource> &local_sources,
                              const std::vector<BoundSource> *outer_sources,
                              const std::optional<Name> &qualifier,
@@ -322,10 +329,9 @@ Status resolve_source_column(const std::vector<BoundSource> &local_sources,
                              BoundColumnRef &out_ref) {
     auto search_in = [&](const std::vector<BoundSource> &srcs, bool is_outer) -> int {
         int matches = 0;
+        const auto source = source_naming(srcs, qualifier);
         for (const auto &s : srcs) {
-            if (qualifier) {
-                if (s.alias != qualifier->text && s.name != qualifier->text) continue;
-            }
+            if (qualifier && s.*source != qualifier->text) continue;
             for (const auto &c : s.columns) {
                 if (c.name == col_name.text) {
                     out_ref = BoundColumnRef{s.alias, c.name, c.type, is_outer};
@@ -818,8 +824,9 @@ Status bind_query(const Select &select,
             const auto &item = select.items[idx];
             if (item.is_star) {
                 bool matched_src = false;
+                const auto source = source_naming(local_sources, item.qualifier);
                 for (const auto &s : local_sources) {
-                    if (!item.qualifier || s.alias == item.qualifier->text || s.name == item.qualifier->text) {
+                    if (!item.qualifier || s.*source == item.qualifier->text) {
                         result.output_columns.insert(result.output_columns.end(), s.columns.begin(), s.columns.end());
                         matched_src = true;
                     }

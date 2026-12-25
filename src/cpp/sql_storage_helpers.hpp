@@ -3,6 +3,7 @@
 // Shared internal helpers for SQL storage engines (row and column).
 // Not part of public API.
 
+#include "statement_context.hpp"
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/framework/mvcc.hpp"
 #include "ugarit/framework/status.hpp"
@@ -103,6 +104,8 @@ inline Status visit_prefix(const MvccStore &store, const MvccTransaction &tx,
         if (!status.ok() || page.empty()) return status;
         after = page.back().key;
         for (auto &row : page) {
+            status = statement_limits.check();
+            if (!status.ok()) return status;
             status = visit(std::move(row), done);
             if (!status.ok() || done) return status;
         }

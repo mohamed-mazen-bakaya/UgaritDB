@@ -8,6 +8,8 @@
 #include "sql_dependencies.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_table_meta.hpp"
+#include "statement_context.hpp"
+#include "text_functions.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +23,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -153,21 +156,29 @@ struct CombinedCol {
     sql::ColumnExtDef ext_def{};
 };
 
+bool is_source_alias(const std::vector<CombinedCol> &cols, const std::string &name) {
+    return std::ranges::any_of(cols, [&](const auto &col) { return col.source_alias == name; });
+}
+
 Status resolve_combined_column(const std::vector<CombinedCol> &cols,
                                const std::optional<sql::Name> &qualifier,
                                const sql::Name &name,
                                std::size_t &out_idx) {
+    const auto find = [&](std::string CombinedCol::*source, std::optional<std::size_t> &match) {
+        for (std::size_t i = 0; i < cols.size(); ++i) {
+            if (cols[i].def.name != name.text || (qualifier && cols[i].*source != qualifier->text)) continue;
+            if (match) return error(UGARIT_ERR_INVALID_ARG, "Ambiguous column reference: " + name.text);
+            match = i;
+        }
+        return Status::Ok();
+    };
     std::optional<std::size_t> match;
-    for (std::size_t i = 0; i < cols.size(); ++i) {
-        if (cols[i].def.name != name.text) continue;
-        if (qualifier) {
-            if (cols[i].source_alias != qualifier->text && cols[i].source_table != qualifier->text) continue;
-        }
-        if (match) {
-            return error(UGARIT_ERR_INVALID_ARG, "Ambiguous column reference: " + name.text);
-        }
-        match = i;
+    auto status = find(&CombinedCol::source_alias, match);
+    // The name of a table with an alias also works, unless it is an alias itself.
+    if (status.ok() && !match && qualifier && !is_source_alias(cols, qualifier->text)) {
+        status = find(&CombinedCol::source_table, match);
     }
+    if (!status.ok()) return status;
     if (!match) {
         return error(UGARIT_ERR_NOT_FOUND, "Unknown column " + name.text);
     }
@@ -239,29 +250,6 @@ int compare_values_order(const Value &a, const Value &b) {
     const int c = compare_values(a, b, st);
     if (st.ok()) return c;
     return value_key(a) < value_key(b) ? -1 : (value_key(a) > value_key(b) ? 1 : 0);
-}
-
-bool like_match(std::string_view text, std::string_view pattern) {
-    std::size_t ti = 0;
-    std::size_t pi = 0;
-    std::size_t star_pi = std::string_view::npos;
-    std::size_t star_ti = 0;
-    while (ti < text.size()) {
-        if (pi < pattern.size() && (pattern[pi] == '_' || pattern[pi] == text[ti])) {
-            ++ti;
-            ++pi;
-        } else if (pi < pattern.size() && pattern[pi] == '%') {
-            star_pi = pi++;
-            star_ti = ti;
-        } else if (star_pi != std::string_view::npos) {
-            pi = star_pi + 1;
-            ti = ++star_ti;
-        } else {
-            return false;
-        }
-    }
-    while (pi < pattern.size() && pattern[pi] == '%') ++pi;
-    return pi == pattern.size();
 }
 
 std::string to_sql_string(const Value &v) {
@@ -521,7 +509,7 @@ std::string default_agg_name(const SelectItem &item) {
     return item.column.text;
 }
 
-using CteEnv = std::unordered_map<std::string, TableSource>;
+using CteEnv = std::unordered_map<std::string, std::shared_ptr<const TableSource>>;
 
 struct EvalScope {
     const std::vector<CombinedCol> *cols = nullptr;
@@ -583,19 +571,13 @@ Status eval_builtin_scalar(QueryContext &qctx,
     if (fn == "length" || fn == "char_length") {
         if (args.size() != 1) return error(UGARIT_ERR_INVALID_ARG, "LENGTH requires 1 argument");
         if (is_null_val(args[0])) { out = std::monostate{}; return Status::Ok(); }
-        out = static_cast<std::int64_t>(to_sql_string(args[0]).size());
+        out = text::length(to_sql_string(args[0]));
         return Status::Ok();
     }
     if (fn == "upper" || fn == "ucase" || fn == "lower" || fn == "lcase") {
         if (args.size() != 1) return error(UGARIT_ERR_INVALID_ARG, fn + " requires 1 argument");
         if (is_null_val(args[0])) { out = std::monostate{}; return Status::Ok(); }
-        std::string s = to_sql_string(args[0]);
-        const bool up = (fn == "upper" || fn == "ucase");
-        for (char &c : s) {
-            c = static_cast<char>(up ? std::toupper(static_cast<unsigned char>(c))
-                                     : std::tolower(static_cast<unsigned char>(c)));
-        }
-        out = std::move(s);
+        out = text::change_case(to_sql_string(args[0]), fn.front() == 'u');
         return Status::Ok();
     }
     if (fn == "trim" || fn == "ltrim" || fn == "rtrim") {
@@ -624,13 +606,11 @@ Status eval_builtin_scalar(QueryContext &qctx,
         std::int64_t pos1 = 1;
         auto st = to_int64(args[1], pos1);
         if (!st.ok()) return st;
-        std::size_t idx0 = (pos1 <= 1) ? 0U : static_cast<std::size_t>(pos1 - 1);
-        if (idx0 >= s.size()) { out = std::string{}; return Status::Ok(); }
-        if (args.size() == 2) { out = s.substr(idx0); return Status::Ok(); }
+        if (args.size() == 2) { out = text::substr(s, pos1); return Status::Ok(); }
         std::int64_t len = 0;
         st = to_int64(args[2], len);
         if (!st.ok()) return st;
-        out = (len <= 0) ? std::string{} : s.substr(idx0, static_cast<std::size_t>(len));
+        out = text::substr(s, pos1, len);
         return Status::Ok();
     }
     if (fn == "replace") {
@@ -639,26 +619,17 @@ Status eval_builtin_scalar(QueryContext &qctx,
             out = std::monostate{};
             return Status::Ok();
         }
-        std::string s = to_sql_string(args[0]);
-        const std::string from = to_sql_string(args[1]);
-        const std::string to = to_sql_string(args[2]);
-        if (!from.empty()) {
-            std::size_t pos = 0;
-            while ((pos = s.find(from, pos)) != std::string::npos) {
-                s.replace(pos, from.size(), to);
-                pos += to.size();
-            }
-        }
-        out = std::move(s);
-        return Status::Ok();
+        std::string res;
+        const auto st = text::replace(to_sql_string(args[0]), to_sql_string(args[1]), to_sql_string(args[2]), res);
+        if (st.ok()) out = std::move(res);
+        return st;
     }
     if (fn == "instr" || fn == "strpos") {
         if (args.size() != 2) return error(UGARIT_ERR_INVALID_ARG, fn + " requires 2 arguments");
         if (is_null_val(args[0]) || is_null_val(args[1])) { out = std::monostate{}; return Status::Ok(); }
         const std::string s = to_sql_string(args[0]);
         const std::string sub = to_sql_string(args[1]);
-        const auto pos = s.find(sub);
-        out = (pos == std::string::npos) ? std::int64_t{0} : static_cast<std::int64_t>(pos + 1);
+        out = text::position(s, sub);
         return Status::Ok();
     }
     if (fn == "left" || fn == "right") {
@@ -668,15 +639,15 @@ Status eval_builtin_scalar(QueryContext &qctx,
         std::int64_t n = 0;
         auto st = to_int64(args[1], n);
         if (!st.ok()) return st;
-        if (n <= 0) { out = std::string{}; return Status::Ok(); }
-        const std::size_t len = std::min<std::size_t>(s.size(), static_cast<std::size_t>(n));
-        out = (fn == "left") ? s.substr(0, len) : s.substr(s.size() - len);
+        out = (fn == "left") ? text::left(s, n) : text::right(s, n);
         return Status::Ok();
     }
     if (fn == "concat") {
         std::string res;
         for (const auto &a : args) {
-            if (!is_null_val(a)) res += to_sql_string(a);
+            if (is_null_val(a)) continue;
+            const auto st = text::append(res, to_sql_string(a));
+            if (!st.ok()) return st;
         }
         out = std::move(res);
         return Status::Ok();
@@ -689,9 +660,10 @@ Status eval_builtin_scalar(QueryContext &qctx,
         bool first = true;
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (is_null_val(args[i])) continue;
-            if (!first) res += sep;
+            auto st = first ? Status::Ok() : text::append(res, sep);
+            if (st.ok()) st = text::append(res, to_sql_string(args[i]));
+            if (!st.ok()) return st;
             first = false;
-            res += to_sql_string(args[i]);
         }
         out = std::move(res);
         return Status::Ok();
@@ -699,9 +671,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
     if (fn == "reverse") {
         if (args.size() != 1) return error(UGARIT_ERR_INVALID_ARG, "REVERSE requires 1 argument");
         if (is_null_val(args[0])) { out = std::monostate{}; return Status::Ok(); }
-        std::string s = to_sql_string(args[0]);
-        std::reverse(s.begin(), s.end());
-        out = std::move(s);
+        out = text::reverse(to_sql_string(args[0]));
         return Status::Ok();
     }
     if (fn == "lpad" || fn == "rpad") {
@@ -715,15 +685,10 @@ Status eval_builtin_scalar(QueryContext &qctx,
         auto st = to_int64(args[1], target);
         if (!st.ok()) return st;
         const std::string pad = (args.size() == 3) ? to_sql_string(args[2]) : " ";
-        if (target <= 0) { out = std::string{}; return Status::Ok(); }
-        const auto tlen = static_cast<std::size_t>(target);
-        if (s.size() >= tlen) { out = s.substr(0, tlen); return Status::Ok(); }
-        if (pad.empty()) { out = s; return Status::Ok(); }
-        std::string extra;
-        while (extra.size() + s.size() < tlen) extra += pad;
-        extra.resize(tlen - s.size());
-        out = (fn == "lpad") ? (extra + s) : (s + extra);
-        return Status::Ok();
+        std::string res;
+        st = text::pad(s, target, pad, fn == "lpad", res);
+        if (st.ok()) out = std::move(res);
+        return st;
     }
     if (fn == "repeat") {
         if (args.size() != 2) return error(UGARIT_ERR_INVALID_ARG, "REPEAT requires 2 arguments");
@@ -734,9 +699,9 @@ Status eval_builtin_scalar(QueryContext &qctx,
         if (!st.ok()) return st;
         if (n < 0 || n > 100000) return error(UGARIT_ERR_INVALID_ARG, "REPEAT count out of range");
         std::string res;
-        for (std::int64_t i = 0; i < n; ++i) res += s;
-        out = std::move(res);
-        return Status::Ok();
+        st = text::repeat(s, n, res);
+        if (st.ok()) out = std::move(res);
+        return st;
     }
     if (fn == "ascii") {
         if (args.size() != 1) return error(UGARIT_ERR_INVALID_ARG, "ASCII requires 1 argument");
@@ -1146,6 +1111,7 @@ Status eval_expr(QueryContext &qctx,
                  Value &out) {
     const RecursionScope recursion(evaluation_depth, max_evaluation_depth);
     if (!recursion.within_limit()) return error(UGARIT_ERR_LIMIT_EXCEEDED, "Expression evaluation depth exceeded");
+    if (auto limit = statement_limits.check(); !limit.ok()) return limit;
     if (scope.agg_values) {
         const auto it = scope.agg_values->find(&expr);
         if (it != scope.agg_values->end()) {
@@ -1244,8 +1210,10 @@ Status eval_expr(QueryContext &qctx,
         if (is_null_val(lv) || is_null_val(rv)) { out = std::monostate{}; return Status::Ok(); }
 
         if (expr.binary_op == BinaryOp::Concat) {
-            out = to_sql_string(lv) + to_sql_string(rv);
-            return Status::Ok();
+            std::string res;
+            st = text::concat(to_sql_string(lv), to_sql_string(rv), res);
+            if (st.ok()) out = std::move(res);
+            return st;
         }
         // Check if either operand is a DECIMAL column for exact scaled arithmetic/comparison
         auto find_dec = [&](const Expr *e, std::uint8_t &p, std::uint8_t &s) -> bool {
@@ -1343,7 +1311,7 @@ Status eval_expr(QueryContext &qctx,
         st = eval_expr(qctx, scope, *expr.rhs, depth, rv);
         if (!st.ok()) return st;
         if (is_null_val(lv) || is_null_val(rv)) { out = std::monostate{}; return Status::Ok(); }
-        const bool m = like_match(to_sql_string(lv), to_sql_string(rv));
+        const bool m = text::like(to_sql_string(lv), to_sql_string(rv));
         out = expr.negated ? !m : m;
         return Status::Ok();
     }
@@ -1393,6 +1361,7 @@ Status eval_expr(QueryContext &qctx,
         Value lv;
         auto st = eval_expr(qctx, scope, *expr.lhs, depth, lv);
         if (!st.ok()) return st;
+        const MemoryScope memory;
         QueryResult sub_res;
         st = execute_select_internal(qctx, *expr.subquery, &scope, depth + 1, sub_res);
         if (!st.ok()) return st;
@@ -1418,6 +1387,7 @@ Status eval_expr(QueryContext &qctx,
         return Status::Ok();
     }
     case Expr::Kind::Exists: {
+        const MemoryScope memory;
         QueryResult sub_res;
         auto st = execute_select_internal(qctx, *expr.subquery, &scope, depth + 1, sub_res);
         if (!st.ok()) return st;
@@ -1425,6 +1395,7 @@ Status eval_expr(QueryContext &qctx,
         return Status::Ok();
     }
     case Expr::Kind::ScalarSubquery: {
+        const MemoryScope memory;
         QueryResult sub_res;
         auto st = execute_select_internal(qctx, *expr.subquery, &scope, depth + 1, sub_res);
         if (!st.ok()) return st;
@@ -1642,9 +1613,9 @@ Status load_table_source(QueryContext &qctx,
     }
 
     if (const auto cte_it = qctx.cte_env.find(tname.text); cte_it != qctx.cte_env.end()) {
-        src = cte_it->second;
+        src = *cte_it->second;
         src.alias = alias_opt ? alias_opt->text : tname.text;
-        return Status::Ok();
+        return statement_limits.charge(rows_bytes(src.rows));
     }
 
     if (tname.text.starts_with("information_schema.")) {
@@ -1694,6 +1665,8 @@ Status load_table_source(QueryContext &qctx,
         src.rows.reserve(exported.size());
         for (auto &[rid, cells] : exported) {
             (void)rid;
+            st = statement_limits.charge(row_bytes(cells));
+            if (!st.ok()) return st;
             src.rows.push_back(std::move(cells));
         }
     } else {
@@ -1710,6 +1683,8 @@ Status load_table_source(QueryContext &qctx,
                 if (!decode_row_record(r.value, src.schema, cells)) {
                     return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + src.table_name);
                 }
+                st = statement_limits.charge(row_bytes(cells));
+                if (!st.ok()) return st;
                 src.rows.push_back(std::move(cells));
             }
             if (page.size() < 64U) break;
@@ -2149,7 +2124,7 @@ Status execute_select_single(QueryContext &qctx,
             }
             src.rows = std::move(cte_res.rows);
             src.is_cte = true;
-            local_ctes[cte.name.text] = std::move(src);
+            local_ctes[cte.name.text] = std::make_shared<const TableSource>(std::move(src));
         } else {
             Select anchor = *cte.query;
             anchor.unions.clear();
@@ -2197,7 +2172,7 @@ Status execute_select_single(QueryContext &qctx,
                     work_src.schema = acc.schema;
                     work_src.is_cte = true;
                     work_src.rows = std::move(working);
-                    local_ctes[cte.name.text] = std::move(work_src);
+                    local_ctes[cte.name.text] = std::make_shared<const TableSource>(std::move(work_src));
                     QueryResult step_res;
                     st = execute_select_internal(local_ctx, rec_term, outer, depth + 1, step_res);
                     if (!st.ok()) return st;
@@ -2206,6 +2181,8 @@ Status execute_select_single(QueryContext &qctx,
                     }
                     working.clear();
                     for (auto &r : step_res.rows) {
+                        st = statement_limits.charge(row_bytes(r));
+                        if (!st.ok()) return st;
                         if (!is_union_all && !seen.insert(row_key_signature(r)).second) continue;
                         acc.rows.push_back(r);
                         working.push_back(std::move(r));
@@ -2218,7 +2195,7 @@ Status execute_select_single(QueryContext &qctx,
                 }
             }
             acc.is_cte = true;
-            local_ctes[cte.name.text] = std::move(acc);
+            local_ctes[cte.name.text] = std::make_shared<const TableSource>(std::move(acc));
         }
     }
 
@@ -2228,6 +2205,7 @@ Status execute_select_single(QueryContext &qctx,
     if (!select.has_from) {
         joined_rows.emplace_back();
     } else {
+        const auto before_from = statement_limits.memory;
         TableSource left;
         status = load_table_source(local_ctx, select.table, select.table_alias, select.from_subquery, outer, depth, left);
         if (!status.ok()) return status;
@@ -2238,6 +2216,8 @@ Status execute_select_single(QueryContext &qctx,
         joined_rows = std::move(left.rows);
 
         for (const auto &jc : select.joins) {
+            // After a join only its result stays in memory.
+            std::size_t next_bytes = 0;
             TableSource right;
             status = load_table_source(local_ctx, jc.table, jc.alias, jc.derived_subquery, outer, depth, right);
             if (!status.ok()) return status;
@@ -2261,6 +2241,12 @@ Status execute_select_single(QueryContext &qctx,
             }
 
             std::vector<std::vector<Value>> next_rows;
+            const auto add_row = [&](std::vector<Value> &&row) {
+                const auto bytes = row_bytes(row);
+                next_bytes += bytes;
+                next_rows.push_back(std::move(row));
+                return statement_limits.charge(bytes);
+            };
             if (jc.kind == JoinKind::Cross) {
                 if (!joined_rows.empty() && right.rows.size() > max_rows_for_width / joined_rows.size()) {
                     return error(UGARIT_ERR_LIMIT_EXCEEDED,
@@ -2274,7 +2260,8 @@ Status execute_select_single(QueryContext &qctx,
                         row.reserve(out_width);
                         row.insert(row.end(), lrow.begin(), lrow.end());
                         row.insert(row.end(), rrow.begin(), rrow.end());
-                        next_rows.push_back(std::move(row));
+                        status = add_row(std::move(row));
+                        if (!status.ok()) return status;
                     }
                 }
             } else {
@@ -2359,13 +2346,15 @@ Status execute_select_single(QueryContext &qctx,
                                     for (std::size_t ri = hit->second.first; ri != kNone; ri = next_row[ri]) {
                                         if (next_row[ri] == kNone) {
                                             lrow.insert(lrow.end(), right.rows[ri].begin(), right.rows[ri].end());
-                                            next_rows.push_back(std::move(lrow));
+                                            status = add_row(std::move(lrow));
+                                            if (!status.ok()) return status;
                                         } else {
                                             std::vector<Value> row;
                                             row.reserve(out_width);
                                             row.insert(row.end(), lrow.begin(), lrow.end());
                                             row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
-                                            next_rows.push_back(std::move(row));
+                                            status = add_row(std::move(row));
+                                            if (!status.ok()) return status;
                                         }
                                         matched_any = true;
                                         right_matched[ri] = true;
@@ -2376,7 +2365,8 @@ Status execute_select_single(QueryContext &qctx,
                                 status = ensure_join_budget(next_rows.size() + 1U);
                                 if (!status.ok()) return status;
                                 lrow.resize(out_width, std::monostate{});
-                                next_rows.push_back(std::move(lrow));
+                                status = add_row(std::move(lrow));
+                                if (!status.ok()) return status;
                             }
                         }
                     } else {
@@ -2406,13 +2396,15 @@ Status execute_select_single(QueryContext &qctx,
                                         const auto ri = matches[mi];
                                         if (mi + 1U == matches.size()) {
                                             lrow.insert(lrow.end(), right.rows[ri].begin(), right.rows[ri].end());
-                                            next_rows.push_back(std::move(lrow));
+                                            status = add_row(std::move(lrow));
+                                            if (!status.ok()) return status;
                                         } else {
                                             std::vector<Value> row;
                                             row.reserve(out_width);
                                             row.insert(row.end(), lrow.begin(), lrow.end());
                                             row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
-                                            next_rows.push_back(std::move(row));
+                                            status = add_row(std::move(row));
+                                            if (!status.ok()) return status;
                                         }
                                         matched_any = true;
                                         right_matched[ri] = true;
@@ -2423,7 +2415,8 @@ Status execute_select_single(QueryContext &qctx,
                                 status = ensure_join_budget(next_rows.size() + 1U);
                                 if (!status.ok()) return status;
                                 lrow.resize(out_width, std::monostate{});
-                                next_rows.push_back(std::move(lrow));
+                                status = add_row(std::move(lrow));
+                                if (!status.ok()) return status;
                             }
                         }
                     }
@@ -2436,7 +2429,8 @@ Status execute_select_single(QueryContext &qctx,
                             row.reserve(out_width);
                             row.resize(left_width, std::monostate{});
                             row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
-                            next_rows.push_back(std::move(row));
+                            status = add_row(std::move(row));
+                            if (!status.ok()) return status;
                         }
                     }
                 } else {
@@ -2456,7 +2450,8 @@ Status execute_select_single(QueryContext &qctx,
                             if (!is_null_val(cond) && to_bool(cond, b).ok() && b) {
                                 status = ensure_join_budget(next_rows.size() + 1U);
                                 if (!status.ok()) return status;
-                                next_rows.push_back(std::move(candidate));
+                                status = add_row(std::move(candidate));
+                                if (!status.ok()) return status;
                                 matched_any = true;
                                 right_matched[ri] = true;
                             }
@@ -2465,7 +2460,8 @@ Status execute_select_single(QueryContext &qctx,
                             status = ensure_join_budget(next_rows.size() + 1U);
                             if (!status.ok()) return status;
                             lrow.resize(out_width, std::monostate{});
-                            next_rows.push_back(std::move(lrow));
+                            status = add_row(std::move(lrow));
+                            if (!status.ok()) return status;
                         }
                     }
                     if (jc.kind == JoinKind::Right || jc.kind == JoinKind::Full) {
@@ -2477,12 +2473,14 @@ Status execute_select_single(QueryContext &qctx,
                             row.reserve(out_width);
                             row.resize(left_width, std::monostate{});
                             row.insert(row.end(), right.rows[ri].begin(), right.rows[ri].end());
-                            next_rows.push_back(std::move(row));
+                            status = add_row(std::move(row));
+                            if (!status.ok()) return status;
                         }
                     }
                 }
             }
             joined_rows = std::move(next_rows);
+            statement_limits.memory = before_from + next_bytes;
         }
     }
 
@@ -2589,11 +2587,10 @@ Status execute_select_single(QueryContext &qctx,
         for (const auto &item : select.items) {
             if (item.is_star) {
                 bool any = false;
+                const auto source = item.qualifier && is_source_alias(combined_cols, item.qualifier->text)
+                                        ? &CombinedCol::source_alias : &CombinedCol::source_table;
                 for (std::size_t i = 0; i < combined_cols.size(); ++i) {
-                    if (item.qualifier && combined_cols[i].source_alias != item.qualifier->text &&
-                        combined_cols[i].source_table != item.qualifier->text) {
-                        continue;
-                    }
+                    if (item.qualifier && combined_cols[i].*source != item.qualifier->text) continue;
                     any = true;
                     OutItem oi;
                     oi.source_alias = combined_cols[i].source_alias;
@@ -2659,6 +2656,8 @@ Status execute_select_single(QueryContext &qctx,
                 gkey += value_key(gv);
                 gkey.push_back('\x1f');
             }
+            status = statement_limits.charge(sizeof(std::size_t) + (group_index.contains(gkey) ? 0U : 160U + 2U * gkey.size()));
+            if (!status.ok()) return status;
             auto [it, inserted] = group_index.emplace(std::move(gkey), groups.size());
             if (inserted) groups.emplace_back();
             groups[it->second].push_back(row_i);
@@ -2708,7 +2707,12 @@ Status execute_select_single(QueryContext &qctx,
                     status = eval_expr(local_ctx, sc, *ae->args[0], depth, v);
                     if (!status.ok()) return status;
                     if (is_null_val(v)) continue;
-                    if (ae->distinct && !distinct_keys.insert(value_key(v)).second) continue;
+                    if (ae->distinct) {
+                        auto key = value_key(v);
+                        status = statement_limits.charge(64U + key.size());
+                        if (!status.ok()) return status;
+                        if (!distinct_keys.insert(std::move(key)).second) continue;
+                    }
                     ++cnt;
                     if (is_dec_agg) {
                         sql_meta::i128 dv = 0;
@@ -2782,6 +2786,8 @@ Status execute_select_single(QueryContext &qctx,
                 if (!status.ok()) return status;
                 prow.push_back(std::move(pv));
             }
+            status = statement_limits.charge(row_bytes(prow));
+            if (!status.ok()) return status;
             projected_rows.push_back(std::move(prow));
             if (sort_in_grouped) {
                 kept_rep_idx.push_back(grp.empty() ? std::optional<std::size_t>{} : std::optional<std::size_t>{grp.front()});
@@ -2856,6 +2862,9 @@ Status execute_select_single(QueryContext &qctx,
         }
     } else {
         // Compute window functions if present
+        constexpr std::size_t window_value_bytes = 96U;
+        status = statement_limits.charge(filtered_rows.size() * (1U + win_exprs.size()) * window_value_bytes);
+        if (!status.ok()) return status;
         std::vector<std::unordered_map<const Expr *, Value>> win_maps(filtered_rows.size());
         for (const Expr *we : win_exprs) {
             const auto &ws = *we->window;
@@ -3058,6 +3067,8 @@ Status execute_select_single(QueryContext &qctx,
                     prow.push_back(std::move(pv));
                 }
             }
+            status = statement_limits.charge(row_bytes(prow));
+            if (!status.ok()) return status;
             projected_rows.push_back(std::move(prow));
         }
 
@@ -3155,6 +3166,7 @@ Status execute_select_internal(QueryContext &qctx,
                                const EvalScope *outer,
                                std::size_t depth,
                                QueryResult &out) {
+    MemoryScope memory;
     QueryResult base_res;
     bool already_sorted = false;
     std::vector<CombinedCol> base_col_meta;
@@ -3281,6 +3293,9 @@ Status execute_select_internal(QueryContext &qctx,
         }
     }
 
+    status = statement_limits.check_now();
+    if (!status.ok()) return status;
+    memory.keep(rows_bytes(final_res.rows));
     out = std::move(final_res);
     return Status::Ok();
 }
@@ -3559,7 +3574,7 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
             }
         }
         changes.push_back(std::move(change));
-        return Status::Ok();
+        return statement_limits.charge(row_bytes(changes.back().before) + row_bytes(changes.back().after));
     };
 
     const bool columnar = kind == TableStorageKind::Column;

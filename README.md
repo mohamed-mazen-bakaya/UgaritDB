@@ -179,6 +179,11 @@ views and `SHOW TABLES` list the objects that the user holds a privilege on.
 `SHOW HEALTH` and the `metrics`, `health`, `slow_queries` and `audit_log` views
 need an administrator.
 
+Text functions count characters of UTF-8 text, and build at most 16 MiB of text.
+`DatabaseConfig::statement_timeout` and `max_statement_memory_bytes` limit one
+statement; the server sets them from `statement_timeout_seconds` (300) and
+`statement_memory_mb` (1024). A statement over a limit fails and changes nothing.
+
 An audit policy logs every statement that reaches its table, also through a
 join, view, routine or trigger. A statement that cannot be logged fails. Entries
 stay when the transaction is rolled back. `ROLLBACK TO SAVEPOINT` restores what

@@ -691,9 +691,17 @@ private:
         return Status::Ok();
     }
 
+    // A qualifier names an alias, or else the table behind one.
+    template <typename Source>
+    static bool names(const Scope &scope, const std::string &qualifier, const Source &item) {
+        return qualifier == item.alias ||
+               (qualifier == item.name &&
+                std::ranges::none_of(scope, [&](const auto &other) { return other.alias == qualifier; }));
+    }
+
     void star(const std::optional<sql::Name> &qualifier) {
         for (const auto &item : scopes_.back()) {
-            if (qualifier && qualifier->text != item.alias && qualifier->text != item.name) continue;
+            if (qualifier && !names(scopes_.back(), qualifier->text, item)) continue;
             if (item.access) out_[*item.access].all_columns = true;
         }
     }
@@ -702,7 +710,7 @@ private:
         for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
             bool found = false;
             for (const auto &item : *scope) {
-                if (qualifier && qualifier->text != item.alias && qualifier->text != item.name) continue;
+                if (qualifier && !names(*scope, qualifier->text, item)) continue;
                 if (!item.access || std::ranges::find(item.columns, name) == item.columns.end()) continue;
                 out_[*item.access].columns.push_back(name);
                 found = true;
@@ -1278,6 +1286,10 @@ Status Database::commit_audit_events_locked(std::string_view username, const std
 Status Database::execute_sql_bounded(const SqlSession &session, std::string_view input, sql::QueryResult &out,
                                      std::string_view new_user_password, std::size_t result_budget) {
     const auto q_start = std::chrono::steady_clock::now();
+    StatementLimits limits;
+    limits.max_memory = max_statement_memory_bytes_;
+    if (statement_timeout_.count() > 0) limits.deadline = q_start + statement_timeout_;
+    const StatementLimitsScope limits_scope(limits);
     auto record_and_return = [&](Status st) -> Status {
         const auto dur_us = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1731,6 +1743,7 @@ Status Database::call_routine_as(MvccTransaction &tx,
         if (!is_data_statement(parsed)) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Only SQL DML statements are permitted inside UgaritScript");
         }
+        const MemoryScope memory;
         std::vector<RowAccess> stmt_accesses;
         if (!eff_admin || statement_context.audit) {
             st = AccessCollector(*store_, tx, *catalog_, stmt_accesses).statement(parsed);

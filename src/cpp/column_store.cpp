@@ -1,4 +1,5 @@
 #include "ugarit/dbms/column_store.hpp"
+#include "statement_context.hpp"
 #include "ugarit/framework/cpu_features.h"
 #include "ugarit/framework/crypto_openssl.h"
 #include "sql_storage_helpers.hpp"
@@ -243,6 +244,8 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
                                       const framework::TableSchema &table,
                                       std::map<std::string, std::vector<Value>> &rows) const {
     rows.clear();
+    const MemoryScope memory;
+    const auto charge = [](const std::vector<Value> &cells) { return statement_limits.charge(row_bytes(cells)); };
     bool has_generation = false;
     Bytes generation_bytes;
     auto status = store_.get(tx, generation_key(table.table_id), &has_generation, &generation_bytes);
@@ -273,6 +276,8 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
                 if (!decode_value(encoded, vp, table.columns[i], cells[i]) || vp != encoded.size())
                     return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM column value");
             }
+            status = charge(cells);
+            if (!status.ok()) return status;
             if (!rows.emplace(std::string(rid.begin(), rid.end()), std::move(cells)).second)
                 return error(UGARIT_ERR_CORRUPTION, "Duplicate UGCM row id");
         }
@@ -299,6 +304,8 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
                 status = read_column_value(tx, table.table_id, i, rid, table.columns[i], cells[i]);
                 if (!status.ok()) return status;
             }
+            status = charge(cells);
+            if (!status.ok()) return status;
             rows.emplace(rid, std::move(cells));
         }
     }
@@ -325,6 +332,8 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
                 return error(UGARIT_ERR_CORRUPTION, "Invalid column delta value");
         }
         if (pos != data.size()) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta trailing bytes");
+        status = charge(cells);
+        if (!status.ok()) return status;
         rows[rid] = std::move(cells);
     }
     return Status::Ok();

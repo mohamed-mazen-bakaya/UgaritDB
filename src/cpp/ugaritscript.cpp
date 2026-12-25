@@ -1,4 +1,5 @@
 #include "ugarit/dbms/ugaritscript.hpp"
+#include "text_functions.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "checked_arithmetic.hpp"
 #include "recursion_guard.hpp"
@@ -46,14 +47,6 @@ std::string lower_ascii(std::string_view sv) {
     return out;
 }
 
-std::string upper_ascii(std::string_view sv) {
-    std::string out(sv);
-    for (char &c : out) {
-        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-    }
-    return out;
-}
-
 std::string format_sql_literal(const Value &val) {
     if (std::holds_alternative<std::monostate>(val)) return "NULL";
     if (const auto *b = std::get_if<bool>(&val)) return *b ? "TRUE" : "FALSE";
@@ -74,32 +67,6 @@ std::string format_sql_literal(const Value &val) {
         return out;
     }
     return "NULL";
-}
-
-bool match_sql_like(std::string_view text, std::string_view pat) {
-    const std::size_t n = text.size();
-    const std::size_t m = pat.size();
-    std::vector<bool> prev(n + 1U, false);
-    std::vector<bool> curr(n + 1U, false);
-    prev[0] = true;
-    for (std::size_t j = 1; j <= m; ++j) {
-        std::fill(curr.begin(), curr.end(), false);
-        const char pc = pat[j - 1U];
-        if (pc == '%') {
-            curr[0] = prev[0];
-            for (std::size_t i = 1; i <= n; ++i) {
-                curr[i] = prev[i] || curr[i - 1U];
-            }
-        } else {
-            for (std::size_t i = 1; i <= n; ++i) {
-                if (prev[i - 1U] && (pc == '_' || pc == text[i - 1U])) {
-                    curr[i] = true;
-                }
-            }
-        }
-        std::swap(prev, curr);
-    }
-    return prev[n];
 }
 
 std::string format_utc_now(bool date_only) {
@@ -1073,6 +1040,11 @@ private:
         if (++ctx_.steps > ctx_.limits.max_steps) {
             throw ScriptError(UGARIT_ERR_LIMIT_EXCEEDED, "UgaritScript step limit exceeded", false);
         }
+        require_ok(statement_limits.check_now());
+    }
+
+    static void require_ok(const Status &status) {
+        if (!status.ok()) throw ScriptError(status.code, status.message, false);
     }
 
     Value coerce_to_type(const Value &val, ColumnType type) {
@@ -1200,7 +1172,7 @@ private:
         if (fn == "concat") {
             std::string out;
             for (const auto &v : av) {
-                if (!std::holds_alternative<std::monostate>(v)) out += as_str(v);
+                if (!std::holds_alternative<std::monostate>(v)) require_ok(text::append(out, as_str(v)));
             }
             return out;
         }
@@ -1212,8 +1184,8 @@ private:
             bool first = true;
             for (std::size_t i = 1; i < av.size(); ++i) {
                 if (std::holds_alternative<std::monostate>(av[i])) continue;
-                if (!first) out += sep;
-                out += as_str(av[i]);
+                if (!first) require_ok(text::append(out, sep));
+                require_ok(text::append(out, as_str(av[i])));
                 first = false;
             }
             return out;
@@ -1271,17 +1243,17 @@ private:
         if (fn == "length" || fn == "char_length" || fn == "character_length") {
             require_args(1, 1);
             if (any_null()) return std::monostate{};
-            return static_cast<std::int64_t>(as_str(av[0]).size());
+            return text::length(as_str(av[0]));
         }
         if (fn == "upper" || fn == "ucase") {
             require_args(1, 1);
             if (any_null()) return std::monostate{};
-            return upper_ascii(as_str(av[0]));
+            return text::change_case(as_str(av[0]), true);
         }
         if (fn == "lower" || fn == "lcase") {
             require_args(1, 1);
             if (any_null()) return std::monostate{};
-            return lower_ascii(as_str(av[0]));
+            return text::change_case(as_str(av[0]), false);
         }
         if (fn == "trim" || fn == "ltrim" || fn == "rtrim") {
             require_args(1, 2);
@@ -1303,84 +1275,50 @@ private:
             if (any_null()) return std::monostate{};
             const std::string s = as_str(av[0]);
             const std::int64_t pos1 = as_i64(av[1]);
-            std::size_t idx = (pos1 <= 1) ? 0U : static_cast<std::size_t>(pos1 - 1);
-            if (idx >= s.size()) return std::string{};
-            if (av.size() == 2) return s.substr(idx);
-            const std::int64_t len = as_i64(av[2]);
-            if (len <= 0) return std::string{};
-            return s.substr(idx, static_cast<std::size_t>(len));
+            return av.size() == 2 ? text::substr(s, pos1) : text::substr(s, pos1, as_i64(av[2]));
         }
         if (fn == "replace") {
             require_args(3, 3);
             if (any_null()) return std::monostate{};
-            std::string s = as_str(av[0]);
-            const std::string from = as_str(av[1]);
-            const std::string to = as_str(av[2]);
-            if (from.empty()) return s;
-            std::size_t p = 0;
-            while ((p = s.find(from, p)) != std::string::npos) {
-                s.replace(p, from.size(), to);
-                p += to.size();
-            }
-            return s;
+            std::string out;
+            require_ok(text::replace(as_str(av[0]), as_str(av[1]), as_str(av[2]), out));
+            return out;
         }
         if (fn == "instr" || fn == "strpos" || fn == "position") {
             require_args(2, 2);
             if (any_null()) return std::monostate{};
             const std::string hay = (fn == "position") ? as_str(av[1]) : as_str(av[0]);
             const std::string needle = (fn == "position") ? as_str(av[0]) : as_str(av[1]);
-            if (needle.empty()) return std::int64_t{1};
-            const auto p = hay.find(needle);
-            return (p == std::string::npos) ? std::int64_t{0} : static_cast<std::int64_t>(p + 1U);
+            return text::position(hay, needle);
         }
         if (fn == "left" || fn == "right") {
             require_args(2, 2);
             if (any_null()) return std::monostate{};
             const std::string s = as_str(av[0]);
             const std::int64_t n = as_i64(av[1]);
-            if (n <= 0) return std::string{};
-            const auto un = static_cast<std::size_t>(n);
-            if (un >= s.size()) return s;
-            return (fn == "left") ? s.substr(0, un) : s.substr(s.size() - un);
+            return (fn == "left") ? text::left(s, n) : text::right(s, n);
         }
         if (fn == "reverse") {
             require_args(1, 1);
             if (any_null()) return std::monostate{};
-            std::string s = as_str(av[0]);
-            std::reverse(s.begin(), s.end());
-            return s;
+            return text::reverse(as_str(av[0]));
         }
         if (fn == "lpad" || fn == "rpad") {
             require_args(2, 3);
             if (any_null()) return std::monostate{};
             const std::string s = as_str(av[0]);
             const std::int64_t target = as_i64(av[1]);
-            if (target <= 0) return std::string{};
-            const auto utarget = static_cast<std::size_t>(target);
-            if (s.size() >= utarget) return s.substr(0, utarget);
-            std::string pad = (av.size() == 3) ? as_str(av[2]) : std::string(" ");
-            if (pad.empty()) return s;
-            const std::size_t need = utarget - s.size();
-            std::string fill;
-            fill.reserve(need);
-            while (fill.size() < need) {
-                const std::size_t take_n = std::min(pad.size(), need - fill.size());
-                fill.append(pad.data(), take_n);
-            }
-            return (fn == "lpad") ? (fill + s) : (s + fill);
+            std::string out;
+            require_ok(text::pad(s, target, (av.size() == 3) ? as_str(av[2]) : " ", fn == "lpad", out));
+            return out;
         }
         if (fn == "repeat") {
             require_args(2, 2);
             if (any_null()) return std::monostate{};
             const std::string s = as_str(av[0]);
             const std::int64_t cnt = as_i64(av[1]);
-            if (cnt <= 0 || s.empty()) return std::string{};
-            if (static_cast<std::size_t>(cnt) > 1024U * 1024U / std::max<std::size_t>(1U, s.size())) {
-                throw ScriptError(UGARIT_ERR_LIMIT_EXCEEDED, "REPEAT result exceeds size limit", false);
-            }
             std::string out;
-            out.reserve(s.size() * static_cast<std::size_t>(cnt));
-            for (std::int64_t i = 0; i < cnt; ++i) out += s;
+            require_ok(text::repeat(s, cnt, out));
             return out;
         }
         if (fn == "ascii") {
@@ -1625,12 +1563,14 @@ private:
         if (e.op == Expr::Op::Like || e.op == Expr::Op::NotLike) {
             const auto ls = std::get<std::string>(coerce_to_type(lv, ColumnType::TEXT));
             const auto rs = std::get<std::string>(coerce_to_type(rv, ColumnType::TEXT));
-            const bool matched = match_sql_like(ls, rs);
+            const bool matched = text::like(ls, rs);
             return (e.op == Expr::Op::Like) ? matched : !matched;
         }
         if (e.op == Expr::Op::Concat) {
-            return std::get<std::string>(coerce_to_type(lv, ColumnType::TEXT)) +
-                   std::get<std::string>(coerce_to_type(rv, ColumnType::TEXT));
+            std::string out;
+            require_ok(text::concat(std::get<std::string>(coerce_to_type(lv, ColumnType::TEXT)),
+                                    std::get<std::string>(coerce_to_type(rv, ColumnType::TEXT)), out));
+            return out;
         }
         if (e.op == Expr::Op::Add || e.op == Expr::Op::Sub || e.op == Expr::Op::Mul ||
             e.op == Expr::Op::Div || e.op == Expr::Op::Mod) {

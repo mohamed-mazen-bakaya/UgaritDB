@@ -1,6 +1,7 @@
 #include "ugarit/dbms/sql_optimizer.hpp"
 #include "checked_arithmetic.hpp"
 #include "sql_table_meta.hpp"
+#include "text_functions.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -260,18 +261,16 @@ std::shared_ptr<Expr> fold_expr(const std::shared_ptr<Expr> &e, bool &folded) {
         const Value &av = cur->args[0]->literal.value;
         if (const auto *s = std::get_if<std::string>(&av)) {
             if (fn == "upper" || fn == "ucase") {
-                std::string u = *s;
-                for (char &ch : u) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
                 folded = true;
-                return make_lit_expr(std::move(u), cur->offset);
+                return make_lit_expr(text::change_case(*s, true), cur->offset);
             }
             if (fn == "lower" || fn == "lcase") {
                 folded = true;
-                return make_lit_expr(lower_str(*s), cur->offset);
+                return make_lit_expr(text::change_case(*s, false), cur->offset);
             }
             if (fn == "length" || fn == "char_length") {
                 folded = true;
-                return make_lit_expr(static_cast<std::int64_t>(s->size()), cur->offset);
+                return make_lit_expr(text::length(*s), cur->offset);
             }
         }
         if (const auto *iv = std::get_if<std::int64_t>(&av)) {

@@ -158,6 +158,8 @@ framework::Status Database::open(
     wal_config_ = cfg.wal_config;
     monitor_.set_slow_threshold_ms(cfg.slow_query_threshold_ms);
     max_query_rows_ = cfg.max_query_rows;
+    statement_timeout_ = cfg.statement_timeout;
+    max_statement_memory_bytes_ = cfg.max_statement_memory_bytes;
     plan_cache_.clear();
 
     // Construct LocalKeyStore unloaded and let wal_->open() promote any staged .new

@@ -320,7 +320,7 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
         status = sql_storage::visit_candidates(store, tx, query.table, query.where,
             [&](framework::MvccRow &&row, bool &) {
                 candidates.push_back(std::move(row));
-                return Status::Ok();
+                return statement_limits.charge(sizeof(framework::MvccRow) + candidates.back().value.size());
             });
         if (!status.ok()) return status;
         bool done = false;
