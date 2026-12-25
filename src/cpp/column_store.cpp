@@ -504,7 +504,8 @@ Status ColumnStore::select(const framework::TableSchema &table,
 Status ColumnStore::insert(framework::MvccTransaction &tx,
                            const framework::TableSchema &table,
                            const sql::BoundInsert &query,
-                           sql::QueryResult &out) {
+                           sql::QueryResult &out,
+                           std::vector<std::string> *out_row_ids) {
     auto guard_status = guard_table(tx, table);
     if (!guard_status.ok()) return guard_status;
     const auto &columns = query.table.columns;
@@ -565,7 +566,19 @@ Status ColumnStore::insert(framework::MvccTransaction &tx,
     }
 
     out = sql::QueryResult{{}, {}, query.rows.size()};
+    if (out_row_ids) *out_row_ids = std::move(row_ids);
     return Status::Ok();
+}
+
+Status ColumnStore::guard_row(framework::MvccTransaction &tx, const framework::TableSchema &table,
+                              std::string_view row_id) {
+    return store_.guard_key(tx, col_exist_prefix(table.table_id) + std::string(row_id));
+}
+
+Status ColumnStore::lock_row(framework::MvccTransaction &tx, const framework::TableSchema &table,
+                             std::string_view row_id) {
+    return store_.put(tx, col_exist_prefix(table.table_id) + std::string(row_id),
+                      Bytes(col_magic.begin(), col_magic.end()));
 }
 
 Status ColumnStore::update(framework::MvccTransaction &tx,
@@ -765,57 +778,71 @@ Status ColumnStore::update_rows_by_id(
     status = read_visible_rows(tx, table, visible_rows);
     if (!status.ok()) return status;
     const auto pk_col = find_pk_column(table);
-    for (const auto &[row_id, new_cells] : updates) {
+    struct Change {
+        const std::string &row_id;
+        const std::vector<Value> &prior;
+        const std::vector<Value> &next;
+        std::string new_row_id;
+    };
+    std::vector<Change> changes;
+    changes.reserve(updates.size());
+    for (const auto &[row_id, next] : updates) {
         const auto it = visible_rows.find(row_id);
         if (it == visible_rows.end()) continue;
-        const auto &prior_cells = it->second;
-        std::string new_row_id = row_id;
-        if (pk_col && new_cells[*pk_col] != prior_cells[*pk_col]) {
-            new_row_id = pk_value_to_row_id(new_cells[*pk_col]);
+        const bool moves = pk_col && next[*pk_col] != it->second[*pk_col];
+        changes.push_back({row_id, it->second, next, moves ? pk_value_to_row_id(next[*pk_col]) : row_id});
+    }
+    // Every old key goes before any new key is stored, so a row can take a key
+    // that another row of the same statement gives up.
+    for (const auto &change : changes) {
+        const bool moves = change.new_row_id != change.row_id;
+        for (const auto &idx_col : indexes) {
+            if (!moves && change.prior[idx_col.column] == change.next[idx_col.column]) continue;
+            status = erase_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name,
+                                       change.prior[idx_col.column], change.row_id);
+            if (!status.ok()) return status;
+        }
+        if (!moves) continue;
+        status = write_delta_row(tx, table, change.row_id, nullptr);
+        if (!status.ok()) return status;
+        status = store_.del(tx, col_pk_prefix(table.table_id) + change.row_id);
+        if (!status.ok()) return status;
+    }
+    for (const auto &change : changes) {
+        const bool moves = change.new_row_id != change.row_id;
+        if (moves) {
+            const std::string pk_key = col_pk_prefix(table.table_id) + change.new_row_id;
             bool exists = false;
             Bytes ignored;
-            status = store_.get(tx, col_pk_prefix(table.table_id) + new_row_id, &exists, &ignored);
+            status = store_.get(tx, pk_key, &exists, &ignored);
             if (!status.ok()) return status;
             if (exists) return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate primary key in " + table.name);
-        }
-        status = write_delta_row(tx, table, new_row_id, &new_cells);
-        if (!status.ok()) return status;
-        if (new_row_id != row_id) {
-            status = store_.put(tx, col_exist_prefix(table.table_id) + new_row_id,
+            status = store_.put(tx, pk_key, {});
+            if (!status.ok()) return status;
+            status = store_.put(tx, col_exist_prefix(table.table_id) + change.new_row_id,
                                 Bytes(col_magic.begin(), col_magic.end()));
             if (!status.ok()) return status;
-            status = store_.put(tx, col_pk_prefix(table.table_id) + new_row_id, {});
-            if (!status.ok()) return status;
         }
+        status = write_delta_row(tx, table, change.new_row_id, &change.next);
+        if (!status.ok()) return status;
         for (const auto &idx_col : indexes) {
-            if (prior_cells[idx_col.column] == new_cells[idx_col.column] && new_row_id == row_id) continue;
-            if (idx_col.index.unique && !std::holds_alternative<std::monostate>(new_cells[idx_col.column])) {
+            const auto &value = change.next[idx_col.column];
+            if (!moves && change.prior[idx_col.column] == value) continue;
+            if (idx_col.index.unique) {
                 std::vector<std::string> existing;
-                status = scan_index(tx, table.table_id, idx_col.index, idx_col.physical_name,
-                                    new_cells[idx_col.column], existing);
+                status = scan_index(tx, table.table_id, idx_col.index, idx_col.physical_name, value, existing);
                 if (!status.ok()) return status;
-                if (std::any_of(existing.begin(), existing.end(), [&](const std::string &candidate) {
-                        return candidate != row_id;
-                    })) {
+                if (!existing.empty()) {
                     return error(UGARIT_ERR_ALREADY_EXISTS,
                                  "Duplicate value for unique index " + idx_col.index.name);
                 }
             }
-            status = erase_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name,
-                                       prior_cells[idx_col.column], row_id);
-            if (!status.ok()) return status;
             status = put_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name,
-                                     new_cells[idx_col.column], new_row_id);
+                                     value, change.new_row_id);
             if (!status.ok()) return status;
         }
-        if (new_row_id != row_id) {
-            status = write_delta_row(tx, table, row_id, nullptr);
-            if (!status.ok()) return status;
-            status = store_.del(tx, col_pk_prefix(table.table_id) + row_id);
-            if (!status.ok()) return status;
-        }
-        ++out_affected;
     }
+    out_affected = changes.size();
     return Status::Ok();
 }
 

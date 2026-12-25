@@ -532,6 +532,11 @@ inline Status normalize_logical_value(const sql::ColumnExtDef &ext, const sql::V
     return Status::Ok();
 }
 
+// Present once every row has its entry under this key plus "/".
+inline std::string composite_pk_marker(std::uint64_t table_id) {
+    return "__midx/" + std::to_string(table_id) + "/__pk";
+}
+
 inline std::string encode_composite_tuple(const std::vector<sql::Value> &vals) {
     std::string out;
     for (const auto &v : vals) {

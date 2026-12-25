@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -2048,6 +2049,9 @@ Status load_table_source(QueryContext &qctx,
     return Status::Ok();
 }
 
+// Cells one join or recursive CTE may hold.
+constexpr std::size_t max_intermediate_cells = 24000000U;
+
 Status execute_select_single(QueryContext &qctx,
                              const Select &select,
                              const EvalScope *outer,
@@ -2110,10 +2114,25 @@ Status execute_select_single(QueryContext &qctx,
                 acc.rows.push_back(r);
                 working.push_back(std::move(r));
             }
+            if (cte.query->unions.size() > 1U) {
+                return error(UGARIT_ERR_INVALID_ARG, "Recursive CTE " + cte.name.text +
+                                                         " needs one starting query and one recursive query");
+            }
             if (!cte.query->unions.empty()) {
+                constexpr std::size_t max_steps = 100000U;
                 const auto &rec_term = *cte.query->unions[0].right;
-                for (std::size_t iter = 0; iter < 1000U && !working.empty(); ++iter) {
-                    TableSource work_src = acc;
+                const std::size_t max_rows = std::min<std::size_t>(
+                    1000000U, max_intermediate_cells / std::max<std::size_t>(1U, acc.schema.columns.size()));
+                for (std::size_t steps = 0; !working.empty(); ++steps) {
+                    if (steps == max_steps) {
+                        return error(UGARIT_ERR_LIMIT_EXCEEDED, "Recursive CTE " + cte.name.text + " did not finish in " +
+                                                                    std::to_string(max_steps) + " steps");
+                    }
+                    TableSource work_src;
+                    work_src.table_name = acc.table_name;
+                    work_src.alias = acc.alias;
+                    work_src.schema = acc.schema;
+                    work_src.is_cte = true;
                     work_src.rows = std::move(working);
                     local_ctes[cte.name.text] = std::move(work_src);
                     QueryResult step_res;
@@ -2127,6 +2146,11 @@ Status execute_select_single(QueryContext &qctx,
                         if (!is_union_all && !seen.insert(row_key_signature(r)).second) continue;
                         acc.rows.push_back(r);
                         working.push_back(std::move(r));
+                    }
+                    if (acc.rows.size() > max_rows) {
+                        return error(UGARIT_ERR_LIMIT_EXCEEDED, "Recursive CTE " + cte.name.text +
+                                                                    " exceeds memory safety limit (" +
+                                                                    std::to_string(max_rows) + " rows)");
                     }
                 }
             }
@@ -2150,7 +2174,6 @@ Status execute_select_single(QueryContext &qctx,
         }
         joined_rows = std::move(left.rows);
 
-        constexpr std::size_t kMaxIntermediateJoinCells = 24000000U;
         for (const auto &jc : select.joins) {
             TableSource right;
             status = load_table_source(local_ctx, jc.table, jc.alias, jc.derived_subquery, outer, depth, right);
@@ -2160,12 +2183,12 @@ Status execute_select_single(QueryContext &qctx,
             const std::size_t out_width = left_width + right_width;
             const std::size_t max_rows_for_width = (out_width == 0U)
                                                        ? std::numeric_limits<std::size_t>::max()
-                                                       : (kMaxIntermediateJoinCells / out_width);
+                                                       : (max_intermediate_cells / out_width);
             auto ensure_join_budget = [&](std::size_t projected_rows) -> Status {
                 if (projected_rows > max_rows_for_width) {
                     return error(UGARIT_ERR_LIMIT_EXCEEDED,
                                  "Intermediate join result exceeds memory safety limit (" +
-                                     std::to_string(kMaxIntermediateJoinCells) + " cells)");
+                                     std::to_string(max_intermediate_cells) + " cells)");
                 }
                 return Status::Ok();
             };
@@ -2179,7 +2202,7 @@ Status execute_select_single(QueryContext &qctx,
                 if (!joined_rows.empty() && right.rows.size() > max_rows_for_width / joined_rows.size()) {
                     return error(UGARIT_ERR_LIMIT_EXCEEDED,
                                  "Intermediate join result exceeds memory safety limit (" +
-                                     std::to_string(kMaxIntermediateJoinCells) + " cells)");
+                                     std::to_string(max_intermediate_cells) + " cells)");
                 }
                 next_rows.reserve(joined_rows.size() * right.rows.size());
                 for (auto &lrow : joined_rows) {
@@ -2209,14 +2232,45 @@ Status execute_select_single(QueryContext &qctx,
                             left_join_col = c1;
                             right_local_col = c2 - left_width;
                             use_hash = true;
+                            const auto &lext = combined_cols[c1].ext_def;
+                            const auto &rext = combined_cols[c2].ext_def;
+                            const bool ldec = lext.logical_type == sql::LogicalType::Decimal;
+                            const bool rdec = rext.logical_type == sql::LogicalType::Decimal;
+                            if ((ldec || rdec) && !(ldec && rdec && lext.scale == rext.scale)) use_hash = false;
                         }
                     }
                 }
 
+                // The hash join must find the same matches as the = operator. A
+                // computed column can hold other types than it declares, so go by
+                // the values. Anything it cannot match goes to the general join.
+                bool only_bigint = true;
+                bool as_double = false;
+                if (use_hash) {
+                    std::array<unsigned, 2> kinds{}; // One bit per Value alternative
+                    for (const auto &r : joined_rows) kinds[0] |= 1U << r[left_join_col].index();
+                    for (const auto &r : right.rows) kinds[1] |= 1U << r[right_local_col].index();
+                    const unsigned null_kind = 1U << Value{std::monostate{}}.index();
+                    const unsigned bigint = 1U << Value{std::int64_t{0}}.index();
+                    const unsigned numeric = bigint | (1U << Value{0.0}.index());
+                    kinds[0] &= ~null_kind;
+                    kinds[1] &= ~null_kind;
+                    const unsigned both = kinds[0] | kinds[1];
+                    only_bigint = (both & ~bigint) == 0U;
+                    as_double = !only_bigint && (both & ~numeric) == 0U;
+                    if (!only_bigint && !as_double && kinds[0] != 0U && kinds[1] != 0U &&
+                        (kinds[0] != kinds[1] || (both & (both - 1U)) != 0U)) {
+                        use_hash = false;
+                    }
+                }
+                const auto join_key = [&](const Value &value) {
+                    const auto *whole = std::get_if<std::int64_t>(&value);
+                    return value_key(as_double && whole ? Value{static_cast<double>(*whole)} : value);
+                };
+
                 if (use_hash) {
                     std::vector<bool> right_matched(right.rows.size(), false);
-                    if (combined_cols[left_join_col].def.type == ColumnType::INT64 &&
-                        right.schema.columns[right_local_col].type == ColumnType::INT64) {
+                    if (only_bigint) {
                         constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
                         std::unordered_map<std::int64_t, std::pair<std::size_t, std::size_t>> hash_right;
                         hash_right.reserve(right.rows.size());
@@ -2267,15 +2321,22 @@ Status execute_select_single(QueryContext &qctx,
                         hash_right.reserve(right.rows.size());
                         for (std::size_t ri = 0; ri < right.rows.size(); ++ri) {
                             const auto &rv = right.rows[ri][right_local_col];
-                            if (!is_null_val(rv)) hash_right[value_key(rv)].push_back(ri);
+                            if (!is_null_val(rv)) hash_right[join_key(rv)].push_back(ri);
                         }
                         for (auto &lrow : joined_rows) {
                             const auto &lv = lrow[left_join_col];
                             bool matched_any = false;
                             if (!is_null_val(lv)) {
-                                const auto hit = hash_right.find(value_key(lv));
+                                const auto hit = hash_right.find(join_key(lv));
                                 if (hit != hash_right.end()) {
-                                    const auto &matches = hit->second;
+                                    // Large BIGINT values can share a DOUBLE.
+                                    std::vector<std::size_t> matches;
+                                    for (const auto ri : hit->second) {
+                                        Status compared = Status::Ok();
+                                        if (compare_values(lv, right.rows[ri][right_local_col], compared) == 0) {
+                                            matches.push_back(ri);
+                                        }
+                                    }
                                     status = ensure_join_budget(next_rows.size() + matches.size());
                                     if (!status.ok()) return status;
                                     for (std::size_t mi = 0; mi < matches.size(); ++mi) {
@@ -3349,235 +3410,233 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
         return error(UGARIT_ERR_INVALID_ARG, "Expression type does not match column " + col.name);
     };
 
-    if (kind == TableStorageKind::Column) {
-        ColumnStore col_store(*store_, *catalog_);
-        std::map<std::string, std::vector<Value>> rows;
-        status = col_store.export_rows(tx, table, rows);
-        if (!status.ok()) return status;
-
-        std::vector<std::pair<std::string, std::vector<Value>>> del_items;
-        std::vector<std::tuple<std::string, std::vector<Value>, std::vector<Value>>> upd_items;
-        for (const auto &[rid, cells] : rows) {
-            EvalScope sc{&cols, &cells, nullptr, nullptr, nullptr};
-            if (where_expr) {
-                Value cond;
-                status = eval_expr(qctx, sc, *where_expr, 0U, cond);
-                if (!status.ok()) return status;
-                bool b = false;
-                if (is_null_val(cond) || !to_bool(cond, b).ok() || !b) continue;
-            }
-            if (!is_update) {
-                del_items.emplace_back(rid, cells);
-                if (limit && del_items.size() == *limit) break;
-            } else {
-                const auto &upd = std::get<sql::Update>(statement);
-                std::vector<Value> next_cells = cells;
-                for (const auto &a : upd.assignments) {
-                    std::size_t cidx = 0;
-                    status = resolve_combined_column(cols, std::nullopt, a.column, cidx);
-                    if (!status.ok()) return status;
-                    Value ev;
-                    if (a.expr) {
-                        status = eval_expr(qctx, sc, *a.expr, 0U, ev);
-                        if (!status.ok()) return status;
-                    } else {
-                        ev = a.value.value;
-                    }
-                    status = coerce_cell(table.columns[cidx], cols[cidx].ext_def, ev, next_cells[cidx]);
-                    if (!status.ok()) return status;
-                }
-                upd_items.emplace_back(rid, cells, std::move(next_cells));
-            }
+    std::vector<std::size_t> targets;
+    if (is_update) {
+        for (const auto &a : std::get<sql::Update>(statement).assignments) {
+            status = resolve_combined_column(cols, std::nullopt, a.column, targets.emplace_back());
+            if (!status.ok()) return status;
         }
-        std::size_t affected = 0;
-        if (!is_update) {
-            for (const auto &[rid, old_cells] : del_items) {
-                status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Delete,
-                                              table, &old_cells, nullptr, caller_user, caller_is_admin, 0U);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                status = enforce_parent_fk_locked(tx, table, old_cells, true, caller_user, caller_is_admin, 0U);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                std::size_t one = 0;
-                status = col_store.delete_row_ids(tx, table, {rid}, one);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                const std::string comp_rid = sql_meta::encode_composite_tuple(old_cells);
-                status = update_composite_indexes_locked(tx, table, comp_rid, &old_cells, nullptr);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::After, sql::TriggerEvent::Delete,
-                                              table, &old_cells, nullptr, caller_user, caller_is_admin, 0U);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                affected += one;
-            }
-        } else {
-            for (auto &[rid, old_cells, next_cells] : upd_items) {
-                const std::string old_comp_rid = sql_meta::encode_composite_tuple(old_cells);
-                status = check_write_constraints_locked(tx, table, next_cells, old_comp_rid, true);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Update,
-                                              table, &old_cells, &next_cells, caller_user, caller_is_admin, 0U);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                bool pk_changed = false;
-                for (std::size_t ci = 0; ci < table.columns.size(); ++ci) {
-                    if (table.columns[ci].primary_key && old_cells[ci] != next_cells[ci]) { pk_changed = true; break; }
-                }
-                if (pk_changed) {
-                    status = enforce_parent_fk_locked(tx, table, old_cells, false, caller_user, caller_is_admin, 0U);
-                    if (!status.ok()) { store_->abort(tx); return status; }
-                }
-                std::size_t one = 0;
-                status = col_store.update_rows_by_id(tx, table, {{rid, next_cells}}, one);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                status = update_composite_indexes_locked(tx, table, old_comp_rid, &old_cells, &next_cells);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::After, sql::TriggerEvent::Update,
-                                              table, &old_cells, &next_cells, caller_user, caller_is_admin, 0U);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                affected += one;
-            }
-        }
-        out = QueryResult{{}, {}, affected};
-        return Status::Ok();
     }
 
-    // Row storage
-    std::vector<sql_storage::IndexedColumn> indexes;
-    status = sql_storage::load_write_indexes(*store_, tx, table, indexes);
-    if (!status.ok()) return status;
-
-    const std::string row_pfx = "__row/" + std::to_string(table.table_id) + "/r/";
-    std::vector<MvccRow> entries;
-    status = store_->scan_prefix(tx, row_pfx, &entries);
-    if (!status.ok()) return status;
-
+    // Read everything first: no expression sees a row this statement changed.
+    struct Change {
+        std::string rid;
+        std::string new_rid;
+        std::vector<Value> before;
+        std::vector<Value> after; // Empty for DELETE
+    };
     const auto primary = std::find_if(table.columns.begin(), table.columns.end(),
                                       [](const auto &col) { return col.primary_key; });
-    std::size_t affected = 0;
-    for (const auto &entry : entries) {
-        std::vector<Value> cells;
-        if (!decode_row_record(entry.value, table, cells)) {
-            return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
-        }
+    const auto pk = static_cast<std::size_t>(primary - table.columns.begin());
+    std::vector<Change> changes;
+    const auto visit = [&](std::string rid, std::vector<Value> cells) -> Status {
         EvalScope sc{&cols, &cells, nullptr, nullptr, nullptr};
         if (where_expr) {
             Value cond;
-            status = eval_expr(qctx, sc, *where_expr, 0U, cond);
-            if (!status.ok()) return status;
+            auto st = eval_expr(qctx, sc, *where_expr, 0U, cond);
+            if (!st.ok()) return st;
             bool b = false;
-            if (is_null_val(cond) || !to_bool(cond, b).ok() || !b) continue;
+            if (is_null_val(cond) || !to_bool(cond, b).ok() || !b) return Status::Ok();
         }
-        if (affected == 0) {
-            status = sql_storage::guard_table(*store_, tx, table);
-            if (!status.ok()) { store_->abort(tx); return status; }
+        Change change{rid, rid, cells, {}};
+        if (is_update) {
+            const auto &assignments = std::get<sql::Update>(statement).assignments;
+            change.after = cells;
+            for (std::size_t i = 0; i < targets.size(); ++i) {
+                Value value = assignments[i].value.value;
+                if (assignments[i].expr) {
+                    auto st = eval_expr(qctx, sc, *assignments[i].expr, 0U, value);
+                    if (!st.ok()) return st;
+                }
+                const auto column = targets[i];
+                auto st = coerce_cell(table.columns[column], cols[column].ext_def, value, change.after[column]);
+                if (!st.ok()) return st;
+            }
+            if (primary != table.columns.end() && change.after[pk] != cells[pk]) {
+                change.new_rid = sql_storage::key_suffix(change.after[pk]);
+            }
         }
-        if (!is_update) {
-            status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Delete,
-                                          table, &cells, nullptr, caller_user, caller_is_admin, 0U);
-            if (!status.ok()) { store_->abort(tx); return status; }
-            status = enforce_parent_fk_locked(tx, table, cells, true, caller_user, caller_is_admin, 0U);
-            if (!status.ok()) { store_->abort(tx); return status; }
-            for (const auto &[index, column, physical_name] : indexes) {
-                if (!is_null_val(cells[column])) {
-                    const auto ikey = framework::Catalog::encode_index_key(
-                        table.table_id, physical_name, sql_storage::key_suffix(cells[column]),
-                        index.unique ? std::string_view{} : std::string_view(entry.key));
-                    status = store_->del(tx, ikey);
-                    if (!status.ok()) { store_->abort(tx); return status; }
-                }
+        changes.push_back(std::move(change));
+        return Status::Ok();
+    };
+
+    const bool columnar = kind == TableStorageKind::Column;
+    ColumnStore col_store(*store_, *catalog_);
+    const std::string row_pfx = "__row/" + std::to_string(table.table_id) + "/r/";
+    if (columnar) {
+        std::map<std::string, std::vector<Value>> rows;
+        status = col_store.export_rows(tx, table, rows);
+        if (!status.ok()) return status;
+        for (auto &[rid, cells] : rows) {
+            status = visit(rid, std::move(cells));
+            if (!status.ok()) return status;
+            if (limit && changes.size() == *limit) break;
+        }
+    } else {
+        std::vector<MvccRow> entries;
+        status = store_->scan_prefix(tx, row_pfx, &entries);
+        if (!status.ok()) return status;
+        for (const auto &entry : entries) {
+            std::vector<Value> cells;
+            if (!decode_row_record(entry.value, table, cells)) {
+                return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
             }
-            status = store_->del(tx, entry.key);
-            if (!status.ok()) { store_->abort(tx); return status; }
-            const std::string comp_rid = sql_meta::encode_composite_tuple(cells);
-            status = update_composite_indexes_locked(tx, table, comp_rid, &cells, nullptr);
-            if (!status.ok()) { store_->abort(tx); return status; }
-            status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::After, sql::TriggerEvent::Delete,
-                                          table, &cells, nullptr, caller_user, caller_is_admin, 0U);
-            if (!status.ok()) { store_->abort(tx); return status; }
-            ++affected;
-            if (limit && affected == *limit) break;
-        } else {
-            const auto &upd = std::get<sql::Update>(statement);
-            const auto prior_cells = cells;
-            for (const auto &a : upd.assignments) {
-                std::size_t cidx = 0;
-                status = resolve_combined_column(cols, std::nullopt, a.column, cidx);
-                if (!status.ok()) { store_->abort(tx); return status; }
-                Value ev;
-                if (a.expr) {
-                    status = eval_expr(qctx, sc, *a.expr, 0U, ev);
-                    if (!status.ok()) { store_->abort(tx); return status; }
-                } else {
-                    ev = a.value.value;
-                }
-                status = coerce_cell(table.columns[cidx], cols[cidx].ext_def, ev, cells[cidx]);
-                if (!status.ok()) { store_->abort(tx); return status; }
-            }
-            const std::string old_comp_rid = sql_meta::encode_composite_tuple(prior_cells);
-            status = check_write_constraints_locked(tx, table, cells, old_comp_rid, true);
-            if (!status.ok()) { store_->abort(tx); return status; }
-            status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Update,
-                                          table, &prior_cells, &cells, caller_user, caller_is_admin, 0U);
-            if (!status.ok()) { store_->abort(tx); return status; }
-            std::string new_key = entry.key;
-            if (primary != table.columns.end()) {
-                const auto pk_idx = static_cast<std::size_t>(primary - table.columns.begin());
-                if (cells[pk_idx] != prior_cells[pk_idx]) {
-                    status = enforce_parent_fk_locked(tx, table, prior_cells, false, caller_user, caller_is_admin, 0U);
-                    if (!status.ok()) { store_->abort(tx); return status; }
-                    new_key = row_pfx + sql_storage::key_suffix(cells[pk_idx]);
-                    bool found = false;
-                    Bytes existing;
-                    status = store_->get(tx, new_key, &found, &existing);
-                    if (!status.ok()) { store_->abort(tx); return status; }
-                    if (found) {
-                        store_->abort(tx);
-                        return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate row key in " + table.name);
-                    }
-                }
-            }
-            if (new_key == entry.key) {
-                status = store_->put(tx, new_key, encode_row_record(cells));
-            } else {
-                status = store_->put(tx, new_key, encode_row_record(cells));
-                if (!status.ok()) { store_->abort(tx); return status; }
-                status = store_->del(tx, entry.key);
-            }
-            if (!status.ok()) { store_->abort(tx); return status; }
-            for (const auto &[index, column, physical_name] : indexes) {
-                if (new_key == entry.key && prior_cells[column] == cells[column]) continue;
-                if (!is_null_val(prior_cells[column])) {
-                    const auto old_ikey = framework::Catalog::encode_index_key(
-                        table.table_id, physical_name, sql_storage::key_suffix(prior_cells[column]),
-                        index.unique ? std::string_view{} : std::string_view(entry.key));
-                    status = store_->del(tx, old_ikey);
-                    if (!status.ok()) { store_->abort(tx); return status; }
-                }
-                if (!is_null_val(cells[column])) {
-                    const auto new_ikey = framework::Catalog::encode_index_key(
-                        table.table_id, physical_name, sql_storage::key_suffix(cells[column]),
-                        index.unique ? std::string_view{} : std::string_view(new_key));
-                    if (index.unique) {
-                        bool found = false;
-                        Bytes existing;
-                        status = store_->get(tx, new_ikey, &found, &existing);
-                        if (!status.ok()) { store_->abort(tx); return status; }
-                        if (found) {
-                            store_->abort(tx);
-                            return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate value for unique index " + index.name);
-                        }
-                    }
-                    status = store_->put(tx, new_ikey, Bytes(new_key.begin(), new_key.end()));
-                    if (!status.ok()) { store_->abort(tx); return status; }
-                }
-            }
-            status = update_composite_indexes_locked(tx, table, old_comp_rid, &prior_cells, &cells);
-            if (!status.ok()) { store_->abort(tx); return status; }
-            status = fire_triggers_locked(tx, table.name, sql::TriggerTiming::After, sql::TriggerEvent::Update,
-                                          table, &prior_cells, &cells, caller_user, caller_is_admin, 0U);
-            if (!status.ok()) { store_->abort(tx); return status; }
-            ++affected;
+            status = visit(entry.key.substr(row_pfx.size()), std::move(cells));
+            if (!status.ok()) return status;
+            if (limit && changes.size() == *limit) break;
         }
     }
-    out = QueryResult{{}, {}, affected};
+    out = QueryResult{{}, {}, 0U};
+    if (changes.empty()) return Status::Ok();
+
+    std::vector<sql_storage::IndexedColumn> indexes;
+    if (!columnar) {
+        status = sql_storage::load_write_indexes(*store_, tx, table, indexes);
+        if (!status.ok()) return status;
+    }
+    std::unordered_set<std::string> referenced;
+    status = fk_referenced_columns_locked(tx, table.name, referenced);
+    if (!status.ok()) return status;
+    std::vector<MvccRow> triggers;
+    status = store_->scan_prefix_page(tx, sql_meta::trigger_prefix(table.name), {}, 1U, &triggers);
+    if (!status.ok()) return status;
+
+    // Rows that change a unique value go through each step together, so that one
+    // can take the value another gives up. Otherwise triggers see the changes
+    // one row at a time.
+    std::unordered_set<std::string> unique_columns(tmeta.composite_pk.begin(), tmeta.composite_pk.end());
+    if (primary != table.columns.end()) unique_columns.insert(primary->name);
+    for (const auto &index : table.indexes) {
+        if (index.unique) unique_columns.insert(index.column_names.begin(), index.column_names.end());
+    }
+    for (const auto &index : tmeta.composite_indexes) {
+        if (index.unique) unique_columns.insert(index.columns.begin(), index.columns.end());
+    }
+    const bool moves_unique = std::any_of(targets.begin(), targets.end(), [&](std::size_t column) {
+        return unique_columns.contains(table.columns[column].name);
+    });
+    const std::size_t step = is_update && (moves_unique || triggers.empty()) ? changes.size() : 1U;
+
+    const auto fire = [&](sql::TriggerTiming timing, const Change &change) {
+        if (triggers.empty()) return Status::Ok();
+        return fire_triggers_locked(tx, table.name, timing,
+                                    is_update ? sql::TriggerEvent::Update : sql::TriggerEvent::Delete, table,
+                                    &change.before, is_update ? &change.after : nullptr,
+                                    caller_user, caller_is_admin, 0U);
+    };
+    const auto same_entry = [&](const Change &change, std::size_t column) {
+        return is_update && change.rid == change.new_rid && change.before[column] == change.after[column];
+    };
+    const auto index_key = [&](const sql_storage::IndexedColumn &index, const Value &value, const std::string &rid) {
+        const std::string row_key = row_pfx + rid;
+        return framework::Catalog::encode_index_key(table.table_id, index.physical_name, sql_storage::key_suffix(value),
+                                                    index.index.unique ? std::string_view{} : std::string_view(row_key));
+    };
+    const auto erase_row = [&](const Change &change) -> Status {
+        for (const auto &index : indexes) {
+            const auto &value = change.before[index.column];
+            if (is_null_val(value) || same_entry(change, index.column)) continue;
+            auto st = store_->del(tx, index_key(index, value, change.rid));
+            if (!st.ok()) return st;
+        }
+        if (is_update && change.rid == change.new_rid) return Status::Ok();
+        return store_->del(tx, row_pfx + change.rid);
+    };
+    const auto store_row = [&](const Change &change) -> Status {
+        const std::string row_key = row_pfx + change.new_rid;
+        bool found = false;
+        Bytes existing;
+        if (change.rid != change.new_rid) {
+            auto st = store_->get(tx, row_key, &found, &existing);
+            if (!st.ok()) return st;
+            if (found) return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate row key in " + table.name);
+        }
+        auto st = store_->put(tx, row_key, encode_row_record(change.after));
+        if (!st.ok()) return st;
+        for (const auto &index : indexes) {
+            const auto &value = change.after[index.column];
+            if (is_null_val(value) || same_entry(change, index.column)) continue;
+            const auto key = index_key(index, value, change.new_rid);
+            if (index.index.unique) {
+                st = store_->get(tx, key, &found, &existing);
+                if (!st.ok()) return st;
+                if (found) {
+                    return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate value for unique index " + index.index.name);
+                }
+            }
+            st = store_->put(tx, key, Bytes(row_key.begin(), row_key.end()));
+            if (!st.ok()) return st;
+        }
+        return Status::Ok();
+    };
+
+    std::size_t affected = 0;
+    const auto apply = [&](std::span<Change> group) -> Status {
+        for (auto &change : group) {
+            Status st = Status::Ok();
+            if (is_update) {
+                st = check_write_constraints_locked(tx, table, change.after);
+                if (!st.ok()) return st;
+            }
+            st = fire(sql::TriggerTiming::Before, change);
+            if (!st.ok()) return st;
+            if (!referenced.empty()) {
+                st = enforce_parent_fk_locked(tx, table, change.rid, change.before,
+                                              is_update ? &change.after : nullptr, caller_user, caller_is_admin, 0U);
+                if (!st.ok()) return st;
+            }
+        }
+        for (const auto &change : group) {
+            auto st = update_composite_indexes_locked(tx, table, change.rid, &change.before, nullptr);
+            if (!st.ok()) return st;
+            if (columnar) continue;
+            st = erase_row(change);
+            if (!st.ok()) return st;
+            ++affected;
+        }
+        if (columnar) {
+            std::size_t count = 0;
+            Status st = Status::Ok();
+            if (is_update) {
+                std::vector<std::pair<std::string, std::vector<Value>>> updates;
+                updates.reserve(group.size());
+                for (const auto &change : group) updates.emplace_back(change.rid, change.after);
+                st = col_store.update_rows_by_id(tx, table, updates, count);
+            } else {
+                st = col_store.delete_row_ids(tx, table, {group.front().rid}, count);
+            }
+            if (!st.ok()) return st;
+            affected += count;
+        }
+        for (const auto &change : group) {
+            if (!is_update) break;
+            if (!columnar) {
+                auto st = store_row(change);
+                if (!st.ok()) return st;
+            }
+            auto st = update_composite_indexes_locked(tx, table, change.new_rid, nullptr, &change.after);
+            if (!st.ok()) return st;
+        }
+        for (const auto &change : group) {
+            if (is_update) {
+                auto st = check_foreign_keys_locked(tx, table, change.after);
+                if (!st.ok()) return st;
+            }
+            auto st = fire(sql::TriggerTiming::After, change);
+            if (!st.ok()) return st;
+        }
+        return Status::Ok();
+    };
+
+    status = sql_storage::guard_table(*store_, tx, table);
+    for (std::size_t next = 0; status.ok() && next < changes.size(); next += step) {
+        status = apply(std::span(changes).subspan(next, step));
+    }
+    if (!status.ok()) {
+        store_->abort(tx);
+        return status;
+    }
+    out.affected_rows = affected;
     return Status::Ok();
 }
 

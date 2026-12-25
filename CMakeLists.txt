@@ -390,7 +390,9 @@ if(UGARIT_BUILD_TESTS)
     # Regression tests for the 1.0.0 audit, one process per case
     set(audit_critical_cases null_cascade drop_dependencies bigint_overflow prepared_recursion
         deep_expression runaway_recursion)
-    set(UGARIT_AUDIT_TESTS critical)
+    set(audit_data_cases unique_keys keys_from_1_0_0 orphans shifting_keys parameters mixed_type_joins
+        recursive_queries)
+    set(UGARIT_AUDIT_TESTS critical data)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

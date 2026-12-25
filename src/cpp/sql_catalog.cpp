@@ -359,8 +359,13 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
             }
         }
 
-        auto status = catalog.create_table(tx, create->table.text, create->columns);
+        framework::TableSchema created;
+        auto status = catalog.create_table(tx, create->table.text, create->columns, &created);
         if (!status.ok()) return status;
+        if (!create->composite_pk.empty()) {
+            status = store.put(tx, sql_meta::composite_pk_marker(created.table_id), {1});
+            if (!status.ok()) return status;
+        }
         status = store.put(tx, table_storage_key(create->table.text),
                            encode_table_storage_kind(create->storage_kind));
         if (!status.ok()) return status;
@@ -901,6 +906,8 @@ Status Database::stage_alter_add_column(framework::MvccTransaction &tx, const sq
     meta.composite_indexes.clear();
     st = sql_meta::save_table_meta(*store_, tx, old_schema.name, meta);
     if (!st.ok()) return st;
+    st = ensure_composite_pk_index_locked(tx, new_schema);
+    if (!st.ok()) return st;
     for (const auto &cidx : comp_indexes) {
         sql::CreateIndex ci{{cidx.name}, {old_schema.name}, {cidx.columns.front()}, cidx.unique, {}};
         for (const auto &cn : cidx.columns) ci.columns.push_back({cn});
@@ -1037,6 +1044,8 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
     auto comp_indexes = std::move(meta.composite_indexes);
     meta.composite_indexes.clear();
     st = sql_meta::save_table_meta(*store_, tx, old_schema.name, meta);
+    if (!st.ok()) return st;
+    st = ensure_composite_pk_index_locked(tx, new_schema);
     if (!st.ok()) return st;
     for (const auto &cidx : comp_indexes) {
         if (std::find(cidx.columns.begin(), cidx.columns.end(), alter.column.text) != cidx.columns.end()) continue;

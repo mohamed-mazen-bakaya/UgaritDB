@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 
 namespace ugarit::framework { struct AuthUserRecord; class PasswordDerivationQueue; }
 namespace ugarit::dbms::sql { class SqlExecutor; }
@@ -315,16 +316,27 @@ private:
                                            std::size_t depth);
     framework::Status check_write_constraints_locked(framework::MvccTransaction &tx,
                                                      const framework::TableSchema &table,
-                                                     std::vector<sql::Value> &row,
-                                                     std::string_view self_rid,
-                                                     bool is_update);
+                                                     std::vector<sql::Value> &row);
+    // The parent rows found are guarded, so that they cannot be deleted before
+    // this transaction ends.
+    framework::Status check_foreign_keys_locked(framework::MvccTransaction &tx,
+                                                const framework::TableSchema &table,
+                                                const std::vector<sql::Value> &row);
+    // new_row is null for DELETE.
     framework::Status enforce_parent_fk_locked(framework::MvccTransaction &tx,
                                                const framework::TableSchema &parent,
+                                               std::string_view parent_rid,
                                                const std::vector<sql::Value> &old_row,
-                                               bool is_delete,
+                                               const std::vector<sql::Value> *new_row,
                                                std::string_view caller_user,
                                                bool caller_is_admin,
                                                std::size_t depth);
+    // Columns of this table that a FOREIGN KEY refers to.
+    framework::Status fk_referenced_columns_locked(const framework::MvccTransaction &tx,
+                                                   std::string_view table_name,
+                                                   std::unordered_set<std::string> &columns) const;
+    framework::Status ensure_composite_pk_index_locked(framework::MvccTransaction &tx,
+                                                       const framework::TableSchema &table);
     framework::Status update_composite_indexes_locked(framework::MvccTransaction &tx,
                                                       const framework::TableSchema &table,
                                                       std::string_view rid,

@@ -187,7 +187,8 @@ Status select_rows(const MvccStore &store, const MvccTransaction &tx,
 }
 
 Status insert_rows(MvccStore &store, MvccTransaction &tx,
-                   const sql::BoundInsert &query, sql::QueryResult &out) {
+                   const sql::BoundInsert &query, sql::QueryResult &out,
+                   std::vector<std::string> *out_row_ids = nullptr) {
     const auto &columns = query.table.columns;
     std::vector<sql_storage::IndexedColumn> indexes;
     auto status = sql_storage::load_write_indexes(store, tx, query.table, indexes);
@@ -216,6 +217,7 @@ Status insert_rows(MvccStore &store, MvccTransaction &tx,
             status = put_index_entry(store, tx, query.table, index, physical_name, row[column], key);
             if (!status.ok()) return status;
         }
+        if (out_row_ids) out_row_ids->push_back(key.substr(prefix.size()));
     }
     out = sql::QueryResult{{}, {}, query.rows.size()};
     return Status::Ok();
@@ -568,9 +570,7 @@ Status Database::fire_triggers_locked(MvccTransaction &tx,
 
 Status Database::check_write_constraints_locked(MvccTransaction &tx,
                                                  const framework::TableSchema &table,
-                                                 std::vector<sql::Value> &row,
-                                                 std::string_view self_rid,
-                                                 bool /*is_update*/) {
+                                                 std::vector<sql::Value> &row) {
     sql_meta::TableExtendedMeta meta;
     bool meta_found = false;
     auto st = sql_meta::load_table_meta(*store_, tx, table.name, meta, &meta_found);
@@ -643,60 +643,75 @@ Status Database::check_write_constraints_locked(MvccTransaction &tx,
         if (!passed) return error(UGARIT_ERR_INVALID_ARG, "Table CHECK constraint failed on " + table.name);
     }
 
-    // 3. Composite PRIMARY KEY uniqueness
-    if (!meta.composite_pk.empty()) {
-        std::vector<std::size_t> pk_ords;
-        std::vector<Value> pk_vals;
-        for (const auto &pkc : meta.composite_pk) {
-            const auto it = std::find_if(table.columns.begin(), table.columns.end(),
-                                         [&](const auto &c) { return c.name == pkc; });
-            if (it == table.columns.end()) return error(UGARIT_ERR_CORRUPTION, "Missing composite PK column");
-            const auto ord = static_cast<std::size_t>(it - table.columns.begin());
-            if (std::holds_alternative<std::monostate>(row[ord])) {
-                return error(UGARIT_ERR_INVALID_ARG, "PRIMARY KEY column " + pkc + " cannot be NULL");
+    // 3. Composite PRIMARY KEY columns. Uniqueness is checked when the entries
+    // of the row are stored, by update_composite_indexes_locked.
+    for (const auto &pkc : meta.composite_pk) {
+        const auto it = std::find_if(table.columns.begin(), table.columns.end(),
+                                     [&](const auto &c) { return c.name == pkc; });
+        if (it == table.columns.end()) return error(UGARIT_ERR_CORRUPTION, "Missing composite PK column");
+        if (std::holds_alternative<std::monostate>(row[static_cast<std::size_t>(it - table.columns.begin())])) {
+            return error(UGARIT_ERR_INVALID_ARG, "PRIMARY KEY column " + pkc + " cannot be NULL");
+        }
+    }
+    return meta.composite_pk.empty() ? Status::Ok() : ensure_composite_pk_index_locked(tx, table);
+}
+
+// 1.0.0 lost the entries of a composite PRIMARY KEY when ALTER TABLE rebuilt the
+// table. A table without this marker gets its entries before its next write.
+Status Database::ensure_composite_pk_index_locked(MvccTransaction &tx, const framework::TableSchema &table) {
+    sql_meta::TableExtendedMeta meta;
+    auto st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    if (!st.ok() || meta.composite_pk.empty()) return st;
+    const auto marker = sql_meta::composite_pk_marker(table.table_id);
+    bool found = false;
+    Bytes data;
+    st = store_->get(tx, marker, &found, &data);
+    if (!st.ok() || found) return st;
+
+    std::vector<std::size_t> ordinals;
+    for (const auto &name : meta.composite_pk) {
+        const auto it = std::find_if(table.columns.begin(), table.columns.end(),
+                                     [&](const auto &c) { return c.name == name; });
+        if (it == table.columns.end()) return error(UGARIT_ERR_CORRUPTION, "Missing composite PK column");
+        ordinals.push_back(static_cast<std::size_t>(it - table.columns.begin()));
+    }
+    TableStorageKind kind = TableStorageKind::Row;
+    st = get_table_storage_kind_locked(tx, table.name, kind);
+    if (!st.ok()) return st;
+    std::map<std::string, std::vector<Value>> rows;
+    if (kind == TableStorageKind::Column) {
+        ColumnStore col_store(*store_, *catalog_);
+        st = col_store.export_rows(tx, table, rows);
+        if (!st.ok()) return st;
+    } else {
+        const std::string pfx = table_prefix(table) + "r/";
+        std::vector<framework::MvccRow> stored;
+        st = store_->scan_prefix(tx, pfx, &stored);
+        if (!st.ok()) return st;
+        for (const auto &row : stored) {
+            if (!decode_row(row.value, table, rows[row.key.substr(pfx.size())])) {
+                return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
             }
-            pk_ords.push_back(ord);
-            pk_vals.push_back(row[ord]);
-        }
-        const std::string cpk_key = "__midx/" + std::to_string(table.table_id) + "/__pk/" +
-                                    sql_meta::encode_composite_tuple(pk_vals);
-        bool found = false;
-        Bytes existing;
-        st = store_->get(tx, cpk_key, &found, &existing);
-        if (!st.ok()) return st;
-        const std::string existing_rid(existing.begin(), existing.end());
-        if (found && existing_rid != self_rid) {
-            return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate composite PRIMARY KEY in " + table.name);
         }
     }
-
-    // 4. Composite UNIQUE indexes
-    for (const auto &cidx : meta.composite_indexes) {
-        if (!cidx.unique) continue;
-        std::vector<Value> tup;
-        bool any_null = false;
-        for (const auto &cn : cidx.columns) {
-            const auto it = std::find_if(table.columns.begin(), table.columns.end(),
-                                         [&](const auto &c) { return c.name == cn; });
-            if (it == table.columns.end()) continue;
-            const auto &v = row[static_cast<std::size_t>(it - table.columns.begin())];
-            if (std::holds_alternative<std::monostate>(v)) { any_null = true; break; }
-            tup.push_back(v);
-        }
-        if (any_null) continue;
-        const std::string ikey = "__midx/" + std::to_string(table.table_id) + "/" + cidx.name + "/" +
-                                 sql_meta::encode_composite_tuple(tup);
-        bool found = false;
-        Bytes existing;
-        st = store_->get(tx, ikey, &found, &existing);
+    for (const auto &[rid, cells] : rows) {
+        std::vector<Value> values;
+        for (const auto ordinal : ordinals) values.push_back(cells[ordinal]);
+        const auto key = marker + "/" + sql_meta::encode_composite_tuple(values);
+        st = store_->get(tx, key, &found, &data);
         if (!st.ok()) return st;
-        const std::string existing_rid(existing.begin(), existing.end());
-        if (found && existing_rid != self_rid) {
-            return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate value for unique index " + cidx.name);
-        }
+        if (found) continue; // 1.0.0 could store a duplicate; the first row keeps the entry.
+        st = store_->put(tx, key, Bytes(rid.begin(), rid.end()));
+        if (!st.ok()) return st;
     }
+    return store_->put(tx, marker, {1});
+}
 
-    // 5. FOREIGN KEY parent existence
+Status Database::check_foreign_keys_locked(MvccTransaction &tx, const framework::TableSchema &table,
+                                           const std::vector<sql::Value> &row) {
+    sql_meta::TableExtendedMeta meta;
+    auto st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    if (!st.ok()) return st;
     for (const auto &fk : meta.foreign_keys) {
         std::vector<Value> fk_vals;
         bool any_null = false;
@@ -731,12 +746,15 @@ Status Database::check_write_constraints_locked(MvccTransaction &tx,
             st = col_store.export_rows(tx, ref_schema, ref_rows);
             if (!st.ok()) return st;
             for (const auto &[rrid, rcells] : ref_rows) {
-                (void)rrid;
                 bool eq = true;
                 for (std::size_t k = 0; k < fk_vals.size(); ++k) {
                     if (rcells[ref_ords[k]] != fk_vals[k]) { eq = false; break; }
                 }
-                if (eq) { matched = true; break; }
+                if (!eq) continue;
+                st = col_store.guard_row(tx, ref_schema, rrid);
+                if (!st.ok()) return st;
+                matched = true;
+                break;
             }
         } else {
             std::vector<framework::MvccRow> ref_rows;
@@ -749,7 +767,11 @@ Status Database::check_write_constraints_locked(MvccTransaction &tx,
                 for (std::size_t k = 0; k < fk_vals.size(); ++k) {
                     if (rcells[ref_ords[k]] != fk_vals[k]) { eq = false; break; }
                 }
-                if (eq) { matched = true; break; }
+                if (!eq) continue;
+                st = store_->guard_key(tx, rr.key);
+                if (!st.ok()) return st;
+                matched = true;
+                break;
             }
         }
         if (!matched) {
@@ -787,26 +809,47 @@ Status Database::update_composite_indexes_locked(MvccTransaction &tx,
         return true;
     };
 
+    const auto replace = [&](const std::string &name, bool unique, const std::vector<std::string> &columns,
+                             const std::string &duplicate) -> Status {
+        std::string key;
+        if (old_row && key_for(name, unique, columns, *old_row, key)) {
+            auto status = store_->del(tx, key);
+            if (!status.ok()) return status;
+        }
+        if (!new_row || !key_for(name, unique, columns, *new_row, key)) return Status::Ok();
+        if (unique) {
+            // Whatever row the entry names, it is another one: a row's own
+            // entries are erased before its new ones are stored.
+            bool found = false;
+            Bytes existing;
+            auto status = store_->get(tx, key, &found, &existing);
+            if (!status.ok()) return status;
+            if (found) return error(UGARIT_ERR_ALREADY_EXISTS, duplicate);
+        }
+        return store_->put(tx, key, Bytes(rid.begin(), rid.end()));
+    };
     if (!meta.composite_pk.empty()) {
-        std::string old_k, new_k;
-        if (old_row && key_for("__pk", true, meta.composite_pk, *old_row, old_k)) {
-            st = store_->del(tx, old_k);
-            if (!st.ok()) return st;
-        }
-        if (new_row && key_for("__pk", true, meta.composite_pk, *new_row, new_k)) {
-            st = store_->put(tx, new_k, Bytes(rid.begin(), rid.end()));
-            if (!st.ok()) return st;
-        }
+        st = replace("__pk", true, meta.composite_pk, "Duplicate composite PRIMARY KEY in " + table.name);
+        if (!st.ok()) return st;
     }
     for (const auto &cidx : meta.composite_indexes) {
-        std::string old_k, new_k;
-        if (old_row && key_for(cidx.name, cidx.unique, cidx.columns, *old_row, old_k)) {
-            st = store_->del(tx, old_k);
-            if (!st.ok()) return st;
-        }
-        if (new_row && key_for(cidx.name, cidx.unique, cidx.columns, *new_row, new_k)) {
-            st = store_->put(tx, new_k, Bytes(rid.begin(), rid.end()));
-            if (!st.ok()) return st;
+        st = replace(cidx.name, cidx.unique, cidx.columns, "Duplicate value for unique index " + cidx.name);
+        if (!st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
+Status Database::fk_referenced_columns_locked(const MvccTransaction &tx, std::string_view table_name,
+                                              std::unordered_set<std::string> &columns) const {
+    std::vector<framework::MvccRow> metas;
+    auto st = store_->scan_prefix(tx, "__sys/table_meta/", &metas);
+    if (!st.ok()) return st;
+    for (const auto &m : metas) {
+        sql_meta::TableExtendedMeta meta;
+        st = sql_meta::decode_table_meta(m.value, meta);
+        if (!st.ok()) return st;
+        for (const auto &fk : meta.foreign_keys) {
+            if (fk.ref_table == table_name) columns.insert(fk.ref_columns.begin(), fk.ref_columns.end());
         }
     }
     return Status::Ok();
@@ -814,8 +857,9 @@ Status Database::update_composite_indexes_locked(MvccTransaction &tx,
 
 Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
                                           const framework::TableSchema &parent,
+                                          std::string_view parent_rid,
                                           const std::vector<sql::Value> &old_row,
-                                          bool is_delete,
+                                          const std::vector<sql::Value> *new_row,
                                           std::string_view caller_user,
                                           bool caller_is_admin,
                                           std::size_t depth) {
@@ -826,6 +870,7 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
     auto st = store_->scan_prefix(tx, "__sys/table_meta/", &metas);
     if (!st.ok()) return st;
     const std::string_view pfx = "__sys/table_meta/";
+    bool locked = false;
     for (const auto &m : metas) {
         const std::string child_name = m.key.substr(pfx.size());
         sql_meta::TableExtendedMeta cmeta;
@@ -851,11 +896,28 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
                 c_ords.push_back(static_cast<std::size_t>(it - child_schema.columns.begin()));
             }
 
+            if (new_row && std::all_of(p_ords.begin(), p_ords.end(), [&](std::size_t ordinal) {
+                    return old_row[ordinal] == (*new_row)[ordinal];
+                })) {
+                continue;
+            }
             // NULL refers to nothing, so no child depends on a NULL parent value.
             if (std::any_of(p_ords.begin(), p_ords.end(), [&](std::size_t ordinal) {
                     return std::holds_alternative<std::monostate>(old_row[ordinal]);
                 })) {
                 continue;
+            }
+
+            if (!locked) {
+                // A row table conflicts on the row key itself.
+                TableStorageKind pkind = TableStorageKind::Row;
+                st = get_table_storage_kind_locked(tx, parent.name, pkind);
+                if (!st.ok()) return st;
+                if (pkind == TableStorageKind::Column) {
+                    st = ColumnStore(*store_, *catalog_).lock_row(tx, parent, parent_rid);
+                    if (!st.ok()) return st;
+                }
+                locked = true;
             }
 
             TableStorageKind ckind = TableStorageKind::Row;
@@ -892,7 +954,7 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
             }
 
             if (matching_children.empty()) continue;
-            if (!is_delete || fk.on_delete == sql::OnDeleteAction::Restrict) {
+            if (new_row || fk.on_delete == sql::OnDeleteAction::Restrict) {
                 return error(UGARIT_ERR_INVALID_ARG,
                              "FOREIGN KEY constraint prevents modification on " + parent.name);
             }
@@ -905,7 +967,8 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
                 st = fire_triggers_locked(tx, child_schema.name, sql::TriggerTiming::Before, sql::TriggerEvent::Delete,
                                           child_schema, &ccells, nullptr, caller_user, caller_is_admin, depth + 1);
                 if (!st.ok()) return st;
-                st = enforce_parent_fk_locked(tx, child_schema, ccells, true, caller_user, caller_is_admin, depth + 1);
+                const std::string comp_rid = ckind == TableStorageKind::Column ? crid : crid.substr((table_prefix(child_schema) + "r/").size());
+                st = enforce_parent_fk_locked(tx, child_schema, comp_rid, ccells, nullptr, caller_user, caller_is_admin, depth + 1);
                 if (!st.ok()) return st;
                 if (ckind == TableStorageKind::Column) {
                     ColumnStore col_store(*store_, *catalog_);
@@ -920,7 +983,6 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
                     st = store_->del(tx, crid);
                     if (!st.ok()) return st;
                 }
-                const std::string comp_rid = ckind == TableStorageKind::Column ? crid : crid.substr((table_prefix(child_schema) + "r/").size());
                 st = update_composite_indexes_locked(tx, child_schema, comp_rid, &ccells, nullptr);
                 if (!st.ok()) return st;
                 st = fire_triggers_locked(tx, child_schema.name, sql::TriggerTiming::After, sql::TriggerEvent::Delete,
@@ -1284,12 +1346,13 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             for (std::size_t i = 0; i < bound.columns.size(); ++i) {
                 full_row[bound.columns[i]] = lit_row[i].value;
             }
-            const std::string self_rid = sql_meta::encode_composite_tuple(full_row);
-            status = check_write_constraints_locked(tx, bound.table, full_row, self_rid, false);
+            status = check_write_constraints_locked(tx, bound.table, full_row);
             if (!status.ok()) { store_->abort(tx); return status; }
 
             status = fire_triggers_locked(tx, bound.table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Insert,
                                           bound.table, nullptr, &full_row, caller_user, caller_is_admin, 0U);
+            if (!status.ok()) { store_->abort(tx); return status; }
+            status = check_foreign_keys_locked(tx, bound.table, full_row);
             if (!status.ok()) { store_->abort(tx); return status; }
 
             sql::BoundInsert one;
@@ -1299,15 +1362,16 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             for (const auto &v : full_row) one_row.push_back({v, 0U});
 
             sql::QueryResult one_out;
+            std::vector<std::string> row_ids;
             if (kind == TableStorageKind::Column) {
                 ColumnStore col_store(*store_, *catalog_);
-                status = col_store.insert(tx, bound.table, one, one_out);
+                status = col_store.insert(tx, bound.table, one, one_out, &row_ids);
             } else {
-                status = insert_rows(*store_, tx, one, one_out);
+                status = insert_rows(*store_, tx, one, one_out, &row_ids);
             }
             if (!status.ok()) { store_->abort(tx); return status; }
 
-            status = update_composite_indexes_locked(tx, bound.table, self_rid, nullptr, &full_row);
+            status = update_composite_indexes_locked(tx, bound.table, row_ids.front(), nullptr, &full_row);
             if (!status.ok()) { store_->abort(tx); return status; }
 
             status = fire_triggers_locked(tx, bound.table.name, sql::TriggerTiming::After, sql::TriggerEvent::Insert,
@@ -1336,7 +1400,25 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         (void)sql_meta::load_table_meta(*store_, tx, update->table.text, meta, &meta_found);
         std::vector<framework::MvccRow> trig_probe;
         (void)store_->scan_prefix_page(tx, sql_meta::trigger_prefix(update->table.text), {}, 1U, &trig_probe);
-        if (expr_where || expr_assign || meta_found || !trig_probe.empty()) {
+        const auto assigns = [&](const std::string &column) {
+            return std::any_of(update->assignments.begin(), update->assignments.end(),
+                               [&](const sql::Assignment &a) { return a.column.text == column; });
+        };
+        bool partitioned = false;
+        Bytes partition_data;
+        status = store_->get(tx, sql_meta::partition_key(update->table.text), &partitioned, &partition_data);
+        if (!status.ok()) return status;
+        if (partitioned) {
+            sql_meta::PartitionMeta partition;
+            status = sql_meta::decode_partition_meta(partition_data, partition);
+            if (!status.ok()) return status;
+            partitioned = assigns(partition.column);
+        }
+        std::unordered_set<std::string> referenced;
+        status = fk_referenced_columns_locked(tx, update->table.text, referenced);
+        if (!status.ok()) return status;
+        if (expr_where || expr_assign || meta_found || !trig_probe.empty() || partitioned ||
+            std::any_of(referenced.begin(), referenced.end(), assigns)) {
             return execute_expr_mutation_locked(tx, statement, out, result_budget, caller_user, caller_is_admin);
         }
     } else if (const auto *remove = std::get_if<sql::Delete>(&statement)) {
@@ -1345,20 +1427,10 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         (void)sql_meta::load_table_meta(*store_, tx, remove->table.text, meta, &meta_found);
         std::vector<framework::MvccRow> trig_probe;
         (void)store_->scan_prefix_page(tx, sql_meta::trigger_prefix(remove->table.text), {}, 1U, &trig_probe);
-        // Also check if any child table has a FOREIGN KEY referencing this table
-        std::vector<framework::MvccRow> all_metas;
-        (void)store_->scan_prefix(tx, "__sys/table_meta/", &all_metas);
-        bool is_fk_parent = false;
-        for (const auto &m : all_metas) {
-            sql_meta::TableExtendedMeta om;
-            if (sql_meta::decode_table_meta(m.value, om).ok()) {
-                for (const auto &fk : om.foreign_keys) {
-                    if (fk.ref_table == remove->table.text) { is_fk_parent = true; break; }
-                }
-            }
-            if (is_fk_parent) break;
-        }
-        if ((remove->where_expr && !remove->where) || meta_found || !trig_probe.empty() || is_fk_parent) {
+        std::unordered_set<std::string> referenced;
+        status = fk_referenced_columns_locked(tx, remove->table.text, referenced);
+        if (!status.ok()) return status;
+        if ((remove->where_expr && !remove->where) || meta_found || !trig_probe.empty() || !referenced.empty()) {
             return execute_expr_mutation_locked(tx, statement, out, result_budget, caller_user, caller_is_admin);
         }
     }

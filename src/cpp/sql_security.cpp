@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <unordered_set>
@@ -873,8 +875,17 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         auto format_lit = [](const sql::Literal &lit) -> std::string {
             if (std::holds_alternative<std::monostate>(lit.value)) return "NULL";
             if (const auto *b = std::get_if<bool>(&lit.value)) return *b ? "TRUE" : "FALSE";
-            if (const auto *i = std::get_if<std::int64_t>(&lit.value)) return std::to_string(*i);
-            if (const auto *d = std::get_if<double>(&lit.value)) return std::to_string(*d);
+            // The space keeps a minus sign in the template and a negative value
+            // from forming a comment.
+            if (const auto *i = std::get_if<std::int64_t>(&lit.value)) return (*i < 0 ? " " : "") + std::to_string(*i);
+            if (const auto *d = std::get_if<double>(&lit.value)) {
+                // The shortest text that reads back as the same DOUBLE.
+                std::array<char, 32> digits{};
+                const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), *d).ptr;
+                std::string text(digits.data(), end);
+                if (text.find_first_of(".e") == std::string::npos) text += ".0";
+                return (std::signbit(*d) ? " " : "") + text;
+            }
             const auto &s = std::get<std::string>(lit.value);
             std::string esc = "'";
             for (char c : s) {

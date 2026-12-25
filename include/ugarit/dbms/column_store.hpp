@@ -49,7 +49,17 @@ public:
     [[nodiscard]] framework::Status insert(framework::MvccTransaction &tx,
                                            const framework::TableSchema &table,
                                            const sql::BoundInsert &query,
-                                           sql::QueryResult &out);
+                                           sql::QueryResult &out,
+                                           std::vector<std::string> *out_row_ids = nullptr);
+
+    // A foreign key guards the parent row it found; whoever deletes that row or
+    // changes a referenced value locks it. The two then conflict.
+    [[nodiscard]] framework::Status guard_row(framework::MvccTransaction &tx,
+                                              const framework::TableSchema &table,
+                                              std::string_view row_id);
+    [[nodiscard]] framework::Status lock_row(framework::MvccTransaction &tx,
+                                             const framework::TableSchema &table,
+                                             std::string_view row_id);
 
     // UPDATE rows matching predicate
     [[nodiscard]] framework::Status update(framework::MvccTransaction &tx,
