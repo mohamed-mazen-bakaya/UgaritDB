@@ -909,6 +909,14 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             }
             expanded.push_back(c);
         }
+        // A template that runs another EXECUTE could run itself without end.
+        sql::Statement target;
+        status = sql::parse(expanded, target);
+        if (!status.ok()) return record_and_return(status);
+        if (std::holds_alternative<sql::PrepareStmt>(target) || std::holds_alternative<sql::ExecuteStmt>(target) ||
+            std::holds_alternative<sql::DeallocateStmt>(target)) {
+            return record_and_return(error(UGARIT_ERR_INVALID_ARG, "EXECUTE cannot run a prepared-statement command"));
+        }
         return execute_sql_bounded(session, expanded, out, new_user_password, result_budget);
     }
 

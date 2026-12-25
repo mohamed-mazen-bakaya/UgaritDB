@@ -2,6 +2,9 @@
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/sql_executor.hpp"
 #include "ugarit/framework/cpu_features.h"
+#include "checked_arithmetic.hpp"
+#include "recursion_guard.hpp"
+#include "sql_dependencies.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_table_meta.hpp"
 
@@ -289,7 +292,7 @@ Status to_int64(const Value &v, std::int64_t &out) {
     if (const auto *i = std::get_if<std::int64_t>(&v)) { out = *i; return Status::Ok(); }
     if (const auto *d = std::get_if<double>(&v)) {
         if (!std::isfinite(*d)) return error(UGARIT_ERR_INVALID_ARG, "Non-finite DOUBLE cannot cast to BIGINT");
-        out = static_cast<std::int64_t>(*d);
+        if (!checked_from_double(*d, out)) return error(UGARIT_ERR_INVALID_ARG, "DOUBLE value is outside BIGINT range");
         return Status::Ok();
     }
     if (const auto *b = std::get_if<bool>(&v)) { out = *b ? 1 : 0; return Status::Ok(); }
@@ -299,6 +302,16 @@ Status to_int64(const Value &v, std::int64_t &out) {
         if (ec == std::errc{} && ptr == end) return Status::Ok();
     }
     return error(UGARIT_ERR_INVALID_ARG, "Cannot convert value to BIGINT");
+}
+
+// The running total of a BIGINT SUM is kept in 128 bits, so only a final value
+// that does not fit is an error, whatever order the rows arrive in.
+Status bigint_sum(sql_meta::i128 total, Value &out) {
+    if (total < bigint_min || total > bigint_max) {
+        return error(UGARIT_ERR_INVALID_ARG, "BIGINT overflow in SUM");
+    }
+    out = static_cast<std::int64_t>(total);
+    return Status::Ok();
 }
 
 Status to_bool(const Value &v, bool &out) {
@@ -535,6 +548,10 @@ Status execute_select_internal(QueryContext &qctx,
                                std::size_t depth,
                                QueryResult &out);
 
+// Kept out of eval_expr, whose stack frame every level of an expression pays for.
+#if defined(__GNUC__)
+[[gnu::noinline]]
+#endif
 Status eval_builtin_scalar(QueryContext &qctx,
                            const std::string &fn,
                            const std::vector<Value> &args,
@@ -740,6 +757,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
         if (args.size() != 1) return error(UGARIT_ERR_INVALID_ARG, "ABS requires 1 argument");
         if (is_null_val(args[0])) { out = std::monostate{}; return Status::Ok(); }
         if (const auto *iv = std::get_if<std::int64_t>(&args[0])) {
+            if (*iv == bigint_min) return error(UGARIT_ERR_INVALID_ARG, "BIGINT overflow in ABS");
             out = (*iv < 0) ? -(*iv) : *iv;
             return Status::Ok();
         }
@@ -835,7 +853,11 @@ Status eval_builtin_scalar(QueryContext &qctx,
         if (std::holds_alternative<std::int64_t>(args[0]) && std::holds_alternative<std::int64_t>(args[1])) {
             const auto b = std::get<std::int64_t>(args[1]);
             if (b == 0) return error(UGARIT_ERR_INVALID_ARG, "Division by zero in MOD");
-            out = std::get<std::int64_t>(args[0]) % b;
+            std::int64_t remainder = 0;
+            if (!checked_mod(std::get<std::int64_t>(args[0]), b, remainder)) {
+                return error(UGARIT_ERR_INVALID_ARG, "BIGINT overflow in MOD");
+            }
+            out = remainder;
             return Status::Ok();
         }
         double a = 0.0, b = 0.0;
@@ -921,8 +943,11 @@ Status eval_builtin_scalar(QueryContext &qctx,
             out = sq.current_value;
             return Status::Ok();
         }
-        if (sq.initialized) sq.current_value += sq.increment_by;
-        else sq.initialized = true;
+        if (!sq.initialized) {
+            sq.initialized = true;
+        } else if (!checked_add(sq.current_value, sq.increment_by, sq.current_value)) {
+            return error(UGARIT_ERR_LIMIT_EXCEEDED, "Sequence " + seq_name + " is exhausted");
+        }
         st = qctx.store.put(qctx.tx, sql_meta::sequence_key(seq_name), sql_meta::encode_sequence(sq));
         if (!st.ok()) return st;
         out = sq.current_value;
@@ -1134,6 +1159,8 @@ Status eval_expr(QueryContext &qctx,
                  const Expr &expr,
                  std::size_t depth,
                  Value &out) {
+    const RecursionScope recursion(evaluation_depth, max_evaluation_depth);
+    if (!recursion.within_limit()) return error(UGARIT_ERR_LIMIT_EXCEEDED, "Expression evaluation depth exceeded");
     if (scope.agg_values) {
         const auto it = scope.agg_values->find(&expr);
         if (it != scope.agg_values->end()) {
@@ -1276,20 +1303,20 @@ Status eval_expr(QueryContext &qctx,
             if (std::holds_alternative<std::int64_t>(lv) && std::holds_alternative<std::int64_t>(rv)) {
                 const auto a = std::get<std::int64_t>(lv);
                 const auto b = std::get<std::int64_t>(rv);
+                if (b == 0 && expr.binary_op == BinaryOp::Div) return error(UGARIT_ERR_INVALID_ARG, "Division by zero");
+                if (b == 0 && expr.binary_op == BinaryOp::Mod) return error(UGARIT_ERR_INVALID_ARG, "Modulo by zero");
+                std::int64_t exact = 0;
+                bool fits = false;
                 switch (expr.binary_op) {
-                case BinaryOp::Add: out = a + b; return Status::Ok();
-                case BinaryOp::Sub: out = a - b; return Status::Ok();
-                case BinaryOp::Mul: out = a * b; return Status::Ok();
-                case BinaryOp::Div:
-                    if (b == 0) return error(UGARIT_ERR_INVALID_ARG, "Division by zero");
-                    out = a / b;
-                    return Status::Ok();
-                case BinaryOp::Mod:
-                    if (b == 0) return error(UGARIT_ERR_INVALID_ARG, "Modulo by zero");
-                    out = a % b;
-                    return Status::Ok();
-                default: break;
+                case BinaryOp::Add: fits = checked_add(a, b, exact); break;
+                case BinaryOp::Sub: fits = checked_sub(a, b, exact); break;
+                case BinaryOp::Mul: fits = checked_mul(a, b, exact); break;
+                case BinaryOp::Div: fits = checked_div(a, b, exact); break;
+                default: fits = checked_mod(a, b, exact); break;
                 }
+                if (!fits) return error(UGARIT_ERR_INVALID_ARG, "BIGINT overflow in arithmetic");
+                out = exact;
+                return Status::Ok();
             }
             double da = 0.0, db = 0.0;
             st = to_double(lv, da);
@@ -1882,10 +1909,9 @@ Status load_table_source(QueryContext &qctx,
                 const std::string vn = r.key.substr(std::string_view("__sys/views/").size());
                 sql_meta::StoredView sv;
                 if (sql_meta::decode_view(r.value, vn, sv).ok()) {
+                    const auto sources = sql_deps::query_sources(sv.select_sql);
                     for (const auto &t : tables) {
-                        if (sv.select_sql.find(t.name) != std::string::npos) {
-                            src.rows.push_back({std::string("VIEW"), vn, t.name});
-                        }
+                        if (sources.contains(t.name)) src.rows.push_back({std::string("VIEW"), vn, t.name});
                     }
                 }
             }
@@ -2535,7 +2561,7 @@ Status execute_select_single(QueryContext &qctx,
                 }
                 std::unordered_set<std::string> distinct_keys;
                 std::int64_t cnt = 0;
-                std::int64_t isum = 0;
+                sql_meta::i128 isum = 0;
                 double dsum = 0.0;
                 bool any_double = false;
                 bool is_dec_agg = false;
@@ -2606,7 +2632,11 @@ Status execute_select_single(QueryContext &qctx,
                     } else agg_map[ae] = *best;
                 }
                 else if (fn == AggregateFunc::Avg) agg_map[ae] = dsum / static_cast<double>(cnt);
-                else if (fn == AggregateFunc::Sum) agg_map[ae] = any_double ? Value{dsum} : Value{isum};
+                else if (fn == AggregateFunc::Sum && any_double) agg_map[ae] = dsum;
+                else if (fn == AggregateFunc::Sum) {
+                    status = bigint_sum(isum, agg_map[ae]);
+                    if (!status.ok()) return status;
+                }
                 else agg_map[ae] = *best;
             }
 
@@ -2792,7 +2822,8 @@ Status execute_select_single(QueryContext &qctx,
                     }
                     if (ws.order_by.empty()) {
                         // Whole-partition aggregate
-                        std::int64_t cnt = 0, isum = 0;
+                        std::int64_t cnt = 0;
+                        sql_meta::i128 isum = 0;
                         double dsum = 0.0;
                         bool any_double = false;
                         std::optional<Value> best;
@@ -2825,13 +2856,18 @@ Status execute_select_single(QueryContext &qctx,
                         if (afn == AggregateFunc::Count) res_val = cnt;
                         else if (cnt > 0) {
                             if (afn == AggregateFunc::Avg) res_val = dsum / static_cast<double>(cnt);
-                            else if (afn == AggregateFunc::Sum) res_val = any_double ? Value{dsum} : Value{isum};
+                            else if (afn == AggregateFunc::Sum && any_double) res_val = dsum;
+                            else if (afn == AggregateFunc::Sum) {
+                                status = bigint_sum(isum, res_val);
+                                if (!status.ok()) return status;
+                            }
                             else res_val = *best;
                         }
                         for (const std::size_t ri : p_indices) win_maps[ri][we] = res_val;
                     } else {
                         // Running peer-group frame
-                        std::int64_t cnt = 0, isum = 0;
+                        std::int64_t cnt = 0;
+                        sql_meta::i128 isum = 0;
                         double dsum = 0.0;
                         bool any_double = false;
                         std::optional<Value> best;
@@ -2868,7 +2904,11 @@ Status execute_select_single(QueryContext &qctx,
                             if (afn == AggregateFunc::Count) res_val = cnt;
                             else if (cnt > 0) {
                                 if (afn == AggregateFunc::Avg) res_val = dsum / static_cast<double>(cnt);
-                                else if (afn == AggregateFunc::Sum) res_val = any_double ? Value{dsum} : Value{isum};
+                                else if (afn == AggregateFunc::Sum && any_double) res_val = dsum;
+                            else if (afn == AggregateFunc::Sum) {
+                                status = bigint_sum(isum, res_val);
+                                if (!status.ok()) return status;
+                            }
                                 else res_val = *best;
                             }
                             for (std::size_t k = i; k < j; ++k) win_maps[p_indices[k]][we] = res_val;
@@ -2998,6 +3038,8 @@ Status execute_select_internal(QueryContext &qctx,
     if (!status.ok()) return status;
 
     if (!select.unions.empty()) {
+        std::unordered_set<std::string> seen;
+        bool deduplicated = false; // Whether seen holds exactly the rows so far
         for (const auto &u : select.unions) {
             QueryResult rhs_res;
             status = execute_select_single(qctx, *u.right, outer, depth, rhs_res);
@@ -3007,16 +3049,20 @@ Status execute_select_internal(QueryContext &qctx,
             }
             if (u.all) {
                 for (auto &r : rhs_res.rows) base_res.rows.push_back(std::move(r));
+                deduplicated = false;
             } else {
-                std::unordered_set<std::string> seen;
-                std::vector<std::vector<Value>> combined;
-                for (auto &r : base_res.rows) {
-                    if (seen.insert(row_key_signature(r)).second) combined.push_back(std::move(r));
+                if (!deduplicated) {
+                    seen.clear();
+                    std::vector<std::vector<Value>> distinct_rows;
+                    for (auto &r : base_res.rows) {
+                        if (seen.insert(row_key_signature(r)).second) distinct_rows.push_back(std::move(r));
+                    }
+                    base_res.rows = std::move(distinct_rows);
+                    deduplicated = true;
                 }
                 for (auto &r : rhs_res.rows) {
-                    if (seen.insert(row_key_signature(r)).second) combined.push_back(std::move(r));
+                    if (seen.insert(row_key_signature(r)).second) base_res.rows.push_back(std::move(r));
                 }
-                base_res.rows = std::move(combined);
             }
         }
     }

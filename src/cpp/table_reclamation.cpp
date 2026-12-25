@@ -1,8 +1,10 @@
 #include "ugarit/dbms/database.hpp"
+#include "sql_dependencies.hpp"
 #include "storage_reclamation.hpp"
 #include "sql_table_meta.hpp"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ugarit::dbms {
@@ -114,7 +116,7 @@ Status stage_reclamation(MvccTransaction &tx, framework::MvccStore &store,
 
 } // namespace
 
-Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &drop) {
+Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &drop, bool keep_dependent_views) {
     // Reject DROP TABLE if another table's FOREIGN KEY references it
     std::vector<framework::MvccRow> metas;
     auto status = store_->scan_prefix(tx, "__sys/table_meta/", &metas);
@@ -134,21 +136,32 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
         }
     }
 
-    // Dependency Manager: check views referencing this table
-    std::vector<framework::MvccRow> views;
-    status = store_->scan_prefix(tx, "__sys/views/", &views);
-    if (!status.ok()) return status;
-    for (const auto &v : views) {
-        const std::string vname = v.key.substr(std::string_view("__sys/views/").size());
-        sql_meta::StoredView sv;
-        if (sql_meta::decode_view(v.value, vname, sv).ok()) {
-            if (sv.select_sql.find(drop.table.text) != std::string::npos) {
+    if (!keep_dependent_views) {
+        std::vector<framework::MvccRow> views;
+        status = store_->scan_prefix(tx, "__sys/views/", &views);
+        if (!status.ok()) return status;
+        std::vector<std::pair<std::string, sql_deps::NameSet>> readers;
+        for (const auto &v : views) {
+            const std::string vname = v.key.substr(std::string_view("__sys/views/").size());
+            sql_meta::StoredView sv;
+            status = sql_meta::decode_view(v.value, vname, sv);
+            if (!status.ok()) return status;
+            readers.emplace_back(v.key, sql_deps::query_sources(sv.select_sql));
+        }
+        // CASCADE also removes the views that read a removed view.
+        std::vector<std::string> removed{drop.table.text};
+        for (std::size_t next = 0; next < removed.size(); ++next) {
+            for (auto &[key, sources] : readers) {
+                if (!sources.contains(removed[next])) continue;
+                const std::string vname = key.substr(std::string_view("__sys/views/").size());
                 if (!drop.cascade) {
                     return Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE,
                                          "Cannot drop table referenced by VIEW " + vname);
                 }
-                status = store_->del(tx, v.key);
+                status = store_->del(tx, key);
                 if (!status.ok()) return status;
+                sources.clear();
+                removed.push_back(vname);
             }
         }
     }

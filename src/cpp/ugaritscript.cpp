@@ -1,5 +1,7 @@
 #include "ugarit/dbms/ugaritscript.hpp"
 #include "ugarit/dbms/database.hpp"
+#include "checked_arithmetic.hpp"
+#include "recursion_guard.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -274,6 +276,7 @@ struct Expr {
     std::vector<std::shared_ptr<Expr>> args;
     std::vector<std::pair<std::shared_ptr<Expr>, std::shared_ptr<Expr>>> case_whens;
     std::shared_ptr<Expr> case_else;
+    std::size_t height = 1;
 };
 
 struct VarSlot {
@@ -457,6 +460,7 @@ private:
     }
 
     StmtPtr parse_stmt() {
+        const auto nesting = enter();
         if (accept_word("declare")) {
             if (accept_word("exit")) {
                 expect_word("handler");
@@ -645,16 +649,46 @@ private:
         throw ScriptError(UGARIT_ERR_INVALID_ARG, "Unexpected statement near '" + target + "' in UgaritScript", false);
     }
 
+    // Nesting in the text; measured() covers chains such as 1+1+1.
+    RecursionScope enter() {
+        if (nesting_ >= max_nesting) {
+            throw ScriptError(UGARIT_ERR_INVALID_ARG, "UgaritScript nesting exceeds limit", false);
+        }
+        return RecursionScope(nesting_, max_nesting);
+    }
+
+    static std::shared_ptr<Expr> measured(std::shared_ptr<Expr> node) {
+        std::size_t below = 0;
+        const auto include = [&below](const std::shared_ptr<Expr> &child) {
+            if (child) below = std::max(below, child->height);
+        };
+        include(node->lhs);
+        include(node->rhs);
+        for (const auto &arg : node->args) include(arg);
+        for (const auto &[when, then] : node->case_whens) {
+            include(when);
+            include(then);
+        }
+        include(node->case_else);
+        if (below >= max_expression_height) {
+            throw ScriptError(UGARIT_ERR_INVALID_ARG, "UgaritScript expression exceeds " +
+                              std::to_string(max_expression_height) + " levels", false);
+        }
+        node->height = below + 1U;
+        return node;
+    }
+
     std::shared_ptr<Expr> parse_expr() { return parse_or(); }
 
     std::shared_ptr<Expr> parse_or() {
+        const auto nesting = enter();
         auto left = parse_and();
         while (accept_word("or")) {
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Or;
             node->lhs = std::move(left);
             node->rhs = parse_and();
-            left = std::move(node);
+            left = measured(std::move(node));
         }
         return left;
     }
@@ -666,17 +700,18 @@ private:
             node->op = Expr::Op::And;
             node->lhs = std::move(left);
             node->rhs = parse_not();
-            left = std::move(node);
+            left = measured(std::move(node));
         }
         return left;
     }
 
     std::shared_ptr<Expr> parse_not() {
+        const auto nesting = enter();
         if (accept_word("not")) {
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Not;
             node->lhs = parse_not();
-            return node;
+            return measured(std::move(node));
         }
         return parse_cmp();
     }
@@ -689,7 +724,7 @@ private:
             auto node = std::make_shared<Expr>();
             node->op = is_not ? Expr::Op::IsNotNull : Expr::Op::IsNull;
             node->lhs = std::move(left);
-            return node;
+            return measured(std::move(node));
         }
         if (accept_word("not")) {
             expect_word("like");
@@ -697,14 +732,14 @@ private:
             node->op = Expr::Op::NotLike;
             node->lhs = std::move(left);
             node->rhs = parse_add();
-            return node;
+            return measured(std::move(node));
         }
         if (accept_word("like")) {
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Like;
             node->lhs = std::move(left);
             node->rhs = parse_add();
-            return node;
+            return measured(std::move(node));
         }
         std::optional<Expr::Op> op;
         if (accept(TokKind::Eq)) op = Expr::Op::Eq;
@@ -718,7 +753,7 @@ private:
             node->op = *op;
             node->lhs = std::move(left);
             node->rhs = parse_add();
-            return node;
+            return measured(std::move(node));
         }
         return left;
     }
@@ -735,7 +770,7 @@ private:
             node->op = op;
             node->lhs = std::move(left);
             node->rhs = parse_mul();
-            left = std::move(node);
+            left = measured(std::move(node));
         }
         return left;
     }
@@ -752,17 +787,18 @@ private:
             node->op = op;
             node->lhs = std::move(left);
             node->rhs = parse_unary();
-            left = std::move(node);
+            left = measured(std::move(node));
         }
         return left;
     }
 
     std::shared_ptr<Expr> parse_unary() {
+        const auto nesting = enter();
         if (accept(TokKind::Minus)) {
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Neg;
             node->lhs = parse_unary();
-            return node;
+            return measured(std::move(node));
         }
         (void)accept(TokKind::Plus);
         return parse_primary();
@@ -788,7 +824,7 @@ private:
         }
         expect_word("end");
         (void)accept_word("case");
-        return node;
+        return measured(std::move(node));
     }
 
     std::shared_ptr<Expr> parse_primary() {
@@ -801,19 +837,19 @@ private:
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Literal;
             node->literal = std::monostate{};
-            return node;
+            return measured(std::move(node));
         }
         if (accept_word("true")) {
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Literal;
             node->literal = true;
-            return node;
+            return measured(std::move(node));
         }
         if (accept_word("false")) {
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Literal;
             node->literal = false;
-            return node;
+            return measured(std::move(node));
         }
         if (accept_word("case")) {
             return parse_case_expr();
@@ -828,13 +864,13 @@ private:
             node->op = Expr::Op::Cast;
             node->cast_type = target_type;
             node->lhs = std::move(inner);
-            return node;
+            return measured(std::move(node));
         }
         if (cur_.kind == TokKind::String) {
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Literal;
             node->literal = take().text;
-            return node;
+            return measured(std::move(node));
         }
         if (cur_.kind == TokKind::Number) {
             const auto t = take();
@@ -855,7 +891,7 @@ private:
                 }
                 node->literal = v;
             }
-            return node;
+            return measured(std::move(node));
         }
         if (accept(TokKind::Colon)) {
             auto node = std::make_shared<Expr>();
@@ -865,7 +901,7 @@ private:
                 node->op = Expr::Op::FieldAccess;
                 node->field = parse_ident();
             }
-            return node;
+            return measured(std::move(node));
         }
         if (cur_.kind == TokKind::Word || cur_.kind == TokKind::Ident) {
             const bool was_word = (cur_.kind == TokKind::Word);
@@ -875,7 +911,7 @@ private:
                 auto node = std::make_shared<Expr>();
                 node->op = Expr::Op::CallFunc;
                 node->name = ident;
-                return node;
+                return measured(std::move(node));
             }
             if (accept(TokKind::LParen)) {
                 if (was_word && (ident == "is_empty" || ident == "record_count")) {
@@ -886,7 +922,7 @@ private:
                     node->op = Expr::Op::TableFunc;
                     node->name = ident;
                     node->field = std::move(tname);
-                    return node;
+                    return measured(std::move(node));
                 }
                 if (was_word && ident == "position") {
                     auto sub = parse_expr();
@@ -898,7 +934,7 @@ private:
                     node->name = "position";
                     node->args.push_back(std::move(sub));
                     node->args.push_back(std::move(str));
-                    return node;
+                    return measured(std::move(node));
                 }
                 auto node = std::make_shared<Expr>();
                 node->op = Expr::Op::CallFunc;
@@ -909,7 +945,7 @@ private:
                     } while (accept(TokKind::Comma));
                     expect(TokKind::RParen, "')'");
                 }
-                return node;
+                return measured(std::move(node));
             }
             auto node = std::make_shared<Expr>();
             node->op = Expr::Op::Var;
@@ -918,11 +954,13 @@ private:
                 node->op = Expr::Op::FieldAccess;
                 node->field = parse_ident();
             }
-            return node;
+            return measured(std::move(node));
         }
         throw ScriptError(UGARIT_ERR_INVALID_ARG, "Expected expression in UgaritScript", false);
     }
 
+    static constexpr std::size_t max_nesting = 256U;
+    std::size_t nesting_ = 0;
     ScriptLexer lexer_;
     Tok cur_;
 };
@@ -933,7 +971,8 @@ public:
         : ctx_(ctx), routine_(routine) {}
 
     Status run(const std::vector<Value> &args, QueryResult &out) {
-        if (ctx_.depth >= ctx_.limits.max_call_depth) {
+        const RecursionScope recursion(script_nesting, max_script_nesting);
+        if (!recursion.within_limit() || ctx_.depth >= ctx_.limits.max_call_depth) {
             return make_error(UGARIT_ERR_LIMIT_EXCEEDED, "UgaritScript call depth limit exceeded");
         }
         if (routine_.body.empty()) {
@@ -1041,7 +1080,13 @@ private:
         switch (type) {
         case ColumnType::INT64:
             if (const auto *i = std::get_if<std::int64_t>(&val)) return *i;
-            if (const auto *d = std::get_if<double>(&val)) return static_cast<std::int64_t>(*d);
+            if (const auto *d = std::get_if<double>(&val)) {
+                std::int64_t whole = 0;
+                if (!checked_from_double(*d, whole)) {
+                    throw ScriptError(UGARIT_ERR_INVALID_ARG, "DOUBLE value is outside BIGINT range");
+                }
+                return whole;
+            }
             if (const auto *b = std::get_if<bool>(&val)) return std::int64_t{*b ? 1 : 0};
             if (const auto *s = std::get_if<std::string>(&val)) {
                 std::int64_t out_v = 0;
@@ -1413,7 +1458,11 @@ private:
             if (std::holds_alternative<std::int64_t>(av[0]) && std::holds_alternative<std::int64_t>(av[1])) {
                 const auto b = std::get<std::int64_t>(av[1]);
                 if (b == 0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Division by zero in MOD");
-                return static_cast<std::int64_t>(std::get<std::int64_t>(av[0]) % b);
+                std::int64_t remainder = 0;
+                if (!checked_mod(std::get<std::int64_t>(av[0]), b, remainder)) {
+                    throw ScriptError(UGARIT_ERR_INVALID_ARG, "Integer overflow in MOD");
+                }
+                return remainder;
             }
             const double b = as_f64(av[1]);
             if (b == 0.0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Division by zero in MOD");
@@ -1476,6 +1525,10 @@ private:
     }
 
     Value eval_expr(const Expr &e) {
+        const RecursionScope recursion(evaluation_depth, max_evaluation_depth);
+        if (!recursion.within_limit()) {
+            throw ScriptError(UGARIT_ERR_LIMIT_EXCEEDED, "UgaritScript expression depth exceeded", false);
+        }
         switch (e.op) {
         case Expr::Op::Literal: return e.literal;
         case Expr::Op::Var: {
@@ -1584,12 +1637,16 @@ private:
             if (std::holds_alternative<std::int64_t>(lv) && std::holds_alternative<std::int64_t>(rv)) {
                 const auto a = std::get<std::int64_t>(lv);
                 const auto b = std::get<std::int64_t>(rv);
-                if (e.op == Expr::Op::Add) return static_cast<std::int64_t>(a + b);
-                if (e.op == Expr::Op::Sub) return static_cast<std::int64_t>(a - b);
-                if (e.op == Expr::Op::Mul) return static_cast<std::int64_t>(a * b);
-                if (b == 0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Division by zero in UgaritScript");
-                if (e.op == Expr::Op::Div) return static_cast<std::int64_t>(a / b);
-                return static_cast<std::int64_t>(a % b);
+                if (b == 0 && (e.op == Expr::Op::Div || e.op == Expr::Op::Mod)) {
+                    throw ScriptError(UGARIT_ERR_INVALID_ARG, "Division by zero in UgaritScript");
+                }
+                std::int64_t exact = 0;
+                const bool fits = e.op == Expr::Op::Add ? checked_add(a, b, exact) :
+                                  e.op == Expr::Op::Sub ? checked_sub(a, b, exact) :
+                                  e.op == Expr::Op::Mul ? checked_mul(a, b, exact) :
+                                  e.op == Expr::Op::Div ? checked_div(a, b, exact) : checked_mod(a, b, exact);
+                if (!fits) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Integer overflow in UgaritScript arithmetic");
+                return exact;
             }
             const double a = std::get<double>(coerce_to_type(lv, ColumnType::DOUBLE));
             const double b = std::get<double>(coerce_to_type(rv, ColumnType::DOUBLE));

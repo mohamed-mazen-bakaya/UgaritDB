@@ -288,7 +288,8 @@ private:
     framework::Status stage_convert_table_storage(framework::MvccTransaction &tx,
                                                   std::string_view table_name,
                                                   TableStorageKind target_kind);
-    framework::Status stage_drop_table(framework::MvccTransaction &tx, const sql::DropTable &drop);
+    framework::Status stage_drop_table(framework::MvccTransaction &tx, const sql::DropTable &drop,
+                                       bool keep_dependent_views = false);
     framework::Status stage_create_index(framework::MvccTransaction &tx, const sql::CreateIndex &index);
     framework::Status stage_drop_index(framework::MvccTransaction &tx, const sql::DropIndex &index);
     framework::Status stage_alter_add_column(framework::MvccTransaction &tx, const sql::AlterTableAddColumn &alter);

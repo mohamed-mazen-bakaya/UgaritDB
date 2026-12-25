@@ -309,6 +309,7 @@ struct Expr {
     std::vector<CaseWhen> when_clauses;
     framework::ColumnType cast_type = framework::ColumnType::INT64;
     std::optional<WindowSpec> window;
+    std::uint32_t height = 1; // Levels in this tree, including subqueries
 };
 
 struct SelectArg {
@@ -463,6 +464,7 @@ struct RefreshMaterializedView {
 
 struct DropMaterializedView {
     Name name;
+    bool cascade = false;
 };
 
 enum class RoutineKind { Procedure, Function };

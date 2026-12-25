@@ -851,6 +851,13 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
                 c_ords.push_back(static_cast<std::size_t>(it - child_schema.columns.begin()));
             }
 
+            // NULL refers to nothing, so no child depends on a NULL parent value.
+            if (std::any_of(p_ords.begin(), p_ords.end(), [&](std::size_t ordinal) {
+                    return std::holds_alternative<std::monostate>(old_row[ordinal]);
+                })) {
+                continue;
+            }
+
             TableStorageKind ckind = TableStorageKind::Row;
             st = get_table_storage_kind_locked(tx, child_schema.name, ckind);
             if (!st.ok()) return st;

@@ -387,6 +387,24 @@ if(UGARIT_BUILD_TESTS)
     target_compile_options(v1_join_limit_73_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
     add_test(NAME v1_join_limit_73_test COMMAND v1_join_limit_73_test)
     set_tests_properties(v1_join_limit_73_test PROPERTIES TIMEOUT 180)
+    # Regression tests for the 1.0.0 audit, one process per case
+    set(audit_critical_cases null_cascade drop_dependencies bigint_overflow prepared_recursion
+        deep_expression runaway_recursion)
+    set(UGARIT_AUDIT_TESTS critical)
+    foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
+        add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
+        set_target_properties(audit_${_test}_test PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_link_libraries(audit_${_test}_test PRIVATE ugarit::dbms)
+        target_compile_options(audit_${_test}_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+        foreach(_case IN LISTS audit_${_test}_cases)
+            add_test(NAME audit_${_test}_${_case} COMMAND audit_${_test}_test ${_case})
+            set_tests_properties(audit_${_test}_${_case} PROPERTIES TIMEOUT 300)
+        endforeach()
+    endforeach()
 endif()
 
 if(UGARIT_DBMS_BUILD_FUZZER)

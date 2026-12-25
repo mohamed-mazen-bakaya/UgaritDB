@@ -1,5 +1,7 @@
 #include "ugarit/dbms/sql.hpp"
+#include "recursion_guard.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <unordered_set>
@@ -453,6 +455,10 @@ private:
             auto pname = declared_name();
             expect("as");
             if (current_.kind == Kind::End) expected("SQL statement");
+            if (current_.kind == Kind::Word && (current_.text == "prepare" || current_.text == "execute" ||
+                                                current_.text == "deallocate")) {
+                throw ParseError{current_.offset, "PREPARE cannot contain PREPARE, EXECUTE, or DEALLOCATE"};
+            }
             std::string_view rest = lexer_.input().substr(current_.offset);
             while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\t' || rest.back() == '\n' || rest.back() == '\r')) {
                 rest.remove_suffix(1);
@@ -512,7 +518,10 @@ private:
             if (accept("view")) return DropView{name()};
             if (accept("materialized")) {
                 expect("view");
-                return DropMaterializedView{name()};
+                auto mvname = name();
+                const bool drop_views = accept("cascade");
+                if (!drop_views) (void)accept("restrict");
+                return DropMaterializedView{std::move(mvname), drop_views};
             }
             if (accept("schema")) return DropSchema{name()};
             if (accept("sequence")) return DropSequence{name()};
@@ -1104,6 +1113,34 @@ private:
         }
     }
 
+    // Evaluating, copying, and even freeing a tree recurses once per level.
+    // A chain such as 1+1+1 grows a level per operator without nesting in the
+    // text, so the finished tree is measured as well as the parser's depth.
+    std::shared_ptr<Expr> measured(std::shared_ptr<Expr> node) {
+        std::uint32_t below = node->subquery ? subquery_height_ : 0U;
+        const auto include = [&below](const std::shared_ptr<Expr> &child) {
+            if (child) below = std::max(below, child->height);
+        };
+        include(node->lhs);
+        include(node->rhs);
+        include(node->third);
+        for (const auto &arg : node->args) include(arg);
+        for (const auto &branch : node->when_clauses) {
+            include(branch.when_expr);
+            include(branch.then_expr);
+        }
+        if (node->window) {
+            for (const auto &key : node->window->partition_by) include(key);
+            for (const auto &key : node->window->order_by) include(key.expr);
+        }
+        if (below >= max_expression_height) {
+            throw ParseError{node->offset, "Expression exceeds " + std::to_string(max_expression_height) + " levels"};
+        }
+        node->height = below + 1U;
+        tallest_expr_ = std::max(tallest_expr_, node->height);
+        return node;
+    }
+
     std::shared_ptr<Expr> parse_expr() {
         return parse_or();
     }
@@ -1118,7 +1155,7 @@ private:
             node->binary_op = BinaryOp::Or;
             node->lhs = std::move(left);
             node->rhs = parse_and();
-            left = std::move(node);
+            left = measured(std::move(node));
         }
         return left;
     }
@@ -1133,7 +1170,7 @@ private:
             node->binary_op = BinaryOp::And;
             node->lhs = std::move(left);
             node->rhs = parse_not();
-            left = std::move(node);
+            left = measured(std::move(node));
         }
         return left;
     }
@@ -1146,7 +1183,7 @@ private:
             node->offset = current_.offset;
             node->unary_op = UnaryOp::Not;
             node->lhs = parse_not();
-            return node;
+            return measured(std::move(node));
         }
         return parse_comparison();
     }
@@ -1163,7 +1200,7 @@ private:
             node->offset = left->offset;
             node->unary_op = neg ? UnaryOp::IsNotNull : UnaryOp::IsNull;
             node->lhs = std::move(left);
-            return node;
+            return measured(std::move(node));
         }
 
         const bool neg = accept("not");
@@ -1174,7 +1211,7 @@ private:
             node->negated = neg;
             node->lhs = std::move(left);
             node->rhs = parse_concat();
-            return node;
+            return measured(std::move(node));
         }
         if (accept("between")) {
             auto node = std::make_shared<Expr>();
@@ -1185,7 +1222,7 @@ private:
             node->rhs = parse_concat();
             expect("and");
             node->third = parse_concat();
-            return node;
+            return measured(std::move(node));
         }
         if (accept("in")) {
             expect(Kind::Left, "'('");
@@ -1198,7 +1235,7 @@ private:
                 node->negated = neg;
                 node->lhs = std::move(left);
                 node->subquery = std::move(sub);
-                return node;
+                return measured(std::move(node));
             }
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::InList;
@@ -1209,7 +1246,7 @@ private:
                 node->args.push_back(parse_expr());
             } while (accept(Kind::Comma));
             expect(Kind::Right, "')'");
-            return node;
+            return measured(std::move(node));
         }
         if (neg) {
             expected("LIKE, BETWEEN, or IN after NOT");
@@ -1230,7 +1267,7 @@ private:
         node->binary_op = op;
         node->lhs = std::move(left);
         node->rhs = parse_concat();
-        return node;
+        return measured(std::move(node));
     }
 
     std::shared_ptr<Expr> parse_concat() {
@@ -1243,7 +1280,7 @@ private:
             node->binary_op = BinaryOp::Concat;
             node->lhs = std::move(left);
             node->rhs = parse_add();
-            left = std::move(node);
+            left = measured(std::move(node));
         }
         return left;
     }
@@ -1260,7 +1297,7 @@ private:
             node->binary_op = is_plus ? BinaryOp::Add : BinaryOp::Sub;
             node->lhs = std::move(left);
             node->rhs = parse_mul();
-            left = std::move(node);
+            left = measured(std::move(node));
         }
         return left;
     }
@@ -1279,7 +1316,7 @@ private:
             node->binary_op = op;
             node->lhs = std::move(left);
             node->rhs = parse_unary();
-            left = std::move(node);
+            left = measured(std::move(node));
         }
         return left;
     }
@@ -1293,14 +1330,14 @@ private:
                 node->kind = Expr::Kind::Literal;
                 node->offset = off;
                 node->literal = parse_number_literal(off, true, take());
-                return node;
+                return measured(std::move(node));
             }
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Unary;
             node->offset = off;
             node->unary_op = UnaryOp::Neg;
             node->lhs = parse_unary();
-            return node;
+            return measured(std::move(node));
         }
         if (accept(Kind::Plus)) {
             if (current_.kind == Kind::Number) {
@@ -1308,14 +1345,14 @@ private:
                 node->kind = Expr::Kind::Literal;
                 node->offset = off;
                 node->literal = parse_number_literal(off, false, take());
-                return node;
+                return measured(std::move(node));
             }
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Unary;
             node->offset = off;
             node->unary_op = UnaryOp::Plus;
             node->lhs = parse_unary();
-            return node;
+            return measured(std::move(node));
         }
         return parse_primary();
     }
@@ -1328,35 +1365,35 @@ private:
             node->kind = Expr::Kind::Literal;
             node->offset = off;
             node->literal = {std::monostate{}, off};
-            return node;
+            return measured(std::move(node));
         }
         if (accept("true")) {
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Literal;
             node->offset = off;
             node->literal = {true, off};
-            return node;
+            return measured(std::move(node));
         }
         if (accept("false")) {
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Literal;
             node->offset = off;
             node->literal = {false, off};
-            return node;
+            return measured(std::move(node));
         }
         if (current_.kind == Kind::String) {
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Literal;
             node->offset = off;
             node->literal = {take().text, off};
-            return node;
+            return measured(std::move(node));
         }
         if (current_.kind == Kind::Number) {
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Literal;
             node->offset = off;
             node->literal = parse_number_literal(off, false, take());
-            return node;
+            return measured(std::move(node));
         }
         if (accept("exists")) {
             expect(Kind::Left, "'('");
@@ -1366,7 +1403,7 @@ private:
             node->kind = Expr::Kind::Exists;
             node->offset = off;
             node->subquery = std::move(sub);
-            return node;
+            return measured(std::move(node));
         }
         if (accept("case")) {
             auto node = std::make_shared<Expr>();
@@ -1387,7 +1424,7 @@ private:
                 node->third = parse_expr();
             }
             expect("end");
-            return node;
+            return measured(std::move(node));
         }
         if (accept("cast")) {
             expect(Kind::Left, "'('");
@@ -1400,7 +1437,7 @@ private:
             node->offset = off;
             node->lhs = std::move(inner);
             node->cast_type = target_type;
-            return node;
+            return measured(std::move(node));
         }
         if (accept("position")) {
             expect(Kind::Left, "'('");
@@ -1414,7 +1451,7 @@ private:
             node->func_name = "strpos";
             node->args.push_back(std::move(str));
             node->args.push_back(std::move(sub));
-            return node;
+            return measured(std::move(node));
         }
         if (accept(Kind::Left)) {
             if (current_.kind == Kind::Word && (current_.text == "select" || current_.text == "with")) {
@@ -1424,7 +1461,7 @@ private:
                 node->kind = Expr::Kind::ScalarSubquery;
                 node->offset = off;
                 node->subquery = std::move(sub);
-                return node;
+                return measured(std::move(node));
             }
             auto inner = parse_expr();
             expect(Kind::Right, "')'");
@@ -1440,7 +1477,7 @@ private:
             node->kind = Expr::Kind::FuncCall;
             node->offset = off;
             node->func_name = std::move(kw);
-            return node;
+            return measured(std::move(node));
         }
 
         auto [q, c] = qualified_name();
@@ -1484,7 +1521,7 @@ private:
                 node->kind = Expr::Kind::WindowCall;
                 node->window = std::move(ws);
             }
-            return node;
+            return measured(std::move(node));
         }
 
         auto node = std::make_shared<Expr>();
@@ -1492,7 +1529,7 @@ private:
         node->offset = off;
         node->qualifier = std::move(q);
         node->column = std::move(c);
-        return node;
+        return measured(std::move(node));
     }
 
     void parse_order_by_list(std::vector<OrderByItem> &out) {
@@ -1585,9 +1622,17 @@ private:
 
     std::shared_ptr<Select> parse_subquery_body() {
         DepthGuard guard(select_depth_, 16U, current_.offset, "Subquery nesting exceeds limit");
-        if (accept("with")) return std::make_shared<Select>(with_select());
-        expect("select");
-        return std::make_shared<Select>(select());
+        const auto outside = std::exchange(tallest_expr_, 0U);
+        std::shared_ptr<Select> result;
+        if (accept("with")) {
+            result = std::make_shared<Select>(with_select());
+        } else {
+            expect("select");
+            result = std::make_shared<Select>(select());
+        }
+        subquery_height_ = tallest_expr_;
+        tallest_expr_ = std::max(outside, subquery_height_);
+        return result;
     }
 
     Select explain_target() {
@@ -1969,6 +2014,8 @@ private:
     Token current_;
     std::size_t expr_depth_ = 0;
     std::size_t select_depth_ = 0;
+    std::uint32_t tallest_expr_ = 0;    // In the innermost open subquery
+    std::uint32_t subquery_height_ = 0; // Of the subquery parsed last
 };
 
 } // namespace

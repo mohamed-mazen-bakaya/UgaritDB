@@ -1,4 +1,5 @@
 #include "ugarit/dbms/sql_binder.hpp"
+#include "recursion_guard.hpp"
 #include "sql_table_meta.hpp"
 
 #include <cctype>
@@ -397,6 +398,11 @@ Status bind_source_spec(const Name &table_name,
         auto st = store.get(tx, sql_meta::view_key(table_name.text), &vfound, &vraw);
         if (!st.ok()) return st;
         if (vfound) {
+            const RecursionScope scope(view_nesting, max_view_nesting);
+            if (!scope.within_limit()) {
+                return Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, StatusDetail::NONE,
+                                     "View nesting exceeds limit at " + table_name.text);
+            }
             sql_meta::StoredView sv;
             st = sql_meta::decode_view(vraw, table_name.text, sv);
             if (!st.ok()) return st;
@@ -436,6 +442,10 @@ Status bind_expr_node(const Expr &expr,
                       const std::unordered_map<std::string, std::vector<framework::ColumnDef>> &ctes,
                       BoundQuery &bound,
                       ColumnType &out_type) {
+    const RecursionScope recursion(evaluation_depth, max_evaluation_depth);
+    if (!recursion.within_limit()) {
+        return Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, StatusDetail::NONE, "Query nesting exceeds limit");
+    }
     switch (expr.kind) {
     case Expr::Kind::Literal:
         if (std::holds_alternative<std::int64_t>(expr.literal.value)) out_type = ColumnType::INT64;

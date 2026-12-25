@@ -1261,7 +1261,8 @@ Status Database::stage_create_materialized_view(framework::MvccTransaction &tx,
         if (!mv.replace) {
             return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Materialized view already exists: " + mv.name.text);
         }
-        st = stage_drop_table(tx, sql::DropTable{mv.name, true});
+        // The replacement keeps the name, so views that read it stay valid.
+        st = stage_drop_table(tx, sql::DropTable{mv.name, false}, true);
         if (!st.ok()) return st;
     }
 
@@ -1355,7 +1356,7 @@ Status Database::stage_drop_materialized_view(framework::MvccTransaction &tx, co
     if (!found) {
         return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Materialized view not found: " + mv.name.text);
     }
-    st = stage_drop_table(tx, sql::DropTable{mv.name, true});
+    st = stage_drop_table(tx, sql::DropTable{mv.name, mv.cascade});
     if (!st.ok()) return st;
     return store_->del(tx, key);
 }
