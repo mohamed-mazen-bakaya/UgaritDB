@@ -349,6 +349,7 @@ struct CteDef {
     std::vector<Name> column_aliases;
     std::shared_ptr<Select> query;
     bool recursive = false;
+    std::shared_ptr<const QueryResult> rows; // A table variable of a script. There is no query then
 };
 
 struct SetOp {

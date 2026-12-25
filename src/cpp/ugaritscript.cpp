@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1224,7 +1225,7 @@ private:
         }
         if (fn == "version") {
             require_args(0, 0);
-            return std::string("Ugarit-DBMS 1.0.0");
+            return std::string("UgaritDB " UGARIT_VERSION);
         }
         if (fn == "pi") {
             require_args(0, 0);
@@ -1617,7 +1618,7 @@ private:
         return false;
     }
 
-    std::string substitute_vars_in_sql(std::string_view raw) {
+    std::string substitute_vars_in_sql(std::string_view raw, std::vector<sql::CteDef> &tables) {
         std::string out;
         out.reserve(raw.size() + 32U);
         std::size_t pos = 0;
@@ -1651,8 +1652,20 @@ private:
                     end = fend;
                 }
                 const auto it = vars_.find(vname);
-                if (it == vars_.end() || it->second.is_table) {
+                if (it == vars_.end()) {
                     throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown SQL bind variable :" + vname);
+                }
+                if (it->second.is_table) {
+                    const std::string name = ":" + vname;
+                    if (std::none_of(tables.begin(), tables.end(), [&](const auto &t) { return t.name.text == name; })) {
+                        sql::CteDef table;
+                        table.name.text = name;
+                        table.rows = std::make_shared<const QueryResult>(it->second.table_val);
+                        tables.push_back(std::move(table));
+                    }
+                    out += '"' + name + '"';
+                    pos = end;
+                    continue;
                 }
                 out += format_sql_literal(it->second.scalar_val);
                 pos = end;
@@ -1684,171 +1697,15 @@ private:
     }
 
     QueryResult run_select_query(std::string_view raw_sql) {
-        if (auto local = try_eval_local_table_select(raw_sql)) {
-            return std::move(*local);
-        }
-        const auto resolved_sql = substitute_vars_in_sql(raw_sql);
+        std::vector<sql::CteDef> tables;
+        const auto resolved_sql = substitute_vars_in_sql(raw_sql, tables);
         QueryResult qres;
-        auto st = ctx_.exec_sql(resolved_sql, qres);
+        auto st = ctx_.exec_sql(resolved_sql, tables, qres);
         if (!st.ok()) {
             const bool catchable = (st.code != UGARIT_ERR_PERMISSION_DENIED && st.code != UGARIT_ERR_LIMIT_EXCEEDED);
             throw ScriptError(st.code, st.message, catchable);
         }
         return qres;
-    }
-
-    std::optional<QueryResult> try_eval_local_table_select(std::string_view raw) {
-        ScriptLexer lex(raw);
-        Tok t = lex.next();
-        if (t.kind != TokKind::Word || t.text != "select") return std::nullopt;
-        std::vector<std::string> proj_cols;
-        bool star = false;
-        t = lex.next();
-        if (t.kind == TokKind::Star) {
-            star = true;
-            t = lex.next();
-        } else {
-            while (true) {
-                if (t.kind != TokKind::Word && t.kind != TokKind::Ident) return std::nullopt;
-                proj_cols.push_back(t.text);
-                t = lex.next();
-                if (t.kind == TokKind::Comma) { t = lex.next(); continue; }
-                break;
-            }
-        }
-        if (t.kind != TokKind::Word || t.text != "from") return std::nullopt;
-        t = lex.next();
-        if (t.kind != TokKind::Colon) return std::nullopt;
-        t = lex.next();
-        if (t.kind != TokKind::Word && t.kind != TokKind::Ident) return std::nullopt;
-        const auto tv_it = vars_.find(t.text);
-        if (tv_it == vars_.end() || !tv_it->second.is_table) {
-            throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown table variable :" + t.text);
-        }
-        const auto &src = tv_it->second.table_val;
-
-        t = lex.next();
-        std::optional<std::size_t> where_col;
-        TokKind where_op = TokKind::Eq;
-        bool where_is_null = false;
-        bool where_is_not_null = false;
-        Value where_val{};
-        if (t.kind == TokKind::Word && t.text == "where") {
-            t = lex.next();
-            if (t.kind != TokKind::Word && t.kind != TokKind::Ident) return std::nullopt;
-            for (std::size_t i = 0; i < src.columns.size(); ++i) {
-                if (src.columns[i].name == t.text) { where_col = i; break; }
-            }
-            if (!where_col) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Unknown column in table variable WHERE: " + t.text);
-            t = lex.next();
-            if (t.kind == TokKind::Word && t.text == "is") {
-                t = lex.next();
-                if (t.kind == TokKind::Word && t.text == "not") {
-                    t = lex.next();
-                    if (t.kind != TokKind::Word || t.text != "null") return std::nullopt;
-                    where_is_not_null = true;
-                } else if (t.kind == TokKind::Word && t.text == "null") {
-                    where_is_null = true;
-                } else return std::nullopt;
-                t = lex.next();
-            } else {
-                where_op = t.kind;
-                if (where_op != TokKind::Eq && where_op != TokKind::Ne &&
-                    where_op != TokKind::Lt && where_op != TokKind::Le &&
-                    where_op != TokKind::Gt && where_op != TokKind::Ge) return std::nullopt;
-                t = lex.next();
-                if (t.kind == TokKind::Colon) {
-                    t = lex.next();
-                    const auto vit = vars_.find(t.text);
-                    if (vit == vars_.end() || vit->second.is_table) {
-                        throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown bind variable :" + t.text);
-                    }
-                    where_val = vit->second.scalar_val;
-                } else if (t.kind == TokKind::String) {
-                    where_val = t.text;
-                } else if (t.kind == TokKind::Number) {
-                    std::int64_t iv = 0;
-                    const auto [p, ec] = std::from_chars(t.text.data(), t.text.data() + t.text.size(), iv);
-                    if (ec == std::errc{} && p == t.text.data() + t.text.size()) where_val = iv;
-                    else {
-                        double dv = 0;
-                        std::from_chars(t.text.data(), t.text.data() + t.text.size(), dv);
-                        where_val = dv;
-                    }
-                } else if (t.kind == TokKind::Word && t.text == "true") where_val = true;
-                else if (t.kind == TokKind::Word && t.text == "false") where_val = false;
-                else return std::nullopt;
-                t = lex.next();
-            }
-        }
-
-        std::optional<std::size_t> limit;
-        std::size_t offset = 0;
-        if (t.kind == TokKind::Word && t.text == "limit") {
-            t = lex.next();
-            if (t.kind != TokKind::Number) return std::nullopt;
-            std::size_t lv = 0;
-            std::from_chars(t.text.data(), t.text.data() + t.text.size(), lv);
-            limit = lv;
-            t = lex.next();
-            if (t.kind == TokKind::Word && t.text == "offset") {
-                t = lex.next();
-                if (t.kind != TokKind::Number) return std::nullopt;
-                std::from_chars(t.text.data(), t.text.data() + t.text.size(), offset);
-                t = lex.next();
-            }
-        }
-        if (t.kind != TokKind::End) return std::nullopt;
-
-        QueryResult out;
-        std::vector<std::size_t> col_idx;
-        if (star) {
-            out.columns = src.columns;
-            for (std::size_t i = 0; i < src.columns.size(); ++i) col_idx.push_back(i);
-        } else {
-            for (const auto &cn : proj_cols) {
-                bool found = false;
-                for (std::size_t i = 0; i < src.columns.size(); ++i) {
-                    if (src.columns[i].name == cn) {
-                        out.columns.push_back(src.columns[i]);
-                        col_idx.push_back(i);
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Unknown column in table variable SELECT: " + cn);
-            }
-        }
-
-        std::size_t skipped = 0;
-        for (const auto &r : src.rows) {
-            if (where_col) {
-                const auto &cv = r[*where_col];
-                const bool is_n = std::holds_alternative<std::monostate>(cv);
-                if (where_is_null) { if (!is_n) continue; }
-                else if (where_is_not_null) { if (is_n) continue; }
-                else {
-                    if (is_n || std::holds_alternative<std::monostate>(where_val)) continue;
-                    Expr lhs_e{Expr::Op::Literal, cv, {}, {}, ColumnType::INT64, nullptr, nullptr, {}, {}, nullptr};
-                    Expr rhs_e{Expr::Op::Literal, where_val, {}, {}, ColumnType::INT64, nullptr, nullptr, {}, {}, nullptr};
-                    Expr cmp_e{Expr::Op::Eq, {}, {}, {}, ColumnType::INT64,
-                               std::make_shared<Expr>(lhs_e), std::make_shared<Expr>(rhs_e), {}, {}, nullptr};
-                    if (where_op == TokKind::Ne) cmp_e.op = Expr::Op::Ne;
-                    else if (where_op == TokKind::Lt) cmp_e.op = Expr::Op::Lt;
-                    else if (where_op == TokKind::Le) cmp_e.op = Expr::Op::Le;
-                    else if (where_op == TokKind::Gt) cmp_e.op = Expr::Op::Gt;
-                    else if (where_op == TokKind::Ge) cmp_e.op = Expr::Op::Ge;
-                    if (!eval_cond(cmp_e)) continue;
-                }
-            }
-            if (skipped < offset) { ++skipped; continue; }
-            if (limit && out.rows.size() >= *limit) break;
-            std::vector<Value> projected;
-            projected.reserve(col_idx.size());
-            for (const auto ci : col_idx) projected.push_back(r[ci]);
-            out.rows.push_back(std::move(projected));
-        }
-        return out;
     }
 
     void exec_block(const std::vector<StmtPtr> &stmts) {
@@ -1900,11 +1757,15 @@ private:
             return;
         }
         case Stmt::Kind::AssignSelect: {
-            auto it = vars_.find(s.name);
-            if (it == vars_.end() || !it->second.is_table) {
-                throw ScriptError(UGARIT_ERR_NOT_FOUND, "Unknown table variable: " + s.name);
+            const auto it = vars_.find(s.name);
+            if (it != vars_.end() && !it->second.is_table) {
+                throw ScriptError(UGARIT_ERR_INVALID_ARG, "A query cannot be assigned to the scalar variable " + s.name);
             }
-            it->second.table_val = run_select_query(s.raw_sql);
+            // The first assignment declares a table variable with the columns of the query.
+            auto rows = run_select_query(s.raw_sql);
+            auto &slot = vars_[s.name];
+            slot.is_table = true;
+            slot.table_val = std::move(rows);
             return;
         }
         case Stmt::Kind::SelectInto: {
@@ -1928,9 +1789,10 @@ private:
             return;
         }
         case Stmt::Kind::ExecSql: {
-            const auto resolved_sql = substitute_vars_in_sql(s.raw_sql);
+            std::vector<sql::CteDef> tables;
+            const auto resolved_sql = substitute_vars_in_sql(s.raw_sql, tables);
             QueryResult qres;
-            auto st = ctx_.exec_sql(resolved_sql, qres);
+            auto st = ctx_.exec_sql(resolved_sql, tables, qres);
             if (!st.ok()) {
                 const bool catchable = (st.code != UGARIT_ERR_PERMISSION_DENIED && st.code != UGARIT_ERR_LIMIT_EXCEEDED);
                 throw ScriptError(st.code, st.message, catchable);
@@ -2096,6 +1958,33 @@ private:
 };
 
 } // namespace
+
+Status attach_table_variables(sql::Statement &statement, const std::vector<sql::CteDef> &table_variables) {
+    if (table_variables.empty()) return Status::Ok();
+    auto *select = std::get_if<sql::Select>(&statement);
+    if (auto *insert = std::get_if<sql::Insert>(&statement)) select = insert->select_source.get();
+    if (select == nullptr) {
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Only SELECT and INSERT ... SELECT can read a table variable");
+    }
+    // Columns can be named after the variable, as in t.id for a source :t.
+    const auto name_source = [](const sql::Name &table, std::optional<sql::Name> &alias) {
+        if (!alias && table.text.starts_with(':')) alias = sql::Name{table.text.substr(1), table.offset};
+    };
+    const std::function<void(sql::Select &)> name_sources = [&](sql::Select &query) {
+        name_source(query.table, query.table_alias);
+        if (query.join) name_source(query.join->table, query.join->alias);
+        for (auto &join : query.joins) {
+            name_source(join.table, join.alias);
+            if (join.derived_subquery) name_sources(*join.derived_subquery);
+        }
+        if (query.from_subquery) name_sources(*query.from_subquery);
+        for (auto &cte : query.ctes) if (cte.query) name_sources(*cte.query);
+        for (auto &term : query.unions) if (term.right) name_sources(*term.right);
+    };
+    name_sources(*select);
+    select->ctes.insert(select->ctes.begin(), table_variables.begin(), table_variables.end());
+    return Status::Ok();
+}
 
 Status execute_ugaritscript(ScriptContext &ctx,
                             const sql::RoutineSignature &routine,

@@ -48,6 +48,9 @@ public:
     void stop() noexcept;
     [[nodiscard]] std::uint16_t port() const noexcept;
 
+    // The highest connection_workers of this edition: 16 for Lite, 1024 for Enterprise.
+    [[nodiscard]] static std::size_t session_limit() noexcept;
+
 private:
     friend class LoopbackServer;
     [[nodiscard]] framework::Status start_on(Database &, const SqlSession &, const TlsServerConfig &,

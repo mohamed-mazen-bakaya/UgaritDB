@@ -548,9 +548,10 @@ Status Database::fire_triggers_locked(MvccTransaction &tx,
                 rec[schema.columns[i].name] = (*old_row)[i];
             }
         }
-        ctx.exec_sql = [&](std::string_view stmt_sql, sql::QueryResult &stmt_out) -> Status {
+        ctx.exec_sql = [&](std::string_view stmt_sql, const std::vector<sql::CteDef> &tables, sql::QueryResult &stmt_out) -> Status {
             sql::Statement parsed;
             auto pst = sql::parse(stmt_sql, parsed);
+            if (pst.ok()) pst = attach_table_variables(parsed, tables);
             if (!pst.ok()) return pst;
             pst = audit_script_statement_locked(tx, parsed);
             if (!pst.ok()) return pst;

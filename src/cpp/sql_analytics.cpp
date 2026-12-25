@@ -266,6 +266,44 @@ std::string to_sql_string(const Value &v) {
     return "";
 }
 
+void append_utf8(std::string &out, std::uint32_t code) {
+    const auto tail = [&](std::uint32_t shift) { out.push_back(static_cast<char>(0x80U | ((code >> shift) & 0x3FU))); };
+    if (code < 0x80U) {
+        out.push_back(static_cast<char>(code));
+    } else if (code < 0x800U) {
+        out.push_back(static_cast<char>(0xC0U | (code >> 6U)));
+        tail(0U);
+    } else if (code < 0x10000U) {
+        out.push_back(static_cast<char>(0xE0U | (code >> 12U)));
+        tail(6U);
+        tail(0U);
+    } else {
+        out.push_back(static_cast<char>(0xF0U | (code >> 18U)));
+        tail(12U);
+        tail(6U);
+        tail(0U);
+    }
+}
+
+std::string json_quote(std::string_view text) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string out = "\"";
+    for (const char c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (byte < 0x20U) {
+            out += "\\u00";
+            out += digits[byte >> 4U];
+            out += digits[byte & 15U];
+        } else {
+            out += c;
+        }
+    }
+    return out + '"';
+}
+
 Status to_double(const Value &v, double &out) {
     if (const auto *d = std::get_if<double>(&v)) { out = *d; return Status::Ok(); }
     if (const auto *i = std::get_if<std::int64_t>(&v)) { out = static_cast<double>(*i); return Status::Ok(); }
@@ -889,7 +927,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
         return Status::Ok();
     }
     if (fn == "version") {
-        out = std::string("Ugarit-DBMS 1.0.0");
+        out = std::string("UgaritDB " UGARIT_VERSION);
         return Status::Ok();
     }
     if (fn == "nextval" || fn == "currval") {
@@ -922,6 +960,12 @@ Status eval_builtin_scalar(QueryContext &qctx,
             auto skip_ws = [&]() {
                 while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\n' || src[pos] == '\r')) ++pos;
             };
+            auto parse_hex4 = [&](std::uint32_t &value) -> bool {
+                if (src.size() - pos < 4U) return false;
+                const auto rc = std::from_chars(src.data() + pos, src.data() + pos + 4, value, 16);
+                pos += 4;
+                return rc.ec == std::errc{} && rc.ptr == src.data() + pos;
+            };
             auto parse_str = [&](std::string &out_s) -> bool {
                 if (pos >= src.size() || src[pos] != '"') return false;
                 ++pos;
@@ -938,7 +982,21 @@ Status eval_builtin_scalar(QueryContext &qctx,
                         else if (esc == 't') out_s.push_back('\t');
                         else if (esc == 'b') out_s.push_back('\b');
                         else if (esc == 'f') out_s.push_back('\f');
-                        else return false;
+                        else if (esc == 'u') {
+                            std::uint32_t code = 0;
+                            if (!parse_hex4(code)) return false;
+                            if (code >= 0xD800U && code < 0xDC00U && src.substr(pos, 2) == "\\u") {
+                                const auto after_first = pos;
+                                pos += 2;
+                                std::uint32_t low = 0;
+                                if (!parse_hex4(low)) return false;
+                                if (low >= 0xDC00U && low < 0xE000U) code = 0x10000U + ((code - 0xD800U) << 10U) + (low - 0xDC00U);
+                                else pos = after_first;
+                            }
+                            // Half a pair stands for no character.
+                            if (code >= 0xD800U && code < 0xE000U) code = 0xFFFDU;
+                            append_utf8(out_s, code);
+                        } else return false;
                     } else if (static_cast<unsigned char>(c) < 0x20U) {
                         return false;
                     } else {
@@ -998,6 +1056,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
                     const std::size_t nstart = pos;
                     if (src[pos] == '-') ++pos;
                     if (pos >= src.size() || !std::isdigit(static_cast<unsigned char>(src[pos]))) return false;
+                    if (src[pos] == '0' && pos + 1U < src.size() && std::isdigit(static_cast<unsigned char>(src[pos + 1U]))) return false;
                     while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
                     bool is_float = false;
                     if (pos < src.size() && src[pos] == '.') {
@@ -1018,8 +1077,10 @@ Status eval_builtin_scalar(QueryContext &qctx,
                         return rc.ec == std::errc{};
                     }
                     node.kind = JsonNode::Int;
-                    auto rc = std::from_chars(num_s.data(), num_s.data() + num_s.size(), node.ival);
-                    return rc.ec == std::errc{};
+                    if (std::from_chars(num_s.data(), num_s.data() + num_s.size(), node.ival).ec == std::errc{}) return true;
+                    // Valid JSON, but too large for BIGINT.
+                    node.kind = JsonNode::Double;
+                    return std::from_chars(num_s.data(), num_s.data() + num_s.size(), node.dval).ec == std::errc{};
                 }
                 return false;
             };
@@ -1053,7 +1114,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
             std::string ks = "[";
             for (std::size_t i = 0; i < root.obj.size(); ++i) {
                 if (i > 0) ks += ",";
-                ks += "\"" + root.obj[i].first + "\"";
+                ks += json_quote(root.obj[i].first);
             }
             ks += "]";
             out = std::move(ks);
@@ -1102,6 +1163,25 @@ Status eval_builtin_scalar(QueryContext &qctx,
     }
     handled = false;
     return Status::Ok();
+}
+
+bool decimal_column(const Expr &expr, const std::vector<CombinedCol> &cols, std::uint8_t &scale) {
+    std::size_t index = 0;
+    if (expr.kind != Expr::Kind::ColumnRef ||
+        !resolve_combined_column(cols, expr.qualifier, expr.column, index).ok() ||
+        cols[index].ext_def.logical_type != sql::LogicalType::Decimal) {
+        return false;
+    }
+    scale = cols[index].ext_def.scale;
+    return true;
+}
+
+// Whether the value is DECIMAL: a column, or arithmetic with a column.
+bool decimal_result(const Expr &expr, const std::vector<CombinedCol> &cols, std::uint8_t &scale) {
+    if (expr.kind != Expr::Kind::Binary) return decimal_column(expr, cols, scale);
+    const auto op = expr.binary_op;
+    return (op == BinaryOp::Add || op == BinaryOp::Sub || op == BinaryOp::Mul || op == BinaryOp::Div) &&
+           (decimal_column(*expr.lhs, cols, scale) || decimal_column(*expr.rhs, cols, scale));
 }
 
 Status eval_expr(QueryContext &qctx,
@@ -1216,21 +1296,8 @@ Status eval_expr(QueryContext &qctx,
             return st;
         }
         // Check if either operand is a DECIMAL column for exact scaled arithmetic/comparison
-        auto find_dec = [&](const Expr *e, std::uint8_t &p, std::uint8_t &s) -> bool {
-            if (!e) return false;
-            if (e->kind == Expr::Kind::ColumnRef && scope.cols) {
-                std::size_t idx = 0;
-                if (resolve_combined_column(*scope.cols, e->qualifier, e->column, idx).ok() &&
-                    (*scope.cols)[idx].ext_def.logical_type == sql::LogicalType::Decimal) {
-                    p = (*scope.cols)[idx].ext_def.precision;
-                    s = (*scope.cols)[idx].ext_def.scale;
-                    return true;
-                }
-            }
-            return false;
-        };
-        std::uint8_t dp = 18U, ds = 2U;
-        if (find_dec(expr.lhs.get(), dp, ds) || find_dec(expr.rhs.get(), dp, ds)) {
+        std::uint8_t ds = 2U;
+        if (scope.cols && (decimal_column(*expr.lhs, *scope.cols, ds) || decimal_column(*expr.rhs, *scope.cols, ds))) {
             sql_meta::i128 da = 0, db = 0;
             if (sql_meta::parse_decimal(lv, 18U, ds, da).ok() &&
                 sql_meta::parse_decimal(rv, 18U, ds, db).ok()) {
@@ -2095,9 +2162,11 @@ Status execute_select_single(QueryContext &qctx,
                            qctx.caller_is_admin, qctx.result_budget, local_ctes,
                            qctx.get_storage_kind, qctx.call_scalar_fn};
     for (const auto &cte : select.ctes) {
-        if (!cte.recursive) {
+        if (!cte.recursive || cte.rows) {
             QueryResult cte_res;
-            auto st = execute_select_internal(local_ctx, *cte.query, outer, depth + 1, cte_res);
+            auto st = Status::Ok();
+            if (cte.rows) cte_res = *cte.rows;
+            else st = execute_select_internal(local_ctx, *cte.query, outer, depth + 1, cte_res);
             if (!st.ok()) return st;
             TableSource src;
             src.table_name = cte.name.text;
@@ -2677,17 +2746,8 @@ Status execute_select_single(QueryContext &qctx,
                 sql_meta::i128 isum = 0;
                 double dsum = 0.0;
                 bool any_double = false;
-                bool is_dec_agg = false;
-                std::uint8_t dec_prec = 18U, dec_scale = 2U;
-                if (ae->args[0]->kind == Expr::Kind::ColumnRef) {
-                    std::size_t aidx = 0;
-                    if (resolve_combined_column(combined_cols, ae->args[0]->qualifier, ae->args[0]->column, aidx).ok() &&
-                        combined_cols[aidx].ext_def.logical_type == sql::LogicalType::Decimal) {
-                        is_dec_agg = true;
-                        dec_prec = combined_cols[aidx].ext_def.precision;
-                        dec_scale = combined_cols[aidx].ext_def.scale;
-                    }
-                }
+                std::uint8_t dec_scale = 2U;
+                const bool is_dec_agg = decimal_result(*ae->args[0], combined_cols, dec_scale);
                 sql_meta::i128 dec_sum = 0;
                 std::optional<sql_meta::i128> dec_best;
                 std::optional<Value> best;
@@ -2742,7 +2802,6 @@ Status execute_select_single(QueryContext &qctx,
                 if (fn == AggregateFunc::Count) agg_map[ae] = cnt;
                 else if (cnt == 0) agg_map[ae] = std::monostate{};
                 else if (is_dec_agg) {
-                    (void)dec_prec;
                     if (fn == AggregateFunc::Sum) agg_map[ae] = sql_meta::format_decimal(dec_sum, dec_scale);
                     else if (fn == AggregateFunc::Avg) {
                         agg_map[ae] = static_cast<double>(dec_sum) /
@@ -2881,6 +2940,13 @@ Status execute_select_single(QueryContext &qctx,
                             Value ov;
                             status = eval_expr(local_ctx, sc, *ob.expr, depth, ov);
                             if (!status.ok()) return status;
+                            // DECIMAL is kept as text, which sorts 10 before 9.
+                            std::uint8_t scale = 0;
+                            sql_meta::i128 number = 0;
+                            if (!is_null_val(ov) && decimal_result(*ob.expr, combined_cols, scale) &&
+                                sql_meta::parse_decimal(ov, 18U, scale, number).ok()) {
+                                ov = static_cast<std::int64_t>(number);
+                            }
                             order_keys[pi].push_back(std::move(ov));
                         }
                     }
@@ -2927,6 +2993,35 @@ Status execute_select_single(QueryContext &qctx,
                         }
                         win_maps[p_indices[i]][we] = (we->func_name == "rank") ? rank_val : dense_val;
                     }
+                } else if (we->func_name == "lag" || we->func_name == "lead") {
+                    if (we->args.empty() || we->args.size() > 3U || we->star_arg) {
+                        return error(UGARIT_ERR_INVALID_ARG, "LAG and LEAD take a value, an offset and a default");
+                    }
+                    const auto argument = [&](std::size_t row, std::size_t number, Value &value) {
+                        EvalScope sc{&combined_cols, &filtered_rows[p_indices[row]], outer, nullptr, nullptr};
+                        return eval_expr(local_ctx, sc, *we->args[number], depth, value);
+                    };
+                    for (std::size_t i = 0; i < p_indices.size(); ++i) {
+                        Value offset = std::int64_t{1};
+                        if (we->args.size() > 1U) {
+                            status = argument(i, 1U, offset);
+                            if (!status.ok()) return status;
+                        }
+                        const auto *steps = std::get_if<std::int64_t>(&offset);
+                        if (!steps || *steps < 0) {
+                            return error(UGARIT_ERR_INVALID_ARG, "The offset of LAG and LEAD must be a BIGINT of 0 or more");
+                        }
+                        const auto distance = static_cast<std::uint64_t>(*steps);
+                        const bool lag = we->func_name == "lag";
+                        Value value = std::monostate{};
+                        if (distance <= (lag ? i : p_indices.size() - 1U - i)) {
+                            status = argument(lag ? i - distance : i + distance, 0U, value);
+                        } else if (we->args.size() == 3U) {
+                            status = argument(i, 2U, value);
+                        }
+                        if (!status.ok()) return status;
+                        win_maps[p_indices[i]][we] = std::move(value);
+                    }
                 } else {
                     AggregateFunc afn = AggregateFunc::None;
                     if (!is_agg_name(we->func_name, afn)) {
@@ -2943,100 +3038,71 @@ Status execute_select_single(QueryContext &qctx,
                             if (!status.ok()) return status;
                         }
                     }
-                    if (ws.order_by.empty()) {
-                        // Whole-partition aggregate
-                        std::int64_t cnt = 0;
-                        sql_meta::i128 isum = 0;
-                        double dsum = 0.0;
-                        bool any_double = false;
-                        std::optional<Value> best;
-                        for (std::size_t i = 0; i < p_indices.size(); ++i) {
-                            if (afn == AggregateFunc::Count && we->star_arg) { ++cnt; continue; }
-                            if (is_null_val(arg_vals[i])) continue;
+                    std::uint8_t dec_scale = 2U;
+                    const bool decimal = !we->args.empty() && decimal_result(*we->args[0], combined_cols, dec_scale);
+                    // The frame runs to the last peer of the row. Without ORDER BY all rows are peers.
+                    std::int64_t cnt = 0;
+                    sql_meta::i128 exact_sum = 0; // BIGINT, or DECIMAL without its point
+                    double dsum = 0.0;
+                    bool any_double = false;
+                    std::optional<Value> best;
+                    sql_meta::i128 best_decimal = 0;
+                    for (std::size_t i = 0, j = 0; i < p_indices.size(); i = j) {
+                        for (j = i; j < p_indices.size() && same_order_key(i, j); ++j) {
+                            const Value &value = arg_vals[j];
+                            if (!(afn == AggregateFunc::Count && we->star_arg) && is_null_val(value)) continue;
                             ++cnt;
-                            if (afn == AggregateFunc::Sum || afn == AggregateFunc::Avg) {
-                                if (const auto *iv = std::get_if<std::int64_t>(&arg_vals[i])) {
-                                    isum += *iv; dsum += static_cast<double>(*iv);
+                            const bool adds = afn == AggregateFunc::Sum || afn == AggregateFunc::Avg;
+                            if (afn == AggregateFunc::Count) continue;
+                            if (decimal) {
+                                sql_meta::i128 number = 0;
+                                status = sql_meta::parse_decimal(value, 18U, dec_scale, number);
+                                if (!status.ok()) return status;
+                                if (adds) {
+                                    exact_sum += number;
+                                } else if (!best || (afn == AggregateFunc::Min ? number < best_decimal : number > best_decimal)) {
+                                    best = value;
+                                    best_decimal = number;
+                                }
+                            } else if (adds) {
+                                if (const auto *iv = std::get_if<std::int64_t>(&value)) {
+                                    exact_sum += *iv;
+                                    dsum += static_cast<double>(*iv);
                                 } else {
                                     any_double = true;
                                     double dv = 0.0;
-                                    status = to_double(arg_vals[i], dv);
+                                    status = to_double(value, dv);
                                     if (!status.ok()) return status;
                                     dsum += dv;
                                 }
-                            } else if (afn == AggregateFunc::Min || afn == AggregateFunc::Max) {
-                                if (!best) best = arg_vals[i];
-                                else {
-                                    const int cmp = compare_values(arg_vals[i], *best, status);
-                                    if (!status.ok()) return status;
-                                    if ((afn == AggregateFunc::Min && cmp < 0) || (afn == AggregateFunc::Max && cmp > 0)) {
-                                        best = arg_vals[i];
-                                    }
-                                }
+                            } else if (!best) {
+                                best = value;
+                            } else {
+                                const int cmp = compare_values(value, *best, status);
+                                if (!status.ok()) return status;
+                                if (afn == AggregateFunc::Min ? cmp < 0 : cmp > 0) best = value;
                             }
                         }
                         Value res_val = std::monostate{};
-                        if (afn == AggregateFunc::Count) res_val = cnt;
-                        else if (cnt > 0) {
-                            if (afn == AggregateFunc::Avg) res_val = dsum / static_cast<double>(cnt);
-                            else if (afn == AggregateFunc::Sum && any_double) res_val = dsum;
-                            else if (afn == AggregateFunc::Sum) {
-                                status = bigint_sum(isum, res_val);
+                        if (afn == AggregateFunc::Count) {
+                            res_val = cnt;
+                        } else if (cnt > 0) {
+                            if (afn == AggregateFunc::Avg) {
+                                res_val = decimal ? static_cast<double>(exact_sum) /
+                                                        (static_cast<double>(sql_meta::pow10_i128(dec_scale)) * static_cast<double>(cnt))
+                                                  : dsum / static_cast<double>(cnt);
+                            } else if (afn != AggregateFunc::Sum) {
+                                res_val = *best;
+                            } else if (decimal) {
+                                res_val = sql_meta::format_decimal(exact_sum, dec_scale);
+                            } else if (any_double) {
+                                res_val = dsum;
+                            } else {
+                                status = bigint_sum(exact_sum, res_val);
                                 if (!status.ok()) return status;
                             }
-                            else res_val = *best;
                         }
-                        for (const std::size_t ri : p_indices) win_maps[ri][we] = res_val;
-                    } else {
-                        // Running peer-group frame
-                        std::int64_t cnt = 0;
-                        sql_meta::i128 isum = 0;
-                        double dsum = 0.0;
-                        bool any_double = false;
-                        std::optional<Value> best;
-                        std::size_t i = 0;
-                        while (i < p_indices.size()) {
-                            std::size_t j = i + 1;
-                            while (j < p_indices.size() && same_order_key(i, j)) ++j;
-                            for (std::size_t k = i; k < j; ++k) {
-                                if (afn == AggregateFunc::Count && we->star_arg) { ++cnt; continue; }
-                                if (is_null_val(arg_vals[k])) continue;
-                                ++cnt;
-                                if (afn == AggregateFunc::Sum || afn == AggregateFunc::Avg) {
-                                    if (const auto *iv = std::get_if<std::int64_t>(&arg_vals[k])) {
-                                        isum += *iv; dsum += static_cast<double>(*iv);
-                                    } else {
-                                        any_double = true;
-                                        double dv = 0.0;
-                                        status = to_double(arg_vals[k], dv);
-                                        if (!status.ok()) return status;
-                                        dsum += dv;
-                                    }
-                                } else if (afn == AggregateFunc::Min || afn == AggregateFunc::Max) {
-                                    if (!best) best = arg_vals[k];
-                                    else {
-                                        const int cmp = compare_values(arg_vals[k], *best, status);
-                                        if (!status.ok()) return status;
-                                        if ((afn == AggregateFunc::Min && cmp < 0) || (afn == AggregateFunc::Max && cmp > 0)) {
-                                            best = arg_vals[k];
-                                        }
-                                    }
-                                }
-                            }
-                            Value res_val = std::monostate{};
-                            if (afn == AggregateFunc::Count) res_val = cnt;
-                            else if (cnt > 0) {
-                                if (afn == AggregateFunc::Avg) res_val = dsum / static_cast<double>(cnt);
-                                else if (afn == AggregateFunc::Sum && any_double) res_val = dsum;
-                            else if (afn == AggregateFunc::Sum) {
-                                status = bigint_sum(isum, res_val);
-                                if (!status.ok()) return status;
-                            }
-                                else res_val = *best;
-                            }
-                            for (std::size_t k = i; k < j; ++k) win_maps[p_indices[k]][we] = res_val;
-                            i = j;
-                        }
+                        for (std::size_t k = i; k < j; ++k) win_maps[p_indices[k]][we] = res_val;
                     }
                 }
             }

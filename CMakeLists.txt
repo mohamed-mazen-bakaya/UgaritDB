@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.24)
 
 project(UgaritDBMS VERSION 1.0.0 LANGUAGES C CXX)
 
+# The version that VERSION() returns.
+file(READ versions.json _versions)
+string(JSON UGARIT_VERSION GET "${_versions}" version)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS versions.json)
+
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS "14.2")
     message(FATAL_ERROR
         "UgaritDB requires GCC >= 14.2 for C23 internals (found ${CMAKE_C_COMPILER_VERSION}). "
@@ -121,6 +126,7 @@ target_link_libraries(ugarit_dbms PRIVATE OpenSSL::SSL Threads::Threads)
 if(WIN32)
     target_link_libraries(ugarit_dbms PRIVATE ws2_32 advapi32 crypt32)
 endif()
+target_compile_definitions(ugarit_dbms PRIVATE UGARIT_VERSION="${UGARIT_VERSION}")
 target_compile_options(ugarit_dbms PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
 if(UGARIT_SANITIZER_FLAGS)
     target_link_options(ugarit_dbms PUBLIC ${UGARIT_SANITIZER_FLAGS})
@@ -266,7 +272,7 @@ if(UGARIT_BUILD_TESTS)
             $<TARGET_FILE:d6_c17_client_e2e>
     )
     set_tests_properties(d6_sdk_cli_e2e_test PROPERTIES TIMEOUT 180)
-    foreach(_case IN ITEMS quick_replies idle_connections statement_limits create_users)
+    foreach(_case IN ITEMS quick_replies idle_connections statement_limits create_users edition_limit_${UGARIT_EDITION})
         add_test(NAME audit_server_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
@@ -396,7 +402,7 @@ if(UGARIT_BUILD_TESTS)
     # Regression tests for the 1.0.0 audit, one process per case
     set(audit_critical_cases null_cascade drop_dependencies bigint_overflow prepared_recursion
         deep_expression runaway_recursion)
-    set(audit_data_cases unique_keys keys_from_1_0_0 orphans shifting_keys parameters mixed_type_joins
+    set(audit_data_cases decimal_sums json_text lag_and_lead region_totals version unique_keys keys_from_1_0_0 orphans shifting_keys parameters mixed_type_joins
         recursive_queries)
     set(audit_access_cases recursive_name column_grants row_policies masking role_and_column_grants audit_log
         savepoints catalog_visibility verifier_users)
@@ -475,6 +481,7 @@ elseif(UNIX)
         packaging/linux/ugarit-server.conf.example
         packaging/linux/install.sh
         packaging/linux/uninstall.sh
+        packaging/linux/ugarit-dbms-setup
         DESTINATION share/ugarit-dbms/linux
     )
 endif()

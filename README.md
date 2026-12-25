@@ -250,9 +250,9 @@ Clients must verify the certificate and the IP address. The listener accepts
 TLS 1.3 and requires ALPN `ugarit-d5-local`. Existing D4 clients need the D5
 authentication exchange to connect.
 
-The default pool has eight connection workers and sixteen queued sockets.
-The listener closes excess connections promptly. Queued sockets expire
-after the configured I/O timeout. Default deadlines are 10 seconds for the TLS
+By default the server has eight sessions, and sixteen clients can log in or wait
+for a session. The Enterprise edition allows up to 1024 sessions, Lite 16.
+Default deadlines are 10 seconds for the TLS
 handshake, 15 seconds for the whole authentication exchange, 30 seconds for a
 partial frame or write, and 300 seconds between queries. An operator can also
 configure an absolute session lifetime. The default wire payload limit is 16 MiB.

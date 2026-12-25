@@ -30,7 +30,9 @@ struct ScriptContext {
     std::size_t depth = 0;
     std::size_t steps = 0;
     ScriptLimits limits{};
-    std::function<framework::Status(std::string_view sql, sql::QueryResult &out)> exec_sql;
+    // The statement reads the table variable x as the table ":x".
+    std::function<framework::Status(std::string_view sql, const std::vector<sql::CteDef> &table_variables,
+                                    sql::QueryResult &out)> exec_sql;
     std::function<framework::Status(sql::RoutineKind kind, std::string_view name,
                                     const std::vector<sql::Value> &args,
                                     sql::QueryResult &out, std::size_t depth)> call_nested;
@@ -38,6 +40,10 @@ struct ScriptContext {
                                     sql::RoutineSignature &out)> get_routine_sig = nullptr;
     std::unordered_map<std::string, std::unordered_map<std::string, sql::Value>> initial_records{};
 };
+
+// Gives a SELECT or INSERT ... SELECT the table variables that it reads.
+[[nodiscard]] framework::Status attach_table_variables(sql::Statement &statement,
+                                                       const std::vector<sql::CteDef> &table_variables);
 
 [[nodiscard]] framework::Status execute_ugaritscript(
     ScriptContext &ctx,

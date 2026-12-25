@@ -255,6 +255,118 @@ void recursive_queries(Fixture &f) {
               "SELECT COUNT(*) FROM t");
 }
 
+std::string text(Fixture &f, const std::string &query) {
+    const auto result = f.ok(query);
+    CHECK(result.rows.size() == 1U && std::holds_alternative<std::string>(result.rows[0][0]));
+    return std::get<std::string>(result.rows[0][0]);
+}
+
+void decimal_sums(Fixture &f) {
+    f.ok("CREATE TABLE pay (id BIGINT PRIMARY KEY, amount DECIMAL(10, 2), hours BIGINT)");
+    f.ok("INSERT INTO pay VALUES (1, '0.10', 1), (2, '0.20', 2), (3, '10.00', 3), (4, '9.00', 1), (5, NULL, 1)");
+    const auto column = [&](const std::string &expression) {
+        std::string all;
+        for (const auto &row : f.ok("SELECT id, " + expression + " AS v FROM pay ORDER BY id").rows) {
+            const auto *value = std::get_if<std::string>(&row[1]);
+            const auto *number = std::get_if<std::int64_t>(&row[1]);
+            all += (value ? *value : number ? std::to_string(*number) : "?") + " ";
+        }
+        return all;
+    };
+    CHECK(column("SUM(amount) OVER (ORDER BY id)") == "0.10 0.30 10.30 19.30 19.30 ");
+    CHECK(column("SUM(amount) OVER ()") == "19.30 19.30 19.30 19.30 19.30 ");
+    CHECK(column("MAX(amount) OVER ()") == "10.00 10.00 10.00 10.00 10.00 ");
+    CHECK(column("MIN(amount) OVER (ORDER BY id DESC)") == "0.10 0.20 9.00 9.00 ? ");
+    CHECK(column("SUM(amount * hours) OVER (PARTITION BY hours)") == "9.10 0.40 30.00 9.10 9.10 ");
+    CHECK(column("SUM(hours) OVER (ORDER BY id)") == "1 3 6 7 8 ");
+    CHECK(column("COUNT(amount) OVER ()") == "4 4 4 4 4 ");
+    CHECK(column("COUNT(*) OVER (ORDER BY id)") == "1 2 3 4 5 ");
+    f.ok("DELETE FROM pay WHERE id = 5");
+    CHECK(column("RANK() OVER (ORDER BY amount)") == "1 2 4 3 ");
+    CHECK(text(f, "SELECT SUM(amount * hours) FROM pay") == "39.50");
+    CHECK(column("LAG(amount) OVER (ORDER BY amount)") == "? 0.10 9.00 0.20 ");
+    CHECK(text(f, "SELECT MAX(amount) FROM pay") == "10.00");
+}
+
+void lag_and_lead(Fixture &f) {
+    f.ok("CREATE TABLE s (id BIGINT PRIMARY KEY, team TEXT, n BIGINT)");
+    f.ok("INSERT INTO s VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30), (4, 'a', NULL), (5, 'b', 50)");
+    const auto column = [&](const std::string &expression) {
+        std::string all;
+        for (const auto &row : f.ok("SELECT id, " + expression + " AS v FROM s ORDER BY id").rows) {
+            const auto *number = std::get_if<std::int64_t>(&row[1]);
+            all += (number ? std::to_string(*number) : "-") + " ";
+        }
+        return all;
+    };
+    CHECK(column("LAG(n) OVER (ORDER BY id)") == "- 10 20 30 - ");
+    CHECK(column("LEAD(n) OVER (ORDER BY id)") == "20 30 - 50 - ");
+    CHECK(column("LAG(n, 2) OVER (ORDER BY id)") == "- - 10 20 30 ");
+    CHECK(column("LAG(n, 0) OVER (ORDER BY id)") == "10 20 30 - 50 ");
+    CHECK(column("LEAD(n, 1, -1) OVER (PARTITION BY team ORDER BY id)") == "20 - 50 -1 -1 ");
+    CHECK(column("LAG(n, 1, id * 100) OVER (PARTITION BY team ORDER BY id DESC)") == "20 - 50 400 500 ");
+    CHECK(column("LEAD(n, 9000000000) OVER (ORDER BY id)") == "- - - - - ");
+    CHECK(column("n - LAG(n) OVER (ORDER BY id)") == "- 10 10 - - ");
+    f.refused("SELECT LAG(n, -1) OVER (ORDER BY id) FROM s");
+    f.refused("SELECT LAG(n, 'x') OVER (ORDER BY id) FROM s");
+    f.refused("SELECT LAG() OVER (ORDER BY id) FROM s");
+    f.refused("SELECT LAG(n, 1, 2, 3) OVER (ORDER BY id) FROM s");
+    f.refused("SELECT LAG(n) FROM s");
+}
+
+// The example of the Architecture document.
+void region_totals(Fixture &f) {
+    f.ok("CREATE TABLE sales (id BIGINT PRIMARY KEY, region VARCHAR, amount BIGINT)");
+    f.ok("INSERT INTO sales VALUES (1, 'north', 10), (2, 'south', 5), (3, 'north', 32)");
+    f.ok("CREATE PROCEDURE calc_region_totals (\n"
+         "    IN p_region VARCHAR,\n"
+         "    OUT o_totals TABLE (region VARCHAR, total BIGINT)\n"
+         ")\n"
+         "LANGUAGE UGARITSCRIPT\n"
+         "SQL SECURITY INVOKER\n"
+         "AS\n"
+         "BEGIN\n"
+         "    lt_filtered = SELECT region, amount FROM sales WHERE region = :p_region;\n"
+         "    o_totals = SELECT region, CAST(SUM(amount) AS BIGINT) AS total\n"
+         "               FROM :lt_filtered GROUP BY region;\n"
+         "END;");
+    const auto result = f.ok("CALL calc_region_totals('north')");
+    CHECK(result.rows.size() == 1U && result.columns.size() == 2U && result.columns[1].name == "total");
+    CHECK(std::get<std::string>(result.rows[0][0]) == "north" && std::get<std::int64_t>(result.rows[0][1]) == 42);
+    CHECK(f.ok("CALL calc_region_totals('west')").rows.empty());
+
+    // Table variables take part in joins, subqueries and inserts.
+    f.ok("CREATE TABLE totals (region VARCHAR PRIMARY KEY, total BIGINT)");
+    f.ok("CREATE PROCEDURE fill (OUT o TABLE (region VARCHAR, amount BIGINT)) LANGUAGE UGARITSCRIPT AS BEGIN "
+         "t = SELECT region, SUM(amount) AS total FROM sales GROUP BY region; "
+         "INSERT INTO totals SELECT region, total FROM :t; "
+         "t = SELECT region, total + 1 AS total FROM :t WHERE total > (SELECT MIN(total) FROM :t); "
+         "o = SELECT s.region, s.amount FROM sales s JOIN :t ON t.region = s.region ORDER BY s.amount DESC LIMIT 5; END");
+    const auto rows = f.ok("CALL fill()").rows;
+    CHECK(rows.size() == 2U && std::get<std::int64_t>(rows[0][1]) == 32 && std::get<std::int64_t>(rows[1][1]) == 10);
+    CHECK(f.number("SELECT total FROM totals WHERE region = 'north'") == 42);
+    f.ok("CREATE PROCEDURE wrong () LANGUAGE UGARITSCRIPT AS BEGIN DECLARE n BIGINT := 1; n = SELECT id FROM sales; END");
+    f.refused("CALL wrong()");
+    f.ok("CREATE PROCEDURE change () LANGUAGE UGARITSCRIPT AS BEGIN t = SELECT id FROM sales; "
+         "DELETE FROM sales WHERE id IN (SELECT id FROM :t); END");
+    f.refused("CALL change()");
+}
+
+void json_text(Fixture &f) {
+    CHECK(text(f, "SELECT json_extract('{\"a\":\"caf\\u00e9 \\\"x\\\"\"}', '$.a')") == "caf\xC3\xA9 \"x\"");
+    CHECK(text(f, "SELECT json_extract('[\"\\ud83d\\ude00\\u20AC\"]', '$[0]')") == "\xF0\x9F\x98\x80\xE2\x82\xAC");
+    CHECK(text(f, "SELECT json_extract('[\"\\ud83dx\"]', '$[0]')") == "\xEF\xBF\xBDx");
+    CHECK(text(f, "SELECT json_keys('{\"a\\\"b\":1,\"c\\n\":2}')") == "[\"a\\\"b\",\"c\\u000a\"]");
+    for (const char *wrong : {"\"\\u12\"", "\"\\u12g4\"", "\"\\u-123\"", "\"\\ud83d\\u12\"", "01"}) {
+        CHECK(!std::get<bool>(f.ok("SELECT json_valid('" + std::string(wrong) + "')").rows[0][0]));
+    }
+    CHECK(std::get<bool>(f.ok("SELECT json_valid('[0, -0.5, 123456789012345678901]')").rows[0][0]));
+}
+
+void version(Fixture &f) {
+    CHECK(text(f, "SELECT version()") == "UgaritDB v1");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -264,5 +376,10 @@ int main(int argc, char **argv) {
                                  {"shifting_keys", shifting_keys},
                                  {"parameters", parameters},
                                  {"mixed_type_joins", mixed_type_joins},
-                                 {"recursive_queries", recursive_queries}});
+                                 {"recursive_queries", recursive_queries},
+                                 {"decimal_sums", decimal_sums},
+                                 {"json_text", json_text},
+                                 {"lag_and_lead", lag_and_lead},
+                                 {"region_totals", region_totals},
+                                 {"version", version}});
 }

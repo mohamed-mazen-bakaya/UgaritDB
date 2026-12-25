@@ -1731,9 +1731,10 @@ Status Database::call_routine_as(MvccTransaction &tx,
 
     ScriptContext ctx{*this, tx, eff_user, eff_admin, depth, 0U, ScriptLimits{}, nullptr, nullptr, nullptr};
     ctx.limits.max_result_bytes = result_budget;
-    ctx.exec_sql = [&](std::string_view stmt_sql, sql::QueryResult &stmt_out) -> Status {
+    ctx.exec_sql = [&](std::string_view stmt_sql, const std::vector<sql::CteDef> &tables, sql::QueryResult &stmt_out) -> Status {
         sql::Statement parsed;
         auto st = sql::parse(stmt_sql, parsed);
+        if (st.ok()) st = attach_table_variables(parsed, tables);
         if (!st.ok()) return st;
         if (!is_data_statement(parsed)) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Only SQL DML statements are permitted inside UgaritScript");

@@ -146,9 +146,34 @@ def create_users(programs, root):
 CASES = {case.__name__: case for case in (quick_replies, idle_connections, statement_limits, create_users)}
 
 
+def edition_limit(limit):
+    """The edition decided nothing. Lite serves 16 sessions, Enterprise 1024."""
+    def case(programs, root):
+        with Server(programs, root, "most", f"workers = {limit}") as server:
+            sessions = []
+            try:
+                for number in range(min(limit, 80)):
+                    session = subprocess.Popen(server.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                    sessions.append(session)
+                    session.stdin.write(f"{ADMIN}\nSELECT {number + 1000}\n")
+                    session.stdin.flush()
+                    if number % 8 == 7:
+                        time.sleep(1)
+                assert "7" in server.run("SELECT 7").stdout or limit == 16
+            finally:
+                replies = [session.communicate(timeout=60)[0] for session in sessions]
+            assert all(str(number + 1000) in reply for number, reply in enumerate(replies)), replies
+        try:
+            with Server(programs, root, "more", f"workers = {limit + 1}"):
+                raise SystemExit("The server accepted more sessions than its edition allows")
+        except AssertionError:
+            pass
+    return case
+
+
 def main(case, *programs):
     with tempfile.TemporaryDirectory() as directory:
-        CASES[case](programs, Path(directory))
+        {**CASES, "edition_limit_Lite": edition_limit(16), "edition_limit_Enterprise": edition_limit(1024)}[case](programs, Path(directory))
     print(f"{case} PASSED")
 
 

@@ -603,7 +603,7 @@ int main(int argc, char **argv) {
     if (pw_sources != 1) {
         return usage();
     }
-    if (opts.workers == 0U || opts.workers > 64U || opts.queue_cap == 0U || opts.queue_cap > 256U) {
+    if (opts.workers == 0U || opts.workers > ugarit::dbms::TlsServer::session_limit() || opts.queue_cap == 0U || opts.queue_cap > 256U) {
         return usage();
     }
     if (opts.cert_mode != ClientCertificateMode::none && opts.client_ca.empty()) {

@@ -705,7 +705,7 @@ bool is_aggregate_function(std::string_view fn) {
 
 bool is_window_function(std::string_view fn) {
     static const std::unordered_set<std::string_view> kWinFns{
-        "row_number", "rank", "dense_rank", "count", "sum", "min", "max", "avg"
+        "row_number", "rank", "dense_rank", "lag", "lead", "count", "sum", "min", "max", "avg"
     };
     return kWinFns.contains(lower_fn(fn));
 }
@@ -737,7 +737,9 @@ Status bind_query(const Select &select,
             }
             return Status::Ok();
         };
-        if (cte.recursive && !cte.query->unions.empty()) {
+        if (cte.rows) {
+            local_ctes[cte.name.text] = cte.rows->columns;
+        } else if (cte.recursive && !cte.query->unions.empty()) {
             Select base_only = *cte.query;
             base_only.unions.clear();
             BoundQuery base_bound;

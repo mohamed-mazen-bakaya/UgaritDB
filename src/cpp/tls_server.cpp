@@ -871,10 +871,18 @@ Status TlsServer::start(Database &db, const SqlSession &operator_session, const 
     return start_on(db, operator_session, config, listen_address, false);
 }
 
+std::size_t TlsServer::session_limit() noexcept {
+#ifdef UGARIT_EDITION_LITE
+    return 16;
+#else
+    return 1024;
+#endif
+}
+
 Status TlsServer::start_on(Database &db, const SqlSession &operator_session, const TlsServerConfig &config,
                            std::string_view listen_address, bool local_protocol_only) {
     if (impl_) return error(UGARIT_ERR_ALREADY_EXISTS, "TLS server is already running");
-    if (config.connection_workers == 0 || config.connection_workers > 64 ||
+    if (config.connection_workers == 0 || config.connection_workers > session_limit() ||
         config.queued_connections == 0 || config.queued_connections > 256 ||
         config.io_timeout < 1s || config.io_timeout > 60s ||
         config.session_timeout < 0s || config.session_timeout > 24h ||

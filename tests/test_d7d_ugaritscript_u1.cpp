@@ -336,7 +336,7 @@ void check_standard_sql_stdlib_and_inline_functions() {
         "            AND (EXP(0) = 1.0) AND (LOG10(100) = 2.0) AND (LN(1) = 0.0) AND (PI() > 3.14) "
         "            AND (IFNULL(NULL, 9) = 9) AND (priv_fn(4) = 8); "
         "    d_ok := (LENGTH(CURRENT_DATE) = 10) AND (LENGTH(CURRENT_TIMESTAMP) = 19) "
-        "            AND (UNIX_TIMESTAMP() > 0) AND (CURRENT_USER = 'admin') AND (VERSION() LIKE 'Ugarit-DBMS%'); "
+        "            AND (UNIX_TIMESTAMP() > 0) AND (CURRENT_USER = 'admin') AND (VERSION() LIKE 'UgaritDB%'); "
         "    SELECT customer INTO :into_name FROM orders WHERE id = :target_id; "
         "    into_name := TRIM(into_name); "
         "    loop_sum := 0; "
