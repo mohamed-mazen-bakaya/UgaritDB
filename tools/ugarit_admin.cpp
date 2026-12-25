@@ -170,7 +170,7 @@ bool write_dpapi_secret_file(const std::string &out_path, const std::string &sec
     in_blob.pbData = reinterpret_cast<BYTE *>(const_cast<char *>(secret_text.data()));
     in_blob.cbData = static_cast<DWORD>(secret_text.size());
     DATA_BLOB out_blob{};
-    if (!CryptProtectData(&in_blob, L"Ugarit-DBMS Admin Secret", nullptr, nullptr, nullptr,
+    if (!CryptProtectData(&in_blob, L"UgaritDB Admin Secret", nullptr, nullptr, nullptr,
                           CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
         return false;
     }

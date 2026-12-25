@@ -1,4 +1,4 @@
-# Ugarit-DBMS Server Configuration Example (Linux)
+# UgaritDB Server Configuration Example (Linux)
 # Lines starting with '#' are comments. Values are key = value.
 
 data_dir = /var/lib/ugarit-dbms/data

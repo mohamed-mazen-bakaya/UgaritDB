@@ -24,4 +24,4 @@ rm -f "$PREFIX/bin/ugarit-admin" "$PREFIX/bin/ugarit-server" "$PREFIX/bin/ugarit
 rm -f "$PREFIX/lib/libugarit_dbms.a" "$PREFIX/lib/libugarit_framework.a"
 rm -rf "$PREFIX/include/ugarit"
 rm -rf "$PREFIX/share/ugarit-dbms" "$PREFIX/share/doc/UgaritDBMS"
-echo "Uninstalled Ugarit-DBMS from $PREFIX"
+echo "Uninstalled UgaritDB from $PREFIX"

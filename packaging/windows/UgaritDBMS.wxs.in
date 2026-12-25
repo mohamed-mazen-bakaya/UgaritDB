@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*"
-           Name="Ugarit-DBMS"
+           Name="UgaritDB"
            Language="1033"
            Version="@VERSION@"
            Manufacturer="Ugarit Project"
@@ -11,7 +11,7 @@
              Compressed="yes"
              InstallScope="perMachine"
              Platform="x64"
-             Description="Ugarit-DBMS Relational Database Server, Admin CLI, and C17 Client SDK" />
+             Description="UgaritDB Relational Database Server, Admin CLI, and C17 Client SDK" />
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <Upgrade Id="6F2E9E2A-4D7B-4C9A-9F1E-5B8A3C7D1E01">
@@ -104,7 +104,7 @@
       </Component>
     </DirectoryRef>
 
-    <Feature Id="ProductFeature" Title="Ugarit-DBMS" Level="1">
+    <Feature Id="ProductFeature" Title="UgaritDB" Level="1">
       <ComponentRef Id="CmpPathEnv" />
       <ComponentRef Id="CmpProgramDataData" />
       <ComponentRef Id="CmpProgramDataConfig" />
@@ -113,7 +113,7 @@
     </Feature>
 
     <Property Id="ARPNOMODIFY" Value="1" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Ugarit-DBMS has been installed to C:\Program Files\Ugarit-DBMS and added to your system PATH. Open a new terminal to run ugarit-admin, ugarit-server, or ugarit-cli." />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="UgaritDB has been installed to C:\Program Files\Ugarit-DBMS and added to your system PATH. Open a new terminal to run ugarit-admin, ugarit-server, or ugarit-cli." />
 
     <UIRef Id="UgaritUI_Wizard" />
     <UIRef Id="WixUI_Common" />

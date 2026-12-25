@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Initializes Ugarit-DBMS data/config directories with strict NTFS ACLs and
+    Initializes UgaritDB data/config directories with strict NTFS ACLs and
     registers the UgaritDBMS Windows Service using DPAPI user-scope secrets.
 
 .NOTES
@@ -40,7 +40,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $isLocalSystem = ($currentIdentity.User.Value -eq "S-1-5-18")
 if ($null -eq $ServiceCredential) {
     if ($UseCurrentAccount -and -not $isLocalSystem) {
-        $ServiceCredential = Get-Credential -UserName $currentIdentity.Name -Message "Enter the Windows password for the Ugarit-DBMS Windows Service account"
+        $ServiceCredential = Get-Credential -UserName $currentIdentity.Name -Message "Enter the Windows password for the UgaritDB Windows Service account"
     } elseif (-not $isLocalSystem) {
         throw @"
 DPAPI user-scope secrets (admin.dpapi and DPAPI keystore) and strict owner-only ACL checks require ugarit-admin init, ugarit-admin protect-secret, and the Windows Service to run under the same Windows account.
@@ -59,7 +59,7 @@ Choose one of the following:
 $AdminExe = Join-Path $InstallDir "bin\ugarit-admin.exe"
 $ServerExe = Join-Path $InstallDir "bin\ugarit-server.exe"
 if (-not (Test-Path $AdminExe) -or -not (Test-Path $ServerExe)) {
-    throw "Ugarit-DBMS binaries not found under $InstallDir\bin"
+    throw "UgaritDB binaries not found under $InstallDir\bin"
 }
 if (-not (Test-Path $CertFile) -or -not (Test-Path $KeyFile)) {
     throw "TLS certificate or private key file not found."
@@ -245,7 +245,7 @@ if ($null -ne $svcSid) {
 }
 
 $dpapiPath = Join-Path $ConfigDir "admin.dpapi"
-$securePw = Read-Host -Prompt "Enter Ugarit-DBMS admin password (min 12 chars)" -AsSecureString
+$securePw = Read-Host -Prompt "Enter UgaritDB admin password (min 12 chars)" -AsSecureString
 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($securePw)
 $plainPw = $null
 try {
@@ -329,7 +329,7 @@ if ($null -ne $ServiceCredential) {
     $svcPlainPass = $null
     try {
         $svcPlainPass = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($svcBstr)
-        & sc.exe create $ServiceName "binPath=" $binPath "start=" "auto" "obj=" $scObj "password=" $svcPlainPass "DisplayName=" "Ugarit-DBMS Server" | Out-Null
+        & sc.exe create $ServiceName "binPath=" $binPath "start=" "auto" "obj=" $scObj "password=" $svcPlainPass "DisplayName=" "UgaritDB Server" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "sc.exe create failed with exit code $LASTEXITCODE"
         }
@@ -341,12 +341,12 @@ if ($null -ne $ServiceCredential) {
         [GC]::Collect()
     }
 } else {
-    & sc.exe create $ServiceName "binPath=" $binPath "start=" "auto" "DisplayName=" "Ugarit-DBMS Server" | Out-Null
+    & sc.exe create $ServiceName "binPath=" $binPath "start=" "auto" "DisplayName=" "UgaritDB Server" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "sc.exe create failed with exit code $LASTEXITCODE"
     }
 }
-& sc.exe description $ServiceName "Ugarit-DBMS durable relational database server (TLS 1.3 + SCRAM-SHA-256-PLUS)." | Out-Null
+& sc.exe description $ServiceName "UgaritDB durable relational database server (TLS 1.3 + SCRAM-SHA-256-PLUS)." | Out-Null
 & sc.exe failure $ServiceName "reset=" 86400 "actions=" "restart/5000/restart/10000/restart/30000" | Out-Null
 
 Write-Host "Service '$ServiceName' registered under account '$ntAccountName'. Start it with: Start-Service -Name $ServiceName"

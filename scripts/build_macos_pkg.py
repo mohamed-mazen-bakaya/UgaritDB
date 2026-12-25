@@ -149,21 +149,21 @@ def main() -> int:
         shutil.rmtree(res_dir)
     res_dir.mkdir(parents=True)
     (res_dir / "welcome.html").write_text(
-        f"<html><body><h2>Welcome to Ugarit-DBMS {args.version}</h2>"
-        "<p>This wizard installs Ugarit-DBMS server, admin CLI, client CLI, and C17 SDK.</p></body></html>\n",
+        f"<html><body><h2>Welcome to UgaritDB {args.version}</h2>"
+        "<p>This wizard installs UgaritDB server, admin CLI, client CLI, and C17 SDK.</p></body></html>\n",
         encoding="utf-8",
     )
     (res_dir / "license.txt").write_text((root / "LICENSE").read_text(encoding="utf-8"), encoding="utf-8")
     (res_dir / "conclusion.html").write_text(
         "<html><body><h2>Installation Complete</h2>"
-        "<p>Ugarit-DBMS has been installed to /usr/local/bin.</p></body></html>\n",
+        "<p>UgaritDB has been installed to /usr/local/bin.</p></body></html>\n",
         encoding="utf-8",
     )
     dist_xml = root / "build" / "distribution.xml"
     dist_xml.write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<installer-gui-script minSpecVersion="2">\n'
-        f'  <title>Ugarit-DBMS {args.version}</title>\n'
+        f'  <title>UgaritDB {args.version}</title>\n'
         '  <welcome file="welcome.html" />\n'
         '  <license file="license.txt" />\n'
         '  <conclusion file="conclusion.html" />\n'

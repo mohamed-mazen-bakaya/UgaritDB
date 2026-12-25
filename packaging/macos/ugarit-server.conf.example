@@ -1,4 +1,4 @@
-# Ugarit-DBMS Server Configuration Example (macOS)
+# UgaritDB Server Configuration Example (macOS)
 # Lines starting with '#' are comments. Values are key = value.
 
 data_dir = /usr/local/var/ugarit-dbms/data

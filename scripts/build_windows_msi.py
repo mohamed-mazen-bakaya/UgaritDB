@@ -219,7 +219,7 @@ def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
     tables = run([msiinfo, "tables", str(msi_path)], env=msys_env)
     table_list = tables.stdout.split()
     print(f"msiinfo tables: {' '.join(table_list)}")
-    assert "Ugarit-DBMS" in suminfo.stdout
+    assert "UgaritDB" in suminfo.stdout
     for req_table in ("Dialog", "Control", "ControlEvent", "InstallUISequence"):
         assert req_table in table_list, f"Missing MSI wizard UI table: {req_table}"
 

@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/logo/svg/ugarit_dbms_logo_dark.svg" alt="Ugarit-DBMS" width="520" />
+  <img src="assets/logo/svg/ugarit_dbms_logo_dark.svg" alt="UgaritDB" width="520" />
 </p>
 
-# Ugarit-DBMS
+# UgaritDB
 
-Ugarit-DBMS is a durable in-memory relational engine for transactions and analytics built over **Ugarit-Framwork** (`C23` OS/crypto/framing + `C++20` WAL, MVCC, catalog, checkpoint, backup, and SCRAM/TLS).
+UgaritDB is a durable in-memory relational engine for transactions and analytics built over **Ugarit-Framwork** (`C23` OS/crypto/framing + `C++20` WAL, MVCC, catalog, checkpoint, backup, and SCRAM/TLS).
 
 ## Release v1 Roadmap
 - **D1 — Database Lifecycle:** Open, recover, checkpoint, orphan sweep, and online backup/restore over `Ugarit-Framwork`.
@@ -271,7 +271,7 @@ credential reset, revocation, and shutdown. The test uses Python, the OpenSSL
 command-line tool, and a test-only C++ client.
 
 ## Framework Consumption
-- **One-way dependency:** `Ugarit-DBMS` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `Ugarit-DBMS`.
+- **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
 - **Pinned Git submodule:** `third_party/Ugarit-Framwork` is pinned to `v8` for the verifier lookup. The manifest in [`versions.json`](versions.json) records the commit and tree digest. CTest and CI run [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
 - **GitHub Actions checkout:** The workflow reads the dependency commit from the DBMS gitlink and checks it out using the repository Actions secret `FRAMEWORK_SUBMODULE_SSH_KEY`. The corresponding deploy key has read-only access to the private Framework repository.

@@ -4,12 +4,12 @@ project(UgaritDBMS VERSION 1.0.0 LANGUAGES C CXX)
 
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS "14.2")
     message(FATAL_ERROR
-        "Ugarit-DBMS requires GCC >= 14.2 for C23 internals (found ${CMAKE_C_COMPILER_VERSION}). "
+        "UgaritDB requires GCC >= 14.2 for C23 internals (found ${CMAKE_C_COMPILER_VERSION}). "
         "On Ubuntu/Debian, configure with -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14.")
 endif()
 if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_COMPILER_VERSION VERSION_LESS "18.1")
     message(FATAL_ERROR
-        "Ugarit-DBMS requires Clang >= 18.1 (found ${CMAKE_C_COMPILER_VERSION}).")
+        "UgaritDB requires Clang >= 18.1 (found ${CMAKE_C_COMPILER_VERSION}).")
 endif()
 
 include(CheckCSourceCompiles)
@@ -40,7 +40,7 @@ option(UGARIT_ENABLE_TSAN "Enable ThreadSanitizer (Linux/Clang; mutually exclusi
 option(UGARIT_REQUIRE_OPENSSL4 "Require OpenSSL >= 4.0 at configure time" OFF)
 option(UGARIT_ENABLE_PKCS11 "Enable PKCS#11 KEK wrap/unwrap support" OFF)
 option(UGARIT_DBMS_BUILD_FUZZER "Build the Linux Clang SQL parser fuzzer" OFF)
-option(UGARIT_BUILD_TESTS "Build and register Ugarit-DBMS conformance tests" ON)
+option(UGARIT_BUILD_TESTS "Build and register UgaritDB conformance tests" ON)
 
 if(UGARIT_ENABLE_ASAN AND UGARIT_ENABLE_TSAN)
     message(FATAL_ERROR "UGARIT_ENABLE_ASAN and UGARIT_ENABLE_TSAN cannot be enabled together")
@@ -76,7 +76,7 @@ if(NOT UGARIT_FRAMEWORK_DIR)
 endif()
 if(NOT EXISTS "${UGARIT_FRAMEWORK_DIR}/CMakeLists.txt")
     message(FATAL_ERROR
-        "Missing Ugarit-Framwork at '${UGARIT_FRAMEWORK_DIR}'. Clone Ugarit-Framwork alongside Ugarit-DBMS or pass -DUGARIT_FRAMEWORK_DIR=...")
+        "Missing Ugarit-Framwork at '${UGARIT_FRAMEWORK_DIR}'. Clone Ugarit-Framwork alongside UgaritDB or pass -DUGARIT_FRAMEWORK_DIR=...")
 endif()
 
 add_subdirectory("${UGARIT_FRAMEWORK_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_fw" EXCLUDE_FROM_ALL)

@@ -1,4 +1,4 @@
-# Ugarit-DBMS Server Configuration Example (Windows)
+# UgaritDB Server Configuration Example (Windows)
 # Lines starting with '#' are comments. Values are key = value.
 
 data_dir = C:\ProgramData\Ugarit-DBMS\data

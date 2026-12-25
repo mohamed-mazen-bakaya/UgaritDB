@@ -159,7 +159,7 @@ def build_deb(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
         "Architecture: amd64\n"
         "Maintainer: Ugarit Project <admin@intelligent-business-solutions.com>\n"
         "Depends: libc6, libstdc++6, libssl3t64 | libssl3\n"
-        "Description: Ugarit-DBMS Relational and Columnar Database Server\n"
+        "Description: UgaritDB Relational and Columnar Database Server\n"
         " High-assurance relational/columnar DBMS with TLS 1.3, MVCC, UgaritScript U1, and C17 SDK.\n",
         encoding="utf-8",
     )
@@ -214,13 +214,13 @@ def build_rpm(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
         "Name:           ugarit-dbms\n"
         f"Version:        {version}\n"
         "Release:        1\n"
-        "Summary:        Ugarit-DBMS Relational and Columnar Database Server\n"
+        "Summary:        UgaritDB Relational and Columnar Database Server\n"
         "License:        Proprietary\n"
         "BuildArch:      x86_64\n"
         "%define _binaries_in_noarch_packages_terminate_build 0\n"
         "%global debug_package %{nil}\n\n"
         "%description\n"
-        "Ugarit-DBMS relational/columnar database server, admin CLI, and C17 SDK.\n\n"
+        "UgaritDB relational/columnar database server, admin CLI, and C17 SDK.\n\n"
         "%install\n"
         "mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/lib64/ugarit-dbms %{buildroot}/usr/include/ugarit/framework\n"
         "mkdir -p %{buildroot}/usr/share/doc/ugarit-dbms %{buildroot}/usr/lib/systemd/system %{buildroot}/etc/ugarit-dbms\n"

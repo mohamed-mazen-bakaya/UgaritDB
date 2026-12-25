@@ -2,7 +2,7 @@
 #define UGARIT_DBMS_LIBUGARIT_H
 
 /*
- * Public C17-compatible Client SDK ABI for Ugarit-DBMS.
+ * Public C17-compatible Client SDK ABI for UgaritDB.
  * Must compile cleanly with -std=c17 -Wall -Wextra -Wpedantic -Werror
  * and preprocess cleanly for Python cffi (-DUGARIT_CFFI_CDEF).
  */

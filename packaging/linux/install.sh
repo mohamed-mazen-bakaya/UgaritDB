@@ -38,9 +38,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 run_wizard() {
     echo "============================================================"
-    echo " [Step 1/5] Welcome to the Ugarit-DBMS Setup Wizard"
+    echo " [Step 1/5] Welcome to the UgaritDB Setup Wizard"
     echo "============================================================"
-    echo "This wizard installs Ugarit-DBMS (server, admin, cli, SDK)."
+    echo "This wizard installs UgaritDB (server, admin, cli, SDK)."
     echo ""
 
     echo " [Step 2/5] License Agreement"
@@ -84,7 +84,7 @@ done
 
 chmod 0755 "$PREFIX/bin/ugarit-admin" "$PREFIX/bin/ugarit-server" "$PREFIX/bin/ugarit-cli"
 echo "============================================================"
-echo " [Step 5/5] Ugarit-DBMS Installation Complete"
+echo " [Step 5/5] UgaritDB Installation Complete"
 echo "============================================================"
 echo "Installed to: $PREFIX"
 echo "Binaries:     $PREFIX/bin/ugarit-{admin,server,cli}"
