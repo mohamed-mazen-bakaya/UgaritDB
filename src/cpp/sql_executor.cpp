@@ -140,6 +140,7 @@ void describe_plan(const OptimizedQuery &query, const sql_planner::Trace &trace,
     }
     if (select.limit || select.offset > 0U) add("LIMIT", "offset/limit");
     const double rows = query.short_circuit_empty ? 0.0 : plan.rows;
+    if (plan.workers > 1U && !trace.sources.empty()) add("PARALLEL", "up to " + std::to_string(plan.workers) + " threads for large tables");
     add("CBO_ESTIMATE", "rows=" + std::to_string(whole(rows)) + " cost=" + std::to_string(whole(plan.cost)), rows);
 }
 

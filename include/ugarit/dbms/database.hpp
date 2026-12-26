@@ -44,6 +44,7 @@ struct AuditEvent;
 struct SessionTxState;
 struct SqlAccess;
 class MemoryBudget;
+class Scheduler;
 class SpillSpace;
 
 class SqlSession {
@@ -53,6 +54,8 @@ public:
 private:
     friend class Database;
     friend class TlsServer;
+    [[nodiscard]] bool in_transaction() const;
+
     std::weak_ptr<const int> database_scope_;
     std::string username_;
     std::array<std::uint8_t, 16> credential_salt_{};
@@ -110,6 +113,10 @@ struct DatabaseConfig {
     std::size_t statements_memory_bytes = 1024ULL * 1024ULL * 1024ULL;
     // For encrypted temporary files. Empty = the folder "temp" in data_dir, or none with a filesystem of your own.
     std::string temp_dir;
+    // Threads that queries share. One query uses as many at most, and SET parallel_workers can give it fewer.
+    // 0 = one for each core, 1 = every query runs in the thread of its session
+    std::size_t query_threads = 0U;
+    std::size_t parallel_min_rows = 20000U; // Smaller tables are read by one thread.
     std::uint64_t max_temp_bytes = 0U; // Of all statements. 0 = a quarter of the free disk space at the start
 };
 
@@ -602,6 +609,8 @@ private:
     std::size_t max_query_rows_ = 0U;
     std::chrono::milliseconds statement_timeout_{0};
     std::size_t max_statement_memory_bytes_ = 0U;
+    std::shared_ptr<Scheduler> scheduler_;
+    std::size_t parallel_min_rows_ = 0U;
     std::shared_ptr<MemoryBudget> memory_budget_; // Null: without a limit
     std::shared_ptr<SpillSpace> spill_;           // Null: no temporary files
 

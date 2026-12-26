@@ -185,6 +185,12 @@ struct SetLockTimeout {
 };
 struct ShowLockTimeout {};
 
+// How many threads a query may use. Empty: as many as the server allows.
+struct SetParallelWorkers {
+    std::optional<std::size_t> count;
+};
+struct ShowParallelWorkers {};
+
 // Held until the transaction ends.
 struct LockTable {
     std::vector<Name> tables;
@@ -592,7 +598,7 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
                                ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase, ChangeKey,
-                               SetLockTimeout, ShowLockTimeout, LockTable, Reindex>;
+                               SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, LockTable, Reindex>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {

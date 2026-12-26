@@ -7,6 +7,9 @@
 #include "sql_storage_helpers.hpp"
 
 #include <algorithm>
+#include <span>
+#include <mutex>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -451,9 +454,11 @@ public:
         return error(UGARIT_ERR_CORRUPTION, "Block " + std::to_string(block_.number) + " of table " + table_.name + " is damaged");
     }
     Status load_ids() { return load(table_.columns.size()); }
-    Status load_all() {
+    Status load_all(const std::vector<bool> *wanted) {
         auto status = Status::Ok();
-        for (std::size_t c = 0; c < columns_.size() && status.ok(); ++c) status = load(c);
+        for (std::size_t c = 0; c < table_.columns.size() && status.ok(); ++c) {
+            if (wanted == nullptr || (*wanted)[c]) status = load(c);
+        }
         return status;
     }
     [[nodiscard]] const Chunk &column(std::size_t column) const { return *columns_[column]; }
@@ -462,19 +467,29 @@ public:
         if (!block_.whole_ids) return std::get<std::string>(value);
         return block_.first.substr(0U, block_.first.size() - 8U) + framework::Catalog::encode_int64_ordered(std::get<std::int64_t>(value));
     }
-    [[nodiscard]] std::optional<std::size_t> find(const std::string &wanted) const {
+    // The first row whose ID is not before the wanted one
+    [[nodiscard]] std::size_t place_of(const std::string &wanted, bool &found) const {
         std::size_t low = 0, high = block_.rows;
         while (low < high) {
             const auto middle = (low + high) / 2U;
             if (id(middle) < wanted) low = middle + 1U;
             else high = middle;
         }
-        return low < block_.rows && id(low) == wanted ? std::optional(low) : std::nullopt;
+        found = low < block_.rows && id(low) == wanted;
+        return low;
     }
+    [[nodiscard]] std::optional<std::size_t> find(const std::string &wanted) const {
+        bool found = false;
+        const auto place = place_of(wanted, found);
+        return found ? std::optional(place) : std::nullopt;
+    }
+    [[nodiscard]] bool loaded(std::size_t column) const { return columns_[column].has_value(); }
+    // Columns that nobody loaded are NULL.
     [[nodiscard]] std::vector<Value> row(std::size_t row) const {
-        std::vector<Value> cells;
-        cells.reserve(table_.columns.size());
-        for (std::size_t c = 0; c < table_.columns.size(); ++c) cells.push_back(columns_[c]->at(row));
+        std::vector<Value> cells(table_.columns.size());
+        for (std::size_t c = 0; c < cells.size(); ++c) {
+            if (columns_[c]) cells[c] = columns_[c]->at(row);
+        }
         return cells;
     }
 
@@ -490,12 +505,13 @@ private:
 // The changed rows of a table, in the order of their IDs
 class Deltas {
 public:
-    // parts: what the wanted IDs start with, in order
+    // parts: what the wanted IDs start with, in order. range: only IDs after the first and not after the second
     Deltas(const MvccStore &store, const MvccTransaction &tx, std::uint64_t table_id, const std::set<std::string> *only,
-           std::vector<std::string> parts)
-        : store_(store), tx_(tx), prefix_(delta_prefix(table_id)), only_(only), parts_(std::move(parts)) {
-        end_ = only == nullptr && parts_.empty();
-        if (only != nullptr) next_ = only->begin();
+           std::vector<std::string> parts, const std::pair<const std::string *, const std::string *> &range = {})
+        : store_(store), tx_(tx), prefix_(delta_prefix(table_id)), only_(only), parts_(std::move(parts)), after_(range.first), last_(range.second) {
+        if (only != nullptr) next_ = after_ != nullptr ? only->upper_bound(*after_) : only->begin();
+        while (after_ != nullptr && next_part_ < parts_.size() && parts_[next_part_] < *after_ && !after_->starts_with(parts_[next_part_])) ++next_part_;
+        end_ = only == nullptr && next_part_ == parts_.size();
     }
 
     // Null at the end. The ID is what follows the prefix in the key.
@@ -504,7 +520,8 @@ public:
         while (at_ == part_.size() && !end_) {
             at_ = 0;
             if (only_ == nullptr) {
-                const std::string after = part_.empty() || new_part_ ? std::string{} : prefix_ + part_.back().key;
+                std::string after = part_.empty() || new_part_ ? std::string{} : prefix_ + part_.back().key;
+                if (after.empty() && after_ != nullptr && after_->starts_with(parts_[next_part_])) after = prefix_ + *after_;
                 const auto status = store_.scan_prefix_page(tx_, prefix_ + parts_[next_part_], after, part_rows, &part_);
                 if (!status.ok()) return status;
                 const bool last = part_.size() < part_rows;
@@ -514,7 +531,7 @@ public:
                 continue;
             }
             part_.clear();
-            if (next_ == only_->end()) {
+            if (next_ == only_->end() || (last_ != nullptr && *next_ > *last_)) {
                 end_ = true;
                 break;
             }
@@ -525,10 +542,25 @@ public:
             if (found) part_.push_back({*next_, std::move(data)});
             ++next_;
         }
+        if (at_ < part_.size() && last_ != nullptr && part_[at_].key > *last_) {
+            part_.clear();
+            at_ = 0;
+            end_ = true;
+        }
         if (at_ < part_.size()) out = &part_[at_];
         return Status::Ok();
     }
     void pop() { ++at_; }
+    // The next rows, some hundred at most. None at the end
+    Status take(std::vector<MvccRow> &out) {
+        const MvccRow *first = nullptr;
+        const auto status = peek(first);
+        out.clear();
+        if (!status.ok() || first == nullptr) return status;
+        out.assign(part_.begin() + static_cast<std::ptrdiff_t>(at_), part_.end());
+        at_ = part_.size();
+        return status;
+    }
 
 private:
     static constexpr std::size_t part_rows = 256;
@@ -538,6 +570,7 @@ private:
     const std::set<std::string> *only_;
     std::set<std::string>::const_iterator next_{};
     std::vector<std::string> parts_;
+    const std::string *after_, *last_;
     std::size_t next_part_ = 0;
     bool new_part_ = false;
     std::vector<MvccRow> part_;
@@ -547,43 +580,107 @@ private:
 
 } // namespace
 
-Status ColumnStore::scan(const framework::MvccTransaction &tx, const framework::TableSchema &table, ColumnScan &scan,
-                         const Visitor &visit) const {
-    Directory directory;
-    auto status = load_directory(store_, tx, table, directory);
-    if (!status.ok()) return status;
-    bool done = false;
-    const auto passes = [&](const std::vector<Value> &cells) {
-        return scan.filters == nullptr ||
-               std::all_of(scan.filters->begin(), scan.filters->end(), [&](const auto &filter) { return filter(cells[filter.column]); });
-    };
-    if (!directory.has_blocks) {
-        std::map<std::string, std::vector<Value>> rows;
-        status = read_old_rows(tx, table, rows);
-        for (auto it = rows.begin(); it != rows.end() && status.ok() && !done; ++it) {
-            if (scan.only != nullptr && !scan.only->contains(it->first)) continue;
-            ++scan.rows_read;
-            if (passes(it->second)) status = visit(it->first, std::move(it->second), done);
+namespace {
+
+bool passes(const ColumnScan &scan, const std::vector<Value> &cells) {
+    return scan.filters == nullptr ||
+           std::all_of(scan.filters->begin(), scan.filters->end(), [&](const auto &filter) { return filter(cells[filter.column]); });
+}
+
+// What the wanted IDs start with. Empty: all of them
+Status wanted_partitions(const MvccStore &store, const MvccTransaction &tx, const framework::TableSchema &table, const ColumnScan &scan,
+                         std::optional<std::vector<std::string>> &out) {
+    if (scan.partition != nullptr) {
+        out.emplace().push_back(*scan.partition);
+        return Status::Ok();
+    }
+    if (scan.filters == nullptr || scan.filters->empty()) return Status::Ok();
+    Partitioning partitions;
+    const auto status = sql_partitions::load(store, tx, table, partitions);
+    if (status.ok()) out = partitions.prefixes(*scan.filters);
+    return status;
+}
+
+// Some rows of a block, with changed rows between them
+class BlockColumns final : public batches::Columns {
+public:
+    // places: rows of the block, and behind them those of changed. Empty: all rows of the block
+    BlockColumns(const BlockReader &reader, const framework::TableSchema &table, std::size_t block_rows, const std::vector<std::vector<Value>> &changed,
+                 const std::vector<std::uint32_t> &places)
+        : reader_(reader), table_(table), block_rows_(block_rows), changed_(changed), places_(places) {}
+
+    bool load(std::size_t column, batches::Vector &out) override {
+        using batches::Kind;
+        const auto rows = places_.empty() ? block_rows_ : places_.size();
+        if (!reader_.loaded(column)) {
+            out.start(Kind::Null, rows);
+            return true;
         }
-        return status;
+        batches::Vector all;
+        reader_.column(column).read(places_.empty() ? out : all);
+        if (places_.empty()) return true;
+        if (!changed_.empty() && all.kind == Kind::Null) {
+            const auto type = table_.columns[column].type;
+            all.start(type == ColumnType::INT64 ? Kind::Whole : type == ColumnType::DOUBLE ? Kind::Real : type == ColumnType::BOOL ? Kind::Bool : Kind::Text, block_rows_);
+            all.nulls.assign(block_rows_, 1U);
+        }
+        for (const auto &cells : changed_) {
+            const auto &value = cells[column];
+            const bool null = value.index() == 0U;
+            if (null && all.nulls.empty()) all.nulls.assign(all.rows, 0U);
+            if (!all.nulls.empty()) all.nulls.push_back(null ? 1U : 0U);
+            ++all.rows;
+            switch (all.kind) {
+            case Kind::Bool: all.truth.push_back(!null && std::get<bool>(value) ? 1U : 0U); break;
+            case Kind::Whole: all.whole.push_back(null ? 0 : std::get<std::int64_t>(value)); break;
+            case Kind::Real: all.real.push_back(null ? 0.0 : std::get<double>(value)); break;
+            default: all.text.push_back(null ? std::string_view{} : std::string_view(std::get<std::string>(value)));
+            }
+        }
+        batches::gather(all, places_, out);
+        return true;
+    }
+    Value at(std::size_t column, std::size_t row) override {
+        const std::size_t place = places_.empty() ? row : places_[row];
+        if (place >= block_rows_) return changed_[place - block_rows_][column];
+        return reader_.loaded(column) ? reader_.column(column).at(place) : Value{};
     }
 
-    std::optional<std::vector<std::string>> parts; // Else all rows
-    if (scan.partition != nullptr) {
-        parts.emplace().push_back(*scan.partition);
-    } else if (scan.filters != nullptr && !scan.filters->empty()) {
-        Partitioning partitions;
-        status = sql_partitions::load(store_, tx, table, partitions);
-        if (!status.ok()) return status;
-        parts = partitions.prefixes(*scan.filters);
-    }
-    Deltas deltas(store_, tx, table.table_id, scan.only, parts ? *parts : std::vector<std::string>{std::string{}});
+private:
+    const BlockReader &reader_;
+    const framework::TableSchema &table_;
+    std::size_t block_rows_;
+    const std::vector<std::vector<Value>> &changed_;
+    const std::vector<std::uint32_t> &places_;
+};
+
+// Rows of blocks that follow each other, and the changes in the range of IDs that belongs to them
+Status scan_blocks(const MvccStore &store, const MvccTransaction &tx, const framework::TableSchema &table, ColumnScan &scan,
+                   const std::optional<std::vector<std::string>> &parts, std::span<const Block> blocks,
+                   const std::pair<const std::string *, const std::string *> &range, const ColumnStore::Visitor &visit,
+                   const ColumnStore::BatchVisitor &visit_batch = {}) {
+    bool done = false;
+    std::vector<std::vector<Value>> waiting; // Changed rows for the next batch
+    const auto send = [&]() -> Status {
+        if (waiting.empty()) return Status::Ok();
+        batches::RowColumns columns(waiting.data(), waiting.size());
+        batches::Batch batch(columns, table.columns.size(), waiting.size());
+        const auto sent = visit_batch(batch);
+        waiting.clear();
+        return sent;
+    };
+    constexpr std::size_t batch_rows = 1024U;
+    auto status = Status::Ok();
+    Deltas deltas(store, tx, table.table_id, scan.only, parts ? *parts : std::vector<std::string>{std::string{}}, range);
     const auto show_delta = [&](const MvccRow &row) -> Status {
         std::vector<Value> cells;
         bool deleted = false;
-        if (!decode_delta(row.value, table, cells, deleted)) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta row");
+        if (!ColumnStore::decode_delta(row.value, table, cells, deleted)) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta row");
         ++scan.rows_read;
-        return deleted || !passes(cells) ? statement_limits.check() : visit(row.key, std::move(cells), done);
+        if (deleted || !passes(scan, cells)) return statement_limits.check();
+        if (!visit_batch) return visit(row.key, std::move(cells), done);
+        waiting.push_back(std::move(cells));
+        return waiting.size() < batch_rows ? Status::Ok() : send();
     };
     // The changes before an ID, or all of them
     const auto show_deltas = [&](const std::string *until) -> Status {
@@ -598,7 +695,7 @@ Status ColumnStore::scan(const framework::MvccTransaction &tx, const framework::
         return Status::Ok();
     };
 
-    for (const auto &block : directory.blocks) {
+    for (const auto &block : blocks) {
         if (parts && std::none_of(parts->begin(), parts->end(), [&](const auto &part) { return block.first.starts_with(part); })) {
             ++scan.blocks;
             ++scan.blocks_skipped;
@@ -619,7 +716,7 @@ Status ColumnStore::scan(const framework::MvccTransaction &tx, const framework::
             changed.push_back(*delta);
         }
 
-        BlockReader reader(store_, tx, table, block);
+        BlockReader reader(store, tx, table, block);
         std::vector<std::uint8_t> keep;
         ++scan.blocks;
         bool read = scan.filters == nullptr || std::all_of(scan.filters->begin(), scan.filters->end(), [&](const auto &filter) {
@@ -654,7 +751,8 @@ Status ColumnStore::scan(const framework::MvccTransaction &tx, const framework::
             }
         }
         if (read && any()) {
-            status = reader.load_all();
+            status = reader.load_all(scan.columns);
+            if (status.ok() && (scan.ids || !changed.empty())) status = reader.load_ids();
             if (!status.ok()) return status;
             for (const auto &row : changed) {
                 if (const auto at = reader.find(row.key)) keep[*at] = 0U;
@@ -662,10 +760,44 @@ Status ColumnStore::scan(const framework::MvccTransaction &tx, const framework::
         } else {
             keep.clear();
         }
+        if (visit_batch && !keep.empty()) {
+            status = send();
+            if (!status.ok()) return status;
+            std::vector<std::vector<Value>> rows;
+            std::vector<std::uint32_t> places;
+            const auto kept = static_cast<std::size_t>(batches::count_used(keep.data(), keep.size()));
+            if (!changed.empty() || kept < block.rows / 4U) {
+                std::size_t row = 0;
+                const auto up_to = [&](std::size_t end) {
+                    for (; row < end; ++row) {
+                        if (keep[row] != 0U) places.push_back(static_cast<std::uint32_t>(row));
+                    }
+                };
+                for (const auto &change : changed) {
+                    bool found = false, deleted = false;
+                    const auto place = reader.place_of(change.key, found);
+                    up_to(place);
+                    std::vector<Value> cells;
+                    if (!ColumnStore::decode_delta(change.value, table, cells, deleted)) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta row");
+                    ++scan.rows_read;
+                    if (deleted || !passes(scan, cells)) continue;
+                    places.push_back(static_cast<std::uint32_t>(block.rows + rows.size()));
+                    rows.push_back(std::move(cells));
+                }
+                up_to(block.rows);
+                if (places.empty()) continue;
+            }
+            BlockColumns columns(reader, table, block.rows, rows, places);
+            batches::Batch batch(columns, table.columns.size(), places.empty() ? block.rows : places.size());
+            if (places.empty()) batch.on = keep;
+            status = visit_batch(batch);
+            if (!status.ok()) return status;
+            continue;
+        }
         auto next = changed.begin();
         for (std::size_t row = 0; row < keep.size() && !done; ++row) {
             if (keep[row] == 0U) continue;
-            const auto id = reader.id(row);
+            const auto id = scan.ids || !changed.empty() ? reader.id(row) : std::string{};
             for (; next != changed.end() && next->key < id && !done; ++next) {
                 status = show_delta(*next);
                 if (!status.ok()) return status;
@@ -680,7 +812,99 @@ Status ColumnStore::scan(const framework::MvccTransaction &tx, const framework::
         }
         if (done) return Status::Ok();
     }
-    return show_deltas(nullptr);
+    status = show_deltas(nullptr);
+    return status.ok() ? send() : status;
+}
+
+struct Parts final : ColumnParts {
+    Directory directory;
+    std::optional<std::vector<std::string>> partitions;
+    std::uint64_t count = 0;
+    std::atomic<std::size_t> next = 0; // Block. The changes behind the last one are a part too.
+    // Without blocks, some hundred changed rows are a part.
+    std::mutex mu;
+    std::unique_ptr<Deltas> deltas;
+    std::uint64_t number = 0;
+
+    [[nodiscard]] std::uint64_t rows() const override { return count; }
+};
+
+} // namespace
+
+Status ColumnStore::scan(const framework::MvccTransaction &tx, const framework::TableSchema &table, ColumnScan &scan,
+                         const Visitor &visit) const {
+    Directory directory;
+    auto status = load_directory(store_, tx, table, directory);
+    if (!status.ok()) return status;
+    std::optional<std::vector<std::string>> partitions;
+    status = wanted_partitions(store_, tx, table, scan, partitions);
+    if (!status.ok()) return status;
+    if (directory.has_blocks) return scan_blocks(store_, tx, table, scan, partitions, directory.blocks, {}, visit);
+    bool done = false;
+    std::map<std::string, std::vector<Value>> rows;
+    status = read_old_rows(tx, table, rows);
+    for (auto it = rows.begin(); it != rows.end() && status.ok() && !done; ++it) {
+        if (scan.only != nullptr && !scan.only->contains(it->first)) continue;
+        ++scan.rows_read;
+        if (passes(scan, it->second)) status = visit(it->first, std::move(it->second), done);
+    }
+    return status;
+}
+
+Status ColumnStore::divide(const framework::MvccTransaction &tx, const framework::TableSchema &table, const ColumnScan &scan,
+                           std::unique_ptr<ColumnParts> &out) const {
+    out.reset();
+    auto parts = std::make_unique<Parts>();
+    auto status = load_directory(store_, tx, table, parts->directory);
+    if (status.ok()) status = wanted_partitions(store_, tx, table, scan, parts->partitions);
+    if (!status.ok() || !parts->directory.has_blocks || scan.only != nullptr) return status;
+    for (const auto &block : parts->directory.blocks) parts->count += block.rows;
+    if (parts->directory.blocks.empty()) {
+        const auto prefixes = parts->partitions ? *parts->partitions : std::vector<std::string>{std::string{}};
+        parts->deltas = std::make_unique<Deltas>(store_, tx, table.table_id, nullptr, prefixes);
+        parts->count = std::numeric_limits<std::uint64_t>::max();
+    }
+    out = std::move(parts);
+    return status;
+}
+
+Status ColumnStore::scan_part(const framework::MvccTransaction &tx, const framework::TableSchema &table, ColumnScan &scan, ColumnParts &divided,
+                              bool &more, std::optional<std::uint64_t> &part, const BatchVisitor &visit,
+                              const std::function<void(std::uint64_t number)> &begin) const {
+    auto &parts = static_cast<Parts &>(divided);
+    const auto &blocks = parts.directory.blocks;
+    if (!parts.deltas) {
+        const auto number = parts.next++;
+        more = number < blocks.size();
+        if (number > blocks.size()) return Status::Ok();
+        begin(part.emplace(number));
+        const std::pair range{number == 0U ? nullptr : &blocks[number - 1U].last, more ? &blocks[number].last : nullptr};
+        const auto own = more ? std::span<const Block>(blocks).subspan(number, 1U) : std::span<const Block>{};
+        return scan_blocks(store_, tx, table, scan, parts.partitions, own, range, {}, visit);
+    }
+    std::vector<MvccRow> rows;
+    std::uint64_t number = 0;
+    {
+        const std::lock_guard lock(parts.mu);
+        number = parts.number++;
+        const auto status = parts.deltas->take(rows);
+        if (!status.ok()) return status;
+    }
+    more = !rows.empty();
+    begin(part.emplace(number));
+    std::vector<std::vector<Value>> found;
+    for (const auto &row : rows) {
+        std::vector<Value> cells;
+        bool deleted = false;
+        if (!decode_delta(row.value, table, cells, deleted)) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta row");
+        ++scan.rows_read;
+        if (!deleted && passes(scan, cells)) found.push_back(std::move(cells));
+    }
+    const auto status = statement_limits.check_now();
+    if (!status.ok() || found.empty()) return status;
+    batches::RowColumns columns(found.data(), found.size());
+    batches::Batch batch(columns, table.columns.size(), found.size());
+    return visit(batch);
 }
 
 Status ColumnStore::describe(const framework::MvccTransaction &tx, const framework::TableSchema &table, std::vector<ColumnUse> &out) const {
@@ -1325,7 +1549,8 @@ Status ColumnStore::merge_table(framework::MvccTransaction &tx,
                 continue;
             }
             BlockReader reader(store_, tx, table, block);
-            status = reader.load_all();
+            status = reader.load_all(nullptr);
+            if (status.ok()) status = reader.load_ids();
             if (!status.ok()) return status;
             for (std::size_t row = 0; row < block.rows; ++row) {
                 auto id = reader.id(row);

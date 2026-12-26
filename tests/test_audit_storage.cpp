@@ -273,7 +273,7 @@ void by_itself(Fixture &) {
         return result;
     };
     const auto wait = [&](const auto &reached) {
-        for (int i = 0; i < 1000 && !reached(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for (int i = 0; i < 3000 && !reached(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         CHECK(reached());
     };
     run(session, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");

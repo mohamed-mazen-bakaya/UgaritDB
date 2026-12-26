@@ -198,6 +198,13 @@ Status RowSet::add(Row &&row) {
     return held_.add(bytes);
 }
 
+void RowSet::hold(std::vector<Row> &&rows, MemoryHold &held) {
+    rows_ = std::move(rows);
+    size_ = rows_.size();
+    bytes_ = held.bytes();
+    held_.swap(held);
+}
+
 Status RowSet::spill() {
     if (on_disk_) return Status::Ok();
     on_disk_ = true;
@@ -208,6 +215,32 @@ Status RowSet::spill() {
     }
     rows_ = {};
     held_.release();
+    return Status::Ok();
+}
+
+Status RowSet::append(RowSet &&other) {
+    if (size_ == 0U && !on_disk_) {
+        *this = std::move(other);
+        return Status::Ok();
+    }
+    if (on_disk_ || other.on_disk_ || statement_limits.tight(0U)) return other.drain([&](Row &&row, bool &) { return add(std::move(row)); });
+    if (kinds_.size() < other.kinds_.size()) kinds_.resize(other.kinds_.size());
+    for (std::size_t i = 0; i < other.kinds_.size(); ++i) kinds_[i] |= other.kinds_[i];
+    size_ += other.size_;
+    bytes_ += other.bytes_;
+    rows_.insert(rows_.end(), std::move_iterator(other.rows_.begin()), std::move_iterator(other.rows_.end()));
+    held_.take(other.held_);
+    other = {};
+    return Status::Ok();
+}
+
+Status OrderedRows::add(std::uint64_t number, RowSet &&rows) {
+    const std::lock_guard lock(mu_);
+    waiting_.emplace(number, std::move(rows));
+    for (auto it = waiting_.begin(); it != waiting_.end() && it->first == next_; it = waiting_.erase(it), ++next_) {
+        const auto status = rows_.append(std::move(it->second));
+        if (!status.ok()) return status;
+    }
     return Status::Ok();
 }
 
@@ -343,6 +376,18 @@ Status RowSorter::merge(const RowVisitor &visit) {
     }
     return Status::Ok();
 }
+
+Status RowSorter::prepare() {
+    if (rows_.empty()) return Status::Ok();
+    if (!runs_.empty()) return end_run();
+    sort_rows();
+    auto &run = runs_.emplace_back();
+    run.hold(std::move(rows_), held_);
+    rows_.clear();
+    return Status::Ok();
+}
+
+void RowSorter::take(RowSorter &&other) { std::move(other.runs_.begin(), other.runs_.end(), std::back_inserter(runs_)); }
 
 Status RowSorter::finish(const RowVisitor &visit) {
     if (!runs_.empty()) {

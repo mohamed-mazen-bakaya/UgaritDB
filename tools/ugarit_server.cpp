@@ -84,10 +84,13 @@ struct ServerOptions {
     bool windows_service = false;
     std::uint32_t port = 0;
     std::uint32_t workers = 8;
+    std::uint32_t max_clients = 0; // 0 = as many as the edition allows
+    std::uint32_t shared_sessions = 0;
     std::uint32_t queue_cap = 16;
     std::uint32_t statement_timeout_s = 300;
     std::uint32_t statement_memory_mb = 1024;
     std::uint32_t memory_mb = 0; // 0 = a quarter of the installed memory
+    std::uint32_t query_threads = 0; // 0 = one for each processor
     std::uint32_t temp_mb = 0;   // 0 = a quarter of the free disk space
     std::string temp_dir;
     KeystoreOptions keystore;
@@ -236,6 +239,16 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
                 std::cerr << "ERROR: invalid workers in config line " << line_no << '\n';
                 return false;
             }
+        } else if (key == "max_clients") {
+            if (!parse_u32(val, opts.max_clients)) {
+                std::cerr << "ERROR: invalid max_clients in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "shared_sessions") {
+            if (!parse_u32(val, opts.shared_sessions)) {
+                std::cerr << "ERROR: invalid shared_sessions in config line " << line_no << '\n';
+                return false;
+            }
         } else if (key == "queue") {
             if (!parse_u32(val, opts.queue_cap)) {
                 std::cerr << "ERROR: invalid queue in config line " << line_no << '\n';
@@ -254,6 +267,11 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         } else if (key == "memory_mb") {
             if (!parse_u32(val, opts.memory_mb) || (opts.memory_mb != 0U && opts.memory_mb < least_memory_mb)) {
                 std::cerr << "ERROR: invalid memory_mb in config line " << line_no << " (0, or at least " << least_memory_mb << ")\n";
+                return false;
+            }
+        } else if (key == "query_threads") {
+            if (!parse_u32(val, opts.query_threads) || opts.query_threads > 1024U) {
+                std::cerr << "ERROR: invalid query_threads in config line " << line_no << '\n';
                 return false;
             }
         } else if (key == "temp_mb") {
@@ -407,12 +425,15 @@ int usage() {
         << "  --port <n>                      TCP port (default: 0 = ephemeral)\n"
         << "  --client-ca <pem>               Optional CA for client certificates\n"
         << "  --client-cert-mode none|optional|required\n"
-        << "  --workers <n>                   Most sessions of logged-in clients (default: 8)\n"
+        << "  --workers <n>                   Threads that run statements (default: 8)\n"
+        << "  --max-clients <n>               Most logged-in clients (default: as many as the edition allows)\n"
+        << "  --shared-sessions <n>           Sessions that clients share for each transaction (default: 0, one for each client)\n"
         << "  --queue <n>                     Most clients that log in or wait for a session (default: 16)\n"
         << "  --statement-timeout-seconds <n> Longest run of one statement (default: 300, 0 = no limit)\n"
         << "  --statement-memory-mb <n>       Most memory for the rows of one statement (default: 1024, 0 = no limit)\n"
         << "  --memory-mb <n>                 Memory for data, changes and statements together (default: a quarter of the installed memory)\n"
         << "  --temp-dir <dir>                Encrypted temporary files of large statements (default: temp in the data folder)\n"
+        << "  --query-threads <n>             Threads that large queries share (default: one for each processor)\n"
         << "  --temp-mb <n>                   Most space for them (default: a quarter of the free disk space)\n"
         << "  --backup-key-file <path>        Key for BACKUP DATABASE, from ugarit-admin backup create-key\n"
         << "  --archive-dir <dir>             Copy the log here, for restores to a point in time (needs a backup key)\n"
@@ -470,6 +491,7 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     share_memory(opts, db_cfg);
     if (!opts.keystore.provider(opts.data_dir, db_cfg.keystore_protector)) return 2;
     db_cfg.keystore_protector_id = KeystoreOptions::key_id;
+    db_cfg.query_threads = opts.query_threads;
     db_cfg.temp_dir = opts.temp_dir;
     db_cfg.max_temp_bytes = static_cast<std::uint64_t>(opts.temp_mb) * 1024U * 1024U;
     if (!opts.backup_key_file.empty()) {
@@ -508,6 +530,8 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     srv_cfg.private_key_file = opts.key_file;
     srv_cfg.port = static_cast<std::uint16_t>(opts.port);
     srv_cfg.connection_workers = opts.workers;
+    srv_cfg.max_clients = opts.max_clients;
+    srv_cfg.shared_sessions = opts.shared_sessions;
     srv_cfg.queued_connections = opts.queue_cap;
     srv_cfg.client_certificates = opts.cert_mode;
     srv_cfg.client_ca_file = opts.client_ca;
@@ -659,6 +683,12 @@ int main(int argc, char **argv) {
         else if (arg == "--port") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, opts.port) || opts.port > UINT16_MAX) return usage();
+        } else if (arg == "--max-clients") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.max_clients)) return usage();
+        } else if (arg == "--shared-sessions") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.shared_sessions)) return usage();
         } else if (arg == "--workers") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, opts.workers)) return usage();
@@ -674,6 +704,9 @@ int main(int argc, char **argv) {
         } else if (arg == "--memory-mb") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, opts.memory_mb) || (opts.memory_mb != 0U && opts.memory_mb < least_memory_mb)) return usage();
+        } else if (arg == "--query-threads") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.query_threads) || opts.query_threads > 1024U) return usage();
         } else if (arg == "--temp-mb") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, opts.temp_mb)) return usage();
@@ -709,7 +742,8 @@ int main(int argc, char **argv) {
     if (pw_sources != 1) {
         return usage();
     }
-    if (opts.workers == 0U || opts.workers > ugarit::dbms::TlsServer::session_limit() || opts.queue_cap == 0U || opts.queue_cap > 256U) {
+    const auto most = ugarit::dbms::TlsServer::session_limit();
+    if (opts.workers == 0U || opts.workers > most || opts.max_clients > most || opts.shared_sessions > most || opts.queue_cap == 0U || opts.queue_cap > 256U) {
         return usage();
     }
     if (opts.cert_mode != ClientCertificateMode::none && opts.client_ca.empty()) {

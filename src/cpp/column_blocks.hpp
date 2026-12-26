@@ -3,6 +3,7 @@
 // The values of one column in some thousand rows, stored in the smallest of
 // several ways. Filters test them without building every value.
 
+#include "batch.hpp"
 #include "sql_planner.hpp"
 
 #include <cstdint>
@@ -72,6 +73,7 @@ public:
     [[nodiscard]] std::uint64_t at(std::size_t i) const;
     [[nodiscard]] std::size_t count() const { return count_; }
     [[nodiscard]] std::uint64_t highest() const;
+    void read(std::vector<std::uint64_t> &out) const; // All of them
 
     // Calls visit(from, to, value) for each run, or for each number.
     template <typename Visit>
@@ -108,6 +110,8 @@ public:
     // Keeps the bytes. False when they are damaged.
     bool open(Bytes &&bytes, framework::ColumnType type, std::size_t rows);
     [[nodiscard]] sql::Value at(std::size_t row) const;
+    // All values, whose texts stay in the chunk
+    void read(batches::Vector &out) const;
     // Clears the marks of the rows that do not pass.
     void filter(const sql_planner::Filter &filter, std::vector<std::uint8_t> &keep) const;
 

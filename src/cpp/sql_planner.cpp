@@ -197,6 +197,12 @@ public:
         if (!status.ok()) return status;
         for (const double part : where_left_) plan_.rows *= part;
         plan_groups_and_sort();
+        // The rows of a limit without an order come from the start of a table.
+        if (logical_.select->limit && plan_.sort == SortMethod::None && plan_.group == GroupMethod::None) return Status::Ok();
+        const bool known = std::none_of(sources_.begin(), sources_.end(), [](const auto &source) { return source.stored && !source.stats; });
+        const auto rows = static_cast<double>(std::max<std::size_t>(statement_limits.parallel_rows, 1U));
+        plan_.workers = statement_limits.workers;
+        if (known) plan_.workers = static_cast<std::size_t>(std::min(static_cast<double>(plan_.workers), 1.0 + plan_.cost / rows));
         return Status::Ok();
     }
 

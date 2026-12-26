@@ -29,6 +29,7 @@ int main(int argc, char **argv) {
     dbms::LoopbackServer server;
     dbms::LoopbackServerConfig listener{argv[1], argv[2]};
     listener.connection_workers = 2;
+    listener.max_clients = 2;
     listener.queued_connections = 1;
     listener.io_timeout = std::chrono::seconds(15);
     dbms::SqlSession admin;

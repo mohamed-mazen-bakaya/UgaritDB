@@ -18,15 +18,22 @@ admin_user = operator
 # Keystore protection: auto | file0600
 keystore_mode = file0600
 
-# Most sessions of logged-in clients, and most clients that log in or wait for one
+# Threads that run statements. A client that waits, also in a transaction, needs none.
 workers = 8
+# Most logged-in clients (0 = 1024, and 16 with the Lite edition), and most clients that log in or wait for a place
+max_clients = 0
 queue = 16
+# 0 = each client has a session. Else all clients share so many: a client keeps one until its
+# transaction ends, and the statements of the others wait for up to 30 seconds.
+shared_sessions = 0
 
 # Longest run (seconds) and most memory (MiB) of one statement, 0 = no limit
 statement_timeout_seconds = 300
 statement_memory_mb = 1024
 
 # Memory (MiB) for data, changes and all statements together, 0 = a quarter of the installed memory.
+# Threads that queries over large tables share. 0 = one for each processor
+query_threads = 0
 # Statements that need more use encrypted temporary files, with temp_mb MiB at most
 # (0 = a quarter of the free disk space).
 memory_mb = 0

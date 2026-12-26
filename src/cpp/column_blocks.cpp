@@ -1,6 +1,8 @@
 #include "column_blocks.hpp"
 
 #include <algorithm>
+#include <type_traits>
+#include <cstring>
 #include <bit>
 #include <cmath>
 #include <map>
@@ -250,6 +252,28 @@ std::uint64_t Numbers::highest() const {
     return out;
 }
 
+void Numbers::read(std::vector<std::uint64_t> &out) const {
+    out.resize(count_);
+    std::size_t i = 0;
+    if (!runs_ && values_.width > 0U && values_.width <= 56U) {
+        // Eight bytes at a time, as long as they are inside the data
+        const auto bytes = pack_bytes(count_, values_.width);
+        const std::uint64_t mask = (1ULL << values_.width) - 1U;
+        for (; i < count_ && i * values_.width / 8U + 8U <= bytes; ++i) {
+            const std::size_t bit = i * values_.width;
+            std::uint64_t raw = 0;
+            std::memcpy(&raw, values_.data + bit / 8U, sizeof raw);
+            if constexpr (std::endian::native == std::endian::big) raw = __builtin_bswap64(raw);
+            out[i] = values_.base + (raw >> (bit % 8U) & mask);
+        }
+        for (; i < count_; ++i) out[i] = packed(values_, i);
+        return;
+    }
+    each([&](std::size_t from, std::size_t to, std::uint64_t value) {
+        std::fill(out.begin() + static_cast<std::ptrdiff_t>(from), out.begin() + static_cast<std::ptrdiff_t>(to), value);
+    });
+}
+
 // ---- What is known of a chunk ----
 
 bool ChunkInfo::may_pass(const Filter &filter) const {
@@ -477,6 +501,59 @@ Value Chunk::at(std::size_t row) const {
     }
 }
 
+void Chunk::read(batches::Vector &out) const {
+    using batches::Kind;
+    if (encoding_ == Encoding::Nulls) {
+        out.start(Kind::Null, rows_);
+        return;
+    }
+    out.start(is_text(type_) ? Kind::Text : type_ == ColumnType::DOUBLE ? Kind::Real : type_ == ColumnType::BOOL ? Kind::Bool : Kind::Whole, rows_);
+    if (nulls_ != nullptr) {
+        out.nulls.resize(rows_);
+        for (std::size_t i = 0; i < rows_; ++i) out.nulls[i] = nulls_[i / 8U] >> (i % 8U) & 1U;
+    }
+    std::vector<std::uint64_t> numbers;
+    if (encoding_ == Encoding::Plain) {
+        if (is_text(type_)) {
+            std::uint64_t before = 0;
+            numbers_.read(numbers);
+            for (std::size_t i = 0; i < rows_; ++i) {
+                out.text[i] = {reinterpret_cast<const char *>(data_) + before, static_cast<std::size_t>(numbers[i] - before)};
+                before = numbers[i];
+            }
+        } else {
+            for (std::size_t i = 0; i < rows_; ++i) {
+                std::uint64_t raw = 0;
+                std::memcpy(&raw, data_ + i * 8U, sizeof raw);
+                if constexpr (std::endian::native == std::endian::big) raw = __builtin_bswap64(raw);
+                out.real[i] = std::bit_cast<double>(raw);
+            }
+        }
+        return;
+    }
+    numbers_.read(numbers);
+    if (encoding_ != Encoding::Dictionary) {
+        if (type_ == ColumnType::BOOL) {
+            for (std::size_t i = 0; i < rows_; ++i) out.truth[i] = numbers[i] != 0U ? 1U : 0U;
+        } else {
+            for (std::size_t i = 0; i < rows_; ++i) out.whole[i] = std::bit_cast<std::int64_t>(numbers[i] ^ sign);
+        }
+        return;
+    }
+    const auto look_up = [&](auto &to, const auto &get) {
+        std::remove_reference_t<decltype(to)> entries;
+        entries.reserve(dictionary_.size());
+        for (const auto &value : dictionary_) entries.push_back(get(value));
+        for (std::size_t i = 0; i < rows_; ++i) to[i] = entries[static_cast<std::size_t>(numbers[i])];
+    };
+    switch (out.kind) {
+    case Kind::Bool: look_up(out.truth, [](const Value &value) { return std::get<bool>(value) ? std::uint8_t{1} : std::uint8_t{0}; }); break;
+    case Kind::Whole: look_up(out.whole, [](const Value &value) { return std::get<std::int64_t>(value); }); break;
+    case Kind::Real: look_up(out.real, [](const Value &value) { return std::get<double>(value); }); break;
+    default: look_up(out.text, [](const Value &value) { return std::string_view(std::get<std::string>(value)); });
+    }
+}
+
 void Chunk::filter(const Filter &filter, std::vector<std::uint8_t> &keep) const {
     const auto drop = [&](std::size_t from, std::size_t to) {
         std::fill(keep.begin() + static_cast<std::ptrdiff_t>(from), keep.begin() + static_cast<std::ptrdiff_t>(to), std::uint8_t{0});
@@ -518,6 +595,12 @@ void Chunk::filter(const Filter &filter, std::vector<std::uint8_t> &keep) const 
     }
     const bool same_type = type_ == ColumnType::BOOL ? std::holds_alternative<bool>(filter.value) : std::holds_alternative<std::int64_t>(filter.value);
     const auto wanted = same_type ? to_number(filter.value) : 0U;
+    if (encoding_ == Encoding::Packed && type_ == ColumnType::INT64) {
+        batches::Vector values;
+        read(values);
+        batches::filter(values, filter, keep);
+        return;
+    }
     numbers_.each([&](std::size_t from, std::size_t to, std::uint64_t number) {
         if (same_type && sql_planner::compares(number <=> wanted, filter.op)) return;
         if (to == from + 1U) keep[from] = 0U;

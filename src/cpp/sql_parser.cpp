@@ -498,6 +498,7 @@ private:
             if (accept("health")) return ShowHealth{};
             if (accept("search_path")) return ShowSearchPath{};
             if (accept("lock_timeout")) return ShowLockTimeout{};
+            if (accept("parallel_workers")) return ShowParallelWorkers{};
             expect("tables");
             return ShowTables{};
         }
@@ -506,6 +507,14 @@ private:
             if (accept("lock_timeout")) {
                 if (!accept(Kind::Equal)) expect("to");
                 return SetLockTimeout{accept("default") ? 0 : duration()};
+            }
+            if (accept("parallel_workers")) {
+                if (!accept(Kind::Equal)) expect("to");
+                if (accept("default")) return SetParallelWorkers{};
+                const auto offset = current_.offset;
+                const auto count = row_count("parallel_workers");
+                if (count == 0U || count > 1024U) throw ParseError{offset, "parallel_workers is a number from 1 to 1024"};
+                return SetParallelWorkers{count};
             }
             expect("search_path");
             if (!accept(Kind::Equal)) expect("to");
@@ -519,6 +528,7 @@ private:
         }
         if (accept("reset")) {
             if (accept("lock_timeout")) return SetLockTimeout{};
+            if (accept("parallel_workers")) return SetParallelWorkers{};
             expect("search_path");
             return SetSearchPath{};
         }

@@ -1,5 +1,6 @@
 #include "ugarit/dbms/database.hpp"
 #include "row_set.hpp"
+#include "scheduler.hpp"
 #include "sql_indexes.hpp"
 #include "ugarit/dbms/column_store.hpp"
 
@@ -314,6 +315,14 @@ framework::Status Database::open(
         const auto folder = cfg.temp_dir.empty() ? data_dir_ + "/temp" : cfg.temp_dir;
         spill_ = std::make_shared<SpillSpace>(*fs_, folder, cfg.max_temp_bytes);
     }
+    const auto cores = std::clamp<std::size_t>(cfg.query_threads != 0U ? cfg.query_threads : std::thread::hardware_concurrency(), 1U, 1024U);
+    try {
+        scheduler_ = std::make_shared<Scheduler>(cores - 1U);
+    } catch (const std::system_error &) {
+        reset_components_locked();
+        return framework::Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, "Could not start the threads for queries");
+    }
+    parallel_min_rows_ = cfg.parallel_min_rows;
     open_ = true;
     max_log_bytes_ = cfg.max_log_bytes;
     if (cfg.wal_config.max_total_wal_bytes != wal_config_.max_total_wal_bytes && max_log_bytes_ == 0U) {
@@ -388,7 +397,8 @@ struct Database::Maintenance {
     std::uint64_t seen_lsn = 0;
     Clock::time_point seen_at = Clock::now();
     bool attested = true;
-    std::size_t left_bytes = 0; // The least memory for versions since the last checkpoint
+    std::size_t left_bytes = 0; // The least memory for versions since the last checkpoint, while
+    std::uint64_t left_ts = 0;  // transactions from before its end are active
     Clock::time_point next_vacuum = Clock::now();
     std::uint64_t vacuumed_lsn = 0;
 };
@@ -527,7 +537,7 @@ void Database::maintain_log(Maintenance &state, std::stop_token stop) {
     if (!checkpoints_ || last_lsn <= state.checkpoint_lsn || now < state.not_before) return;
 
     const bool on_pages = store_->pages() != nullptr;
-    state.left_bytes = std::min(state.left_bytes, store_->version_bytes());
+    state.left_bytes = store_->oldest_snapshot() >= state.left_ts ? 0U : std::min(state.left_bytes, store_->version_bytes());
     // What was left in memory last time belongs to old transactions, and stays.
     const bool much_memory = on_pages && store_->version_bytes() >= checkpoint_memory_bytes_ + state.left_bytes;
     const bool large = log_bytes >= checkpoint_log_bytes_ || much_memory;
@@ -550,6 +560,7 @@ void Database::maintain_log(Maintenance &state, std::stop_token stop) {
         state.last_duration = end - start;
         state.checkpoint_lsn = wal_->last_lsn();
         state.left_bytes = store_->version_bytes();
+        state.left_ts = store_->committed_ts();
     };
     if (on_pages) {
         const auto before = wal_->last_lsn();

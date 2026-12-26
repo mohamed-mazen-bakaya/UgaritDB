@@ -49,6 +49,13 @@ goes to the client have to fit in memory. `statement_memory_mb` limits a single 
 has the lines `memory` and `vacuum`. Embedding applications use `DatabaseConfig::page_cache_bytes`,
 `checkpoint_memory_bytes`, `statements_memory_bytes`, `temp_dir` and `max_temp_bytes`.
 
+**Large queries.** Tables are read in batches of values, and filters, calculations, joins and groups work on
+a whole batch at once, with AVX2 where the processor has it. Queries over tables with more than 20,000 rows run in several threads.
+All queries share `query_threads` of the server configuration, one for each processor by default. `SET parallel_workers = 2`
+gives the queries of a session fewer, and `EXPLAIN` shows the line `PARALLEL`. The results are the same with any number.
+`ANALYZE` helps to choose the best join: without it every table counts as small. Embedding applications use
+`DatabaseConfig::query_threads` and `parallel_min_rows`.
+
 **Free space.** Space of deleted rows is used again. `VACUUM` gives it back to the disk, for the whole database
 or with `VACUUM name` also merges the changes of one table, while other sessions go on. The server
 does this by itself when a column table has many changes, or when at least half of the file and 64 MiB are free.
@@ -419,8 +426,11 @@ Clients must verify the certificate and the IP address. The listener accepts
 TLS 1.3 and requires ALPN `ugarit-d5-local`. Existing D4 clients need the D5
 authentication exchange to connect.
 
-By default the server has eight sessions, and sixteen clients can log in or wait
-for a session. The Enterprise edition allows up to 1024 sessions, Lite 16.
+Eight threads run the statements of all clients (`workers`). A client that waits, also inside a
+transaction, needs no thread, so 1,000 open clients work with eight workers. `max_clients` limits the logged-in
+clients. The Enterprise edition allows up to 1024 and Lite 16, which is also the default. Sixteen more can log in or wait (`queue`).
+With `shared_sessions = 8` all clients together have at most eight transactions open: a client keeps a session until its
+transaction ends, and the statements of the others wait for up to 30 seconds. Settings such as `SET lock_timeout` stay with their client.
 Default deadlines are 10 seconds for the TLS
 handshake, 15 seconds for the whole authentication exchange, 30 seconds for a
 partial frame or write, and 300 seconds between queries. An operator can also

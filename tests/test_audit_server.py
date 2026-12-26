@@ -78,7 +78,7 @@ def idle_connections(programs, root):
             for connection in idle:
                 connection.close()
 
-    with Server(programs, root, "sessions", "workers = 2", "queue = 2") as server:
+    with Server(programs, root, "sessions", "max_clients = 2", "queue = 2") as server:
         sessions = []
         try:
             for _ in range(2):
@@ -123,11 +123,12 @@ def statement_limits(programs, root):
 def memory(programs, root):
     """N4: one amount of memory for the server. Statements that need more use temporary files."""
     temp = root / "elsewhere"
-    with Server(programs, root, "memory", "memory_mb = 64", "temp_mb = 500", f"temp_dir = {temp}") as server:
+    with Server(programs, root, "memory", "memory_mb = 64", "query_threads = 3", "temp_mb = 500", f"temp_dir = {temp}") as server:
         rows = ", ".join(f"({i}, repeat('{i} ', 400))" for i in range(1000))
         server.run("CREATE TABLE n (id BIGINT PRIMARY KEY, t TEXT)", f"INSERT INTO n VALUES {rows}")
         query = "SELECT count(*), max(q.id) FROM (SELECT a.id, a.t FROM n a CROSS JOIN n b WHERE b.id < 30 ORDER BY a.t, b.id LIMIT 100000 OFFSET 1) q"
         assert "29999" in server.run(query).stdout
+        assert "3" in server.run("SHOW parallel_workers").stdout.split()
         health = server.run("SHOW HEALTH").stdout
         found = dict(part.split("=") for part in re.search(r"statement_bytes=.*?temp_bytes_written=\d+", health).group().split())
         assert int(found["statement_limit"]) == 32 << 20 and int(found["temp_limit"]) == 500 << 20, health
@@ -183,13 +184,26 @@ def cancel(programs, root):
         assert time.monotonic() - start < 10
 
 
-CASES = {case.__name__: case for case in (cancel, quick_replies, idle_connections, statement_limits, memory, create_users)}
+def pool(programs, root):
+    """N7: a client that waits needs no worker, and clients can share sessions for each transaction."""
+    many = "16" if "UGARIT_LITE" in os.environ else os.environ.get("UGARIT_POOL_CLIENTS", "1000")
+    for case, clients, settings in (
+            ("many", many, ("workers = 8",)), ("shared", many, ("workers = 8", "shared_sessions = 8")),
+            ("locks", "0", ("workers = 2",)), ("turns", "0", ("workers = 2", "shared_sessions = 2"))):
+        with Server(programs[:3], root, case, "queue = 100", *settings) as server:
+            result = subprocess.run([programs[3], case, clients, str(server.port), str(server.ca)], capture_output=True, text=True,
+                                    env={**os.environ, "UGARIT_PASSWORD": ADMIN}, timeout=280)
+            print(result.stdout, flush=True)
+            assert result.returncode == 0, result.stdout + result.stderr
+
+
+CASES = {case.__name__: case for case in (cancel, pool, quick_replies, idle_connections, statement_limits, memory, create_users)}
 
 
 def edition_limit(limit):
     """The edition decided nothing. Lite serves 16 sessions, Enterprise 1024."""
     def case(programs, root):
-        with Server(programs, root, "most", f"workers = {limit}", "queue = 100") as server:
+        with Server(programs, root, "most", f"max_clients = {limit}", "queue = 100") as server:
             sessions = []
             try:
                 for number in range(min(limit, 80)):
@@ -205,7 +219,7 @@ def edition_limit(limit):
                 replies = [session.communicate(timeout=60)[0] for session in sessions]
             assert all(str(number + 1000) in reply for number, reply in enumerate(replies)), replies
         try:
-            with Server(programs, root, "more", f"workers = {limit + 1}"):
+            with Server(programs, root, "more", f"max_clients = {limit + 1}"):
                 raise SystemExit("The server accepted more sessions than its edition allows")
         except AssertionError:
             pass

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -42,9 +43,22 @@ struct ColumnScan {
     const std::vector<sql_planner::Filter> *filters = nullptr; // Blocks that cannot match are not read.
     const std::set<std::string> *only = nullptr;               // Row IDs
     const std::string *partition = nullptr;                    // What the row IDs start with
+    const std::vector<bool> *columns = nullptr;                // Those that visit gets, the others are NULL
+    bool ids = true;                                           // Whether visit gets the row IDs
     std::uint64_t rows_read = 0;
     std::uint64_t blocks = 0;
     std::uint64_t blocks_skipped = 0;
+};
+
+namespace batches {
+class Batch;
+}
+
+// The parts of a table that several threads read. Those with a higher number have higher row IDs.
+class ColumnParts {
+public:
+    virtual ~ColumnParts() = default;
+    [[nodiscard]] virtual std::uint64_t rows() const = 0; // At most, as far as it is known
 };
 
 // How the merged part of a column is stored
@@ -159,6 +173,15 @@ public:
     [[nodiscard]] framework::Status scan(const framework::MvccTransaction &tx, const framework::TableSchema &table,
                                          ColumnScan &scan, const Visitor &visit) const;
 
+    // Divides that work. scan must stay the same, but its counters are for each call.
+    [[nodiscard]] framework::Status divide(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                           const ColumnScan &scan, std::unique_ptr<ColumnParts> &out) const;
+    // Reads the next part, whose number is empty when there was none. begin gets it before the first row.
+    using BatchVisitor = std::function<framework::Status(batches::Batch &batch)>; // Many rows at once
+    [[nodiscard]] framework::Status scan_part(const framework::MvccTransaction &tx, const framework::TableSchema &table, ColumnScan &scan,
+                                              ColumnParts &parts, bool &more, std::optional<std::uint64_t> &number, const BatchVisitor &visit,
+                                              const std::function<void(std::uint64_t number)> &begin) const;
+
     // For each column of the table
     [[nodiscard]] framework::Status describe(const framework::MvccTransaction &tx, const framework::TableSchema &table,
                                              std::vector<ColumnUse> &out) const;
@@ -189,6 +212,10 @@ public:
         bool force_scalar,
         std::vector<std::uint32_t> &out_indices);
 
+    // A changed row as it is stored
+    static bool decode_delta(const std::vector<std::uint8_t> &data, const framework::TableSchema &table,
+                             std::vector<sql::Value> &cells, bool &deleted);
+
 private:
     framework::MvccStore &store_;
 
@@ -215,8 +242,6 @@ private:
     [[nodiscard]] framework::Status find_matches(
         const framework::MvccTransaction &tx, const framework::TableSchema &table, const sql::BoundMutation &query,
         const std::function<framework::Status(const std::string &, std::vector<sql::Value> &&)> &visit) const;
-    static bool decode_delta(const std::vector<std::uint8_t> &data, const framework::TableSchema &table,
-                             std::vector<sql::Value> &cells, bool &deleted);
 
     // Reads what has no blocks: a table of version 1, or of a version before 1.0.0
     [[nodiscard]] framework::Status read_column_value(const framework::MvccTransaction &tx,

@@ -20,8 +20,13 @@ struct TlsServerConfig {
     std::string certificate_file;
     std::string private_key_file;
     std::uint16_t port = 0; // Zero requests an available port.
-    std::size_t connection_workers = 8;  // Most sessions of logged-in clients
-    std::size_t queued_connections = 16; // Most clients that log in or wait for a session
+    // Threads that run statements. A client that waits, also in a transaction, needs none.
+    std::size_t connection_workers = 8;
+    std::size_t max_clients = 0;         // That are logged in, 0 = session_limit()
+    // 0: each client has a session of its own. Else all clients share so many: a client keeps
+    // one until its transaction ends, and the statements of others wait for up to io_timeout.
+    std::size_t shared_sessions = 0;
+    std::size_t queued_connections = 16; // Most clients that log in or wait for a place
     std::chrono::seconds io_timeout{30};
     std::chrono::seconds session_timeout{0}; // Optional absolute lifetime.
     std::chrono::seconds handshake_timeout{10};
@@ -48,7 +53,7 @@ public:
     void stop() noexcept;
     [[nodiscard]] std::uint16_t port() const noexcept;
 
-    // The highest connection_workers of this edition: 16 for Lite, 1024 for Enterprise.
+    // The highest connection_workers and max_clients of this edition: 16 for Lite, 1024 for Enterprise.
     [[nodiscard]] static std::size_t session_limit() noexcept;
 
 private:

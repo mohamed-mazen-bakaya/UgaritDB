@@ -104,6 +104,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_planner.cpp
     src/cpp/sql_indexes.cpp
     src/cpp/sql_reindex.cpp
+    src/cpp/scheduler.cpp
     src/cpp/text_search.cpp
     src/cpp/sql_executor.cpp
     src/cpp/sql_monitor.cpp
@@ -111,6 +112,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_rows.cpp
     src/cpp/column_store.cpp
     src/cpp/column_blocks.cpp
+    src/cpp/batch.cpp
     src/cpp/row_set.cpp
     src/cpp/sql_security.cpp
     src/cpp/table_reclamation.cpp
@@ -301,14 +303,19 @@ if(UGARIT_BUILD_TESTS)
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:old_format_dbtest>)
         set_tests_properties(dbtest_${_case} PROPERTIES TIMEOUT 300)
     endforeach()
-    add_executable(cancel_client tests/cancel_client.cpp)
-    set_target_properties(cancel_client PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-    target_link_libraries(cancel_client PRIVATE ugarit::client Threads::Threads)
-    target_compile_options(cancel_client PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
-    add_test(NAME audit_server_cancel
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py cancel
-                $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:cancel_client>)
-    set_tests_properties(audit_server_cancel PROPERTIES TIMEOUT 300 RUN_SERIAL ON)
+    foreach(_case IN ITEMS cancel pool)
+        add_executable(${_case}_client tests/${_case}_client.cpp)
+        set_target_properties(${_case}_client PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        target_link_libraries(${_case}_client PRIVATE ugarit::client Threads::Threads)
+        target_compile_options(${_case}_client PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+        add_test(NAME audit_server_${_case}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
+                    $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:${_case}_client>)
+        set_tests_properties(audit_server_${_case} PROPERTIES TIMEOUT 300 RUN_SERIAL ON)
+    endforeach()
+    if(UGARIT_EDITION STREQUAL "Lite")
+        set_tests_properties(audit_server_pool PROPERTIES ENVIRONMENT "UGARIT_LITE=1")
+    endif()
     foreach(_case IN ITEMS quick_replies idle_connections statement_limits memory create_users edition_limit_${UGARIT_EDITION})
         add_test(NAME audit_server_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
@@ -458,7 +465,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_partitions_cases same_as_plain_1 same_as_plain_2 same_as_plain_3 same_as_plain_4 storage changes rules older_tables)
     set(audit_memory_cases same_results_1 same_results_2 uses_disk files many_at_once subqueries)
     set(audit_indexes_cases dbtest transactions reindex reindex_stopped damaged definitions same_as_plain_1 same_as_plain_2 same_as_plain_3 same_as_plain_4)
-    set(UGARIT_AUDIT_TESTS critical data access limits log sql backup planner locks storage columns partitions memory indexes)
+    set(audit_parallel_cases rows columns partitions little_memory stops settings scheduler many_sessions)
+    set(UGARIT_AUDIT_TESTS critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

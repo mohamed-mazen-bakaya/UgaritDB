@@ -10,6 +10,7 @@
 #include "sql_partitions.hpp"
 #include "sql_table_meta.hpp"
 #include "scram_verifier.hpp"
+#include "scheduler.hpp"
 #include "statement_context.hpp"
 #include "checked_arithmetic.hpp"
 
@@ -906,10 +907,17 @@ struct SessionTxState {
     bool fresh = false; // Nothing has used its snapshot yet
     std::vector<std::string> savepoints; // The names of the savepoints of tx, by their number
     std::chrono::milliseconds lock_timeout{0};
+    std::optional<std::size_t> parallel_workers; // Else as many as the server allows
     std::unordered_map<std::string, std::string> prepared_statements;
     std::unordered_map<std::string, std::int64_t> sequence_values;
     std::vector<std::string> search_path{"public"};
 };
+
+bool SqlSession::in_transaction() const {
+    if (!tx_state_) return false;
+    const std::lock_guard lock(tx_state_->mu);
+    return tx_state_->active;
+}
 
 void Database::discard_locked(MvccTransaction &tx) {
     if (!statement_context.keep_transaction) store_->abort(tx);
@@ -1537,6 +1545,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     limits.max_memory = max_statement_memory_bytes_;
     limits.budget = memory_budget_.get();
     limits.spill = spill_.get();
+    limits.scheduler = scheduler_.get();
+    limits.parallel_rows = parallel_min_rows_;
     if (statement_timeout_.count() > 0) limits.deadline = q_start + statement_timeout_;
     const StatementLimitsScope limits_scope(limits);
     auto record_and_return = [&](Status st) -> Status {
@@ -1619,6 +1629,26 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         out = {};
         out.columns.push_back({"lock_timeout", framework::ColumnType::TEXT, false, false});
         out.rows.push_back({milliseconds == 0 ? std::string("0") : std::to_string(milliseconds) + "ms"});
+        return record_and_return(Status::Ok());
+    }
+    if (const auto *workers = std::get_if<sql::SetParallelWorkers>(&statement)) {
+        SessionTxState *txs = session.tx_state_.get();
+        if (!txs) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Session does not support SET"));
+        const std::lock_guard lk(txs->mu);
+        txs->parallel_workers = workers->count;
+        out = {};
+        return record_and_return(Status::Ok());
+    }
+    if (std::holds_alternative<sql::ShowParallelWorkers>(statement)) {
+        std::optional<std::size_t> count;
+        if (SessionTxState *txs = session.tx_state_.get()) {
+            const std::lock_guard lk(txs->mu);
+            count = txs->parallel_workers;
+        }
+        const auto most = scheduler_->threads() + 1U;
+        out = {};
+        out.columns.push_back({"parallel_workers", framework::ColumnType::INT64, false, false});
+        out.rows.push_back({static_cast<std::int64_t>(std::min(count.value_or(most), most))});
         return record_and_return(Status::Ok());
     }
     if (const auto *exec = std::get_if<sql::ExecuteStmt>(&statement)) {
@@ -1725,6 +1755,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         tx_lock = std::unique_lock<std::mutex>(tx_state->mu);
         search_path = tx_state->search_path;
         lock_wait = tx_state->lock_timeout;
+        const auto most = scheduler_->threads() + 1U;
+        statement_limits.workers = std::min(tx_state->parallel_workers.value_or(most), most);
         const bool is_tx_ctrl = std::holds_alternative<sql::TxControl>(statement);
         if (!is_tx_ctrl && !tx_state->active) {
             tx_lock.unlock();

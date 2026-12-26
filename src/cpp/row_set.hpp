@@ -14,7 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -85,6 +87,8 @@ public:
 
     [[nodiscard]] framework::Status add(Row &&row);
     [[nodiscard]] framework::Status spill();
+    // Moves the rows of another set to the end of this one.
+    [[nodiscard]] framework::Status append(RowSet &&other);
     // Brings rows from disk back to memory if they fit.
     [[nodiscard]] framework::Status load();
 
@@ -109,6 +113,8 @@ public:
 
 private:
     friend class RowReader;
+    friend class RowSorter;
+    void hold(std::vector<Row> &&rows, MemoryHold &held);
     void swap(RowSet &other) noexcept;
     [[nodiscard]] framework::Status write(const Row &row);
 
@@ -119,6 +125,19 @@ private:
     std::unique_ptr<SpillFile> file_;
     std::vector<std::uint8_t> tail_; // Rows after the last chunk of the file
     MemoryHold held_;
+};
+
+// Puts sets that threads made together, in the order of their numbers from 0 on.
+class OrderedRows {
+public:
+    [[nodiscard]] framework::Status add(std::uint64_t number, RowSet &&rows);
+    [[nodiscard]] RowSet &rows() { return rows_; } // When all threads are done
+
+private:
+    std::mutex mu_;
+    std::uint64_t next_ = 0;
+    std::map<std::uint64_t, RowSet> waiting_;
+    RowSet rows_;
 };
 
 // Reads one row after the other.
@@ -143,6 +162,10 @@ public:
     RowSorter(Before compare, std::optional<std::size_t> top) : compare_(std::move(compare)), top_(top) {}
     [[nodiscard]] framework::Status add(Row &&row);
     [[nodiscard]] framework::Status finish(const RowVisitor &visit);
+    // Sorts what is in memory. After that, finish only merges.
+    [[nodiscard]] framework::Status prepare();
+    // Takes the rows of another one with the same order, after both were prepared.
+    void take(RowSorter &&other);
 
 private:
     void sort_rows();

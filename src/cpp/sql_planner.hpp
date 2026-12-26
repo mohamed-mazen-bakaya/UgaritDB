@@ -192,6 +192,7 @@ struct Plan {
     double groups = 0.0;
     double rows = 1.0;
     double cost = 0.0;
+    std::size_t workers = 1; // Threads, at most
     bool traced = false; // EXPLAIN shows this one
 };
 
