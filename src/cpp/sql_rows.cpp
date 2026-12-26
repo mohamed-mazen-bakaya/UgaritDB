@@ -6,6 +6,7 @@
 #include "ugarit/framework/crypto_openssl.h"
 #include "storage_reclamation.hpp"
 #include "sql_storage_helpers.hpp"
+#include "sql_access_path.hpp"
 #include "sql_access.hpp"
 #include "sql_table_meta.hpp"
 #include "statement_context.hpp"
@@ -755,9 +756,52 @@ Status Database::check_foreign_keys_locked(MvccTransaction &tx, const framework:
         st = get_table_storage_kind_locked(tx, ref_schema.name, ref_kind);
         if (!st.ok()) return st;
 
+        // The primary key or an index finds the row without reading the table.
+        // DOUBLE is left out, because 0.0 and -0.0 are equal but have two keys.
+        const bool keyed = std::none_of(fk_vals.begin(), fk_vals.end(), [](const auto &value) {
+            return std::holds_alternative<double>(value);
+        });
+        sql_access_path::Path path;
+        if (keyed) {
+            sql_meta::TableExtendedMeta ref_meta;
+            st = sql_meta::load_table_meta(*store_, tx, ref_schema.name, ref_meta);
+            if (!st.ok()) return st;
+            std::vector<sql_access_path::Comparison> wanted;
+            for (std::size_t k = 0; k < fk_vals.size(); ++k) {
+                wanted.push_back({ref_ords[k], sql::BinaryOp::Eq, fk_vals[k]});
+            }
+            st = sql_access_path::choose(*store_, tx, ref_schema, ref_meta, wanted, path);
+            if (!st.ok()) return st;
+        }
+
         bool matched = false;
         if (ref_kind == TableStorageKind::Column) {
             ColumnStore col_store(*store_, *catalog_);
+            if (path.lookup && fk_vals.size() == 1U) {
+                bool known = false;
+                std::optional<std::string> row_id;
+                st = col_store.find_row(tx, ref_schema, ref_ords.front(), fk_vals.front(), known, row_id);
+                if (!st.ok()) return st;
+                if (known) {
+                    if (!row_id) {
+                        return error(UGARIT_ERR_INVALID_ARG, "FOREIGN KEY constraint violation referencing " + fk.ref_table);
+                    }
+                    st = col_store.guard_row(tx, ref_schema, *row_id);
+                    if (!st.ok()) return st;
+                    continue;
+                }
+            }
+            if (path.exact && !path.prefix.empty()) { // A unique index on several columns
+                bool found = false;
+                Bytes row_id;
+                st = store_->get(tx, path.prefix, &found, &row_id);
+                if (!st.ok()) return st;
+                if (found) {
+                    st = col_store.guard_row(tx, ref_schema, std::string(row_id.begin(), row_id.end()));
+                    if (!st.ok()) return st;
+                    continue;
+                }
+            }
             std::map<std::string, std::vector<Value>> ref_rows;
             st = col_store.export_rows(tx, ref_schema, ref_rows);
             if (!st.ok()) return st;
@@ -773,21 +817,21 @@ Status Database::check_foreign_keys_locked(MvccTransaction &tx, const framework:
                 break;
             }
         } else {
-            std::vector<framework::MvccRow> ref_rows;
-            st = store_->scan_prefix(tx, table_prefix(ref_schema) + "r/", &ref_rows);
-            if (!st.ok()) return st;
-            for (const auto &rr : ref_rows) {
+            std::string parent_key;
+            st = sql_access_path::visit(*store_, tx, ref_schema, path, [&](framework::MvccRow &&rr, bool &done) -> Status {
                 std::vector<Value> rcells;
-                if (!decode_row(rr.value, ref_schema, rcells)) continue;
-                bool eq = true;
+                if (!decode_row(rr.value, ref_schema, rcells)) return Status::Ok();
                 for (std::size_t k = 0; k < fk_vals.size(); ++k) {
-                    if (rcells[ref_ords[k]] != fk_vals[k]) { eq = false; break; }
+                    if (rcells[ref_ords[k]] != fk_vals[k]) return Status::Ok();
                 }
-                if (!eq) continue;
-                st = store_->guard_key(tx, rr.key);
+                parent_key = std::move(rr.key);
+                done = matched = true;
+                return Status::Ok();
+            });
+            if (!st.ok()) return st;
+            if (matched) {
+                st = store_->guard_key(tx, parent_key);
                 if (!st.ok()) return st;
-                matched = true;
-                break;
             }
         }
         if (!matched) {

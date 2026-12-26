@@ -1,6 +1,7 @@
 // Regression tests for the audit findings where 1.0.0 stored or returned wrong data.
 #include "audit_fixture.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <vector>
 
@@ -155,6 +156,90 @@ void orphans(Fixture &f) {
         CHECK(f.db.execute_dml(two, "INSERT INTO " + c + " VALUES (61, 30)", result).ok());
         CHECK(f.db.commit_transaction(one).ok());
         CHECK(f.db.commit_transaction(two).ok());
+    }
+}
+
+// A foreign key finds its row through the primary key or an index.
+void foreign_key_reads(Fixture &f) {
+    for (const auto &kind : kinds) {
+        const std::string p = "fp_" + kind, c = "fc_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + p + " (id BIGINT PRIMARY KEY, code TEXT, a BIGINT NOT NULL, b BIGINT NOT NULL, plain BIGINT)");
+        f.ok("CREATE UNIQUE INDEX " + p + "_code ON " + p + " (code)");
+        f.ok("CREATE UNIQUE INDEX " + p + "_ab ON " + p + " (a, b)");
+        f.ok("INSERT INTO " + p + " VALUES (1, 'x', 1, 1, 7), (2, 'x/y', 1, 2, 8), (3, 'z', 2, 1, 9)");
+        const std::vector<std::pair<std::string, std::string>> keys{
+            {"id BIGINT, FOREIGN KEY (id)", "id"}, {"code TEXT, FOREIGN KEY (code)", "code"},
+            {"a BIGINT, b BIGINT, FOREIGN KEY (a, b)", "a, b"}, {"b BIGINT, a BIGINT, FOREIGN KEY (b, a)", "b, a"},
+            {"plain BIGINT, FOREIGN KEY (plain)", "plain"}};
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            f.ok("CREATE " + kind + " TABLE " + c + std::to_string(i) + " (" + keys[i].first + " REFERENCES " + p + " (" + keys[i].second + "))");
+        }
+        const auto insert = [&](int table, const std::string &values) {
+            return "INSERT INTO " + c + std::to_string(table) + " VALUES (" + values + ")";
+        };
+        f.ok(insert(0, "1"));
+        f.refused(insert(0, "4"));
+        f.ok(insert(1, "'x/y'"));
+        f.refused(insert(1, "'x/'"));
+        f.refused(insert(1, "'y'"));
+        f.ok(insert(2, "1, 2"));
+        f.refused(insert(2, "2, 2"));
+        f.ok(insert(3, "2, 1"));
+        f.refused(insert(3, "3, 1"));
+        f.ok(insert(4, "7"));
+        f.refused(insert(4, "6"));
+        // The old values of a changed or deleted row are gone, the new ones are there.
+        f.ok("UPDATE " + p + " SET id = 30, code = 'w', a = 5 WHERE id = 3");
+        f.refused(insert(0, "3"));
+        f.refused(insert(1, "'z'"));
+        f.refused(insert(2, "2, 1"));
+        f.ok(insert(0, "30"));
+        f.ok(insert(1, "'w'"));
+        f.ok(insert(2, "5, 1"));
+        f.ok("INSERT INTO " + p + " VALUES (40, 'v', 9, 9, 1)");
+        f.ok("DELETE FROM " + p + " WHERE id = 40");
+        f.refused(insert(0, "40"));
+        f.refused(insert(1, "'v'"));
+        f.refused(insert(2, "9, 9"));
+        // Rows of the same transaction, also of the same statement
+        f.ok("BEGIN");
+        f.ok("INSERT INTO " + p + " VALUES (50, 'u', 8, 8, 1)");
+        f.ok(insert(0, "50"));
+        f.ok("COMMIT");
+        f.ok("CREATE " + kind + " TABLE tree_" + kind + " (id BIGINT PRIMARY KEY)");
+        f.ok("ALTER TABLE tree_" + kind + " ADD COLUMN up BIGINT REFERENCES tree_" + kind + " (id)");
+        f.ok("INSERT INTO tree_" + kind + " VALUES (1, NULL), (2, 1), (3, 2)");
+        f.refused("INSERT INTO tree_" + kind + " VALUES (4, 5), (5, 1)");
+    }
+}
+
+// 1.0.0 read the whole parent table for every new row.
+void foreign_key_speed(Fixture &f) {
+    constexpr int rows = 10000, batch = 500;
+    const auto fill = [&](const std::string &table, const std::string &tail) {
+        const auto start = std::chrono::steady_clock::now();
+        for (int first = 1; first <= rows; first += batch) {
+            std::string statement = "INSERT INTO " + table + " VALUES ";
+            for (int id = first; id < first + batch; ++id) {
+                const auto n = std::to_string(id);
+                statement += (id == first ? "(" : ", (") + n + ", " + n + tail + ")";
+            }
+            f.ok(statement);
+        }
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    };
+    for (const auto &kind : kinds) {
+        f.ok("CREATE " + kind + " TABLE parent_" + kind + " (id BIGINT PRIMARY KEY, code BIGINT)");
+        f.ok("CREATE UNIQUE INDEX code_" + kind + " ON parent_" + kind + " (code)");
+        fill("parent_" + kind, "");
+        // CHECK keeps both tables on the way of a table with constraints.
+        f.ok("CREATE TABLE free_" + kind + " (id BIGINT PRIMARY KEY, p BIGINT, q BIGINT CHECK (q > 0))");
+        f.ok("CREATE TABLE child_" + kind + " (id BIGINT PRIMARY KEY, p BIGINT REFERENCES parent_" + kind +
+             " (id), q BIGINT CHECK (q > 0) REFERENCES parent_" + kind + " (code))");
+        const auto without = fill("free_" + kind, ", 1");
+        const auto with = fill("child_" + kind, ", 1");
+        std::cout << kind << ": " << without << " s without foreign keys, " << with << " s with two\n";
+        CHECK(with < 3.0 * without + 0.5); // 2 is the target, the rest is for a busy computer
     }
 }
 
@@ -634,6 +719,8 @@ int main(int argc, char **argv) {
                                  {"keys_from_1_0_0", keys_from_1_0_0},
                                  {"orphans", orphans},
                                  {"shifting_keys", shifting_keys},
+                                 {"foreign_key_reads", foreign_key_reads},
+                                 {"foreign_key_speed", foreign_key_speed},
                                  {"parameters", parameters},
                                  {"mixed_type_joins", mixed_type_joins},
                                  {"recursive_queries", recursive_queries},

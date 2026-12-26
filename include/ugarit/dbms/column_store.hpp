@@ -61,6 +61,15 @@ public:
                                              const framework::TableSchema &table,
                                              std::string_view row_id);
 
+    // Finds a row by its primary key or by an index on one column. known is
+    // false when neither can answer and the table has to be read.
+    [[nodiscard]] framework::Status find_row(const framework::MvccTransaction &tx,
+                                             const framework::TableSchema &table,
+                                             std::size_t column,
+                                             const sql::Value &value,
+                                             bool &known,
+                                             std::optional<std::string> &row_id) const;
+
     // UPDATE rows matching predicate
     [[nodiscard]] framework::Status update(framework::MvccTransaction &tx,
                                            const framework::TableSchema &table,

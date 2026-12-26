@@ -634,6 +634,52 @@ Status ColumnStore::lock_row(framework::MvccTransaction &tx, const framework::Ta
                       Bytes(col_magic.begin(), col_magic.end()));
 }
 
+Status ColumnStore::find_row(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                             std::size_t column, const sql::Value &value, bool &known,
+                             std::optional<std::string> &row_id) const {
+    known = false;
+    row_id.reset();
+    // A value of another type never equals a cell, but its key could match one.
+    const auto type = table.columns[column].type;
+    if (!((type == ColumnType::INT64 && std::holds_alternative<std::int64_t>(value)) ||
+          (type == ColumnType::TEXT && std::holds_alternative<std::string>(value)) ||
+          (type == ColumnType::BOOL && std::holds_alternative<bool>(value)))) return Status::Ok();
+    if (find_pk_column(table) == column) {
+        auto id = pk_value_to_row_id(value);
+        bool found = false;
+        Bytes ignored;
+        const auto status = store_.get(tx, col_pk_prefix(table.table_id) + id, &found, &ignored);
+        if (!status.ok()) return status;
+        known = true;
+        if (found) row_id = std::move(id);
+        return Status::Ok();
+    }
+    const auto encoded = index_value(value);
+    if (encoded != key_suffix(value)) return Status::Ok(); // 1.0.0 stored such a text differently
+    for (const auto &index : table.indexes) {
+        if (index.column_names.size() != 1U || index.column_names.front() != table.columns[column].name) continue;
+        bool ready = false;
+        std::string physical_name;
+        auto status = sql_storage::read_index_storage(store_, tx, table, index.name, ready, physical_name);
+        if (!status.ok()) return status;
+        if (!ready) continue;
+        const auto prefix = col_idx_prefix(table.table_id, physical_name) + encoded + "/";
+        bool done = false;
+        status = sql_storage::visit_prefix(store_, tx, prefix, done, [&](MvccRow &&entry, bool &stop) {
+            auto id = entry.key.substr(prefix.size());
+            if (row_visible(tx, table.table_id, id)) {
+                row_id = std::move(id);
+                stop = true;
+            }
+            return Status::Ok();
+        });
+        if (!status.ok()) return status;
+        known = true;
+        return Status::Ok();
+    }
+    return Status::Ok();
+}
+
 Status ColumnStore::update(framework::MvccTransaction &tx,
                            const framework::TableSchema &table,
                            const sql::BoundMutation &query,
