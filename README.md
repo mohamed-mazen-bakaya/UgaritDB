@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo/svg/ugarit_dbms_logo_dark.svg" alt="UgaritDB" width="520" />
+  <img src="assets/logo/svg/ugaritdb_logo_dark.svg" alt="UgaritDB" width="560" />
 </p>
 
 # UgaritDB
