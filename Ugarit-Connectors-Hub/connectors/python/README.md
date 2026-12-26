@@ -1,4 +1,23 @@
-# K4: Python DB-API 2.0 Driver (`ugarit-py`)
+# K4: Python DB-API 2.0 driver (`ugarit`)
 
-- **Target Ecosystem:** Python 3.10+ (`cffi` bindings over C17 `include/ugarit/libugarit.h`)
-- **Status:** Planned
+For Python 3.10 and newer. It uses `cffi` and the UgaritDB client library, over TLS 1.3 and SCRAM-SHA-256-PLUS.
+
+```bash
+pip install ugarit-1.0.0-py3-none-win_amd64.whl     # or the manylinux/linux wheel
+```
+```python
+import ugarit
+
+with ugarit.connect("127.0.0.1", 5433, "operator", password, ca_file="server.crt") as db:
+    cur = db.cursor()
+    cur.execute("INSERT INTO sales VALUES (?, ?)", (1, 250))
+    for row in cur.execute("SELECT * FROM sales WHERE amount > ?", (100,)):
+        print(row)
+db.close()
+```
+- Parameters use `?`. The driver writes them as quoted SQL literals.
+- A transaction starts with the first statement. End it with `commit()` or `rollback()`, or use `autocommit=True`.
+- `DECIMAL`, `DATE` and `TIMESTAMP` results are `str`, because the server sends them as text.
+- UgaritDB cannot store binary values yet, so `bytes` parameters are refused.
+- When a statement fails in a transaction, call `rollback()`.
+- The wheel holds the client library. To use another one, set `UGARIT_CLIENT_LIBRARY` to its path.

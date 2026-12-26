@@ -251,6 +251,25 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"detail", ColumnType::TEXT, false, false}};
         return true;
     }
+    if (t == "information_schema.key_column_usage") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"constraint_name", ColumnType::TEXT, false, false},
+                {"constraint_type", ColumnType::TEXT, false, false},
+                {"column_name", ColumnType::TEXT, false, false},
+                {"ordinal_position", ColumnType::INT64, false, false},
+                {"referenced_table_name", ColumnType::TEXT, true, false},
+                {"referenced_column_name", ColumnType::TEXT, true, false},
+                {"delete_rule", ColumnType::TEXT, true, false}};
+        return true;
+    }
+    if (t == "information_schema.indexes") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"index_name", ColumnType::TEXT, false, false},
+                {"column_name", ColumnType::TEXT, false, false},
+                {"ordinal_position", ColumnType::INT64, false, false},
+                {"is_unique", ColumnType::BOOL, false, false}};
+        return true;
+    }
     if (t == "information_schema.audit_log") {
         cols = {{"seq", ColumnType::INT64, false, false},
                 {"timestamp_utc", ColumnType::TEXT, false, false},

@@ -1,5 +1,20 @@
-# K4: DbGate Native Plugin (`dbgate-plugin-ugarit`)
+# K4: DbGate plugin (`dbgate-plugin-ugarit`)
 
-- **Target Client:** DbGate Community (Desktop & Web)
-- **ABI:** Built over `libugarit.h` / `ugarit-pgproxy` with schema tree, data grid, and SQL workbench support.
-- **Status:** Planned
+Adds UgaritDB to DbGate 7: tables, views, keys, indexes, routines, the data
+grid, and queries. It speaks the UgaritDB protocol itself over TLS 1.3 and
+SCRAM-SHA-256-PLUS, so it needs no native library.
+
+## Install
+Copy the folder `dbgate-plugin-ugarit` to `%USERPROFILE%\.dbgate\plugins` on
+Windows, or to `~/.dbgate/plugins` on Linux. Then restart DbGate.
+
+Add a connection of type **UgaritDB**. On the **SSL** tab, turn on SSL and choose the
+certificate of the server as **CA Cert**. The connection is refused without it.
+
+## Build
+```bash
+node build.js
+```
+This writes `dist/backend.js` and `dist/frontend.js`. It needs only Node.
+
+The plugin uses the plugin interface of DbGate, and its license is GPL-3.0, as that of DbGate.

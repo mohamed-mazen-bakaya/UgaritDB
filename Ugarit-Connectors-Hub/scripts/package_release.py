@@ -11,11 +11,13 @@ import subprocess
 import tarfile
 import zipfile
 
+from build_wheel import build as build_wheel
+
 MSYS_BIN = pathlib.Path(os.environ.get("UGARIT_MSYS2_BIN") or r"C:\msys64\clang64\bin")
 
 
 def bundle_msys_dlls(bin_dir: pathlib.Path) -> None:
-    queue = list(bin_dir.glob("*.exe"))
+    queue = [*bin_dir.glob("*.exe"), *bin_dir.glob("*.dll")]
     seen: set[str] = set()
     while queue:
         dump = subprocess.run([str(MSYS_BIN / "llvm-objdump.exe"), "-p", str(queue.pop())],
@@ -60,6 +62,20 @@ def main() -> int:
     subprocess.run(["cmake", "--install", str(build_dir), "--prefix", str(stage)], check=True)
     if windows:
         bundle_msys_dlls(stage / "bin")
+        client = stage / "python-libraries"
+        client.mkdir()
+        shutil.copy2(stage / "bin" / "ugarit_client.dll", client)
+        bundle_msys_dlls(client)
+        build_wheel(stage / "python", sorted(client.iterdir()))
+        shutil.rmtree(client)
+    else:
+        build_wheel(stage / "python", [stage / "lib" / "libugarit_client.so"])
+    plugin = root / "connectors" / "dbgate-plugin"
+    subprocess.run(["node", "build.js"], cwd=plugin, check=True)
+    shutil.copytree(plugin / "dist", stage / "dbgate-plugin-ugarit" / "dist")
+    for file in ("package.json", "README.md"):
+        shutil.copy2(plugin / file, stage / "dbgate-plugin-ugarit")
+    if windows:
         with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as zf:
             for path in sorted(p for p in stage.rglob("*") if p.is_file()):
                 zf.write(path, path.relative_to(stage.parent))

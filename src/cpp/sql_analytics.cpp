@@ -1652,6 +1652,7 @@ Status hide_catalog_rows(QueryContext &qctx, TableSource &src) {
         if (view == "object_dependencies") {
             return !in(2, visible.tables) || (std::get<std::string>(row[0]) != "TRIGGER" && !in(1, visible.tables));
         }
+        if (view == "key_column_usage" && !is_null_val(row[5]) && !in(5, visible.tables)) return true;
         return !in(0, visible.tables);
     });
     return Status::Ok();
@@ -2007,6 +2008,69 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             for (const auto &chk : meta.table_checks) {
                 src.rows.push_back({t.name, std::string("CHECK"), chk});
             }
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.key_column_usage") {
+        src.schema.columns = {
+            {"table_name", ColumnType::TEXT, false, false},
+            {"constraint_name", ColumnType::TEXT, false, false},
+            {"constraint_type", ColumnType::TEXT, false, false},
+            {"column_name", ColumnType::TEXT, false, false},
+            {"ordinal_position", ColumnType::INT64, false, false},
+            {"referenced_table_name", ColumnType::TEXT, true, false},
+            {"referenced_column_name", ColumnType::TEXT, true, false},
+            {"delete_rule", ColumnType::TEXT, true, false},
+        };
+        std::vector<TableSchema> tables;
+        auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+        if (!st.ok()) return st;
+        const Value none = std::monostate{};
+        for (const auto &t : tables) {
+            sql_meta::TableExtendedMeta meta;
+            st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
+            if (!st.ok()) return st;
+            auto key = meta.composite_pk;
+            for (const auto &c : t.columns) {
+                if (key.empty() && c.primary_key) key.push_back(c.name);
+            }
+            for (std::size_t i = 0; i < key.size(); ++i) {
+                src.rows.push_back({t.name, std::string("PRIMARY"), std::string("PRIMARY KEY"), key[i],
+                                    static_cast<std::int64_t>(i + 1U), none, none, none});
+            }
+            for (std::size_t f = 0; f < meta.foreign_keys.size(); ++f) {
+                const auto &fk = meta.foreign_keys[f];
+                const auto name = fk.name.empty() ? "foreign_key_" + std::to_string(f + 1U) : fk.name;
+                for (std::size_t i = 0; i < fk.columns.size(); ++i) {
+                    src.rows.push_back({t.name, name, std::string("FOREIGN KEY"), fk.columns[i], static_cast<std::int64_t>(i + 1U),
+                                        fk.ref_table, i < fk.ref_columns.size() ? Value(fk.ref_columns[i]) : none,
+                                        std::string(fk.on_delete == sql::OnDeleteAction::Cascade ? "CASCADE" : "RESTRICT")});
+                }
+            }
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.indexes") {
+        src.schema.columns = {
+            {"table_name", ColumnType::TEXT, false, false},
+            {"index_name", ColumnType::TEXT, false, false},
+            {"column_name", ColumnType::TEXT, false, false},
+            {"ordinal_position", ColumnType::INT64, false, false},
+            {"is_unique", ColumnType::BOOL, false, false},
+        };
+        std::vector<TableSchema> tables;
+        auto st = qctx.catalog.list_tables(qctx.tx, &tables);
+        if (!st.ok()) return st;
+        for (const auto &t : tables) {
+            const auto add = [&](const std::string &name, const std::vector<std::string> &columns, bool unique) {
+                for (std::size_t i = 0; i < columns.size(); ++i)
+                    src.rows.push_back({t.name, name, columns[i], static_cast<std::int64_t>(i + 1U), unique});
+            };
+            for (const auto &index : t.indexes) add(index.name, index.column_names, index.unique);
+            sql_meta::TableExtendedMeta meta;
+            st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
+            if (!st.ok()) return st;
+            for (const auto &index : meta.composite_indexes) add(index.name, index.columns, index.unique);
         }
         return Status::Ok();
     }

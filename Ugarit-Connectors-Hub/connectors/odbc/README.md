@@ -1,5 +1,39 @@
-# K3: Native ODBC 3.8 Driver (`ugarit-odbc`)
+# K3: ODBC 3.8 driver (`ugaritodbc`)
 
-- **Target Clients:** Windows ODBC Data Sources, Excel, Power BI, `pyodbc`, unixODBC / iODBC
-- **ABI:** Built over frozen C17 `include/ugarit/libugarit.h` (`0..13` status codes)
-- **Status:** Planned
+For 64-bit programs that use ODBC, such as Excel, Power BI and `pyodbc`. It
+connects over TLS 1.3 and SCRAM-SHA-256-PLUS.
+
+## Install
+On Windows, unpack the package where it should stay. Then run in PowerShell as administrator:
+```powershell
+powershell -ExecutionPolicy Bypass -File odbc\install-odbc-driver.ps1
+```
+Add a data source, for example for Excel. This needs no administrator:
+```powershell
+Add-OdbcDsn -Name UgaritDB -DriverName UgaritDB -DsnType User -SetPropertyValue "Server=127.0.0.1","Port=5433","CAFile=C:\ugarit\server.crt"
+```
+On Linux, install unixODBC and add this to `/etc/odbcinst.ini`:
+```ini
+[UgaritDB]
+Driver=/opt/ugarit-connectors/lib/libugaritodbc.so
+```
+
+## Connect
+```text
+DRIVER={UgaritDB};Server=127.0.0.1;Port=5433;UID=operator;PWD=...;CAFile=C:\ugarit\server.crt
+```
+| Setting | Meaning |
+|---|---|
+| `Server`, `Port` | Default `127.0.0.1` and `5433` |
+| `UID`, `PWD` | User name and password |
+| `CAFile` | The certificate that the server is checked against. Required |
+| `CertFile`, `KeyFile` | Client certificate, if the server asks for one |
+| `Timeout` | Seconds to wait for the server. Default 30 |
+
+## Limits
+- Results are read only, and are read completely before the first row is returned.
+- `DECIMAL`, `DATE` and `TIMESTAMP` columns of a query are described as text, because the server sends them as text.
+  Programs can read them as numbers and dates. `SQLColumns` gives their real types.
+- Parameters are input only. The driver writes them into the statement as checked and quoted literals.
+- UgaritDB cannot store binary values yet. Transactions use snapshot isolation only.
+- `SQLCancel` cannot stop a running statement.

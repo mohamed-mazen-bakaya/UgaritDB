@@ -405,6 +405,10 @@ void savepoints(Fixture &f) {
 void catalog_visibility(Fixture &f) {
     f.ok("CREATE TABLE hidden (id BIGINT PRIMARY KEY, CHECK (id > 0))");
     f.ok("CREATE TABLE shown (id BIGINT PRIMARY KEY, v BIGINT)");
+    f.ok("CREATE INDEX hidden_id ON hidden (id)");
+    f.ok("CREATE INDEX shown_v ON shown (v)");
+    f.ok("CREATE UNIQUE INDEX shown_both ON shown (v, id)");
+    f.ok("CREATE TABLE child (a BIGINT, b BIGINT REFERENCES hidden (id) ON DELETE CASCADE, PRIMARY KEY (b, a))");
     f.ok("CREATE VIEW v_hidden AS SELECT id FROM hidden");
     f.ok("CREATE VIEW v_shown AS SELECT id FROM shown");
     f.ok("CREATE SEQUENCE s");
@@ -428,6 +432,17 @@ void catalog_visibility(Fixture &f) {
     CHECK(shown("views", "table_name") == std::vector<std::string>{"v_shown"});
     CHECK(shown("columns", "column_name") == (std::vector<std::string>{"id", "v"}));
     CHECK(shown("table_constraints", "table_name") == std::vector<std::string>{"shown"});
+    CHECK(shown("indexes", "index_name") == (std::vector<std::string>{"shown_both", "shown_both", "shown_v"}));
+    CHECK(shown("key_column_usage", "column_name") == std::vector<std::string>{"id"});
+    CHECK(f.number("SELECT COUNT(*) FROM information_schema.indexes WHERE index_name = 'shown_both' AND is_unique = TRUE "
+                   "AND ((column_name = 'v' AND ordinal_position = 1) OR (column_name = 'id' AND ordinal_position = 2))") == 2);
+    f.ok("GRANT SELECT ON child TO r_alice");
+    // The foreign key names a table that the user may not see.
+    CHECK(shown("key_column_usage", "column_name") == (std::vector<std::string>{"a", "b", "id"}));
+    CHECK(f.number("SELECT COUNT(*) FROM information_schema.key_column_usage WHERE table_name = 'child' AND column_name = 'b' "
+                   "AND constraint_type = 'FOREIGN KEY' AND referenced_table_name = 'hidden' AND referenced_column_name = 'id' "
+                   "AND delete_rule = 'CASCADE'") == 1);
+    f.ok("REVOKE SELECT ON child FROM r_alice");
     CHECK(shown("triggers", "trigger_name") == none);
     CHECK(shown("table_statistics", "table_name") == none);
     CHECK(shown("object_dependencies", "object_name") == std::vector<std::string>{"v_shown"});

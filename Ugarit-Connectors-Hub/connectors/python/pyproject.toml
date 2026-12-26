@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ugarit"
+version = "1.0.0"
+description = "Python DB-API 2.0 driver for UgaritDB"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = ["cffi>=1.15"]
+
+[tool.setuptools]
+packages = ["ugarit"]
