@@ -68,7 +68,7 @@ void statement_time(Fixture &) {
     for (const std::string_view query : {
              "SELECT count(*) FROM n a JOIN n b ON a.id < b.id JOIN n c ON b.id < c.id + a.id",
              "SELECT count(*) FROM n a WHERE (SELECT count(*) FROM n b JOIN n c ON b.id < c.id WHERE b.id > a.id) > 5",
-             "WITH RECURSIVE r (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 90000) SELECT count(*) FROM r",
+             "WITH RECURSIVE r (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 90000 AND length(repeat('a', 200000 + i)) > i) SELECT count(*) FROM r",
              "SELECT repeat(repeat('a', 100000), 160) LIKE '%' || repeat(repeat('a', 100000), 80) || 'b%'",
              "SELECT instr(repeat(repeat('a', 100000), 160), repeat(repeat('a', 100000), 80) || 'b')",
              "SELECT slow(9000)",

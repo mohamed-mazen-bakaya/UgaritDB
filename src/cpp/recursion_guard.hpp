@@ -5,6 +5,18 @@
 
 #include <cstddef>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#endif
+
 namespace ugarit::dbms {
 
 // max_expression_height: the tallest expression tree either parser may build.
@@ -37,9 +49,30 @@ inline thread_local std::size_t evaluation_depth = 0;
 inline thread_local std::size_t script_nesting = 0;
 inline thread_local std::size_t view_nesting = 0;
 
+// False when a thread with a small stack has used most of it. The program that
+// embeds the database chooses the stack size, so counting levels is not enough.
+inline bool stack_left() {
+#if defined(_WIN32) || defined(__APPLE__)
+    constexpr std::size_t reserve = 192U * 1024U;
+    const char here = 0;
+#if defined(_WIN32)
+    ULONG_PTR low = 0;
+    ULONG_PTR high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    return reinterpret_cast<ULONG_PTR>(&here) - low > reserve;
+#else
+    const auto self = pthread_self();
+    const auto *low = static_cast<const char *>(pthread_get_stackaddr_np(self)) - pthread_get_stacksize_np(self);
+    return static_cast<std::size_t>(&here - low) > reserve;
+#endif
+#else
+    return true;
+#endif
+}
+
 class RecursionScope {
 public:
-    RecursionScope(std::size_t &depth, std::size_t limit) : depth_(depth), within_limit_(depth < limit) { ++depth_; }
+    RecursionScope(std::size_t &depth, std::size_t limit) : depth_(depth), within_limit_(depth < limit && stack_left()) { ++depth_; }
     ~RecursionScope() { --depth_; }
     RecursionScope(const RecursionScope &) = delete;
     RecursionScope &operator=(const RecursionScope &) = delete;

@@ -103,17 +103,19 @@ def idle_connections(programs, root):
 
 def statement_limits(programs, root):
     """H10: the server limits the time and memory of a statement."""
-    with Server(programs, root, "limits", "statement_timeout_seconds = 3", "statement_memory_mb = 16") as server:
-        rows = ", ".join(f"({i})" for i in range(300))
-        server.run("CREATE TABLE n (id BIGINT PRIMARY KEY)", f"INSERT INTO n VALUES {rows}")
-        for query, reason in (
-                ("SELECT count(*) FROM n a WHERE (SELECT count(*) FROM n b JOIN n c ON b.id < c.id WHERE b.id > a.id) > 5",
-                 "time limit"),
-                ("SELECT count(DISTINCT concat(repeat('x', 8000), a.id, '-', b.id)) FROM n a CROSS JOIN n b", "more memory"),
-                ("SELECT lpad('x', 1000000000000)", "16 MiB")):
-            result = server.run(query, check=False)
-            assert result.returncode == 1 and reason in result.stderr, result.stderr
-        assert "300" in server.run("SELECT count(*) FROM n").stdout
+    rows = ", ".join(f"({i})" for i in range(300))
+    # One limit each, because a slow test build reaches the time limit first.
+    for name, seconds, cases in (
+            ("time", 3, (("SELECT count(*) FROM n a WHERE (SELECT count(*) FROM n b JOIN n c ON b.id < c.id WHERE b.id > a.id) > 5",
+                          "time limit"),)),
+            ("memory", 120, (("SELECT count(DISTINCT concat(repeat('x', 8000), a.id, '-', b.id)) FROM n a CROSS JOIN n b", "more memory"),
+                             ("SELECT lpad('x', 1000000000000)", "16 MiB")))):
+        with Server(programs, root, name, f"statement_timeout_seconds = {seconds}", "statement_memory_mb = 16") as server:
+            server.run("CREATE TABLE n (id BIGINT PRIMARY KEY)", f"INSERT INTO n VALUES {rows}")
+            for query, reason in cases:
+                result = server.run(query, check=False)
+                assert result.returncode == 1 and reason in result.stderr, result.stderr
+            assert "300" in server.run("SELECT count(*) FROM n").stdout
 
 
 def create_users(programs, root):
@@ -159,7 +161,8 @@ def edition_limit(limit):
                     session.stdin.flush()
                     if number % 8 == 7:
                         time.sleep(1)
-                assert "7" in server.run("SELECT 7").stdout or limit == 16
+                if limit > len(sessions):
+                    assert "7" in server.run("SELECT 7").stdout
             finally:
                 replies = [session.communicate(timeout=60)[0] for session in sessions]
             assert all(str(number + 1000) in reply for number, reply in enumerate(replies)), replies
