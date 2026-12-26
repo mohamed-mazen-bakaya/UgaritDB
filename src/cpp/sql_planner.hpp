@@ -88,13 +88,22 @@ struct Filter {
 };
 
 struct Index {
-    enum class Kind { PrimaryKey, OneColumn, Composite };
+    enum class Kind { PrimaryKey, OneColumn, Composite, Hash, Bitmap, FullText };
     Kind kind = Kind::PrimaryKey;
     std::string name;
     std::vector<std::size_t> columns;
     bool unique = true;
     std::string root; // What all its entries start with
     bool with_part = false; // The value of an entry is the number of the partition, and the row ID starts with it.
+    std::string language{}; // Of a full-text index
+};
+
+// Rows from bitmap indexes: those with a value, or what all or any of the parts have
+struct Bitmaps {
+    Index index;
+    Value value;
+    bool all = true;
+    std::vector<Bitmaps> parts; // Empty for a value
 };
 
 // The rows of a table that an index gives: those with the first columns equal to
@@ -105,6 +114,8 @@ struct IndexScan {
     std::optional<Value> low, high;
     bool ordered = false; // In the order of the index, else in that of the table
     bool descending = false;
+    std::string text{}; // What a full-text index looks for
+    std::shared_ptr<const Bitmaps> bitmaps{};
 
     [[nodiscard]] bool one_row() const { return index.unique && equal.size() == index.columns.size(); }
 };

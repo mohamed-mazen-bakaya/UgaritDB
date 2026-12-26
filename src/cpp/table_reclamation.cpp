@@ -55,6 +55,8 @@ Status read_ranges(std::string_view marker, std::vector<std::string> &ranges) {
         return corruption();
     }
     ranges = {"__idx/" + std::string(index) + "/", "__colidx/" + std::string(index) + "/"};
+    // Without the number, an index of today can have the same name.
+    if (physical_name.starts_with('/')) ranges.push_back("__midx/" + std::string(index) + "/");
     return Status::Ok();
 }
 

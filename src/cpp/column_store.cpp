@@ -28,6 +28,7 @@ using sql::Value;
 using sql_storage::IndexedColumn;
 using sql_storage::load_write_indexes;
 using sql_storage::read_index_storage;
+using sql_storage::column_index_value;
 using sql_storage::guard_table;
 using sql_storage::key_suffix;
 using sql_partitions::Partitioning;
@@ -717,23 +718,6 @@ Status ColumnStore::write_delta_row(framework::MvccTransaction &tx,
     return store_.put(tx, delta_prefix(table.table_id) + std::string(row_id), data);
 }
 
-namespace {
-
-// Ends at the first slash, so a text must not contain one.
-std::string index_value(const Value &value) {
-    const auto *text = std::get_if<std::string>(&value);
-    if (!text) return key_suffix(value);
-    std::string out;
-    for (const char c : *text) {
-        if (c == '/') out += std::string_view("\0s", 2U);
-        else if (c == '\0') out += std::string_view("\0z", 2U);
-        else out.push_back(c);
-    }
-    return out;
-}
-
-} // namespace
-
 Status ColumnStore::put_index_entry(framework::MvccTransaction &tx,
                                     std::uint64_t table_id,
                                     const framework::IndexDef &,
@@ -741,7 +725,7 @@ Status ColumnStore::put_index_entry(framework::MvccTransaction &tx,
                                     const sql::Value &cell_value,
                                     std::string_view row_id) {
     if (std::holds_alternative<std::monostate>(cell_value)) return Status::Ok();
-    return store_.put(tx, col_idx_prefix(table_id, physical_name) + index_value(cell_value) + "/" + std::string(row_id), {});
+    return store_.put(tx, col_idx_prefix(table_id, physical_name) + column_index_value(cell_value) + "/" + std::string(row_id), {});
 }
 
 Status ColumnStore::erase_index_entry(framework::MvccTransaction &tx,
@@ -752,7 +736,7 @@ Status ColumnStore::erase_index_entry(framework::MvccTransaction &tx,
                                       std::string_view row_id) {
     if (std::holds_alternative<std::monostate>(cell_value)) return Status::Ok();
     const auto prefix = col_idx_prefix(table_id, physical_name);
-    const auto value = index_value(cell_value);
+    const auto value = column_index_value(cell_value);
     auto key = prefix + value + "/" + std::string(row_id);
     if (const auto old_value = key_suffix(cell_value); old_value != value) {
         bool found = false;
@@ -772,7 +756,7 @@ Status ColumnStore::claim_unique_value(framework::MvccTransaction &tx,
                                        std::string_view own_row_id) {
     if (!index.unique || std::holds_alternative<std::monostate>(cell_value)) return Status::Ok();
     const auto prefix = col_idx_prefix(table.table_id, physical_name);
-    const auto value = index_value(cell_value);
+    const auto value = column_index_value(cell_value);
     // The entries of two rows have different keys, so this key makes the writers
     // conflict. It never holds a value.
     auto status = store_.del(tx, "__colclaim/" + prefix + value);
@@ -937,7 +921,7 @@ Status ColumnStore::find_row(const framework::MvccTransaction &tx, const framewo
         if (found) row_id = std::move(id);
         return Status::Ok();
     }
-    const auto encoded = index_value(value);
+    const auto encoded = column_index_value(value);
     if (encoded != key_suffix(value)) return Status::Ok(); // 1.0.0 stored such a text differently
     for (const auto &index : table.indexes) {
         if (index.column_names.size() != 1U || index.column_names.front() != table.columns[column].name) continue;

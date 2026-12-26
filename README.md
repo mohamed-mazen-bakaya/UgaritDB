@@ -192,7 +192,27 @@ with values by `=`, or its next column by `<`, `>` or `BETWEEN`, and also for
 if the others are `NOT NULL`. The estimated cost decides between an index and
 reading the whole table, see [How a query runs](#how-a-query-runs).
 Indexes on several columns from 1.0.0 stay correct for uniqueness, but queries
-use them only after `DROP INDEX` and `CREATE INDEX`.
+use them only after `REINDEX TABLE`.
+
+Four kinds of indexes are stored with the table, so a restart does not build them again:
+
+| `CREATE INDEX i ON t USING ...` | For |
+|---|---|
+| `BTREE (a, b)`, the default | `=`, `<`, `>`, `BETWEEN` and `ORDER BY` |
+| `HASH (a, b)` | `=` on all of its columns, also with long texts |
+| `BITMAP (a)` | Columns with few different values. `AND`, `OR` and `IN` over several bitmap indexes read only the rows that match. |
+| `FULLTEXT (a) LANGUAGE german` | Words in a text. Languages: `simple` (the default), `english`, `german`, `arabic` |
+
+`TEXT_MATCH(column, 'query')` finds texts, with and without an index, and `TEXT_RANK(column, 'query')` sorts them
+from 0 to 1. A query has words that must all be there, `"words in this order"`, `one OR other`, `-without` and
+`begin*`. Capital letters and accents make no difference, and with a language neither do the usual endings of
+words: `cafe` finds `Café`, and `strasse` finds `Straßen`. A column with a full-text index is searched in the
+language of the index. A third argument chooses another one. Rows that a transaction adds, changes or removes
+appear in its own searches at once.
+
+`CHECK TABLE t` and `CHECK INDEX i ON t` compare the indexes with the rows and show missing and extra entries.
+`REINDEX TABLE t` and `REINDEX INDEX i ON t` build them again while other sessions read and write. All bitmap
+indexes of a table are built together, and `VACUUM t` does it too. Both statements need an administrator.
 
 `CREATE SCHEMA sales` allows tables and views named `sales.orders` in every
 statement. Names without a schema belong to `public`. `DROP SCHEMA` refuses a

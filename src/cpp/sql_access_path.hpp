@@ -3,6 +3,7 @@
 // What a query can already decide while it reads one of its tables: which rows
 // fail a comparison of its WHERE clause, and which index finds the others.
 
+#include "sql_indexes.hpp"
 #include "sql_partitions.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_table_meta.hpp"
@@ -167,7 +168,20 @@ inline Status choose(const MvccStore &store, const MvccTransaction &tx, const fr
         if (!status.ok() || out.exact) return status;
     }
     for (const auto &index : meta.composite_indexes) {
-        const auto status = consider(index.name, index.name, index.columns, index.unique, root + index.name + "/", 1U);
+        const auto &storage = index.storage.empty() ? index.name : index.storage;
+        if (index.kind == sql::IndexKind::Hash) {
+            std::vector<Value> values;
+            for (const auto &column : index.columns) {
+                if (const auto *filter = wanted(column)) values.push_back(filter->value);
+            }
+            if (values.size() < index.columns.size() || values.size() <= covered) continue;
+            covered = values.size();
+            out = {index.name + " (" + std::to_string(covered) + " columns)", std::nullopt,
+                   root + storage + "/" + sql_indexes::hash_of(values), false};
+            continue;
+        }
+        if (index.kind != sql::IndexKind::BTree) continue;
+        const auto status = consider(storage, index.name, index.columns, index.unique, root + storage + "/", 1U);
         if (!status.ok() || out.exact) return status;
     }
     if (covered > 0U) return Status::Ok();

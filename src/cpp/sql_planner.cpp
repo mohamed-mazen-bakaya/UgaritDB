@@ -1,5 +1,6 @@
 #include "sql_planner.hpp"
 
+#include "sql_indexes.hpp"
 #include "sql_partitions.hpp"
 #include "sql_statistics.hpp"
 #include "sql_storage_helpers.hpp"
@@ -92,6 +93,17 @@ BinaryOp mirrored(BinaryOp op) {
     }
 }
 
+// TEXT_MATCH of a column with a constant, and with a known language if there is one
+bool is_text_match(const Expr &expr) {
+    if (expr.kind != Expr::Kind::FuncCall || expr.func_name != "text_match" || expr.args.size() < 2U || expr.args.size() > 3U) return false;
+    if (expr.args[0]->kind != Expr::Kind::ColumnRef) return false;
+    for (std::size_t i = 1; i < expr.args.size(); ++i) {
+        const auto *text = expr.args[i]->kind == Expr::Kind::Literal ? std::get_if<std::string>(&expr.args[i]->literal.value) : nullptr;
+        if (!text || (i == 2U && !text_search::find_language(*text))) return false;
+    }
+    return true;
+}
+
 // Cannot fail on a row that another condition would have removed.
 bool is_harmless(const Expr &expr) {
     bool good = !expr.subquery;
@@ -105,6 +117,7 @@ bool is_harmless(const Expr &expr) {
     case Expr::Kind::Binary:
         good = good && (is_comparison(expr.binary_op) || expr.binary_op == BinaryOp::And || expr.binary_op == BinaryOp::Or);
         break;
+    case Expr::Kind::FuncCall: return is_text_match(expr);
     default: return false;
     }
     children(expr, [&](const Expr &child) { good = good && is_harmless(child); });
@@ -318,6 +331,7 @@ private:
             inside = std::min(1.0, inside);
             return expr.negated ? 1.0 - inside : inside;
         }
+        case Expr::Kind::FuncCall: return is_text_match(expr) ? stat::default_text : stat::default_other;
         case Expr::Kind::Like: {
             double inside = 0.1;
             if (const auto col = expr.lhs ? column(*expr.lhs, until) : std::nullopt) {
@@ -502,6 +516,43 @@ private:
         return col;
     }
 
+    // The rows that a condition can hold for, when bitmap indexes know them. Rows are checked again.
+    std::optional<Bitmaps> as_bitmaps(const Expr &expr, std::size_t s, const std::vector<Index> &indexes) const {
+        const bool both = expr.kind == Expr::Kind::Binary && expr.binary_op == BinaryOp::And;
+        if (both || (expr.kind == Expr::Kind::Binary && expr.binary_op == BinaryOp::Or)) {
+            auto left = as_bitmaps(*expr.lhs, s, indexes), right = as_bitmaps(*expr.rhs, s, indexes);
+            if (both && (!left || !right)) return left ? std::move(left) : std::move(right);
+            if (!left || !right) return std::nullopt;
+            Bitmaps out;
+            out.all = both;
+            out.parts.push_back(std::move(*left));
+            out.parts.push_back(std::move(*right));
+            return out;
+        }
+        const auto value = [&](const Expr &column_expr, const Expr &constant) -> std::optional<Bitmaps> {
+            const auto col = column(column_expr, sources_[s].first_column + sources_[s].columns);
+            if (!col || constant.kind != Expr::Kind::Literal || !has_type(cols_[*col].def.type, constant.literal.value) ||
+                cols_[*col].ext_def.logical_type == LogicalType::Decimal || is_masked(sources_[s], *col - sources_[s].first_column)) return std::nullopt;
+            const auto index = std::find_if(indexes.begin(), indexes.end(), [&](const Index &i) {
+                return i.kind == Index::Kind::Bitmap && i.columns.front() == *col - sources_[s].first_column;
+            });
+            if (index == indexes.end()) return std::nullopt;
+            return Bitmaps{*index, constant.literal.value, true, {}};
+        };
+        if (expr.kind == Expr::Kind::Binary && expr.binary_op == BinaryOp::Eq && expr.lhs && expr.rhs) {
+            return expr.lhs->kind == Expr::Kind::Literal ? value(*expr.rhs, *expr.lhs) : value(*expr.lhs, *expr.rhs);
+        }
+        if (expr.kind != Expr::Kind::InList || expr.negated || !expr.lhs || expr.args.empty()) return std::nullopt;
+        Bitmaps out;
+        out.all = false;
+        for (const auto &constant : expr.args) {
+            auto part = value(*expr.lhs, *constant);
+            if (!part) return std::nullopt;
+            out.parts.push_back(std::move(*part));
+        }
+        return out;
+    }
+
     Status plan_scan(std::size_t s) {
         const auto &source = sources_[s];
         auto &scan = plan_.scans[s];
@@ -554,13 +605,14 @@ private:
         }
         double best = scan.cost + sort_cost;
         const auto table_order = sorted_by_[s];
-        if (scan.filters.empty() && !order) return Status::Ok();
+        if (scan.filters.empty() && scan.conditions.empty() && !order) return Status::Ok();
 
         std::vector<Index> indexes;
         status = usable_indexes(store_, tx_, table, indexes);
         if (!status.ok()) return status;
         const double skipped = columnar ? scan.table_rows * column_skip_cost : 0.0;
         for (const auto &index : indexes) {
+            if (index.kind == Index::Kind::Bitmap || index.kind == Index::Kind::FullText) continue;
             IndexScan use{index, {}, {}, {}};
             std::vector<Filter> covered;
             while (use.equal.size() < index.columns.size()) {
@@ -572,6 +624,7 @@ private:
                 covered.push_back(*it);
             }
             const std::size_t next = use.equal.size();
+            if (index.kind == Index::Kind::Hash && next < index.columns.size()) continue;
             if (next < index.columns.size() && can_range(table, index, index.columns[next])) {
                 for (const auto &filter : scan.filters) {
                     if (filter.column != index.columns[next]) continue;
@@ -621,6 +674,58 @@ private:
             };
             if (!covered.empty()) consider(false);
             if (in_order) consider(true);
+        }
+        const auto consider = [&](IndexScan use, double share) {
+            const double entries = std::max(1.0, scan.table_rows * share);
+            const double cost = index_start_cost + skipped + index_row_cost * entries;
+            if (cost + sort_cost >= best) return;
+            best = cost + sort_cost;
+            scan.cost = cost;
+            scan.read_rows = entries;
+            scan.stop_after.reset();
+            if (may_stop && select.order_by.empty()) scan.stop_after = wanted;
+            scan.index = std::move(use);
+            sorted_by_[s] = table_order;
+            plan_.sort = SortMethod::None;
+        };
+        // All conditions that bitmaps can answer
+        Bitmaps found;
+        double share = 1.0;
+        for (const auto &filter : scan.filters) {
+            if (filter.op != BinaryOp::Eq) continue;
+            const auto index = std::find_if(indexes.begin(), indexes.end(), [&](const Index &i) {
+                return i.kind == Index::Kind::Bitmap && i.columns.front() == filter.column;
+            });
+            if (index == indexes.end()) continue;
+            found.parts.push_back({*index, filter.value, true, {}});
+            share *= selectivity(s, {filter});
+        }
+        for (const auto &condition : scan.conditions) {
+            auto part = as_bitmaps(*condition, s, indexes);
+            if (!part) continue;
+            found.parts.push_back(std::move(*part));
+            share *= selectivity(*condition, source.first_column + source.columns);
+        }
+        if (!found.parts.empty()) {
+            IndexScan use{found.parts.front().index, {}, {}, {}};
+            use.bitmaps = std::make_shared<const Bitmaps>(found.parts.size() == 1U ? std::move(found.parts.front()) : std::move(found));
+            consider(std::move(use), share);
+        }
+        for (const auto &condition : scan.conditions) {
+            if (!is_text_match(*condition)) continue;
+            const auto col = column(*condition->args[0], source.first_column + source.columns);
+            if (!col || is_masked(source, *col - source.first_column)) continue;
+            const auto index = std::find_if(indexes.begin(), indexes.end(), [&](const Index &i) {
+                return i.kind == Index::Kind::FullText && i.columns.front() == *col - source.first_column;
+            });
+            if (index == indexes.end()) continue;
+            const auto language = text_search::find_language(index->language);
+            if (condition->args.size() == 3U && text_search::find_language(std::get<std::string>(condition->args[2]->literal.value)) != language) continue;
+            const auto &text = std::get<std::string>(condition->args[1]->literal.value);
+            if (!language || !text_search::parse(text, *language).indexable()) continue;
+            IndexScan use{*index, {}, {}, {}};
+            use.text = text;
+            consider(std::move(use), stat::default_text);
         }
         if (scan.index && scan.index->one_row()) scan.rows = std::min(scan.rows, 1.0);
         return Status::Ok();
@@ -688,7 +793,8 @@ private:
                 const double skipped = source.stored->kind == TableStorageKind::Column ? all * column_skip_cost : 0.0;
                 const double cost = index_start_cost * keys + skipped + index_row_cost * loaded + hash_build_cost * std::min(loaded, r) + hash_probe_cost * l + pairs;
                 for (const auto &index : indexes(j)) {
-                    if (index.columns.front() != local) continue;
+                    if (index.columns.front() != local || index.kind == Index::Kind::Bitmap || index.kind == Index::Kind::FullText ||
+                        (index.kind == Index::Kind::Hash && index.columns.size() > 1U)) continue;
                     const bool filled = std::all_of(index.columns.begin() + 1, index.columns.end(), [&](std::size_t c) {
                         return !source.stored->schema->columns[c].nullable || source.stored->schema->columns[c].primary_key;
                     });
@@ -1133,11 +1239,11 @@ Status usable_indexes(const MvccStore &store, const MvccTransaction &tx, const T
         if (!status.ok()) return status;
         out.push_back({Index::Kind::PrimaryKey, "PRIMARY KEY", {static_cast<std::size_t>(key - schema.columns.begin())}, true,
                        partitions.keyed() ? sql_partitions::keys_root(schema.table_id) : (columnar ? "__colpk/" + id : "__row/" + id + "r/"),
-                       partitions.keyed()});
+                       partitions.keyed(), {}});
     }
     const auto composite = [&](const std::string &name, const std::string &shown, const std::vector<std::string> &columns, bool unique,
                                const std::string &marker, std::uint8_t complete) -> Status {
-        Index index{Index::Kind::Composite, shown, {}, unique, "__midx/" + id + name + "/"};
+        Index index{Index::Kind::Composite, shown, {}, unique, "__midx/" + id + name + "/", false, {}};
         for (const auto &column : columns) {
             const auto found = number(column);
             if (!found) return Status::Ok();
@@ -1155,8 +1261,17 @@ Status usable_indexes(const MvccStore &store, const MvccTransaction &tx, const T
         if (!status.ok()) return status;
     }
     for (const auto &index : table.meta->composite_indexes) {
-        const auto status = composite(index.name, index.name, index.columns, index.unique, "__midx/" + id + index.name + "/", 1U);
+        const auto root = sql_indexes::root_of(schema.table_id, index);
+        const auto before = out.size();
+        const auto status = composite(index.storage.empty() ? index.name : index.storage, index.name, index.columns, index.unique, root, 1U);
         if (!status.ok()) return status;
+        if (out.size() == before) continue;
+        switch (index.kind) {
+        case sql::IndexKind::BTree: break;
+        case sql::IndexKind::Hash: out.back().kind = Index::Kind::Hash; break;
+        case sql::IndexKind::Bitmap: out.back().kind = Index::Kind::Bitmap; break;
+        case sql::IndexKind::FullText: out.back().kind = Index::Kind::FullText; out.back().language = index.language; break;
+        }
     }
     for (const auto &index : schema.indexes) {
         if (index.column_names.size() != 1U) continue;
@@ -1166,14 +1281,54 @@ Status usable_indexes(const MvccStore &store, const MvccTransaction &tx, const T
         const auto status = sql_storage::read_index_storage(store, tx, schema, index.name, ready, physical);
         if (!status.ok()) return status;
         if (!ready || !column) continue;
-        out.push_back({Index::Kind::OneColumn, index.name, {*column}, index.unique, (columnar ? "__colidx/" : "__idx/") + id + physical + "/"});
+        out.push_back({Index::Kind::OneColumn, index.name, {*column}, index.unique, (columnar ? "__colidx/" : "__idx/") + id + physical + "/", false, {}});
     }
     return Status::Ok();
 }
 
+namespace {
+
+Status read_bitmaps(const MvccStore &store, const MvccTransaction &tx, const Bitmaps &wanted, sql_indexes::RowNumbers &numbers, sql_indexes::BitmapRows &out) {
+    if (wanted.parts.empty()) return sql_indexes::read_bitmap(store, tx, wanted.index.root, wanted.value, numbers, out);
+    for (std::size_t i = 0; i < wanted.parts.size(); ++i) {
+        sql_indexes::BitmapRows part;
+        const auto status = read_bitmaps(store, tx, wanted.parts[i], numbers, part);
+        if (!status.ok()) return status;
+        if (i == 0U) out = std::move(part);
+        else if (wanted.all) out.keep(part);
+        else out.add(part);
+    }
+    return Status::Ok();
+}
+
+} // namespace
+
 Status visit_index(const MvccStore &store, const MvccTransaction &tx, const TableAccess &table, const IndexScan &scan,
                    const std::function<Status(std::string &&row_id, bool &done)> &visit) {
     const auto &index = scan.index;
+    if (scan.bitmaps || index.kind == Index::Kind::FullText) {
+        std::vector<std::string> found;
+        auto status = Status::Ok();
+        if (scan.bitmaps) {
+            sql_indexes::RowNumbers numbers(store, tx, sql_indexes::root_of(table.schema->table_id, table.meta->row_numbers));
+            sql_indexes::BitmapRows selected;
+            status = numbers.open();
+            if (status.ok()) status = read_bitmaps(store, tx, *scan.bitmaps, numbers, selected);
+            if (status.ok()) status = sql_indexes::rows_of(selected, numbers, found);
+        } else {
+            std::set<std::string> selected;
+            const auto language = text_search::find_language(index.language).value_or(text_search::Language::Simple);
+            status = sql_indexes::find_text(store, tx, index.root, text_search::parse(scan.text, language), selected);
+            found.assign(selected.begin(), selected.end());
+        }
+        bool stop = false;
+        for (auto &row : found) {
+            if (!status.ok() || stop) break;
+            status = statement_limits.check();
+            if (status.ok()) status = visit(std::move(row), stop);
+        }
+        return status;
+    }
     const bool columnar = table.kind == TableStorageKind::Column;
     const std::string rows = "__row/" + std::to_string(table.schema->table_id) + "/r/";
     bool done = false;
@@ -1218,6 +1373,12 @@ Status visit_index(const MvccStore &store, const MvccTransaction &tx, const Tabl
         }
         break;
     }
+    case Index::Kind::Hash:
+        from += sql_indexes::hash_of(scan.equal);
+        until = sql_indexes::behind(from);
+        break;
+    case Index::Kind::Bitmap:
+    case Index::Kind::FullText: break;
     case Index::Kind::Composite: {
         const auto equal = index.root + sql_meta::encode_composite_tuple(scan.equal);
         if (scan.one_row()) {

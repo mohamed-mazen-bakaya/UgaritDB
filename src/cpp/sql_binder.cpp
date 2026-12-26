@@ -240,7 +240,9 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"index_name", ColumnType::TEXT, false, false},
                 {"column_name", ColumnType::TEXT, false, false},
                 {"ordinal_position", ColumnType::INT64, false, false},
-                {"is_unique", ColumnType::BOOL, false, false}};
+                {"is_unique", ColumnType::BOOL, false, false},
+                {"index_type", ColumnType::TEXT, false, false},
+                {"language", ColumnType::TEXT, true, false}};
         return true;
     }
     if (t == "information_schema.audit_log") {
@@ -671,11 +673,11 @@ Status bind_expr_node(const Expr &expr,
             fn == "octet_length" || fn == "nextval" || fn == "currval" || fn == "json_array_length") {
             out_type = ColumnType::INT64;
         } else if (fn == "avg" || fn == "sqrt" || fn == "pow" || fn == "power" || fn == "exp" ||
-                   fn == "ln" || fn == "log" || fn == "log10" || fn == "pi") {
+                   fn == "ln" || fn == "log" || fn == "log10" || fn == "pi" || fn == "text_rank") {
             out_type = ColumnType::DOUBLE;
         } else if (fn == "unhex") {
             out_type = ColumnType::BLOB;
-        } else if (fn == "json_valid") {
+        } else if (fn == "json_valid" || fn == "text_match") {
             out_type = ColumnType::BOOL;
         } else {
             out_type = ColumnType::TEXT;
@@ -706,7 +708,7 @@ bool is_builtin_scalar_function(std::string_view fn) {
         "json_type", "json_valid", "lcase", "least", "left", "length", "ln", "log", "log10",
         "lower", "lpad", "ltrim", "mod", "nextval", "now", "nullif", "nvl", "octet_length", "pi", "pow", "power",
         "repeat", "replace", "reverse", "right", "round", "rpad", "rtrim", "sign", "sqrt",
-        "strpos", "substr", "substring", "trim", "trunc", "truncate", "ucase", "unhex", "unix_timestamp",
+        "strpos", "substr", "substring", "text_match", "text_rank", "trim", "trunc", "truncate", "ucase", "unhex", "unix_timestamp",
         "upper", "version"
     };
     return kScalarFns.contains(lower_fn(fn));

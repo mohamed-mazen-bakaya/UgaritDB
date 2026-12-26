@@ -87,6 +87,16 @@ void describe_plan(const OptimizedQuery &query, const sql_planner::Trace &trace,
         };
         if (by_key) {
             add("INDEX_LOOKUP", columns(*by_key, 1U) + " for each key");
+        } else if (scan.index && scan.index->bitmaps) {
+            const auto describe = [&](const auto &self, const sql_planner::Bitmaps &part) -> std::string {
+                if (part.parts.empty()) return columns(part.index, 1U);
+                std::string text;
+                for (const auto &inner : part.parts) text += (text.empty() ? "" : part.all ? " AND " : " OR ") + self(self, inner);
+                return part.parts.size() > 1U ? "(" + text + ")" : text;
+            };
+            add("BITMAP_LOOKUP", describe(describe, *scan.index->bitmaps));
+        } else if (scan.index && scan.index->index.kind == sql_planner::Index::Kind::FullText) {
+            add("FULLTEXT_LOOKUP", columns(scan.index->index, 1U));
         } else if (scan.index) {
             const auto &use = *scan.index;
             const std::size_t used = use.equal.size() + (use.low || use.high || use.equal.empty() ? 1U : 0U);

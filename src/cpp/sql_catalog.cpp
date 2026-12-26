@@ -898,8 +898,11 @@ Status Database::rebuild_table_locked(framework::MvccTransaction &tx, const fram
     st = copy_column_grants(*store_, tx, old_table.table_id, table);
     if (!st.ok()) return st;
 
+    st = sql_meta::ready_for_new_index(meta, old_table.name);
+    if (!st.ok()) return st;
     const auto composite_indexes = std::move(meta.composite_indexes);
     meta.composite_indexes.clear();
+    meta.row_numbers.clear();
     st = sql_meta::save_table_meta(*store_, tx, table.name, meta);
     if (!st.ok()) return st;
 
@@ -925,8 +928,9 @@ Status Database::rebuild_table_locked(framework::MvccTransaction &tx, const fram
     st = ensure_composite_pk_index_locked(tx, table);
     if (!st.ok()) return st;
 
-    const auto create_index = [&](const std::string &name, const std::vector<std::string> &names, bool unique) {
-        sql::CreateIndex index{{name}, {table.name}, {names.front()}, unique, {}};
+    const auto create_index = [&](const std::string &name, const std::vector<std::string> &names, bool unique,
+                                  sql::IndexKind index_kind = sql::IndexKind::BTree, const std::string &language = {}) {
+        sql::CreateIndex index{{name}, {table.name}, {names.front()}, unique, {}, index_kind, language};
         for (const auto &column : names) index.columns.push_back({column});
         return stage_create_index(tx, index);
     };
@@ -939,7 +943,7 @@ Status Database::rebuild_table_locked(framework::MvccTransaction &tx, const fram
         if (!st.ok()) return st;
     }
     for (const auto &index : composite_indexes) {
-        st = create_index(index.name, index.columns, index.unique);
+        st = create_index(index.name, index.columns, index.unique, index.kind, index.language);
         if (!st.ok()) return st;
     }
     return Status::Ok();
@@ -1300,7 +1304,7 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
             const auto status = enforce_parent_fk_locked(tx, table, id, cells, &none, {}, true, 0U);
             if (!status.ok()) return status;
         }
-        if (!meta.composite_pk.empty() || !meta.composite_indexes.empty()) {
+        if (!meta.composite_pk.empty() || !meta.composite_indexes.empty() || !meta.rebuild.empty()) {
             const auto status = update_composite_indexes_locked(tx, table, id, &cells, nullptr);
             if (!status.ok()) return status;
         }
@@ -1358,8 +1362,9 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
     if (st.ok() && !create.composite_pk.empty()) st = store_->del(tx, sql_meta::composite_pk_marker(created.table_id));
     if (st.ok()) st = store_rows_locked(tx, created, rows);
     if (st.ok()) st = ensure_composite_pk_index_locked(tx, created);
-    const auto create_index = [&](const std::string &name, const std::vector<std::string> &names, bool unique) {
-        sql::CreateIndex index{{name}, {created.name}, {names.front()}, unique, {}};
+    const auto create_index = [&](const std::string &name, const std::vector<std::string> &names, bool unique,
+                                  sql::IndexKind index_kind = sql::IndexKind::BTree, const std::string &language = {}) {
+        sql::CreateIndex index{{name}, {created.name}, {names.front()}, unique, {}, index_kind, language};
         for (const auto &column : names) index.columns.push_back({column});
         return stage_create_index(tx, index);
     };
@@ -1367,7 +1372,8 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
         st = create_index(table.indexes[i].name, table.indexes[i].column_names, table.indexes[i].unique);
     }
     for (std::size_t i = 0; i < meta.composite_indexes.size() && st.ok(); ++i) {
-        st = create_index(meta.composite_indexes[i].name, meta.composite_indexes[i].columns, meta.composite_indexes[i].unique);
+        const auto &index = meta.composite_indexes[i];
+        st = create_index(index.name, index.columns, index.unique, index.kind, index.language);
     }
     return st;
 }

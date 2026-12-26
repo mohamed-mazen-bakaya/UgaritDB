@@ -30,6 +30,7 @@ inline constexpr double default_rows = 1000.0;
 inline constexpr double default_distinct = 200.0;
 inline constexpr double default_range = 1.0 / 3.0;
 inline constexpr double default_other = 0.25;
+inline constexpr double default_text = 0.02; // Of a text search
 
 // The form in which statistics keep a value, so that < sorts like the column.
 inline std::optional<Value> comparable(const Value &value, const sql::ColumnExtDef &ext) {

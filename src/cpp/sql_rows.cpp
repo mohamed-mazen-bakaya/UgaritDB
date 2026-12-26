@@ -7,6 +7,7 @@
 #include "storage_reclamation.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_access_path.hpp"
+#include "sql_indexes.hpp"
 #include "sql_partitions.hpp"
 #include "sql_planner.hpp"
 #include "sql_access.hpp"
@@ -311,8 +312,12 @@ std::vector<sql_planner::Filter> equal_to(const std::vector<std::size_t> &column
 
 } // namespace
 
+bool sql_storage::decode_stored_row(const Bytes &bytes, const framework::TableSchema &table, std::vector<Value> &out) {
+    return decode_row(bytes, table, out);
+}
+
 Status Database::stage_create_index(MvccTransaction &tx, const sql::CreateIndex &create) {
-    if (create.columns.size() > 1U) {
+    if (create.columns.size() > 1U || create.kind != sql::IndexKind::BTree) {
         framework::TableSchema table;
         auto status = catalog_->get_table(tx, create.table.text, &table);
         if (!status.ok()) return status;
@@ -329,76 +334,61 @@ Status Database::stage_create_index(MvccTransaction &tx, const sql::CreateIndex 
                 return error(UGARIT_ERR_ALREADY_EXISTS, "Index already exists: " + create.name.text);
             }
         }
-        std::vector<std::size_t> ordinals;
+        status = sql_meta::ready_for_new_index(meta, table.name);
+        if (!status.ok()) return status;
         std::vector<std::string> col_names;
-        for (const auto &cn : create.columns) {
+        const auto names = create.columns.empty() ? std::vector<sql::Name>{create.column} : create.columns;
+        for (const auto &cn : names) {
             const auto it = std::find_if(table.columns.begin(), table.columns.end(),
                                          [&](const auto &c) { return c.name == cn.text; });
             if (it == table.columns.end()) return error(UGARIT_ERR_NOT_FOUND, "Unknown column " + cn.text);
             if (it->type == ColumnType::BLOB) return error(UGARIT_ERR_INVALID_ARG, "BLOB indexes are unsupported");
-            ordinals.push_back(static_cast<std::size_t>(it - table.columns.begin()));
+            if (create.kind == sql::IndexKind::FullText && it->type != ColumnType::TEXT) {
+                return error(UGARIT_ERR_INVALID_ARG, "A FULLTEXT index needs a column of type TEXT, and " + cn.text + " is not");
+            }
             col_names.push_back(cn.text);
         }
-
-        TableStorageKind storage_kind = TableStorageKind::Row;
-        status = get_table_storage_kind_locked(tx, table.name, storage_kind);
-        if (!status.ok()) return status;
-
-        std::map<std::string, std::vector<Value>> rows_map;
-        if (storage_kind == TableStorageKind::Column) {
-            ColumnStore col_store(*store_, *catalog_);
-            status = col_store.export_rows(tx, table, rows_map);
-            if (!status.ok()) return status;
-        } else {
-            std::vector<framework::MvccRow> raw_rows;
-            const std::string pfx = table_prefix(table) + "r/";
-            status = store_->scan_prefix(tx, pfx, &raw_rows);
-            if (!status.ok()) return status;
-            for (const auto &r : raw_rows) {
-                std::vector<Value> cells;
-                if (!decode_row(r.value, table, cells)) {
-                    return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
-                }
-                rows_map.emplace(r.key.substr(pfx.size()), std::move(cells));
-            }
+        sql_meta::CompositeIndexMeta added{create.name.text, std::move(col_names), create.unique, create.kind, {}, {}};
+        if (create.kind == sql::IndexKind::FullText) {
+            const auto language = text_search::find_language(create.language);
+            if (!language) return error(UGARIT_ERR_INVALID_ARG, "The language of a FULLTEXT index is simple, english, german or arabic, not " + create.language);
+            added.language = text_search::name_of(*language);
+            if (std::any_of(meta.composite_indexes.begin(), meta.composite_indexes.end(), [&](const auto &other) {
+                    return other.kind == sql::IndexKind::FullText && other.columns == added.columns;
+                })) return error(UGARIT_ERR_ALREADY_EXISTS, "Column " + added.columns.front() + " already has a FULLTEXT index");
         }
-
-        const std::string midx_pfx = "__midx/" + std::to_string(table.table_id) + "/" + create.name.text + "/";
-        for (const auto &[rid, cells] : rows_map) {
-            std::vector<Value> tup;
-            bool any_null = false;
-            for (const auto ord : ordinals) {
-                if (std::holds_alternative<std::monostate>(cells[ord])) {
-                    any_null = true;
-                    break;
-                }
-                tup.push_back(cells[ord]);
-            }
-            if (any_null) continue;
-            const std::string encoded = sql_meta::encode_composite_tuple(tup);
-            const std::string ikey = create.unique ? (midx_pfx + encoded) : (midx_pfx + encoded + "/" + rid);
-            if (create.unique) {
-                bool found = false;
-                Bytes dummy;
-                status = store_->get(tx, ikey, &found, &dummy);
-                if (!status.ok()) return status;
-                if (found) return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate value for unique index " + create.name.text);
-            }
-            status = store_->put(tx, ikey, Bytes(rid.begin(), rid.end()));
+        std::vector<std::string> storages;
+        status = new_index_storages_locked(tx, table, meta, 2U, storages);
+        if (!status.ok()) return status;
+        added.storage = storages[0];
+        const auto index = sql_indexes::target_of(table, added);
+        std::optional<std::string> new_numbers;
+        std::optional<sql_indexes::RowNumbers> numbers;
+        if (create.kind == sql::IndexKind::Bitmap && meta.row_numbers.empty()) {
+            meta.row_numbers = storages[1];
+            new_numbers = sql_indexes::root_of(table.table_id, meta.row_numbers);
+        } else if (create.kind == sql::IndexKind::Bitmap) {
+            status = numbers.emplace(*store_, tx, sql_indexes::root_of(table.table_id, meta.row_numbers)).open();
             if (!status.ok()) return status;
         }
-
-        // Queries read an index only with this mark, which 1.0.0 did not set.
-        status = store_->put(tx, midx_pfx, {1});
+        sql_indexes::Builder builder(*store_, {*index}, std::move(new_numbers), numbers ? &*numbers : nullptr);
+        status = visit_rows_locked(tx, table, [&](const std::string &row, const std::vector<Value> &cells) { return builder.add(tx, row, cells); });
+        if (status.ok()) status = builder.finish(tx);
         if (!status.ok()) return status;
-
-        meta.composite_indexes.push_back({create.name.text, std::move(col_names), create.unique});
+        meta.composite_indexes.push_back(std::move(added));
         return sql_meta::save_table_meta(*store_, tx, table.name, meta);
     }
 
+    sql_meta::TableExtendedMeta extended;
+    auto status = sql_meta::load_table_meta(*store_, tx, create.table.text, extended);
+    if (status.ok()) status = sql_meta::ready_for_new_index(extended, create.table.text);
+    if (!status.ok()) return status;
+    if (std::any_of(extended.composite_indexes.begin(), extended.composite_indexes.end(), [&](const auto &index) { return index.name == create.name.text; })) {
+        return error(UGARIT_ERR_ALREADY_EXISTS, "Index already exists: " + create.name.text);
+    }
     const IndexDef index{create.name.text, {create.column.text}, create.unique};
     framework::TableSchema table;
-    auto status = catalog_->create_index(tx, create.table.text, index, &table);
+    status = catalog_->create_index(tx, create.table.text, index, &table);
     if (!status.ok()) return status;
     TableStorageKind storage_kind;
     status = get_table_storage_kind_locked(tx, table.name, storage_kind);
@@ -444,7 +434,11 @@ Status Database::stage_create_index(MvccTransaction &tx, const sql::CreateIndex 
 
 Status Database::stage_drop_index(MvccTransaction &tx, const sql::DropIndex &drop) {
     framework::TableSchema table;
-    auto status = catalog_->drop_index(tx, drop.table.text, drop.name.text, &table);
+    sql_meta::TableExtendedMeta extended;
+    auto status = sql_meta::load_table_meta(*store_, tx, drop.table.text, extended);
+    if (status.ok()) status = sql_meta::ready_for_new_index(extended, drop.table.text);
+    if (!status.ok()) return status;
+    status = catalog_->drop_index(tx, drop.table.text, drop.name.text, &table);
     if (status.code == UGARIT_ERR_NOT_FOUND) {
         if (!catalog_->get_table(tx, drop.table.text, &table).ok()) return status;
         sql_meta::TableExtendedMeta meta;
@@ -453,9 +447,16 @@ Status Database::stage_drop_index(MvccTransaction &tx, const sql::DropIndex &dro
         const auto it = std::find_if(meta.composite_indexes.begin(), meta.composite_indexes.end(),
                                      [&](const auto &ci) { return ci.name == drop.name.text; });
         if (it == meta.composite_indexes.end()) return status;
+        const auto dropped = *it;
         meta.composite_indexes.erase(it);
+        if (!meta.row_numbers.empty() && std::none_of(meta.composite_indexes.begin(), meta.composite_indexes.end(),
+                                                      [](const auto &index) { return index.kind == sql::IndexKind::Bitmap; })) {
+            mst = store_->put(tx, storage::retired_index_key(table.table_id, std::exchange(meta.row_numbers, {})), {1});
+            if (!mst.ok()) return mst;
+        }
         mst = sql_meta::save_table_meta(*store_, tx, table.name, meta);
         if (!mst.ok()) return mst;
+        if (!dropped.storage.empty()) return store_->put(tx, storage::retired_index_key(table.table_id, dropped.storage), {1});
         std::vector<framework::MvccRow> entries;
         const std::string midx_pfx = "__midx/" + std::to_string(table.table_id) + "/" + drop.name.text + "/";
         mst = store_->scan_prefix(tx, midx_pfx, &entries);
@@ -778,7 +779,8 @@ Status Database::update_composite_indexes_locked(MvccTransaction &tx,
                                                  const framework::TableSchema &table,
                                                  std::string_view rid,
                                                  const std::vector<sql::Value> *old_row,
-                                                 const std::vector<sql::Value> *new_row) {
+                                                 const std::vector<sql::Value> *new_row,
+                                                 const std::vector<sql::Value> *other_row) {
     sql_meta::TableExtendedMeta meta;
     bool meta_found = false;
     auto st = sql_meta::load_table_meta(*store_, tx, table.name, meta, &meta_found);
@@ -825,9 +827,29 @@ Status Database::update_composite_indexes_locked(MvccTransaction &tx,
         if (!st.ok()) return st;
     }
     for (const auto &cidx : meta.composite_indexes) {
-        st = replace(cidx.name, cidx.unique, cidx.columns, "Duplicate value for unique index " + cidx.name);
+        const auto index = sql_indexes::target_of(table, cidx);
+        if (!index) return error(UGARIT_ERR_CORRUPTION, "Missing column of index " + cidx.name);
+        const auto *known = old_row ? old_row : new_row;
+        if (other_row && known && std::all_of(index->columns.begin(), index->columns.end(), [&](std::size_t c) { return (*known)[c] == (*other_row)[c]; })) continue;
+        if (index->kind == sql::IndexKind::Bitmap) {
+            st = store_->put(tx, index->root + "d" + std::string(rid), new_row ? sql_indexes::bitmap_value((*new_row)[index->columns.front()]) : Bytes{});
+        } else {
+            if (old_row) st = sql_indexes::entries(*index, rid, *old_row, [&](std::string &&key, Bytes &&) { return store_->del(tx, key); });
+            if (st.ok() && new_row) st = sql_indexes::entries(*index, rid, *new_row, [&](std::string &&key, Bytes &&value) {
+                if (index->unique) {
+                    bool found = false;
+                    Bytes existing;
+                    const auto status = store_->get(tx, key, &found, &existing);
+                    if (!status.ok()) return status;
+                    if (found) return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate value for unique index " + cidx.name);
+                }
+                return store_->put(tx, key, value);
+            });
+        }
         if (!st.ok()) return st;
     }
+    // REINDEX looks at these rows again.
+    if (!meta.rebuild.empty()) return store_->put(tx, sql_indexes::root_of(table.table_id, meta.rebuild.front()) + std::string(rid), {1});
     return Status::Ok();
 }
 
@@ -1554,6 +1576,10 @@ Status Database::stage_convert_table_storage(MvccTransaction &tx,
     if (current_kind == target_kind) {
         return write_table_storage_kind_locked(tx, table.name, target_kind);
     }
+    sql_meta::TableExtendedMeta extended;
+    status = sql_meta::load_table_meta(*store_, tx, table.name, extended);
+    if (status.ok()) status = sql_meta::ready_for_new_index(extended, table.name);
+    if (!status.ok()) return status;
 
     std::vector<sql_storage::IndexedColumn> indexes;
     status = sql_storage::load_write_indexes(*store_, tx, table, indexes);

@@ -27,6 +27,9 @@ struct CompositeIndexMeta {
     std::string name;
     std::vector<std::string> columns;
     bool unique = false;
+    sql::IndexKind kind = sql::IndexKind::BTree;
+    std::string language{}; // Of a full-text index
+    std::string storage{};  // Where its entries are. Empty: in the name, as 1.0.0 did
 };
 
 struct TableExtendedMeta {
@@ -35,8 +38,11 @@ struct TableExtendedMeta {
     std::vector<sql::ForeignKeyDef> foreign_keys;
     std::vector<std::string> table_checks;
     std::vector<CompositeIndexMeta> composite_indexes;
+    std::string row_numbers{};         // Storage of the numbers of the rows, for bitmap indexes
+    std::vector<std::string> rebuild{}; // Storages that REINDEX fills. In the first one writers list the rows they change.
 
     bool empty() const noexcept {
+        if (!row_numbers.empty() || !rebuild.empty()) return false;
         if (!composite_pk.empty() || !foreign_keys.empty() ||
             !table_checks.empty() || !composite_indexes.empty()) {
             return false;
@@ -170,7 +176,9 @@ inline bool read_literal(const Bytes &b, std::size_t &pos, std::optional<sql::Li
 }
 
 inline Bytes encode_table_meta(const TableExtendedMeta &meta) {
-    Bytes b{'U', 'G', 'T', 'M', 1};
+    const bool newer = !meta.row_numbers.empty() || !meta.rebuild.empty() ||
+                       std::any_of(meta.composite_indexes.begin(), meta.composite_indexes.end(), [](const auto &index) { return !index.storage.empty(); });
+    Bytes b{'U', 'G', 'T', 'M', static_cast<std::uint8_t>(newer ? 2U : 1U)};
     write_u32(b, static_cast<std::uint32_t>(meta.columns.size()));
     for (const auto &c : meta.columns) {
         write_str(b, c.name);
@@ -200,12 +208,20 @@ inline Bytes encode_table_meta(const TableExtendedMeta &meta) {
         b.push_back(idx.unique ? 1U : 0U);
         write_u32(b, static_cast<std::uint32_t>(idx.columns.size()));
         for (const auto &c : idx.columns) write_str(b, c);
+        if (!newer) continue;
+        b.push_back(static_cast<std::uint8_t>(idx.kind));
+        write_str(b, idx.language);
+        write_str(b, idx.storage);
     }
+    if (!newer) return b;
+    write_str(b, meta.row_numbers);
+    write_u32(b, static_cast<std::uint32_t>(meta.rebuild.size()));
+    for (const auto &storage : meta.rebuild) write_str(b, storage);
     return b;
 }
 
 inline Status decode_table_meta(const Bytes &b, TableExtendedMeta &meta) {
-    if (b.size() < 5U || b[0] != 'U' || b[1] != 'G' || b[2] != 'T' || b[3] != 'M' || b[4] != 1U) {
+    if (b.size() < 5U || b[0] != 'U' || b[1] != 'G' || b[2] != 'T' || b[3] != 'M' || b[4] < 1U || b[4] > 2U) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid table extended metadata");
     }
     std::size_t pos = 5U;
@@ -282,6 +298,23 @@ inline Status decode_table_meta(const Bytes &b, TableExtendedMeta &meta) {
                 return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM index col");
             }
         }
+        if (b[4] == 1U) continue;
+        if (pos >= b.size() || b[pos] > static_cast<std::uint8_t>(sql::IndexKind::FullText)) {
+            return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM index kind");
+        }
+        idx.kind = static_cast<sql::IndexKind>(b[pos++]);
+        if (!read_str(b, pos, idx.language) || !read_str(b, pos, idx.storage)) {
+            return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM index storage");
+        }
+    }
+    if (b[4] == 2U) {
+        if (!read_str(b, pos, meta.row_numbers) || !read_u32(b, pos, n) || n > b.size()) {
+            return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM storages");
+        }
+        meta.rebuild.resize(n);
+        for (auto &storage : meta.rebuild) {
+            if (!read_str(b, pos, storage)) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM storages");
+        }
     }
     if (pos != b.size()) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Trailing UGTM bytes");
     return Status::Ok();
@@ -305,6 +338,12 @@ inline Status save_table_meta(MvccStore &store, MvccTransaction &tx,
                               std::string_view table_name, const TableExtendedMeta &meta) {
     if (meta.empty()) return store.del(tx, table_meta_key(table_name));
     return store.put(tx, table_meta_key(table_name), encode_table_meta(meta));
+}
+
+// Changes of indexes and of the storage of a table have to wait for REINDEX.
+inline Status ready_for_new_index(const TableExtendedMeta &meta, std::string_view table) {
+    if (meta.rebuild.empty()) return Status::Ok();
+    return Status::Error(UGARIT_ERR_WRITE_BUSY, StatusDetail::NONE, "The indexes of " + std::string(table) + " are being rebuilt. Repeat this afterwards");
 }
 
 inline Bytes encode_view(const StoredView &v) {

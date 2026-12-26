@@ -1,5 +1,6 @@
 #include "ugarit/dbms/database.hpp"
 #include "row_set.hpp"
+#include "sql_indexes.hpp"
 #include "ugarit/dbms/column_store.hpp"
 
 #include "ugarit/framework/crypto_openssl.h"
@@ -324,6 +325,10 @@ framework::Status Database::open(
                 max_log_bytes_, std::max<std::uint64_t>(disk.capacity / 4U, 4U * wal_config_.wal_segment_size_bytes));
         }
     }
+    if (const auto status = forget_rebuilds_locked(); !status.ok()) {
+        reset_components_locked();
+        return status;
+    }
     reclaims_ = cfg.automatic_reclamation.value_or(cfg.filesystem == nullptr);
     checkpoints_ = cfg.automatic_checkpoints.value_or(cfg.filesystem == nullptr);
     vacuums_ = cfg.automatic_vacuum.value_or(cfg.filesystem == nullptr);
@@ -431,7 +436,7 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
     state.next_vacuum = Clock::now() + vacuum_interval_;
     const auto last_lsn = wal_->last_lsn();
     if (wal_->is_poisoned() || last_lsn == state.vacuumed_lsn) return;
-    std::vector<std::string> merges;
+    std::vector<std::string> merges, bitmaps;
     auto status = framework::Status::Ok();
     {
         const std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
@@ -442,7 +447,15 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
         if (status.ok()) status = catalog_->list_tables(tx, &tables);
         for (std::size_t i = 0; i < tables.size() && status.ok() && !stop.stop_requested(); ++i) {
             TableStorageKind kind = TableStorageKind::Row;
-            status = get_table_storage_kind_locked(tx, tables[i].name, kind);
+            sql_meta::TableExtendedMeta meta;
+            status = sql_meta::load_table_meta(*store_, tx, tables[i].name, meta);
+            std::size_t changed = 0;
+            for (const auto &index : meta.composite_indexes) {
+                if (!status.ok() || changed >= least_changes || index.kind != sql::IndexKind::Bitmap) continue;
+                status = sql_indexes::count_changes(*store_, tx, sql_indexes::root_of(tables[i].table_id, index), least_changes, changed);
+            }
+            if (changed >= least_changes && meta.rebuild.empty()) bitmaps.push_back(tables[i].name);
+            if (status.ok()) status = get_table_storage_kind_locked(tx, tables[i].name, kind);
             if (!status.ok() || kind != TableStorageKind::Column) continue;
             std::size_t changes = 0;
             std::uint64_t rows = 0;
@@ -465,6 +478,18 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
             break;
         }
         status = merge_column_table_locked(table);
+        if (status.ok()) ++automatic_merges_;
+        else if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT) status = framework::Status::Ok();
+    }
+    for (const auto &table : bitmaps) {
+        const std::unique_lock gate(gate_, std::try_to_lock);
+        std::unique_lock lock(lifecycle_mu_, std::try_to_lock);
+        if (!status.ok() || stop.stop_requested()) break;
+        if (!gate.owns_lock() || !lock.owns_lock() || store_->active_snapshot_count() != 0U) {
+            finished = false;
+            break;
+        }
+        status = rebuild_bitmaps_locked(table);
         if (status.ok()) ++automatic_merges_;
         else if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT) status = framework::Status::Ok();
     }

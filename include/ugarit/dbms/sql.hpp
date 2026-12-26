@@ -56,6 +56,7 @@ struct ColumnExtDef {
     std::uint8_t scale = 0;
     std::optional<Literal> default_value;
     std::string check_sql;
+    std::string text_language{}; // Of its full-text index. Not stored here.
 };
 
 struct ForeignKeyDef {
@@ -121,12 +122,16 @@ struct AlterTableDropColumn {
     Name column;
 };
 
+enum class IndexKind : std::uint8_t { BTree, Hash, Bitmap, FullText };
+
 struct CreateIndex {
     Name name;
     Name table;
     Name column;
     bool unique;
     std::vector<Name> columns{};
+    IndexKind kind = IndexKind::BTree;
+    std::string language{}; // Of a full-text index
 };
 
 struct CreateView {
@@ -476,6 +481,13 @@ struct VacuumStmt {
     std::optional<Name> table = std::nullopt;
 };
 
+// REINDEX and CHECK, of one index or of all indexes of a table
+struct Reindex {
+    Name table;
+    std::optional<Name> index = std::nullopt;
+    bool only_check = false;
+};
+
 struct ShowHealth {};
 
 // ALTER DATABASE CHANGE KEY
@@ -580,7 +592,7 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
                                ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase, ChangeKey,
-                               SetLockTimeout, ShowLockTimeout, LockTable>;
+                               SetLockTimeout, ShowLockTimeout, LockTable, Reindex>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {

@@ -6,6 +6,7 @@
 #include "recursion_guard.hpp"
 #include "text_functions.hpp"
 #include "sql_access.hpp"
+#include "sql_indexes.hpp"
 #include "sql_partitions.hpp"
 #include "sql_table_meta.hpp"
 #include "scram_verifier.hpp"
@@ -803,6 +804,11 @@ Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const f
              std::ranges::any_of(table.indexes, &framework::IndexDef::unique))) {
             // A uniqueness violation would disclose the existence of a row.
             required |= select_privilege;
+        } else if (access.inserting) {
+            sql_meta::TableExtendedMeta meta;
+            status = sql_meta::load_table_meta(store, tx, table.name, meta);
+            if (!status.ok()) return status;
+            if (std::ranges::any_of(meta.composite_indexes, &sql_meta::CompositeIndexMeta::unique)) required |= select_privilege;
         }
         std::uint8_t allowed = 0;
         NameSet columns;
@@ -858,6 +864,7 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::BackupDatabase>) return on("BACKUP_DATABASE", s.path);
         else if constexpr (std::is_same_v<S, sql::ChangeKey>) return on("CHANGE_KEY", std::string());
         else if constexpr (std::is_same_v<S, sql::VacuumStmt>) return on("VACUUM", s.table ? s.table->text : std::string());
+        else if constexpr (std::is_same_v<S, sql::Reindex>) return on(s.only_check ? "CHECK_INDEXES" : "REINDEX", s.table.text);
         else if constexpr (std::is_same_v<S, sql::AnalyzeTable>) return on("ANALYZE", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreateIndex>) return on("CREATE_INDEX", s.table.text);
         else if constexpr (std::is_same_v<S, sql::DropIndex>) return on("DROP_INDEX", s.table.text);
@@ -1371,6 +1378,7 @@ Status Database::apply_search_path_locked(const MvccTransaction &tx, const std::
 
 Status Database::vacuum_statement(const SqlSession &session, const sql::VacuumStmt &vacuum, sql::QueryResult &out) {
     std::vector<std::string> merges; // Column tables with changes beside their segments
+    std::vector<std::string> bitmaps; // Tables with rows that changed since their bitmap indexes were built
     std::vector<std::string> splits; // Tables whose partitions have no storage of their own yet
     std::uint64_t before = 0;
     const auto locked = [&](const std::function<Status(MvccTransaction &)> &work) -> Status {
@@ -1401,12 +1409,24 @@ Status Database::vacuum_statement(const SqlSession &session, const sql::VacuumSt
             sql_partitions::Partitioning partitions;
             if (st.ok() && store_->pages()) st = sql_partitions::load(*store_, tx, tables[i], partitions);
             if (partitions.meta && !partitions.split()) splits.push_back(tables[i].name);
+            sql_meta::TableExtendedMeta meta;
+            if (st.ok()) st = sql_meta::load_table_meta(*store_, tx, tables[i].name, meta);
+            std::size_t changes = 0;
+            for (const auto &index : meta.composite_indexes) {
+                if (!st.ok() || changes != 0U || index.kind != sql::IndexKind::Bitmap) continue;
+                st = sql_indexes::count_changes(*store_, tx, sql_indexes::root_of(tables[i].table_id, index), 1U, changes);
+            }
+            if (changes != 0U) bitmaps.push_back(tables[i].name);
         }
         if (const auto pages = store_->pages()) before = pages->stats().file_pages * framework::PAGE_BYTES;
         return st;
     });
-    for (std::size_t i = 0; i < splits.size() + merges.size() && status.ok(); ++i) {
-        status = i < splits.size() ? split_partitions(splits[i]) : merge_column_table(merges[i - splits.size()]);
+    const auto first_bitmap = splits.size() + merges.size();
+    for (std::size_t i = 0; i < first_bitmap + bitmaps.size() && status.ok(); ++i) {
+        std::vector<std::string> names;
+        status = i < splits.size() ? split_partitions(splits[i])
+                 : i < first_bitmap ? merge_column_table(merges[i - splits.size()])
+                                    : rebuild_indexes(bitmaps[i - first_bitmap], std::nullopt, true, names);
         // Without a name a table that is in use or gone waits for the next time.
         if (!vacuum.table && (status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT ||
                               status.code == UGARIT_ERR_NOT_FOUND)) {
@@ -1675,17 +1695,20 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
 
     const auto *backup = std::get_if<sql::BackupDatabase>(&statement);
     const auto *vacuum = std::get_if<sql::VacuumStmt>(&statement);
+    const auto *reindex = std::get_if<sql::Reindex>(&statement);
     const bool changes_key = std::holds_alternative<sql::ChangeKey>(statement);
-    if (backup != nullptr || vacuum != nullptr || changes_key) {
+    if (backup != nullptr || vacuum != nullptr || reindex != nullptr || changes_key) {
         if (SessionTxState *txs = session.tx_state_.get()) {
             const std::lock_guard<std::mutex> lk(txs->mu);
             if (txs->active) {
-                return record_and_return(error(UGARIT_ERR_INVALID_ARG, std::string(backup != nullptr ? "BACKUP DATABASE" : changes_key ? "ALTER DATABASE" : "VACUUM") +
+                return record_and_return(error(UGARIT_ERR_INVALID_ARG, std::string(backup != nullptr ? "BACKUP DATABASE" : changes_key ? "ALTER DATABASE" :
+                                                                                       reindex == nullptr ? "VACUUM" : reindex->only_check ? "CHECK" : "REINDEX") +
                                                                            " cannot run inside a transaction"));
             }
         }
         out = {};
         if (changes_key) return record_and_return(change_key_statement(session, out));
+        if (reindex != nullptr) return record_and_return(reindex_statement(session, *reindex, out));
         return record_and_return(backup != nullptr ? backup_statement(session, *backup, out) : vacuum_statement(session, *vacuum, out));
     }
 

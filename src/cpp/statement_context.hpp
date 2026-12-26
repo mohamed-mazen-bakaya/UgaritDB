@@ -219,6 +219,22 @@ private:
     StatementLimits previous_;
 };
 
+// For cleaning up after a statement that was stopped
+class StatementLimitsPause {
+public:
+    StatementLimitsPause() : limits_(std::exchange(statement_limits, {})), request_(std::exchange(cancel_request, nullptr)) {}
+    ~StatementLimitsPause() {
+        statement_limits = limits_;
+        cancel_request = request_;
+    }
+    StatementLimitsPause(const StatementLimitsPause &) = delete;
+    StatementLimitsPause &operator=(const StatementLimitsPause &) = delete;
+
+private:
+    StatementLimits limits_;
+    CancelRequest *request_;
+};
+
 // Gives back at its end the memory that was charged inside it.
 class MemoryScope {
 public:

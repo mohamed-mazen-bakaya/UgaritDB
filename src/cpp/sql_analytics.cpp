@@ -7,12 +7,14 @@
 #include "row_set.hpp"
 #include "sql_access.hpp"
 #include "sql_dependencies.hpp"
+#include "sql_indexes.hpp"
 #include "sql_partitions.hpp"
 #include "sql_planner.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_table_meta.hpp"
 #include "statement_context.hpp"
 #include "text_functions.hpp"
+#include "text_search.hpp"
 
 #include <algorithm>
 #include <array>
@@ -349,6 +351,19 @@ Status to_bool(const Value &v, bool &out) {
 
 bool decimal_result(const Expr &expr, const std::vector<CombinedCol> &cols, std::uint8_t &scale);
 
+// The SQL types of the columns, with the languages of full-text indexes
+std::vector<sql::ColumnExtDef> columns_of(const TableSchema &table, const sql_meta::TableExtendedMeta &meta) {
+    auto out = meta.columns;
+    for (const auto &index : meta.composite_indexes) {
+        if (index.kind != sql::IndexKind::FullText) continue;
+        const auto column = std::find_if(table.columns.begin(), table.columns.end(), [&](const auto &c) { return c.name == index.columns.front(); });
+        if (column == table.columns.end()) continue;
+        out.resize(std::max(out.size(), table.columns.size()));
+        out[static_cast<std::size_t>(column - table.columns.begin())].text_language = index.language;
+    }
+    return out;
+}
+
 ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) {
     if (!e) return ColumnType::TEXT;
     switch (e->kind) {
@@ -405,6 +420,7 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
         return ColumnType::INT64;
     case Expr::Kind::FuncCall:
         if (e->func_name == "unhex") return ColumnType::BLOB;
+        if (e->func_name == "text_match") return ColumnType::BOOL;
         if (e->func_name == "count" || e->func_name == "length" || e->func_name == "octet_length" || e->func_name == "char_length" ||
             e->func_name == "instr" || e->func_name == "strpos" || e->func_name == "ascii" ||
             e->func_name == "sign" || e->func_name == "unix_timestamp" || e->func_name == "epoch_seconds") {
@@ -412,7 +428,7 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
         }
         if (e->func_name == "avg" || e->func_name == "sqrt" || e->func_name == "power" ||
             e->func_name == "pow" || e->func_name == "ln" || e->func_name == "log10" ||
-            e->func_name == "log" || e->func_name == "exp" || e->func_name == "pi") {
+            e->func_name == "log" || e->func_name == "exp" || e->func_name == "pi" || e->func_name == "text_rank") {
             return ColumnType::DOUBLE;
         }
         if (e->func_name == "sum" || e->func_name == "min" || e->func_name == "max" ||
@@ -532,6 +548,18 @@ struct EvalScope {
     const std::unordered_map<const Expr *, Value> *win_values = nullptr;
     mutable bool used = false; // A column was read from it
 };
+
+// Of the full-text index of a column, or empty
+std::string text_language(const EvalScope &scope, const Expr &expr) {
+    if (expr.kind != Expr::Kind::ColumnRef) return {};
+    for (const auto *level = &scope; level != nullptr; level = level->outer) {
+        std::size_t column = 0;
+        if (level->cols != nullptr && sql_planner::resolve_combined_column(*level->cols, expr.qualifier, expr.column, column).ok()) {
+            return (*level->cols)[column].ext_def.text_language;
+        }
+    }
+    return {};
+}
 
 // Results of subqueries that no value of the row around them changes
 struct SubqueryResult {
@@ -751,6 +779,25 @@ Status eval_builtin_scalar(QueryContext &qctx,
         st = text::pad(s, target, pad, fn == "lpad", res);
         if (st.ok()) out = std::move(res);
         return st;
+    }
+    if (fn == "text_match" || fn == "text_rank") {
+        if (args.size() < 2U || args.size() > 3U) return error(UGARIT_ERR_INVALID_ARG, fn + " requires a text, what to look for, and optionally a language");
+        if (is_null_val(args[0]) || is_null_val(args[1]) || (args.size() == 3U && is_null_val(args[2]))) { out = std::monostate{}; return Status::Ok(); }
+        const auto language = text_search::find_language(args.size() == 3U ? to_sql_string(args[2]) : "simple");
+        if (!language) return error(UGARIT_ERR_INVALID_ARG, "The language of " + fn + " is simple, english, german or arabic, not " + to_sql_string(args[2]));
+        // The same question for all rows
+        struct Known {
+            std::string text;
+            text_search::Language language = text_search::Language::Simple;
+            text_search::Query query;
+        };
+        static thread_local Known known;
+        auto wanted = to_sql_string(args[1]);
+        if (known.text != wanted || known.language != *language) known = {wanted, *language, text_search::parse(wanted, *language)};
+        const auto places = text_search::find(known.query, to_sql_string(args[0]), *language);
+        if (fn == "text_match") out = text_search::matches(known.query, places);
+        else out = text_search::rank(known.query, places);
+        return Status::Ok();
     }
     if (fn == "repeat") {
         if (args.size() != 2) return error(UGARIT_ERR_INVALID_ARG, "REPEAT requires 2 arguments");
@@ -1653,6 +1700,11 @@ Status eval_expr(QueryContext &qctx,
             if (!st.ok()) return st;
             fargs.push_back(std::move(av));
         }
+        if (fargs.size() == 2U && (expr.func_name == "text_match" || expr.func_name == "text_rank")) {
+            // The index of the column knows its language.
+            const auto language = text_language(scope, *expr.args[0]);
+            if (!language.empty()) fargs.emplace_back(language);
+        }
         bool handled = false;
         auto st = eval_builtin_scalar(qctx, expr.func_name, fargs, handled, out);
         if (!st.ok()) return st;
@@ -1864,7 +1916,7 @@ Status open_table_source(QueryContext &qctx,
     stored.used = true;
     st = sql_meta::load_table_meta(qctx.store, qctx.tx, src.schema.name, stored.meta);
     if (!st.ok()) return st;
-    src.col_exts = stored.meta.columns;
+    src.col_exts = columns_of(src.schema, stored.meta);
     st = qctx.get_storage_kind(src.schema.name, src.kind);
     if (!st.ok()) return st;
     return load_row_security(qctx, src.schema, stored.security);
@@ -2254,20 +2306,25 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             {"column_name", ColumnType::TEXT, false, false},
             {"ordinal_position", ColumnType::INT64, false, false},
             {"is_unique", ColumnType::BOOL, false, false},
+            {"index_type", ColumnType::TEXT, false, false},
+            {"language", ColumnType::TEXT, true, false},
         };
         std::vector<TableSchema> tables;
         auto st = qctx.catalog.list_tables(qctx.tx, &tables);
         if (!st.ok()) return st;
         for (const auto &t : tables) {
-            const auto add = [&](const std::string &name, const std::vector<std::string> &columns, bool unique) {
-                for (std::size_t i = 0; i < columns.size(); ++i)
-                    src.rows.push_back({t.name, name, columns[i], static_cast<std::int64_t>(i + 1U), unique});
+            const auto add = [&](const std::string &name, const std::vector<std::string> &columns, bool unique,
+                                 sql::IndexKind kind = sql::IndexKind::BTree, const std::string &language = {}) {
+                for (std::size_t i = 0; i < columns.size(); ++i) {
+                    src.rows.push_back({t.name, name, columns[i], static_cast<std::int64_t>(i + 1U), unique, std::string(sql_indexes::name_of(kind)),
+                                        language.empty() ? Value{std::monostate{}} : Value{language}});
+                }
             };
             for (const auto &index : t.indexes) add(index.name, index.column_names, index.unique);
             sql_meta::TableExtendedMeta meta;
             st = sql_meta::load_table_meta(qctx.store, qctx.tx, t.name, meta);
             if (!st.ok()) return st;
-            for (const auto &index : meta.composite_indexes) add(index.name, index.columns, index.unique);
+            for (const auto &index : meta.composite_indexes) add(index.name, index.columns, index.unique, index.kind, index.language);
         }
         return Status::Ok();
     }
@@ -4475,8 +4532,9 @@ Status Database::eval_row_check_locked(MvccTransaction &tx,
     if (!st.ok()) return st;
     std::vector<CombinedCol> cols;
     cols.reserve(table.columns.size());
+    const auto exts = columns_of(table, meta);
     for (std::size_t i = 0; i < table.columns.size(); ++i) {
-        sql::ColumnExtDef ext = i < meta.columns.size() ? meta.columns[i] : sql::ColumnExtDef{};
+        sql::ColumnExtDef ext = i < exts.size() ? exts[i] : sql::ColumnExtDef{};
         cols.push_back({table.name.substr(table.name.find('.') + 1U), table.name, table.columns[i], std::move(ext)});
     }
     CteEnv empty_ctes;
@@ -4526,8 +4584,9 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
 
     std::vector<CombinedCol> cols;
     cols.reserve(table.columns.size());
+    const auto exts = columns_of(table, tmeta);
     for (std::size_t i = 0; i < table.columns.size(); ++i) {
-        sql::ColumnExtDef ext = i < tmeta.columns.size() ? tmeta.columns[i] : sql::ColumnExtDef{};
+        sql::ColumnExtDef ext = i < exts.size() ? exts[i] : sql::ColumnExtDef{};
         cols.push_back({table.name.substr(table.name.find('.') + 1U), table.name, table.columns[i], std::move(ext)});
     }
 
@@ -4809,7 +4868,8 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
             }
         }
         for (const auto &change : group) {
-            auto st = update_composite_indexes_locked(tx, table, change.rid, &change.before, nullptr);
+            auto st = update_composite_indexes_locked(tx, table, change.rid, &change.before, nullptr,
+                                                      is_update && change.rid == change.new_rid ? &change.after : nullptr);
             if (!st.ok()) return st;
             if (columnar) continue;
             st = erase_row(change);
@@ -4838,7 +4898,8 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                 auto st = store_row(change);
                 if (!st.ok()) return st;
             }
-            auto st = update_composite_indexes_locked(tx, table, change.new_rid, nullptr, &change.after);
+            auto st = update_composite_indexes_locked(tx, table, change.new_rid, nullptr, &change.after,
+                                                      change.rid == change.new_rid ? &change.before : nullptr);
             if (!st.ok()) return st;
         }
         for (const auto &change : group) {

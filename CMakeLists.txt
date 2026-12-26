@@ -102,6 +102,9 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_binder.cpp
     src/cpp/sql_optimizer.cpp
     src/cpp/sql_planner.cpp
+    src/cpp/sql_indexes.cpp
+    src/cpp/sql_reindex.cpp
+    src/cpp/text_search.cpp
     src/cpp/sql_executor.cpp
     src/cpp/sql_monitor.cpp
     src/cpp/sql_catalog.cpp
@@ -454,7 +457,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_columns_cases encodings same_as_rows_1 same_as_rows_2 same_as_rows_3 skipped_blocks many_deletes older_tables)
     set(audit_partitions_cases same_as_plain_1 same_as_plain_2 same_as_plain_3 same_as_plain_4 storage changes rules older_tables)
     set(audit_memory_cases same_results_1 same_results_2 uses_disk files many_at_once subqueries)
-    set(UGARIT_AUDIT_TESTS critical data access limits log sql backup planner locks storage columns partitions memory)
+    set(audit_indexes_cases dbtest transactions reindex reindex_stopped damaged definitions same_as_plain_1 same_as_plain_2 same_as_plain_3 same_as_plain_4)
+    set(UGARIT_AUDIT_TESTS critical data access limits log sql backup planner locks storage columns partitions memory indexes)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

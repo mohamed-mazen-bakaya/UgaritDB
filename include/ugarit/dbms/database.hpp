@@ -428,7 +428,15 @@ private:
                                                       const framework::TableSchema &table,
                                                       std::string_view rid,
                                                       const std::vector<sql::Value> *old_row,
-                                                      const std::vector<sql::Value> *new_row);
+                                                      const std::vector<sql::Value> *new_row,
+                                                      // The other state of the same row: what is equal stays as it is
+                                                      const std::vector<sql::Value> *other_row = nullptr);
+    framework::Status visit_rows_locked(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                        const std::function<framework::Status(const std::string &rid, const std::vector<sql::Value> &cells)> &visit) const;
+    // Names for storages that nothing uses, not even what is still being removed.
+    framework::Status new_index_storages_locked(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                                const sql_meta::TableExtendedMeta &meta, std::size_t count,
+                                                std::vector<std::string> &out) const;
     framework::Status eval_row_check_locked(framework::MvccTransaction &tx,
                                             const framework::TableSchema &table,
                                             const std::vector<sql::Value> &row,
@@ -512,6 +520,18 @@ private:
     // Runs without a lock on the database, except for moments.
     [[nodiscard]] framework::Status vacuum_statement(const SqlSession &session, const sql::VacuumStmt &vacuum,
                                                      sql::QueryResult &out);
+    [[nodiscard]] framework::Status reindex_statement(const SqlSession &session, const sql::Reindex &reindex, sql::QueryResult &out);
+    // Builds indexes again while others write to the table. Without a name all, or only bitmap indexes.
+    [[nodiscard]] framework::Status rebuild_indexes(const std::string &table_name, const std::optional<std::string> &index,
+                                                    bool only_bitmaps, std::vector<std::string> &names);
+    [[nodiscard]] framework::Status check_indexes(const std::string &table_name, const std::optional<std::string> &index, sql::QueryResult &out);
+    // Alone in the database, and when no transaction uses the table. Commits when work succeeds.
+    [[nodiscard]] framework::Status change_table_alone(const std::string &table_name, const std::function<framework::Status(framework::MvccTransaction &)> &work);
+    // In one step, when nothing else uses the database
+    [[nodiscard]] framework::Status rebuild_bitmaps_locked(const std::string &table_name);
+    // After a REINDEX that did not end: removes what it has built.
+    [[nodiscard]] framework::Status forget_rebuild_locked(framework::MvccTransaction &tx, const std::string &table_name);
+    [[nodiscard]] framework::Status forget_rebuilds_locked();
     [[nodiscard]] DatabaseStats stats_locked() const;
     [[nodiscard]] sql::QueryResult health_locked() const; // SHOW HEALTH and information_schema.health
 

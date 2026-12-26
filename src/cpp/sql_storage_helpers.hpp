@@ -50,6 +50,22 @@ inline std::string key_suffix(const Value &value) {
     return std::get<std::string>(value);
 }
 
+// In an index of a column table. Ends at the first slash, so a text must not contain one.
+inline std::string column_index_value(const Value &value) {
+    const auto *text = std::get_if<std::string>(&value);
+    if (!text) return key_suffix(value);
+    std::string out;
+    for (const char c : *text) {
+        if (c == '/') out += std::string_view("\0s", 2U);
+        else if (c == '\0') out += std::string_view("\0z", 2U);
+        else out.push_back(c);
+    }
+    return out;
+}
+
+// Reads the bytes of a row of a row table.
+bool decode_stored_row(const Bytes &bytes, const framework::TableSchema &table, std::vector<Value> &out);
+
 inline Status read_index_storage(const MvccStore &store, const MvccTransaction &tx,
                                  const framework::TableSchema &table, std::string_view name,
                                  bool &ready, std::string &physical_name) {

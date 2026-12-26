@@ -541,6 +541,20 @@ private:
             if (current_.kind != Kind::End && current_.kind != Kind::Semicolon) vacuum.table = object_name();
             return vacuum;
         }
+        const bool check = current_.kind == Kind::Word && current_.text == "check";
+        if (check || (current_.kind == Kind::Word && current_.text == "reindex")) {
+            (void)take();
+            Reindex work;
+            work.only_check = check;
+            if (accept("index")) {
+                work.index = name();
+                expect("on");
+            } else {
+                expect("table");
+            }
+            work.table = object_name();
+            return work;
+        }
         if (accept("backup")) {
             expect("database");
             expect("to");
@@ -736,14 +750,33 @@ private:
                 auto index = declared_name();
                 expect("on");
                 auto table = object_name();
+                CreateIndex create{std::move(index), std::move(table), {}, unique};
+                const auto using_kind = [&] { // Before or after the columns
+                    if (!accept("using")) return false;
+                    const auto offset = current_.offset;
+                    if (accept("btree")) create.kind = IndexKind::BTree;
+                    else if (accept("hash")) create.kind = IndexKind::Hash;
+                    else if (accept("bitmap")) create.kind = IndexKind::Bitmap;
+                    else if (accept("fulltext")) create.kind = IndexKind::FullText;
+                    else expected("BTREE, HASH, BITMAP or FULLTEXT");
+                    if (unique && create.kind != IndexKind::BTree) throw ParseError{offset, "Only a BTREE index can be UNIQUE"};
+                    return true;
+                };
+                const bool chosen = using_kind();
                 expect(Kind::Left, "'('");
-                std::vector<Name> cols;
                 do {
-                    cols.push_back(name());
+                    create.columns.push_back(name());
                 } while (accept(Kind::Comma));
                 expect(Kind::Right, "')'");
-                Name first_col = cols.front();
-                return CreateIndex{std::move(index), std::move(table), std::move(first_col), unique, std::move(cols)};
+                if (!chosen) (void)using_kind();
+                if (create.kind == IndexKind::FullText) {
+                    create.language = accept("language") ? (current_.kind == Kind::String ? take().text : name().text) : "simple";
+                }
+                if (create.columns.size() > 1U && (create.kind == IndexKind::Bitmap || create.kind == IndexKind::FullText)) {
+                    throw ParseError{create.columns[1].offset, "A BITMAP or FULLTEXT index has one column"};
+                }
+                create.column = create.columns.front();
+                return create;
             }
             auto storage_kind = ugarit::dbms::TableStorageKind::Column;
             if (accept("row")) {
