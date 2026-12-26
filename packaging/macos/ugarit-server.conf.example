@@ -25,3 +25,11 @@ queue = 16
 # Longest run (seconds) and most memory (MiB) of one statement, 0 = no limit
 statement_timeout_seconds = 300
 statement_memory_mb = 1024
+
+# Backups while the server runs: BACKUP DATABASE TO '<folder>'. The key is made once with
+# ugarit-admin backup create-key --out <file>. Without it no backup can be read, so keep a copy elsewhere.
+# backup_key_file = /usr/local/etc/ugarit-dbms/backup.key
+
+# Copies the log to another disk, so that a backup can be restored up to any later moment
+# archive_dir = /var/backups/ugarit-dbms/log
+# archive_interval_seconds = 60

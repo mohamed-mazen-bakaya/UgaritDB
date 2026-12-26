@@ -63,6 +63,37 @@ schema changes, and lifecycle operations take an exclusive lock. WAL commits
 still have a defined durable order. Use a separate transaction for each
 concurrent caller.
 
+## Backups and restore to a point in time
+
+`BACKUP DATABASE TO '<folder>'` makes a backup while the server is in use, for example from `ugarit-cli`. The other
+sessions go on reading and writing. The backup has every row that was confirmed before it started, and its files are
+read back and checked before the statement returns. It needs an administrator, the full path of a folder on the
+server, and a key that is made once:
+
+```bash
+ugarit-admin backup create-key --out <file>
+```
+
+Set `backup_key_file = <file>` in the configuration of the server. Without this file nobody can read the backups,
+so keep a copy in another place.
+
+With `archive_dir = <folder>` the server also copies its log to that folder, best on another disk. Every change is
+there after at most `archive_interval_seconds` (60), and when the server stops. A backup and the archive together give
+back the state of any later moment, such as the second before a table was dropped. The time is in UTC:
+
+```bash
+ugarit-admin backup restore --backup-dir <backup> --archive-dir <archive> --kek-file <file> --data-dir <new folder> --to-time '2026-12-31 11:59:59'
+```
+
+Without `--to-time` or `--to-lsn` the newest archived change is the end. The moment must be at least a second after the
+start of the backup. A log file that is damaged or missing before that moment stops the restore, and the target folder
+is not touched. `backup verify` checks a backup without restoring it. After a restore, make a new backup: the
+restored database starts a new log. If the archive folder cannot be written, `SHOW HEALTH` shows `log_archive` as
+`FAILED`, and the server keeps its log until the copy succeeds or the size limit of the log is reached.
+Embedding applications use `DatabaseConfig::backup_keys`, `archive_dir` and `archive_interval`.
+
+Files of the archive are not deleted automatically. Those from before the oldest backup that you keep can go.
+
 ## D2 SQL front end
 
 The C++20 API in `ugarit/dbms/sql.hpp` parses one statement of up to 1 MiB. The
@@ -347,14 +378,14 @@ command-line tool, and a test-only C++ client.
 ## Framework Consumption
 - **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
-- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v9`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
+- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v10`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
 - **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
 - **CMake integration:** `CMakeLists.txt` builds the Framework with `add_subdirectory(... EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
 - **Installed SDK scope:** Prebuilt installed `find_package()` SDK distribution is deferred to the C17-stable `libugarit.h` package in Release v4.
 
 ## Quick Build
 ```bash
-git clone --branch v9 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
+git clone --branch v10 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
 git clone https://git.intelligent-business-solutions.com/ibs/ugaritdb.git
 cd ugaritdb
 cmake --preset windows-clang-debug

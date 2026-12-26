@@ -284,7 +284,7 @@ if(UGARIT_BUILD_TESTS)
             $<TARGET_FILE:d6_c17_client_e2e>
     )
     set_tests_properties(d6_sdk_cli_e2e_test PROPERTIES TIMEOUT 180)
-    foreach(_case IN ITEMS create load)
+    foreach(_case IN ITEMS create load restore)
         add_test(NAME dbtest_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dbtest.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
@@ -439,7 +439,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_limits_cases text_size statement_time statement_memory unicode_text self_joins)
     set(audit_log_cases checkpoint_by_size checkpoint_by_time log_limit idle_proof)
     set(audit_sql_cases distinct_order insert_calculations binary_values copy_to_client drop_cascade union_and_division search_path deep_cascades)
-    set(UGARIT_AUDIT_TESTS critical data access limits log sql)
+    set(audit_backup_cases online archive archive_away rights)
+    set(UGARIT_AUDIT_TESTS critical data access limits log sql backup)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

@@ -446,6 +446,10 @@ struct VacuumStmt {};
 
 struct ShowHealth {};
 
+struct BackupDatabase {
+    std::string path; // On the server
+};
+
 struct CreateSchema {
     Name name;
 };
@@ -540,7 +544,7 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                PrepareStmt, ExecuteStmt, DeallocateStmt, AnalyzeTable, VacuumStmt, ShowHealth,
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
-                               ChangeSequencePrivilege, SetSearchPath, ShowSearchPath>;
+                               ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {

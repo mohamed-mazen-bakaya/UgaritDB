@@ -12,10 +12,15 @@
 #include <wincrypt.h>
 #include <aclapi.h>
 #include <filesystem>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -75,6 +80,43 @@ bool parse_u64(std::string_view s, std::uint64_t &out) {
     return true;
 }
 
+// 'YYYY-MM-DD HH:MM:SS[.ffffff]' in UTC, as microseconds since 1970
+bool parse_time(std::string_view s, std::uint64_t &out) {
+    if (s.ends_with('Z')) s.remove_suffix(1);
+    if (s.size() < 19U || s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':') return false;
+    std::uint64_t part[6] = {};
+    const std::size_t at[6] = {0, 5, 8, 11, 14, 17};
+    for (std::size_t i = 0; i < 6U; ++i) {
+        if (!parse_u64(s.substr(at[i], i == 0U ? 4U : 2U), part[i])) return false;
+    }
+    std::uint64_t micros = 0;
+    if (s.size() > 19U) {
+        std::string digits(s.substr(20));
+        if (s[19] != '.' || digits.empty() || digits.size() > 6U) return false;
+        digits.resize(6U, '0');
+        if (!parse_u64(digits, micros)) return false;
+    }
+    const std::chrono::year_month_day day{std::chrono::year(static_cast<int>(part[0])),
+                                          std::chrono::month(static_cast<unsigned>(part[1])),
+                                          std::chrono::day(static_cast<unsigned>(part[2]))};
+    if (part[0] < 1970U || !day.ok() || part[3] > 23U || part[4] > 59U || part[5] > 59U) return false;
+    const auto days = static_cast<std::uint64_t>(std::chrono::sys_days(day).time_since_epoch().count());
+    out = (((days * 24U + part[3]) * 60U + part[4]) * 60U + part[5]) * 1000000U + micros;
+    return true;
+}
+
+std::string time_text(std::uint64_t micros) {
+    const auto days = std::chrono::sys_days(std::chrono::days(static_cast<int>(micros / 86400000000U)));
+    const std::chrono::year_month_day day(days);
+    const auto rest = micros % 86400000000U;
+    char text[40];
+    (void)std::snprintf(text, sizeof(text), "%04d-%02u-%02uT%02u:%02u:%02u.%06uZ", static_cast<int>(day.year()),
+                        static_cast<unsigned>(day.month()), static_cast<unsigned>(day.day()),
+                        static_cast<unsigned>(rest / 3600000000U), static_cast<unsigned>(rest / 60000000U % 60U),
+                        static_cast<unsigned>(rest / 1000000U % 60U), static_cast<unsigned>(rest % 1000000U));
+    return text;
+}
+
 int fail_status(const fw::Status &st) {
     std::cerr << "ERROR code=" << st.code
               << " detail=" << static_cast<int>(st.detail)
@@ -131,9 +173,13 @@ int usage() {
         << "  checkpoint --data-dir <dir> [--no-sweep] [--keystore-mode ...]\n"
         << "  rotate-wal-key --data-dir <dir> [--keystore-mode ...]\n"
         << "  backup create --data-dir <dir> --backup-dir <dir> --kek-file <path> --kek-id <id> [--keystore-mode ...]\n"
-        << "  backup restore --backup-dir <dir> --data-dir <dir> --kek-file <path> [--discard-previous] [--grace-seconds N] [--max-quarantine-bytes N] [--keystore-mode ...]\n"
+        << "  backup create-key --out <new file>   (the key that protects backups; keep a copy in a safe place)\n"
+        << "  backup verify --backup-dir <dir> --kek-file <path>\n"
+        << "  backup restore --backup-dir <dir> --data-dir <dir> --kek-file <path> [--archive-dir <dir>] [--to-time 'YYYY-MM-DD HH:MM:SS[.ffffff]' | --to-lsn N]\n"
+        << "    [--discard-previous] [--grace-seconds N] [--max-quarantine-bytes N] [--keystore-mode ...]\n"
+        << "    (with the log archive up to the newest change, or up to a moment in UTC or a log position)\n"
         << "  backup list-keks --backup-dir <dir>\n"
-        << "  backup rewrap-kek --backup-dir <dir> --old-kek-file <path> --new-kek-file <path> --new-kek-id <id>\n"
+        << "  backup rewrap-kek --backup-dir <dir> --old-kek-file <path> --new-kek-file <path> --new-kek-id <id> [--archive-dir <dir>]\n"
         << "  quarantine list --data-dir <dir>\n"
         << "  quarantine segment --data-dir <dir> --segment <name> [--grace-seconds N]\n"
         << "  quarantine purge --data-dir <dir> [--now-epoch N]\n"
@@ -235,6 +281,34 @@ bool write_dpapi_secret_file(const std::string &out_path, const std::string &sec
 }
 #endif
 
+// 32 random bytes in a new file that only its owner can read
+bool write_key_file(const std::string &path) {
+    std::array<std::uint8_t, 32> key{};
+    if (ugarit_crypto_random_bytes(key.data(), key.size()) != UGARIT_OK) return false;
+    bool good = false;
+#ifdef _WIN32
+    const std::wstring name = std::filesystem::path(path).wstring();
+    const HANDLE file = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        good = apply_owner_only_dacl(name) &&
+               WriteFile(file, key.data(), static_cast<DWORD>(key.size()), &written, nullptr) && written == key.size() &&
+               FlushFileBuffers(file);
+        CloseHandle(file);
+        if (!good) DeleteFileW(name.c_str());
+    }
+#else
+    const int file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (file >= 0) {
+        good = ::write(file, key.data(), key.size()) == static_cast<ssize_t>(key.size()) && ::fsync(file) == 0;
+        good = ::close(file) == 0 && good;
+        if (!good) (void)::unlink(path.c_str());
+    }
+#endif
+    ugarit_crypto_cleanse(key.data(), key.size());
+    return good;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -249,6 +323,9 @@ int main(int argc, char **argv) {
 
     std::string data_dir;
     std::string backup_dir;
+    std::string archive_dir;
+    std::string to_time;
+    std::string to_lsn;
     std::string kek_file;
     std::string old_kek_file;
     std::string new_kek_file;
@@ -279,6 +356,9 @@ int main(int argc, char **argv) {
         };
         if (arg == "--data-dir") { if (!need_val(data_dir)) return usage(); }
         else if (arg == "--backup-dir") { if (!need_val(backup_dir)) return usage(); }
+        else if (arg == "--archive-dir") { if (!need_val(archive_dir)) return usage(); }
+        else if (arg == "--to-time") { if (!need_val(to_time)) return usage(); }
+        else if (arg == "--to-lsn") { if (!need_val(to_lsn)) return usage(); }
         else if (arg == "--kek-file") { if (!need_val(kek_file)) return usage(); }
         else if (arg == "--old-kek-file") { if (!need_val(old_kek_file)) return usage(); }
         else if (arg == "--new-kek-file") { if (!need_val(new_kek_file)) return usage(); }
@@ -455,6 +535,28 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (cmd == "backup create-key") {
+        if (out_file.empty()) return usage();
+        if (!write_key_file(out_file)) {
+            std::cerr << "ERROR: cannot create the new file " << out_file << '\n';
+            return 1;
+        }
+        std::cout << "CREATE_KEY OK path=" << out_file << '\n';
+        return 0;
+    }
+
+    if (cmd == "backup verify") {
+        if (backup_dir.empty() || kek_file.empty()) return usage();
+        fw::HostFileSystem fs;
+        fw::KekFileKeyProvider kek(kek_file);
+        fw::BackupManifest manifest{};
+        const auto st = fw::BackupStore::verify(fs, backup_dir, &kek, &manifest);
+        if (!st.ok()) return fail_status(st);
+        std::cout << "VERIFY OK checkpoint_lsn=" << manifest.checkpoint_lsn << " last_lsn=" << manifest.last_durable_lsn
+                  << " segments=" << manifest.segments.size() << " created=" << time_text(manifest.created_epoch_s * 1000000U) << '\n';
+        return 0;
+    }
+
     if (cmd == "backup restore") {
         if (data_dir.empty() || backup_dir.empty() || kek_file.empty()) return usage();
         fw::HostFileSystem fs;
@@ -465,13 +567,30 @@ int main(int argc, char **argv) {
         opts.max_quarantine_bytes = max_quarantine_bytes;
         opts.discard_previous = discard_previous;
         opts.keystore_protection = ks_mode;
+        opts.archive_dir = archive_dir;
+        std::uint64_t target = 0;
+        if (!to_time.empty() && !to_lsn.empty()) return usage();
+        if (!to_time.empty()) {
+            if (!parse_time(to_time, target)) {
+                std::cerr << "ERROR: --to-time needs a moment in UTC, such as '2026-12-31 23:59:59'\n";
+                return 2;
+            }
+            opts.target_time_us = target;
+        }
+        if (!to_lsn.empty()) {
+            if (!parse_u64(to_lsn, target)) return usage();
+            opts.target_lsn = target;
+        }
         fw::RestoreResult res{};
         auto st = Database::restore_from_backup(&fs, backup_dir, data_dir, &kek, opts, &res);
         if (!st.ok()) return fail_status(st);
         std::cout << "RESTORE OK new_generation_id=" << res.new_generation_id
                   << " checkpoint_lsn=" << res.checkpoint_lsn
                   << " restored_segments=" << res.restored_segments
-                  << " quarantined_bytes=" << res.quarantined_bytes << '\n';
+                  << " quarantined_bytes=" << res.quarantined_bytes
+                  << " last_lsn=" << res.last_lsn;
+        if (res.last_commit_us != 0U) std::cout << " last_change=" << time_text(res.last_commit_us);
+        std::cout << '\n';
         return 0;
     }
 
@@ -492,7 +611,18 @@ int main(int argc, char **argv) {
         fw::HostFileSystem fs;
         fw::KekFileKeyProvider old_kek(old_kek_file);
         fw::KekFileKeyProvider new_kek(new_kek_file);
-        auto st = fw::BackupStore::rewrap_kek(fs, backup_dir, &old_kek, &new_kek, new_kek_id);
+        fw::Status st = fw::Status::Ok();
+        if (!archive_dir.empty()) {
+            // The backup is changed last, so that this can be repeated after a failure.
+            fw::BackupManifest manifest{};
+            st = fw::BackupStore::load_backup_manifest(fs, backup_dir, &manifest);
+            if (st.ok()) {
+                st = fw::BackupStore::rewrap_archive(fs, fw::BackupStore::archive_folder(archive_dir, manifest.db_uuid),
+                                                     &old_kek, &new_kek, new_kek_id);
+            }
+            if (!st.ok()) return fail_status(st);
+        }
+        st = fw::BackupStore::rewrap_kek(fs, backup_dir, &old_kek, &new_kek, new_kek_id);
         if (!st.ok()) return fail_status(st);
         std::cout << "REWRAP_KEK OK new_kek_id=" << new_kek_id << '\n';
         return 0;

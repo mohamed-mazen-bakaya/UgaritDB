@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Creates DBTEST, the sample database, with the shipped programs and checks what is in it."""
 
+import datetime
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from test_audit_server import ADMIN, Server
@@ -64,10 +66,47 @@ def load(programs, root):
         check(server)
 
 
+def restore(programs, root):
+    """A table is dropped by mistake. The backup and the archive of the log bring back the second before."""
+    admin = programs[0]
+    key, backup, archive, data = root / "backup.key", root / "backup", root / "archive", root / "dbtest"
+    run_cmd([admin, "backup", "create-key", "--out", str(key)])
+    assert run_cmd([admin, "backup", "create-key", "--out", str(key)], check=False).returncode != 0  # Never replaced
+    run_cmd([admin, "create-dbtest", "--data-dir", str(data), "--admin-user", "operator", "--admin-password-stdin",
+             "--keystore-mode", "file0600"], stdin_text=ADMIN + "\n")
+    settings = (f"backup_key_file = {key}", f"archive_dir = {archive}", "archive_interval_seconds = 1")
+    with Server(programs, root, "dbtest", *settings, fresh=False) as server:
+        server.run(f"BACKUP DATABASE TO '{backup}'")
+        assert "VERIFY OK" in run_cmd([admin, "backup", "verify", "--backup-dir", str(backup), "--kek-file", str(key)]).stdout
+        time.sleep(1.1)
+        server.run("INSERT INTO sales.customers (id, name, email, country, city, created_at) "
+                   "VALUES (900, 'Late customer', 'late@example.com', 'Germany', 'Berlin', '2026-01-01 00:00:00')")
+        time.sleep(0.05)
+        before = datetime.datetime.now(datetime.timezone.utc)
+        time.sleep(0.05)
+        server.run("DROP TABLE sales.order_items CASCADE")
+        assert server.run("SELECT COUNT(*) FROM sales.order_items", check=False).returncode == 1
+        time.sleep(2.5)  # The archive has the change without a command, while the server runs.
+        command = [admin, "backup", "restore", "--backup-dir", str(backup), "--kek-file", str(key), "--archive-dir", str(archive),
+                   "--keystore-mode", "file0600"]
+        result = run_cmd([*command, "--data-dir", str(root / "restored"), "--to-time", before.strftime("%Y-%m-%d %H:%M:%S.%f")])
+        assert "RESTORE OK" in result.stdout and " last_change=20" in result.stdout, result.stdout
+        run_cmd([*command, "--data-dir", str(root / "newest")])
+        for wrong in ("2020-01-01 00:00:00", "2026-13-01 00:00:00", "yesterday"):
+            assert run_cmd([*command, "--data-dir", str(root / "wrong"), "--to-time", wrong], check=False).returncode != 0, wrong
+    with Server(programs, root, "restored", fresh=False) as server:
+        assert "Late customer" in server.run("SELECT name FROM sales.customers WHERE id = 900").stdout
+        server.run("DELETE FROM sales.customers WHERE id = 900")
+        check(server)
+    with Server(programs, root, "newest", fresh=False) as server:
+        assert "Late customer" in server.run("SELECT name FROM sales.customers WHERE id = 900").stdout
+        assert server.run("SELECT COUNT(*) FROM sales.order_items", check=False).returncode == 1
+
+
 REVENUE = "1232754.00"
 
 if __name__ == "__main__":
-    case = {"create": create, "load": load}[sys.argv[1]]
+    case = {"create": create, "load": load, "restore": restore}[sys.argv[1]]
     with tempfile.TemporaryDirectory() as folder:
         case(sys.argv[2:5], Path(folder))
     print(f"dbtest {sys.argv[1]} PASSED")

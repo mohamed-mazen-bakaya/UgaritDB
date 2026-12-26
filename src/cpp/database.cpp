@@ -28,6 +28,17 @@ std::uint64_t resolve_epoch_s(std::uint64_t now_epoch_s) noexcept {
     return secs > 0 ? static_cast<std::uint64_t>(secs) : 1ULL;
 }
 
+// A backup or an archive in the data folder would mix with the files of the database.
+bool is_inside(const std::string &path, const std::string &folder) {
+    std::error_code failed;
+    const auto a = std::filesystem::weakly_canonical(std::filesystem::path(path), failed);
+    if (failed) return false;
+    const auto b = std::filesystem::weakly_canonical(std::filesystem::path(folder), failed);
+    if (failed) return false;
+    const auto relative = a.lexically_relative(b);
+    return !relative.empty() && *relative.begin() != "..";
+}
+
 class LeaseGuard {
 public:
     LeaseGuard(framework::CheckpointLeaseManager *mgr, std::uint64_t lease_id) noexcept
@@ -153,6 +164,11 @@ framework::Status Database::open(
             "DatabaseConfig::data_dir must not be empty");
     }
 
+    if (!cfg.archive_dir.empty() && (!cfg.backup_keys || cfg.backup_key_id.empty() || is_inside(cfg.archive_dir, cfg.data_dir))) {
+        return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE,
+                                        "The log archive needs a backup key and a folder outside of the data folder");
+    }
+
     if (cfg.filesystem != nullptr) {
         owned_fs_.reset();
         fs_ = cfg.filesystem;
@@ -262,8 +278,20 @@ framework::Status Database::open(
     reclamation_status_ = UGARIT_OK;
     checkpoint_status_ = UGARIT_OK;
     automatic_checkpoints_ = 0;
-    measure_log();
-    if (reclaims_ || checkpoints_) {
+    backup_keys_ = cfg.backup_keys;
+    backup_key_id_ = cfg.backup_key_id;
+    archive_dir_ = cfg.archive_dir;
+    archive_interval_ = cfg.archive_interval;
+    archived_segment_ = 0;
+    archived_lsn_ = 0;
+    archive_status_ = UGARIT_OK;
+    last_seal_ = std::chrono::steady_clock::now();
+    {
+        const std::lock_guard sizes(log_sizes_mu_);
+        log_sizes_.clear();
+    }
+    (void)measure_log();
+    if (reclaims_ || checkpoints_ || !archive_dir_.empty()) {
         try {
             maintenance_worker_ = std::jthread([this](std::stop_token stop) { run_maintenance(stop); });
         } catch (const std::system_error &) {
@@ -291,6 +319,7 @@ struct Database::Maintenance {
     Clock::time_point next_check = Clock::now();
     Clock::time_point last_checkpoint = Clock::now();
     Clock::time_point not_before = Clock::now(); // Of the next try
+    Clock::time_point next_archive = Clock::now();
     Clock::duration last_duration{};
     std::uint64_t checkpoint_lsn = 0; // Last record when the checkpoint ended
     std::uint64_t seen_lsn = 0;
@@ -321,13 +350,21 @@ void Database::run_maintenance(std::stop_token stop) {
         }
         if (Maintenance::Clock::now() < state.next_check) continue;
         state.next_check = Maintenance::Clock::now() + std::min<Maintenance::Clock::duration>(std::chrono::seconds(1), checkpoint_interval_);
+        if (!archive_dir_.empty() && Maintenance::Clock::now() >= state.next_archive) {
+            const std::unique_lock backup(backup_mu_, std::try_to_lock);
+            if (backup.owns_lock()) {
+                archive_log_locked(false);
+                // A folder that is away for a moment is not asked all the time.
+                if (archive_status_ != UGARIT_OK) state.next_archive = Maintenance::Clock::now() + std::chrono::seconds(10);
+            }
+        }
         maintain_log(state, stop);
     }
 }
 
 void Database::maintain_log(Maintenance &state, std::stop_token stop) {
     if (wal_->is_poisoned()) return;
-    measure_log();
+    const std::uint64_t log_bytes = measure_log();
     const auto now = Maintenance::Clock::now();
     const auto last_lsn = wal_->last_lsn();
     if (last_lsn != state.seen_lsn) {
@@ -342,12 +379,14 @@ void Database::maintain_log(Maintenance &state, std::stop_token stop) {
     }
     if (!checkpoints_ || last_lsn <= state.checkpoint_lsn || now < state.not_before) return;
 
-    const std::uint64_t log_bytes = log_bytes_;
     const bool large = log_bytes >= checkpoint_log_bytes_;
     // Checkpoints by time use at most a twentieth of the time.
     const auto interval = std::max<Maintenance::Clock::duration>(checkpoint_interval_, 20 * state.last_duration);
     if (!large && now - state.last_checkpoint < interval) return;
 
+    // A checkpoint removes files that a backup may be copying.
+    const std::unique_lock backup(backup_mu_, std::try_to_lock);
+    if (!backup.owns_lock()) return;
     // Wait for the running statements, longer when the log is much too large.
     const std::lock_guard gate(gate_);
     std::unique_lock lock(lifecycle_mu_, std::defer_lock);
@@ -374,12 +413,70 @@ void Database::maintain_log(Maintenance &state, std::stop_token stop) {
     state.checkpoint_lsn = wal_->last_lsn();
 }
 
-void Database::measure_log() {
-    // Whole segments that the checkpoint does not cover. The one that grows is not counted.
+std::uint64_t Database::measure_log() {
+    // Whole segments that the checkpoint does not cover, or that are not archived.
+    // The one that grows is not counted.
     const auto manifest = wal_->manifest();
-    const auto newer = std::count_if(manifest.sealed_segments.begin(), manifest.sealed_segments.end(),
-                                     [&](const auto &segment) { return segment.end_lsn > manifest.checkpoint_lsn; });
-    log_bytes_ = static_cast<std::uint64_t>(newer) * wal_config_.wal_segment_size_bytes;
+    const std::lock_guard lock(log_sizes_mu_);
+    std::map<std::uint64_t, std::uint64_t> sizes;
+    std::uint64_t uncovered = 0, needed = 0;
+    for (const auto &segment : manifest.sealed_segments) {
+        const bool open = segment.end_lsn > manifest.checkpoint_lsn;
+        if (!open && (archive_dir_.empty() || segment.seg_num <= archived_segment_)) continue;
+        std::uint64_t size = wal_config_.wal_segment_size_bytes;
+        if (const auto known = log_sizes_.find(segment.seg_num); known != log_sizes_.end()) {
+            size = known->second;
+        } else {
+            std::unique_ptr<framework::FileHandle> file;
+            const auto name = framework::WalEngine::format_segment_filename(manifest.generation_id, segment.seg_num);
+            if (fs_->open(data_dir_ + "/" + name, framework::OpenOptions{.read = true}, &file).ok()) {
+                (void)file->file_size(&size);
+                (void)file->close();
+            } else if (!open) {
+                size = 0; // Removed before there was an archive
+            }
+        }
+        sizes[segment.seg_num] = size;
+        needed += size;
+        if (open) uncovered += size;
+    }
+    log_sizes_ = std::move(sizes);
+    log_bytes_ = needed;
+    return uncovered;
+}
+
+void Database::archive_log_locked(bool now) {
+    if (archive_dir_.empty() || wal_->is_poisoned()) return;
+    const auto time = std::chrono::steady_clock::now();
+    auto manifest = wal_->manifest();
+    const std::uint64_t sealed = manifest.sealed_segments.empty() ? manifest.checkpoint_lsn : manifest.sealed_segments.back().end_lsn;
+    if (wal_->last_lsn() <= sealed) {
+        last_seal_ = time;
+    } else if (now || time - last_seal_ >= archive_interval_) {
+        const auto status = wal_->seal_active_segment();
+        if (!status.ok()) {
+            archive_status_ = status.code;
+            return;
+        }
+        last_seal_ = time;
+        manifest = wal_->manifest();
+    }
+    for (const auto &segment : manifest.sealed_segments) {
+        if (segment.seg_num <= archived_segment_) continue;
+        const auto name = framework::WalEngine::format_segment_filename(manifest.generation_id, segment.seg_num);
+        bool present = true;
+        auto status = fs_->exists(data_dir_ + "/" + name, &present);
+        // Checkpoints removed older files while there was no archive.
+        if (status.ok() && (present || segment.end_lsn > manifest.checkpoint_lsn)) {
+            status = framework::BackupStore::archive_segment(*fs_, data_dir_, archive_dir_, *ks_, backup_keys_.get(),
+                                                             backup_key_id_, manifest, segment);
+        }
+        archive_status_ = status.code;
+        if (!status.ok()) return;
+        archived_segment_ = segment.seg_num;
+        archived_lsn_ = segment.end_lsn;
+    }
+    archive_status_ = UGARIT_OK;
 }
 
 framework::Status Database::remove_old_log_locked() {
@@ -395,21 +492,29 @@ framework::Status Database::remove_old_log_locked() {
     std::sort(segments.begin(), segments.end(), [](const auto &a, const auto &b) { return a.seg_num < b.seg_num; });
     segments.pop_back();
     bool removed = false;
+    std::uint64_t last = 0;
     for (const auto &segment : segments) {
         if (segment.end_lsn > manifest.checkpoint_lsn) break;
+        if (!archive_dir_.empty() && segment.seg_num > archived_segment_) break;
+        last = segment.seg_num;
         const auto name = framework::WalEngine::format_segment_filename(manifest.generation_id, segment.seg_num);
         if (!present.contains(name)) continue;
         status = fs_->remove_file(data_dir_ + "/" + name);
         if (!status.ok()) return status;
         removed = true;
     }
-    return removed ? fs_->sync_dir(data_dir_) : framework::Status::Ok();
+    if (removed) {
+        status = fs_->sync_dir(data_dir_);
+        if (!status.ok()) return status;
+    }
+    return last == 0U ? framework::Status::Ok() : wal_->forget_sealed_segments(last);
 }
 
 framework::Status Database::checkpoint(
     CheckpointResult *out_result,
     std::uint64_t now_epoch_s,
     bool sweep_after) {
+    const std::lock_guard backup(backup_mu_);
     const std::lock_guard lock(lifecycle_mu_);
     return checkpoint_locked(out_result, now_epoch_s, sweep_after);
 }
@@ -457,7 +562,7 @@ framework::Status Database::checkpoint_locked(
         return st;
     }
 
-    measure_log();
+    (void)measure_log();
     framework::OrphanSweepResult sweep_res{};
     if (sweep_after) {
         st = framework::CheckpointStore::sweep_orphans(
@@ -508,7 +613,9 @@ framework::Status Database::create_backup(
     const std::string &kek_id,
     const framework::BackupOptions &opts,
     framework::BackupManifest *out_manifest) {
-    std::lock_guard lk(lifecycle_mu_);
+    // Keeps the files in place. Statements go on, and only wait while a file of the log is closed.
+    const std::lock_guard backup(backup_mu_);
+    std::shared_lock lk(lifecycle_mu_);
     if (!open_ || !wal_ || !ks_) {
         return framework::Status::Error(
             UGARIT_ERR_INVALID_ARG,
@@ -527,6 +634,13 @@ framework::Status Database::create_backup(
             framework::StatusDetail::KEK_UNAVAILABLE,
             "Backup KEK provider is unavailable");
     }
+    if (is_inside(backup_dir, data_dir_)) {
+        return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE,
+                                        "The backup needs a folder outside of the data folder");
+    }
+    lk.unlock(); // Closing needs backup_mu_ too.
+    framework::BackupOptions options = opts;
+    options.now_epoch_s = resolve_epoch_s(opts.now_epoch_s);
 
     const framework::Manifest m = wal_->manifest();
     std::uint64_t acquired_lease_id = 0;
@@ -549,7 +663,7 @@ framework::Status Database::create_backup(
     }
     LeaseGuard lease_guard(&leases_, acquired_lease_id);
 
-    return framework::BackupStore::create_backup(
+    const auto status = framework::BackupStore::create_backup(
         *fs_,
         wal_.get(),
         data_dir_,
@@ -557,11 +671,13 @@ framework::Status Database::create_backup(
         *ks_,
         kek_provider,
         kek_id,
-        opts,
+        options,
         out_manifest);
+    return status.ok() ? framework::BackupStore::verify(*fs_, backup_dir, kek_provider, nullptr) : status;
 }
 
 framework::Status Database::rotate_wal_key(std::uint32_t *out_new_key_id) {
+    const std::lock_guard backup(backup_mu_);
     std::lock_guard lk(lifecycle_mu_);
     if (!open_ || !wal_) {
         return framework::Status::Error(
@@ -609,6 +725,7 @@ void Database::abort_transaction(framework::MvccTransaction &tx) {
 }
 
 framework::Status Database::close() {
+    const std::lock_guard backup(backup_mu_);
     std::lock_guard lk(lifecycle_mu_);
     if (!open_) {
         return framework::Status::Ok();
@@ -617,6 +734,8 @@ framework::Status Database::close() {
         return framework::Status::Error(UGARIT_ERR_WRITE_BUSY, framework::StatusDetail::NONE,
                                         "Finish active transactions before closing the database");
     }
+    // What cannot be copied now is copied after the next start.
+    archive_log_locked(true);
     if (store_) {
         store_->attach_wal(nullptr);
     }
@@ -658,6 +777,10 @@ sql::QueryResult Database::health_locked() const {
         "last_lsn=" + std::to_string(state.last_lsn) + " log_bytes=" + std::to_string(state.log_bytes));
     add("checkpoints", state.checkpoint_status == UGARIT_OK ? "OK" : "FAILED",
         "automatic=" + std::to_string(state.automatic_checkpoints));
+    if (state.archives_log) {
+        add("log_archive", state.archive_status == UGARIT_OK ? "OK" : "FAILED",
+            "archived_lsn=" + std::to_string(state.archived_lsn));
+    }
     add("query_engine", "OK", "queries_total=" + std::to_string(queries.queries_total) +
                                   " cache_hits=" + std::to_string(queries.plan_cache_hits));
     return out;
@@ -683,6 +806,9 @@ DatabaseStats Database::stats_locked() const {
     out.reclamation_status = reclamation_status_;
     out.checkpoint_status = checkpoint_status_;
     out.automatic_checkpoints = automatic_checkpoints_;
+    out.archives_log = !archive_dir_.empty();
+    out.archive_status = archive_status_;
+    out.archived_lsn = archived_lsn_;
     out.log_bytes = log_bytes_;
     out.max_log_bytes = max_log_bytes_;
     return out;

@@ -84,6 +84,10 @@ struct ServerOptions {
     std::uint32_t queue_cap = 16;
     std::uint32_t statement_timeout_s = 300;
     std::uint32_t statement_memory_mb = 1024;
+    std::string backup_key_file;
+    std::string backup_key_id = "backup";
+    std::string archive_dir;
+    std::uint32_t archive_interval_s = 60;
     fw::KeyStoreProtection ks_mode = fw::KeyStoreProtection::AUTO;
     ClientCertificateMode cert_mode = ClientCertificateMode::none;
 };
@@ -177,6 +181,15 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "admin_password_dpapi_file") opts.dpapi_pw_file = std::string(val);
         else if (key == "admin_password_file") opts.pw_file = std::string(val);
         else if (key == "service_name") opts.service_name = std::string(val);
+        else if (key == "backup_key_file") opts.backup_key_file = std::string(val);
+        else if (key == "backup_key_id") opts.backup_key_id = std::string(val);
+        else if (key == "archive_dir") opts.archive_dir = std::string(val);
+        else if (key == "archive_interval_seconds") {
+            if (!parse_u32(val, opts.archive_interval_s) || opts.archive_interval_s == 0U) {
+                std::cerr << "ERROR: invalid archive_interval_seconds in config line " << line_no << '\n';
+                return false;
+            }
+        }
         else if (key == "port") {
             if (!parse_u32(val, opts.port) || opts.port > UINT16_MAX) {
                 std::cerr << "ERROR: invalid port in config line " << line_no << '\n';
@@ -350,6 +363,8 @@ int usage() {
         << "  --queue <n>                     Most clients that log in or wait for a session (default: 16)\n"
         << "  --statement-timeout-seconds <n> Longest run of one statement (default: 300, 0 = no limit)\n"
         << "  --statement-memory-mb <n>       Most memory for the rows of one statement (default: 1024, 0 = no limit)\n"
+        << "  --backup-key-file <path>        Key for BACKUP DATABASE, from ugarit-admin backup create-key\n"
+        << "  --archive-dir <dir>             Copy the log here, for restores to a point in time (needs a backup key)\n"
         << "  --keystore-mode auto|dpapi|file0600\n"
         << "  --admin-password-file <path>    Read mode-0600 owner-only admin password file (POSIX/systemd)\n"
         << "  --admin-password-dpapi-file <p> Read DPAPI-encrypted admin password file (Windows)\n"
@@ -398,6 +413,20 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     db_cfg.keystore_protection = opts.ks_mode;
     db_cfg.statement_timeout = std::chrono::seconds(opts.statement_timeout_s);
     db_cfg.max_statement_memory_bytes = static_cast<std::size_t>(opts.statement_memory_mb) * 1024U * 1024U;
+    if (!opts.backup_key_file.empty()) {
+        auto keys = std::make_shared<fw::KekFileKeyProvider>(opts.backup_key_file, opts.data_dir);
+        // A key that cannot be read is noticed now and not when the backup is needed.
+        std::vector<std::uint8_t> wrapped;
+        const auto readable = keys->wrap_key(opts.backup_key_id, std::vector<std::uint8_t>(32U), &wrapped);
+        if (!readable.ok()) {
+            std::cerr << "ERROR: backup_key_file: " << readable.message << '\n';
+            return 1;
+        }
+        db_cfg.backup_keys = std::move(keys);
+        db_cfg.backup_key_id = opts.backup_key_id;
+    }
+    db_cfg.archive_dir = opts.archive_dir;
+    db_cfg.archive_interval = std::chrono::seconds(opts.archive_interval_s);
     Database db;
     auto st = db.open(db_cfg);
     if (!st.ok()) {
@@ -583,6 +612,10 @@ int main(int argc, char **argv) {
         } else if (arg == "--statement-memory-mb") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, opts.statement_memory_mb)) return usage();
+        } else if (arg == "--backup-key-file") {
+            if (!need_val(opts.backup_key_file)) return usage();
+        } else if (arg == "--archive-dir") {
+            if (!need_val(opts.archive_dir)) return usage();
         } else if (arg == "--keystore-mode") {
             std::string tmp;
             if (!need_val(tmp) || !parse_protection(tmp, opts.ks_mode)) return usage();

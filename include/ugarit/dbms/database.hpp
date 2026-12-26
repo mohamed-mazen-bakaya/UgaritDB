@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -68,6 +69,14 @@ struct DatabaseConfig {
     // Statements that write fail while the log is larger. 0 = the smaller of 32 GiB
     // and a quarter of the disk. Used unless wal_config sets a limit of its own.
     std::uint64_t max_log_bytes = 0U;
+    // The keys of backups and of the log archive are wrapped by this provider.
+    // BACKUP DATABASE and the archive need it.
+    std::shared_ptr<framework::KeyProvider> backup_keys;
+    std::string backup_key_id = "backup";
+    // Copies the log here, at the latest this long after a change, so that a backup
+    // can be restored up to any later moment. Empty = no archive.
+    std::string archive_dir;
+    std::chrono::milliseconds archive_interval{std::chrono::minutes{1}};
     std::size_t provisioning_queue_capacity = 16;
     std::uint64_t slow_query_threshold_ms = 100U;
     std::size_t max_query_rows = 0U; // 0 = unlimited (Resource Governor)
@@ -107,7 +116,10 @@ struct DatabaseStats {
     ugarit_status_t reclamation_status = UGARIT_OK;
     ugarit_status_t checkpoint_status = UGARIT_OK; // Of the last automatic checkpoint
     std::uint64_t automatic_checkpoints = 0;
-    std::uint64_t log_bytes = 0;     // Size of the log in whole segments
+    bool archives_log = false;
+    ugarit_status_t archive_status = UGARIT_OK; // Of the last copy to the archive
+    std::uint64_t archived_lsn = 0;             // All log up to here is in the archive
+    std::uint64_t log_bytes = 0;     // Size of the finished log files that are still needed
     std::uint64_t max_log_bytes = 0; // 0 = left to wal_config
 };
 
@@ -156,6 +168,7 @@ public:
         std::uint64_t now_epoch_s,
         framework::OrphanSweepResult *out_result);
 
+    // Other sessions go on reading and writing. The files are checked after writing.
     [[nodiscard]] framework::Status create_backup(
         const std::string &backup_dir,
         framework::KeyProvider *kek_provider,
@@ -421,7 +434,10 @@ private:
                                                       bool sweep_after);
     // Deletes the parts of the log that the last checkpoint covers.
     [[nodiscard]] framework::Status remove_old_log_locked();
-    void measure_log();
+    std::uint64_t measure_log(); // Returns the part that a checkpoint would make superfluous
+    void archive_log_locked(bool now); // Needs backup_mu_
+    [[nodiscard]] framework::Status backup_statement(const SqlSession &session, const sql::BackupDatabase &backup,
+                                                     sql::QueryResult &out);
     [[nodiscard]] DatabaseStats stats_locked() const;
     [[nodiscard]] sql::QueryResult health_locked() const; // SHOW HEALTH and information_schema.health
 
@@ -429,6 +445,9 @@ private:
     void run_maintenance(std::stop_token stop);
     void maintain_log(Maintenance &state, std::stop_token stop);
 
+    // Held while files of the log and of checkpoints are copied, and to remove
+    // them, to rotate keys and to close. Locked before lifecycle_mu_.
+    std::mutex backup_mu_;
     mutable std::shared_mutex lifecycle_mu_;
     // Statements pass through before they lock lifecycle_mu_. Whoever holds it
     // gets the exclusive lock once the running statements end.
@@ -451,6 +470,16 @@ private:
     std::atomic<ugarit_status_t> checkpoint_status_{UGARIT_OK};
     std::atomic<std::uint64_t> automatic_checkpoints_{0};
     std::atomic<std::uint64_t> log_bytes_{0}; // Kept current by the worker and by checkpoints
+    std::mutex log_sizes_mu_;
+    std::map<std::uint64_t, std::uint64_t> log_sizes_; // By segment number
+    std::shared_ptr<framework::KeyProvider> backup_keys_;
+    std::string backup_key_id_;
+    std::string archive_dir_;
+    std::chrono::milliseconds archive_interval_{0};
+    std::chrono::steady_clock::time_point last_seal_{};
+    std::atomic<std::uint64_t> archived_segment_{0};
+    std::atomic<std::uint64_t> archived_lsn_{0};
+    std::atomic<ugarit_status_t> archive_status_{UGARIT_OK};
     std::uint64_t checkpoint_log_bytes_ = 0;
     std::chrono::milliseconds checkpoint_interval_{0};
     std::uint64_t max_log_bytes_ = 0;

@@ -517,6 +517,12 @@ private:
             return SetSearchPath{};
         }
         if (accept("vacuum")) return VacuumStmt{};
+        if (accept("backup")) {
+            expect("database");
+            expect("to");
+            if (current_.kind != Kind::String || current_.text.empty()) throw ParseError{current_.offset, "Expected the folder of the backup in quotes"};
+            return BackupDatabase{take().text};
+        }
         if (accept("analyze")) {
             (void)accept("table");
             return AnalyzeTable{object_name()};

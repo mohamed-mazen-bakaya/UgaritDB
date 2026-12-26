@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <type_traits>
@@ -827,6 +828,7 @@ AuditEvent describe(const sql::Statement &statement) {
                            std::is_same_v<S, sql::AlterTableDropColumn>) return on("ALTER_TABLE", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreatePartition>) return on("CREATE_PARTITION", s.parent_table.text);
         else if constexpr (std::is_same_v<S, sql::CopyTable>) return on(s.from_file ? "COPY_FROM" : "COPY_TO", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::BackupDatabase>) return on("BACKUP_DATABASE", s.path);
         else if constexpr (std::is_same_v<S, sql::AnalyzeTable>) return on("ANALYZE", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreateIndex>) return on("CREATE_INDEX", s.table.text);
         else if constexpr (std::is_same_v<S, sql::DropIndex>) return on("DROP_INDEX", s.table.text);
@@ -1227,8 +1229,9 @@ Status Database::append_audit_events_locked(MvccTransaction &tx, std::string_vie
     std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_utc);
     for (const auto &event : events) {
         if (event.target == "information_schema.audit_log") continue;
-        const bool about_audit = event.action.ends_with("_AUDIT_POLICY");
-        if (!about_audit && !watched.contains("") && !watched.contains(event.target)) continue;
+        // A backup reads every table.
+        const bool always = event.action.ends_with("_AUDIT_POLICY") || event.action == "BACKUP_DATABASE";
+        if (!always && !watched.contains("") && !watched.contains(event.target)) continue;
         std::uint64_t seq = 0;
         {
             std::lock_guard lock(audit_mu_);
@@ -1346,6 +1349,63 @@ Status Database::apply_search_path_locked(const MvccTransaction &tx, const std::
     }
     rewritten += input.substr(done);
     return sql::parse(rewritten, statement);
+}
+
+Status Database::backup_statement(const SqlSession &session, const sql::BackupDatabase &backup, sql::QueryResult &out) {
+    bool audited = false;
+    std::shared_ptr<framework::KeyProvider> keys;
+    std::string key_id;
+    const auto check = [&]() -> Status {
+        { const std::lock_guard gate(gate_); }
+        const std::shared_lock lock(lifecycle_mu_);
+        if (!open_ || session.database_scope_.lock() != session_scope_) {
+            return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
+        }
+        keys = backup_keys_;
+        key_id = backup_key_id_;
+        MvccTransaction tx;
+        auto status = store_->begin(&tx);
+        std::vector<framework::MvccRow> policy;
+        if (status.ok()) status = store_->scan_prefix_page(tx, "__sys/gov/audit_policies/", {}, 1U, &policy);
+        audited = !policy.empty();
+        UserRecord user;
+        if (status.ok()) status = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
+        if (tx.is_active()) store_->abort(tx);
+        if (status.ok() && !user.admin) status = error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+        return status;
+    };
+    auto status = check();
+    if (status.ok() && !keys) {
+        status = error(UGARIT_ERR_INVALID_ARG, "The server has no backup key. Create one with ugarit-admin backup create-key and "
+                                               "set backup_key_file in the configuration of the server");
+    }
+    if (status.ok() && !std::filesystem::path(backup.path).is_absolute() && !backup.path.starts_with('/')) {
+        status = error(UGARIT_ERR_INVALID_ARG, "Give the whole path of a folder on the server");
+    }
+    // Without a lock on the database, so that the other sessions go on.
+    framework::BackupManifest manifest{};
+    if (status.ok()) status = create_backup(backup.path, keys.get(), key_id, {}, &manifest);
+    if (audited) {
+        { const std::lock_guard gate(gate_); }
+        const std::shared_lock lock(lifecycle_mu_);
+        if (open_ && session.database_scope_.lock() == session_scope_) {
+            const std::vector<AuditEvent> events{AuditEvent{"BACKUP_DATABASE", backup.path}};
+            const auto logged = commit_audit_events_locked(session.username_, events, status.ok() ? "ALLOW" : "DENY");
+            if (status.ok()) status = logged;
+        }
+    }
+    if (!status.ok()) return status;
+    std::uint64_t bytes = manifest.checkpoint_bytes;
+    for (const auto &segment : manifest.segments) bytes += segment.bytes;
+    out.columns.push_back({"path", framework::ColumnType::TEXT, false, false});
+    out.columns.push_back({"checkpoint_lsn", framework::ColumnType::INT64, false, false});
+    out.columns.push_back({"last_lsn", framework::ColumnType::INT64, false, false});
+    out.columns.push_back({"log_files", framework::ColumnType::INT64, false, false});
+    out.columns.push_back({"bytes", framework::ColumnType::INT64, false, false});
+    out.rows.push_back({backup.path, static_cast<std::int64_t>(manifest.checkpoint_lsn),
+                        static_cast<std::int64_t>(manifest.last_durable_lsn),
+                        static_cast<std::int64_t>(manifest.segments.size()), static_cast<std::int64_t>(bytes)});
+    return Status::Ok();
 }
 
 Status Database::execute_sql_bounded(const SqlSession &session, std::string_view input, sql::QueryResult &out,
@@ -1488,6 +1548,15 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             return record_and_return(error(UGARIT_ERR_INVALID_ARG, "EXECUTE cannot run a prepared-statement command"));
         }
         return execute_sql_bounded(session, expanded, out, new_user_password, result_budget);
+    }
+
+    if (const auto *backup = std::get_if<sql::BackupDatabase>(&statement)) {
+        if (SessionTxState *txs = session.tx_state_.get()) {
+            const std::lock_guard<std::mutex> lk(txs->mu);
+            if (txs->active) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "BACKUP DATABASE cannot run inside a transaction"));
+        }
+        out = {};
+        return record_and_return(backup_statement(session, *backup, out));
     }
 
     std::vector<std::string> search_path;
@@ -1756,7 +1825,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
 
     if (max_log_bytes_ != 0U && !reads_only(statement) && log_bytes_ > max_log_bytes_) {
         return record_and_return(error(UGARIT_ERR_LIMIT_EXCEEDED,
-                                       "The log has reached its size limit, so nothing can be written until a checkpoint succeeds"));
+                                       "The log has reached its size limit, so nothing can be written until a checkpoint, or the copy to the log archive, succeeds"));
     }
 
     {
