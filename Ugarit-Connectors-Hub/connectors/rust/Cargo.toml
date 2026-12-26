@@ -1,0 +1,11 @@
+[package]
+name = "ugarit"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.70"
+description = "UgaritDB client over the library ugarit_client"
+license = "Apache-2.0"
+readme = "README.md"
+links = "ugarit_client"
+build = "build.rs"
+publish = false

@@ -4,6 +4,8 @@ project(UgaritConnectorsHub VERSION 1.0.0 LANGUAGES C CXX)
 
 option(UGARIT_WERROR "Treat compiler warnings as errors (ON in dev/CI presets)" OFF)
 option(UGARIT_CONNECTORS_BUILD_TESTS "Build and register Ugarit Connectors Hub tests" ON)
+set(UGARIT_BOUNCYCASTLE_DIR "" CACHE PATH "Folder with the jars bcprov, bcutil and bctls. Turns on the JDBC tests")
+set(UGARIT_DBGATE_TOOLS_DIR "" CACHE PATH "Folder of the npm package dbgate-tools. Turns on the test of the DbGate plugin")
 
 set(UGARIT_COMMON_WARNING_FLAGS -Wall -Wextra -Wpedantic)
 if(UGARIT_WERROR)
@@ -66,6 +68,44 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
         add_test(NAME k4_dbgate_client_test
             COMMAND ${WITH_SERVER} ${NODE_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/dbgate-plugin/tests/test_client.js)
         set_tests_properties(k4_dbgate_client_test PROPERTIES TIMEOUT 180)
+        if(UGARIT_DBGATE_TOOLS_DIR)
+            add_test(NAME k4_dbgate_plugin_build COMMAND ${NODE_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/dbgate-plugin/build.js)
+            add_test(NAME k4_dbgate_plugin_test
+                COMMAND ${WITH_SERVER} ${NODE_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/dbgate-plugin/tests/test_plugin.js ${UGARIT_DBGATE_TOOLS_DIR})
+            set_tests_properties(k4_dbgate_plugin_build PROPERTIES FIXTURES_SETUP dbgate_plugin)
+            set_tests_properties(k4_dbgate_plugin_test PROPERTIES FIXTURES_REQUIRED dbgate_plugin TIMEOUT 180)
+        endif()
+    endif()
+
+    find_program(GO_PROGRAM go)
+    if(GO_PROGRAM AND NOT WIN32)
+        add_test(NAME k4_go_driver_test COMMAND ${WITH_SERVER} ${GO_PROGRAM} test -count=1 .
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/connectors/go)
+        set_tests_properties(k4_go_driver_test PROPERTIES TIMEOUT 300
+            ENVIRONMENT "CGO_LDFLAGS=-L$<TARGET_FILE_DIR:ugarit_client>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:ugarit_client>")
+    endif()
+
+    find_program(CARGO_PROGRAM cargo)
+    if(CARGO_PROGRAM AND NOT WIN32)
+        add_test(NAME k4_rust_crate_test COMMAND ${WITH_SERVER} ${CARGO_PROGRAM} test --offline -j 2
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/connectors/rust)
+        set_tests_properties(k4_rust_crate_test PROPERTIES TIMEOUT 300
+            ENVIRONMENT "UGARIT_CLIENT_LIB_DIR=$<TARGET_FILE_DIR:ugarit_client>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:ugarit_client>;CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/rust")
+    endif()
+
+    if(UGARIT_BOUNCYCASTLE_DIR)
+        find_program(JAVA_PROGRAM java REQUIRED)
+        set(JDBC_DIR ${CMAKE_CURRENT_BINARY_DIR}/jdbc)
+        add_test(NAME k2_jdbc_build
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/jdbc/build.py --bouncycastle ${UGARIT_BOUNCYCASTLE_DIR} --out ${JDBC_DIR})
+        set_tests_properties(k2_jdbc_build PROPERTIES FIXTURES_SETUP jdbc)
+        foreach(certificate 0 1)
+            add_test(NAME k2_jdbc_driver_test_${certificate}
+                COMMAND ${WITH_SERVER} ${JAVA_PROGRAM} -cp ${JDBC_DIR}/ugarit-jdbc.jar
+                    ${CMAKE_CURRENT_SOURCE_DIR}/connectors/jdbc/tests/JdbcTest.java)
+            set_tests_properties(k2_jdbc_driver_test_${certificate} PROPERTIES FIXTURES_REQUIRED jdbc TIMEOUT 180
+                ENVIRONMENT "UGARIT_TEST_CLIENT_CERT=${certificate}")
+        endforeach()
     endif()
 
     if(TARGET ugaritodbc)

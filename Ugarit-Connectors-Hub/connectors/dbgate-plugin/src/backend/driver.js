@@ -57,6 +57,23 @@ module.exports = {
     return { rows: rowsOf(result, columns), columns, rowsAffected: result.affectedRows };
   },
 
+  // The import of DbGate empties a table with this statement, which UgaritDB does not have.
+  script(dbhan, sql, options) {
+    return base.script.call(this, dbhan, sql.replace(/^TRUNCATE TABLE (?="[^;]*$)/, 'DELETE FROM '), options);
+  },
+
+  // The values of a column for the filter. With DISTINCT, UgaritDB sorts only by names of the result.
+  async loadFieldValues(dbhan, name, columnName, search) {
+    const dumper = this.createDumper();
+    dumper.put('^select ^distinct %i ^as %i ^from %f', columnName, 'value', name);
+    (search || '')
+      .split(' ')
+      .filter(Boolean)
+      .forEach((token, i) => dumper.put(i ? ' ^and %i ^like %v' : ' ^where %i ^like %v', columnName, `%${token}%`));
+    dumper.put(' ^order ^by %i ^limit 100', 'value');
+    return (await this.query(dbhan, dumper.s)).rows;
+  },
+
   async stream(dbhan, sql, options) {
     const info = (message, severity, more) => options.info({ message, time: new Date(), severity, ...more });
     try {

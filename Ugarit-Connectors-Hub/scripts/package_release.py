@@ -35,6 +35,7 @@ def main() -> int:
     ap.add_argument("--label", required=True, help="Release label, e.g. v1")
     ap.add_argument("--build-dir", type=pathlib.Path, help="Existing release build (default: configure and build)")
     ap.add_argument("--out-dir", type=pathlib.Path, default=root / "releases-zips")
+    ap.add_argument("--jdbc", type=pathlib.Path, required=True, help="Output folder of connectors/jdbc/build.py")
     ap.add_argument("--jobs", type=int, default=2, help="Parallel compile jobs")
     args = ap.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", args.label):
@@ -73,8 +74,17 @@ def main() -> int:
     plugin = root / "connectors" / "dbgate-plugin"
     subprocess.run(["node", "build.js"], cwd=plugin, check=True)
     shutil.copytree(plugin / "dist", stage / "dbgate-plugin-ugarit" / "dist")
-    for file in ("package.json", "README.md"):
+    for file in ("package.json", "README.md", "LICENSE"):
         shutil.copy2(plugin / file, stage / "dbgate-plugin-ugarit")
+    jars = sorted(args.jdbc.glob("*.jar"))
+    if len(jars) != 4:
+        raise SystemExit(f"{args.jdbc} must hold ugarit-jdbc.jar and the three jars of Bouncy Castle")
+    (stage / "jdbc").mkdir()
+    jdbc = root / "connectors" / "jdbc"
+    for file in (*jars, jdbc / "README.md", jdbc / "BOUNCYCASTLE-LICENSE.txt"):
+        shutil.copy2(file, stage / "jdbc")
+    for language in ("go", "rust"):
+        shutil.copytree(root / "connectors" / language, stage / language, ignore=shutil.ignore_patterns("target"))
     if windows:
         with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as zf:
             for path in sorted(p for p in stage.rglob("*") if p.is_file()):

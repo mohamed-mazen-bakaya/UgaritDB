@@ -1,7 +1,7 @@
 {
   "product": "Ugarit-Connectors-Hub",
   "version": "v1-dev",
-  "phase": "K1",
+  "phase": "K4",
   "phase_status": "implemented",
   "dbms": {
     "path": "..",
@@ -12,6 +12,8 @@
     "jdbc",
     "odbc",
     "dbgate-plugin",
-    "python"
+    "python",
+    "go",
+    "rust"
   ]
 }

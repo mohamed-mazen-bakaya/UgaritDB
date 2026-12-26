@@ -50,6 +50,8 @@ module.exports = {
     noSplit: false,
     doubleDashComments: true,
     multilineComments: true,
+    // Keeps the body of a procedure together. A transaction must start with BEGIN TRANSACTION.
+    skipSeparatorBeginEnd: true,
   }),
   getNewObjectTemplates: () => [
     { label: 'New view', sql: 'CREATE VIEW my_view AS SELECT * FROM my_table' },

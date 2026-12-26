@@ -1,5 +1,34 @@
-# K2: Native JDBC 4.2 Driver (`ugarit-jdbc`)
+# JDBC driver
 
-- **Target Clients:** DBeaver Community (native driver), DataGrip, Java/JVM 17+ applications
-- **Protocol:** Direct `UGWF` framed TLS 1.3 + SCRAM-SHA-256-PLUS (`jdbc:ugarit://host:port?ca=...`)
-- **Status:** Planned
+For DBeaver, DataGrip and programs on Java 17 or newer. It speaks the UgaritDB
+protocol itself: TLS 1.3 with a login that is bound to the connection. There is
+no native library.
+
+    jdbc:ugarit://127.0.0.1:5433?ca=C:/path/server.crt
+
+| Setting | Meaning |
+|---|---|
+| `user`, `password` | Required. Give them as properties, not in the address |
+| `ca` | Required: file with the certificate that the server is checked against |
+| `cert`, `key` | Client certificate and its PKCS#8 key, if the server asks for one |
+| `timeout` | Seconds to wait for a connection, 30 if not set |
+
+Add `ugarit-jdbc.jar` and the three `bc*.jar` files beside it to the class path.
+Java before version 25 cannot bind a login to a connection, so Bouncy Castle does
+the TLS there. The driver class is `ugarit.jdbc.Driver`.
+
+In DBeaver: Database > Driver Manager > New, class `ugarit.jdbc.Driver`, address
+`jdbc:ugarit://{host}[:{port}]`, port 5433, and all four jars under Libraries.
+Set `ca` in the driver properties of the connection.
+
+## Limits
+
+- DECIMAL, DATE and TIMESTAMP columns of a result have the type VARCHAR, because the
+  server sends them as text. `getBigDecimal`, `getDate` and `getTimestamp` work.
+- BLOB values, changing rows through a result, and time limits for one statement are
+  not supported. `setNetworkTimeout` works.
+- All rows of a result are in memory.
+
+## Build
+
+    python build.py --bouncycastle <folder with bcprov, bcutil and bctls> --out <folder>
