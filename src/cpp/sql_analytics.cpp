@@ -355,6 +355,8 @@ Status to_bool(const Value &v, bool &out) {
     return error(UGARIT_ERR_INVALID_ARG, "Cannot convert value to BOOLEAN");
 }
 
+bool decimal_result(const Expr &expr, const std::vector<CombinedCol> &cols, std::uint8_t &scale);
+
 ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) {
     if (!e) return ColumnType::TEXT;
     switch (e->kind) {
@@ -383,9 +385,11 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
             return ColumnType::BOOL;
         }
         if (e->binary_op == BinaryOp::Concat) return ColumnType::TEXT;
-        if (infer_expr_type(e->lhs.get(), cols) == ColumnType::DOUBLE ||
-            infer_expr_type(e->rhs.get(), cols) == ColumnType::DOUBLE) {
-            return ColumnType::DOUBLE;
+        // DECIMAL values are exact texts. Every other calculation with a text or a DOUBLE gives a DOUBLE.
+        if (std::uint8_t scale = 0; e->lhs && e->rhs && decimal_result(*e, cols, scale)) return ColumnType::TEXT;
+        for (const Expr *side : {e->lhs.get(), e->rhs.get()}) {
+            const ColumnType type = infer_expr_type(side, cols);
+            if (type == ColumnType::DOUBLE || type == ColumnType::TEXT) return ColumnType::DOUBLE;
         }
         return ColumnType::INT64;
     case Expr::Kind::Like:
@@ -575,7 +579,8 @@ Status execute_select_internal(QueryContext &qctx,
                                const Select &select,
                                const EvalScope *outer,
                                std::size_t depth,
-                               QueryResult &out);
+                               QueryResult &out,
+                               std::vector<sql::ColumnExtDef> *out_exts = nullptr);
 
 // Kept out of eval_expr, whose stack frame every level of an expression pays for.
 #if defined(__GNUC__)
@@ -1185,6 +1190,41 @@ bool decimal_result(const Expr &expr, const std::vector<CombinedCol> &cols, std:
            (decimal_column(*expr.lhs, cols, scale) || decimal_column(*expr.rhs, cols, scale));
 }
 
+// The same for a column of a result, which can also be SUM, MIN or MAX of DECIMAL values.
+sql::ColumnExtDef result_ext(const Expr &expr, const std::vector<CombinedCol> &cols) {
+    sql::ColumnExtDef ext;
+    std::uint8_t scale = 0;
+    const bool keeps = (expr.kind == Expr::Kind::FuncCall || expr.kind == Expr::Kind::WindowCall) && expr.args.size() == 1U &&
+                       (expr.func_name == "sum" || expr.func_name == "min" || expr.func_name == "max");
+    if (decimal_result(keeps ? *expr.args.front() : expr, cols, scale)) {
+        ext.logical_type = sql::LogicalType::Decimal;
+        ext.precision = 18U;
+        ext.scale = scale;
+    }
+    return ext;
+}
+
+// DECIMAL is kept as text, which sorts 10 before 9. Turns a value of ORDER BY into a number.
+void decimal_sort_key(Value &key, const Expr &expr, const std::vector<CombinedCol> &out_cols, const std::vector<CombinedCol> *from_cols) {
+    if (is_null_val(key)) return;
+    sql::ColumnExtDef ext;
+    std::size_t index = 0;
+    const auto *ordinal = expr.kind == Expr::Kind::Literal ? std::get_if<std::int64_t>(&expr.literal.value) : nullptr;
+    if (ordinal) {
+        ext = out_cols[static_cast<std::size_t>(*ordinal - 1)].ext_def;
+    } else if (expr.kind == Expr::Kind::ColumnRef && resolve_combined_column(out_cols, expr.qualifier, expr.column, index).ok()) {
+        ext = out_cols[index].ext_def;
+    } else {
+        ext = result_ext(expr, out_cols);
+        if (ext.logical_type != sql::LogicalType::Decimal && from_cols) ext = result_ext(expr, *from_cols);
+    }
+    if (ext.logical_type != sql::LogicalType::Decimal) return;
+    sql_meta::i128 number = 0;
+    double wide = 0.0;
+    if (sql_meta::parse_decimal(key, 18U, ext.scale, number).ok()) key = static_cast<std::int64_t>(number);
+    else if (to_double(key, wide).ok()) key = wide * static_cast<double>(sql_meta::pow10_i128(ext.scale));
+}
+
 Status eval_expr(QueryContext &qctx,
                  const EvalScope &scope,
                  const Expr &expr,
@@ -1671,7 +1711,7 @@ Status load_table_source(QueryContext &qctx,
                          const Select &query) {
     if (derived) {
         QueryResult sub_res;
-        auto st = execute_select_internal(qctx, *derived, outer, depth + 1, sub_res);
+        auto st = execute_select_internal(qctx, *derived, outer, depth + 1, sub_res, &src.col_exts);
         if (!st.ok()) return st;
         src.table_name = alias_opt ? alias_opt->text : "__subquery";
         src.alias = src.table_name;
@@ -1710,7 +1750,7 @@ Status load_table_source(QueryContext &qctx,
             if (!vst.ok()) return vst;
             QueryResult vres;
             auto view_ctx = without_ctes(qctx);
-            vst = execute_select_internal(view_ctx, std::get<sql::Select>(vstmt), nullptr, depth + 1, vres);
+            vst = execute_select_internal(view_ctx, std::get<sql::Select>(vstmt), nullptr, depth + 1, vres, &src.col_exts);
             if (!vst.ok()) return vst;
             src.schema.name = src.table_name;
             src.schema.columns = std::move(vres.columns);
@@ -2231,11 +2271,11 @@ Status execute_select_single(QueryContext &qctx,
     for (const auto &cte : select.ctes) {
         if (!cte.recursive || cte.rows) {
             QueryResult cte_res;
+            TableSource src;
             auto st = Status::Ok();
             if (cte.rows) cte_res = *cte.rows;
-            else st = execute_select_internal(local_ctx, *cte.query, outer, depth + 1, cte_res);
+            else st = execute_select_internal(local_ctx, *cte.query, outer, depth + 1, cte_res, &src.col_exts);
             if (!st.ok()) return st;
-            TableSource src;
             src.table_name = cte.name.text;
             src.alias = cte.name.text;
             src.schema.name = cte.name.text;
@@ -2255,9 +2295,9 @@ Status execute_select_single(QueryContext &qctx,
             Select anchor = *cte.query;
             anchor.unions.clear();
             QueryResult anchor_res;
-            auto st = execute_select_internal(local_ctx, anchor, outer, depth + 1, anchor_res);
-            if (!st.ok()) return st;
             TableSource acc;
+            auto st = execute_select_internal(local_ctx, anchor, outer, depth + 1, anchor_res, &acc.col_exts);
+            if (!st.ok()) return st;
             acc.table_name = cte.name.text;
             acc.alias = cte.name.text;
             acc.schema.name = cte.name.text;
@@ -2296,6 +2336,7 @@ Status execute_select_single(QueryContext &qctx,
                     work_src.table_name = acc.table_name;
                     work_src.alias = acc.alias;
                     work_src.schema = acc.schema;
+                    work_src.col_exts = acc.col_exts;
                     work_src.is_cte = true;
                     work_src.rows = std::move(working);
                     local_ctes[cte.name.text] = std::make_shared<const TableSource>(std::move(work_src));
@@ -2759,6 +2800,7 @@ Status execute_select_single(QueryContext &qctx,
                 }
                 ColumnType ctype = infer_expr_type(item.expr.get(), combined_cols);
                 oi.def = {oi.name, ctype, true, false};
+                if (item.expr && item.expr->kind != Expr::Kind::ColumnRef) oi.ext_def = result_ext(*item.expr, combined_cols);
                 oi.expr = item.expr;
                 out_items.push_back(std::move(oi));
             }
@@ -2941,6 +2983,7 @@ Status execute_select_single(QueryContext &qctx,
                         status = eval_expr(local_ctx, out_sc, *ob.expr, depth, kv);
                         if (!status.ok()) return status;
                     }
+                    decimal_sort_key(kv, *ob.expr, out_cols, &combined_cols);
                     sort_keys[ri].push_back(std::move(kv));
                 }
             }
@@ -2957,22 +3000,7 @@ Status execute_select_single(QueryContext &qctx,
                         return nf ? na : nb;
                     }
                     if (na && nb) continue;
-                    int cmp = 0;
-                    bool dec_compared = false;
-                    if (select.order_by[k].expr && select.order_by[k].expr->kind == Expr::Kind::ColumnRef) {
-                        std::size_t oidx = 0;
-                        if (resolve_combined_column(combined_cols, select.order_by[k].expr->qualifier,
-                                                    select.order_by[k].expr->column, oidx).ok() &&
-                            combined_cols[oidx].ext_def.logical_type == sql::LogicalType::Decimal) {
-                            sql_meta::i128 da = 0, db = 0;
-                            if (sql_meta::parse_decimal(va, 18U, combined_cols[oidx].ext_def.scale, da).ok() &&
-                                sql_meta::parse_decimal(vb, 18U, combined_cols[oidx].ext_def.scale, db).ok()) {
-                                cmp = (da < db) ? -1 : (da > db ? 1 : 0);
-                                dec_compared = true;
-                            }
-                        }
-                    }
-                    if (!dec_compared) cmp = compare_values_order(va, vb);
+                    const int cmp = compare_values_order(va, vb);
                     if (cmp != 0) return select.order_by[k].desc ? (cmp > 0) : (cmp < 0);
                 }
                 return false;
@@ -3205,8 +3233,8 @@ Status execute_select_single(QueryContext &qctx,
         if (select.unions.empty() && !select.distinct && !select.order_by.empty() &&
             projected_rows.size() == filtered_rows.size()) {
             std::vector<CombinedCol> out_cols;
-            out_cols.reserve(result.columns.size());
-            for (const auto &c : result.columns) out_cols.push_back({{}, {}, c});
+            out_cols.reserve(out_items.size());
+            for (const auto &oi : out_items) out_cols.push_back({{}, {}, oi.def, oi.ext_def});
 
             std::vector<std::vector<Value>> sort_keys(projected_rows.size());
             for (std::size_t ri = 0; ri < projected_rows.size(); ++ri) {
@@ -3225,6 +3253,7 @@ Status execute_select_single(QueryContext &qctx,
                         status = eval_expr(local_ctx, out_sc, *ob.expr, depth, kv);
                         if (!status.ok()) return status;
                     }
+                    decimal_sort_key(kv, *ob.expr, out_cols, &combined_cols);
                     sort_keys[ri].push_back(std::move(kv));
                 }
             }
@@ -3241,22 +3270,7 @@ Status execute_select_single(QueryContext &qctx,
                         return nf ? na : nb;
                     }
                     if (na && nb) continue;
-                    int cmp = 0;
-                    bool dec_compared = false;
-                    if (select.order_by[k].expr && select.order_by[k].expr->kind == Expr::Kind::ColumnRef) {
-                        std::size_t oidx = 0;
-                        if (resolve_combined_column(combined_cols, select.order_by[k].expr->qualifier,
-                                                    select.order_by[k].expr->column, oidx).ok() &&
-                            combined_cols[oidx].ext_def.logical_type == sql::LogicalType::Decimal) {
-                            sql_meta::i128 da = 0, db = 0;
-                            if (sql_meta::parse_decimal(va, 18U, combined_cols[oidx].ext_def.scale, da).ok() &&
-                                sql_meta::parse_decimal(vb, 18U, combined_cols[oidx].ext_def.scale, db).ok()) {
-                                cmp = (da < db) ? -1 : (da > db ? 1 : 0);
-                                dec_compared = true;
-                            }
-                        }
-                    }
-                    if (!dec_compared) cmp = compare_values_order(va, vb);
+                    const int cmp = compare_values_order(va, vb);
                     if (cmp != 0) return select.order_by[k].desc ? (cmp > 0) : (cmp < 0);
                 }
                 return false;
@@ -3295,7 +3309,8 @@ Status execute_select_internal(QueryContext &qctx,
                                const Select &select,
                                const EvalScope *outer,
                                std::size_t depth,
-                               QueryResult &out) {
+                               QueryResult &out,
+                               std::vector<sql::ColumnExtDef> *out_exts) {
     MemoryScope memory;
     QueryResult base_res;
     bool already_sorted = false;
@@ -3308,10 +3323,16 @@ Status execute_select_internal(QueryContext &qctx,
         bool deduplicated = false; // Whether seen holds exactly the rows so far
         for (const auto &u : select.unions) {
             QueryResult rhs_res;
-            status = execute_select_single(qctx, *u.right, outer, depth, rhs_res);
+            std::vector<CombinedCol> rhs_meta;
+            status = execute_select_single(qctx, *u.right, outer, depth, rhs_res, nullptr, &rhs_meta);
             if (!status.ok()) return status;
             if (rhs_res.columns.size() != base_res.columns.size()) {
                 return error(UGARIT_ERR_INVALID_ARG, "UNION queries must have the same number of columns");
+            }
+            for (std::size_t i = 0; i < base_col_meta.size() && i < rhs_meta.size(); ++i) {
+                auto &ext = base_col_meta[i].ext_def;
+                if (ext.logical_type != rhs_meta[i].ext_def.logical_type) ext = {};
+                else ext.scale = std::max(ext.scale, rhs_meta[i].ext_def.scale);
             }
             if (u.all) {
                 for (auto &r : rhs_res.rows) base_res.rows.push_back(std::move(r));
@@ -3333,13 +3354,27 @@ Status execute_select_internal(QueryContext &qctx,
         }
     }
 
+    if (out_exts) {
+        // Only the kind of the values. Defaults and checks belong to the table.
+        out_exts->clear();
+        for (const auto &col : base_col_meta) {
+            sql::ColumnExtDef ext;
+            ext.logical_type = col.ext_def.logical_type;
+            ext.precision = col.ext_def.precision;
+            ext.scale = col.ext_def.scale;
+            out_exts->push_back(std::move(ext));
+        }
+    }
+
     if (!select.order_by.empty() && !already_sorted) {
         std::vector<CombinedCol> out_cols;
         if (select.unions.empty() && base_col_meta.size() == base_res.columns.size()) {
             out_cols = std::move(base_col_meta);
         } else {
             out_cols.reserve(base_res.columns.size());
-            for (const auto &c : base_res.columns) out_cols.push_back({{}, {}, c});
+            for (std::size_t i = 0; i < base_res.columns.size(); ++i) {
+                out_cols.push_back({{}, {}, base_res.columns[i], i < base_col_meta.size() ? base_col_meta[i].ext_def : sql::ColumnExtDef{}});
+            }
         }
 
         std::vector<std::vector<Value>> sort_keys(base_res.rows.size());
@@ -3358,6 +3393,7 @@ Status execute_select_internal(QueryContext &qctx,
                     status = eval_expr(qctx, sc, *ob.expr, depth, kv);
                     if (!status.ok()) return status;
                 }
+                decimal_sort_key(kv, *ob.expr, out_cols, nullptr);
                 sort_keys[ri].push_back(std::move(kv));
             }
         }
@@ -3461,7 +3497,8 @@ Status Database::execute_analytics_select_locked(MvccTransaction &tx,
                                                  QueryResult &out,
                                                  std::size_t result_budget,
                                                  std::string_view caller_user,
-                                                 bool caller_is_admin) {
+                                                 bool caller_is_admin,
+                                                 std::vector<sql::ColumnExtDef> *out_exts) {
     CteEnv root_ctes;
     QueryContext qctx{
         *this,
@@ -3489,7 +3526,7 @@ Status Database::execute_analytics_select_locked(MvccTransaction &tx,
             return call_routine_as(tx, sql::RoutineKind::Function, fn_name, fargs,
                                    caller_user, caller_is_admin, 0U, fn_out, result_budget);
         }};
-    return execute_select_internal(qctx, select, nullptr, 0U, out);
+    return execute_select_internal(qctx, select, nullptr, 0U, out, out_exts);
 }
 
 Status Database::execute_explain_locked(MvccTransaction &tx,

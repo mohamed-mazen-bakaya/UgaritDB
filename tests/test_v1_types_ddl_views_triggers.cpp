@@ -122,6 +122,39 @@ void test_alter_views_triggers_copy_catalog(Database &db, const SqlSession &admi
     exec_ok(db, admin, "INSERT INTO items VALUES (1, 'Widget'), (2, 'Gadget')");
     exec_err(db, admin, "ALTER TABLE items ADD COLUMN req BIGINT NOT NULL", UGARIT_ERR_INVALID_ARG);
     exec_ok(db, admin, "ALTER TABLE items ADD COLUMN price DECIMAL(8,2) NOT NULL DEFAULT '4.50'");
+    // The column of a calculation has the type of its values: DECIMAL values are texts.
+    exec_ok(db, admin, "CREATE TABLE priced (id BIGINT PRIMARY KEY, quantity BIGINT, price DECIMAL(8,2))");
+    exec_ok(db, admin, "INSERT INTO priced VALUES (1, 3, '4.50')");
+    const auto priced = exec_ok(db, admin, "SELECT quantity * price, price * 2 * quantity, quantity * 2 FROM priced");
+    CHECK(priced.columns.size() == 3U && priced.columns[0].type == ugarit::framework::ColumnType::TEXT && priced.columns[1].type == ugarit::framework::ColumnType::DOUBLE &&
+          priced.columns[2].type == ugarit::framework::ColumnType::INT64);
+    CHECK(std::get<std::string>(priced.rows[0][0]) == "13.50" && std::get<double>(priced.rows[0][1]) == 27.0);
+    const auto priced_sum = exec_ok(db, admin, "SELECT SUM(quantity * price) FROM priced");
+    CHECK(priced_sum.columns[0].type == ugarit::framework::ColumnType::TEXT && std::get<std::string>(priced_sum.rows[0][0]) == "13.50");
+    // A view, subquery or CTE keeps them DECIMAL: they sort and compare as numbers, and can be added.
+    exec_ok(db, admin, "INSERT INTO priced VALUES (2, 1, '100.00')");
+    exec_ok(db, admin, "INSERT INTO priced VALUES (3, 1, '9.25')");
+    exec_ok(db, admin, "CREATE VIEW priced_view AS SELECT id, SUM(quantity * price) AS total FROM priced GROUP BY id");
+    exec_ok(db, admin, "CREATE MATERIALIZED VIEW priced_stored AS SELECT id, quantity * price AS total FROM priced");
+    const std::string totals = "SELECT id, quantity * price AS total FROM priced";
+    for (const std::string &query : std::vector<std::string>{
+             totals + " ORDER BY total", totals + " ORDER BY 2", totals + " ORDER BY quantity * price", "SELECT DISTINCT id, price * quantity AS total FROM priced ORDER BY total",
+             "SELECT id, SUM(price * quantity) AS total FROM priced GROUP BY id ORDER BY total", "SELECT id FROM priced GROUP BY id ORDER BY SUM(price * quantity)",
+             "SELECT id, total FROM priced_view ORDER BY total", "SELECT id, total FROM priced_stored ORDER BY total",
+             "SELECT x.id FROM (" + totals + ") x ORDER BY x.total", "WITH x AS (" + totals + ") SELECT id FROM x ORDER BY total",
+             totals + " WHERE id = 2 UNION ALL " + totals + " WHERE id <> 2 ORDER BY total"}) {
+        const auto sorted = exec_ok(db, admin, query);
+        CHECK(sorted.rows.size() == 3U && std::get<std::int64_t>(sorted.rows[0][0]) == 3 && std::get<std::int64_t>(sorted.rows[1][0]) == 1 &&
+              std::get<std::int64_t>(sorted.rows[2][0]) == 2);
+    }
+    for (const std::string &source : std::vector<std::string>{"priced_view", "priced_stored", "(" + totals + ") x"}) {
+        const auto sums = exec_ok(db, admin, "SELECT SUM(total), MAX(total) FROM " + source);
+        CHECK(std::get<std::string>(sums.rows[0][0]) == "122.75" && std::get<std::string>(sums.rows[0][1]) == "100.00");
+        CHECK(exec_ok(db, admin, "SELECT id FROM " + source + " WHERE total > 10").rows.size() == 2U);
+    }
+    exec_ok(db, admin, "DROP MATERIALIZED VIEW priced_stored");
+    exec_ok(db, admin, "DROP VIEW priced_view");
+    exec_ok(db, admin, "DROP TABLE priced");
     auto radd = exec_ok(db, admin, "SELECT id, title, price FROM items ORDER BY id ASC");
     CHECK(radd.rows.size() == 2 && std::get<std::string>(radd.rows[0][2]) == "4.50");
     exec_ok(db, admin, "ALTER TABLE items DROP COLUMN title");

@@ -1349,10 +1349,10 @@ Status Database::stage_create_materialized_view(framework::MvccTransaction &tx,
     }
 
     sql::QueryResult res;
-    st = execute_analytics_select_locked(tx, *mv.query, res, result_budget, caller_user, caller_is_admin);
+    sql::CreateTable ct;
+    st = execute_analytics_select_locked(tx, *mv.query, res, result_budget, caller_user, caller_is_admin, &ct.column_ext);
     if (!st.ok()) return st;
 
-    sql::CreateTable ct;
     ct.table = mv.name;
     ct.storage_kind = TableStorageKind::Column;
     ct.columns = res.columns;
@@ -1360,6 +1360,7 @@ Status Database::stage_create_materialized_view(framework::MvccTransaction &tx,
         c.nullable = true;
         c.primary_key = false;
     }
+    for (std::size_t i = 0; i < ct.column_ext.size() && i < ct.columns.size(); ++i) ct.column_ext[i].name = ct.columns[i].name;
     st = stage_ddl(*catalog_, *store_, tx, sql::Statement{ct});
     if (!st.ok()) return st;
 

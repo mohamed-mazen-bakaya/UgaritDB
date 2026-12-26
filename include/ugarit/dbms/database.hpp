@@ -268,7 +268,8 @@ private:
                                                       sql::QueryResult &out,
                                                       std::size_t result_budget,
                                                       std::string_view caller_user = {},
-                                                      bool caller_is_admin = true);
+                                                      bool caller_is_admin = true,
+                                                      std::vector<sql::ColumnExtDef> *out_exts = nullptr);
     framework::Status execute_row_select_locked(const framework::MvccTransaction &tx,
                                                 const sql::BoundSelect &bound,
                                                 sql::QueryResult &out,
