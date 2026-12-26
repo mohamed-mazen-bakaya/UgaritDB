@@ -150,7 +150,6 @@ int main(int argc, char **argv) {
 
     std::cout << "READY " << listen_port << "\n" << std::flush;
 
-    MetadataCache meta_cache;
     std::atomic<std::uint32_t> active{0};
     std::uint32_t next_id = 1;
     std::vector<std::thread> workers;
@@ -177,8 +176,8 @@ int main(int argc, char **argv) {
         }
         active.fetch_add(1, std::memory_order_relaxed);
         const std::uint32_t cid = next_id++;
-        workers.emplace_back([cli, &upstream, &meta_cache, &active, cid]() {
-            handle_pg_client(cli, upstream, meta_cache, cid);
+        workers.emplace_back([cli, &upstream, &active, cid]() {
+            handle_pg_client(cli, upstream, cid);
             active.fetch_sub(1, std::memory_order_relaxed);
         });
     }

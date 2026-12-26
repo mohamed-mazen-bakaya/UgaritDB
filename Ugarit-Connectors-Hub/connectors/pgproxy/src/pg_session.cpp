@@ -1,9 +1,14 @@
 #include "pg_session.hpp"
 
+#include "pg_catalog.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
-#include <sstream>
 #include <unordered_map>
 
 namespace ugarit::connectors::pgproxy {
@@ -44,14 +49,6 @@ std::string strip_leading_comments(std::string_view sv) {
         break;
     }
     return trim_copy(sv.substr(pos));
-}
-
-std::string unquote_ident(std::string_view sv) {
-    std::string s = trim_copy(sv);
-    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
-        return s.substr(1, s.size() - 2);
-    }
-    return lower_copy(s);
 }
 
 std::vector<std::string> split_sql_statements(std::string_view sql) {
@@ -99,10 +96,19 @@ std::vector<std::string> split_sql_statements(std::string_view sql) {
         }
         if (std::isalpha(static_cast<unsigned char>(ch))) {
             const std::string w = upper_word_at(i);
-            if (w == "BEGIN") {
+            // BEGIN as the first word starts a transaction, not the body of a procedure.
+            if ((w == "BEGIN" && !strip_leading_comments(cur).empty()) || (w == "CASE" && begin_depth > 0)) {
                 ++begin_depth;
             } else if (w == "END" && begin_depth > 0) {
-                --begin_depth;
+                std::size_t next = i + 3;
+                while (next < sql.size() && std::isspace(static_cast<unsigned char>(sql[next]))) ++next;
+                const std::string after = upper_word_at(next);
+                if (after != "IF" && after != "LOOP" && after != "WHILE" && after != "FOR") --begin_depth;
+                if (after == "CASE") {
+                    cur.append(sql.substr(i, next + 4 - i));
+                    i = next + 3;
+                    continue;
+                }
             }
         }
         if (ch == ';' && begin_depth == 0) {
@@ -118,165 +124,302 @@ std::vector<std::string> split_sql_statements(std::string_view sql) {
     return out;
 }
 
-std::optional<TableMeta> try_parse_create_table(std::string_view stmt) {
-    const std::string low = lower_copy(stmt);
-    std::size_t pos = 0;
-    auto next_tok = [&](std::string &tok) -> bool {
-        while (pos < low.size() && std::isspace(static_cast<unsigned char>(low[pos]))) ++pos;
-        if (pos >= low.size()) return false;
-        const std::size_t b = pos;
-        while (pos < low.size() && !std::isspace(static_cast<unsigned char>(low[pos])) && low[pos] != '(') ++pos;
-        tok = std::string(stmt.substr(b, pos - b));
-        return !tok.empty();
-    };
-    std::string t0, t1;
-    if (!next_tok(t0) || lower_copy(t0) != "create") return std::nullopt;
-    if (!next_tok(t1)) return std::nullopt;
 
-    std::string kind = "COLUMN";
-    std::string t2;
-    if (lower_copy(t1) == "row" || lower_copy(t1) == "column") {
-        kind = (lower_copy(t1) == "row") ? "ROW" : "COLUMN";
-        if (!next_tok(t2) || lower_copy(t2) != "table") return std::nullopt;
-    } else if (lower_copy(t1) != "table") {
-        return std::nullopt;
+std::string sql_text(std::string_view s) {
+    std::string out = "'";
+    for (const char ch : s) {
+        if (ch == '\'') out += '\'';
+        out += ch;
     }
-
-    std::string tname;
-    if (!next_tok(tname)) return std::nullopt;
-    if (lower_copy(tname) == "if") {
-        std::string n1, n2;
-        if (!next_tok(n1) || !next_tok(n2) || !next_tok(tname)) return std::nullopt;
-    }
-
-    const std::size_t lp = stmt.find('(', pos);
-    const std::size_t rp = stmt.rfind(')');
-    if (lp == std::string_view::npos || rp == std::string_view::npos || rp <= lp) return std::nullopt;
-
-    TableMeta meta;
-    meta.name = unquote_ident(tname);
-    meta.storage_kind = kind;
-
-    std::string_view body = stmt.substr(lp + 1, rp - lp - 1);
-    std::size_t cur = 0;
-    int paren = 0;
-    bool in_sq = false;
-    for (std::size_t i = 0; i <= body.size(); ++i) {
-        const bool at_end = (i == body.size());
-        const char ch = at_end ? ',' : body[i];
-        if (!at_end) {
-            if (ch == '\'') in_sq = !in_sq;
-            else if (!in_sq && ch == '(') ++paren;
-            else if (!in_sq && ch == ')' && paren > 0) --paren;
-        }
-        if ((ch == ',' && !in_sq && paren == 0) || at_end) {
-            std::string item = trim_copy(body.substr(cur, i - cur));
-            cur = i + 1;
-            if (item.empty()) continue;
-            std::istringstream iss(item);
-            std::string cname, ctype;
-            iss >> cname >> ctype;
-            const std::string clow = lower_copy(cname);
-            if (clow == "primary" || clow == "constraint" || clow == "unique" || clow == "foreign" || clow == "check") {
-                continue;
-            }
-            const std::string tlow = lower_copy(ctype);
-            TableColumnMeta col;
-            col.name = unquote_ident(cname);
-            col.data_type = tlow.empty() ? "text" : tlow;
-            if (tlow.find("int") != std::string::npos) {
-                col.pg_oid = 20;
-                col.pg_len = 8;
-            } else if (tlow.find("double") != std::string::npos || tlow.find("float") != std::string::npos || tlow.find("real") != std::string::npos) {
-                col.pg_oid = 701;
-                col.pg_len = 8;
-            } else if (tlow.find("bool") != std::string::npos) {
-                col.pg_oid = 16;
-                col.pg_len = 1;
-            } else {
-                col.pg_oid = 25;
-                col.pg_len = -1;
-            }
-            meta.columns.push_back(std::move(col));
-        }
-    }
-    return meta;
+    return out + "'";
 }
 
-std::optional<std::string> try_parse_drop_table(std::string_view stmt) {
-    std::istringstream iss{std::string(stmt)};
-    std::string a, b, c;
-    iss >> a >> b >> c;
-    if (lower_copy(a) == "drop" && lower_copy(b) == "table" && !c.empty()) {
-        if (lower_copy(c) == "if") {
-            std::string d, e;
-            iss >> d >> e;
-            if (!e.empty()) return unquote_ident(e);
-            return std::nullopt;
+// -12 or 3.50, written the way a number is: 007 and +5 are texts.
+bool is_number(std::string_view s) {
+    if (!s.empty() && s.front() == '-') s.remove_prefix(1);
+    const std::size_t dot = s.find('.');
+    const std::string_view whole = s.substr(0, dot);
+    const auto digits = [](std::string_view d) { return !d.empty() && std::all_of(d.begin(), d.end(), [](unsigned char c) { return std::isdigit(c); }); };
+    return digits(whole) && (whole.size() == 1 || whole.front() != '0') && (dot == std::string_view::npos || digits(s.substr(dot + 1)));
+}
+
+std::string number_text(double v) {
+    if (std::isnan(v)) return "NaN";
+    if (std::isinf(v)) return v > 0 ? "Infinity" : "-Infinity";
+    std::array<char, 400> buf{};
+    const auto end = std::to_chars(buf.data(), buf.data() + buf.size(), v, std::chars_format::fixed).ptr;
+    return {buf.data(), end};
+}
+
+std::string hex_text(std::string_view bytes) {
+    std::string out = "\\x";
+    for (const unsigned char c : bytes) {
+        out += "0123456789abcdef"[c >> 4U];
+        out += "0123456789abcdef"[c & 15U];
+    }
+    return out;
+}
+
+// The types that a client can send or ask for in binary form.
+enum Oid : std::uint32_t {
+    kBool = 16, kBytea = 17, kChar = 18, kName = 19, kInt8 = 20, kInt2 = 21, kInt4 = 23, kText = 25, kOid = 26, kFloat4 = 700, kFloat8 = 701, kUnknown = 705,
+    kInt2Array = 1005, kTextArray = 1009, kOidArray = 1028, kBpchar = 1042, kVarchar = 1043, kDate = 1082, kTimestamp = 1114, kTimestamptz = 1184, kNumeric = 1700
+};
+
+std::uint64_t read_big_endian(std::string_view b) {
+    std::uint64_t v = 0;
+    for (const unsigned char c : b) v = (v << 8U) | c;
+    return v;
+}
+
+void append_big_endian(std::string &out, std::uint64_t v, int bytes) {
+    for (int i = bytes - 1; i >= 0; --i) out += static_cast<char>((v >> (8 * i)) & 0xFFU);
+}
+
+std::string date_text(std::int64_t days_from_2000) {
+    // Days to year, month and day in the Gregorian calendar.
+    const std::int64_t z = days_from_2000 + 10957 + 719468;
+    const std::int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const std::int64_t doe = z - era * 146097;
+    const std::int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const std::int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const std::int64_t mp = (5 * doy + 2) / 153;
+    const std::int64_t month = mp < 10 ? mp + 3 : mp - 9;
+    std::array<char, 80> buf{};
+    std::snprintf(buf.data(), buf.size(), "%04lld-%02lld-%02lld", static_cast<long long>(yoe + era * 400 + (month <= 2 ? 1 : 0)), static_cast<long long>(month),
+                  static_cast<long long>(doy - (153 * mp + 2) / 5 + 1));
+    return buf.data();
+}
+
+// A binary parameter as text. Empty when the type or its length is not known.
+std::optional<std::string> from_binary(std::uint32_t oid, std::string_view b) {
+    const std::uint64_t raw = b.size() <= 8 ? read_big_endian(b) : 0;
+    switch (oid) {
+    case kText:
+    case kVarchar:
+    case kBpchar:
+    case kName:
+    case kUnknown:
+        return std::string(b);
+    case kBytea:
+        return hex_text(b);
+    case kBool:
+        if (b.size() == 1) return raw != 0 ? "t" : "f";
+        break;
+    case kInt2:
+        if (b.size() == 2) return std::to_string(static_cast<std::int16_t>(raw));
+        break;
+    case kInt4:
+        if (b.size() == 4) return std::to_string(static_cast<std::int32_t>(raw));
+        break;
+    case kOid:
+        if (b.size() == 4) return std::to_string(raw);
+        break;
+    case kInt8:
+        if (b.size() == 8) return std::to_string(static_cast<std::int64_t>(raw));
+        break;
+    case kFloat4:
+        if (b.size() == 4) {
+            float f = 0;
+            const auto bits = static_cast<std::uint32_t>(raw);
+            std::memcpy(&f, &bits, sizeof(f));
+            return number_text(f);
         }
-        return unquote_ident(c);
+        break;
+    case kFloat8:
+        if (b.size() == 8) {
+            double d = 0;
+            std::memcpy(&d, &raw, sizeof(d));
+            return number_text(d);
+        }
+        break;
+    case kDate:
+        if (b.size() == 4) return date_text(static_cast<std::int32_t>(raw));
+        break;
+    case kTimestamp:
+    case kTimestamptz:
+        if (b.size() == 8) {
+            const auto us = static_cast<std::int64_t>(raw);
+            constexpr std::int64_t day = 86400000000;
+            const std::int64_t days = us >= 0 ? us / day : -((-us + day - 1) / day);
+            const std::int64_t rest = us - days * day;
+            std::array<char, 80> buf{};
+            std::snprintf(buf.data(), buf.size(), " %02lld:%02lld:%02lld", static_cast<long long>(rest / 3600000000), static_cast<long long>(rest / 60000000 % 60),
+                          static_cast<long long>(rest / 1000000 % 60));
+            std::string out = date_text(days) + buf.data();
+            if (rest % 1000000 != 0) {
+                std::snprintf(buf.data(), buf.size(), ".%06lld", static_cast<long long>(rest % 1000000));
+                out += buf.data();
+            }
+            return out;
+        }
+        break;
+    case kNumeric:
+        if (b.size() >= 8) {
+            const auto part = [&](std::size_t i) { return static_cast<std::int16_t>(read_big_endian(b.substr(i * 2, 2))); };
+            const int digits = part(0);
+            const int weight = part(1);
+            const int sign = static_cast<std::uint16_t>(part(2));
+            const int scale = part(3);
+            if (digits < 0 || scale < 0 || b.size() != 8 + static_cast<std::size_t>(digits) * 2 || (sign != 0 && sign != 0x4000)) break;
+            const auto group = [&](int i) { return i >= 0 && i < digits ? static_cast<int>(part(static_cast<std::size_t>(4 + i))) : 0; };
+            std::string whole;
+            for (int i = 0; i <= weight; ++i) {
+                std::string g = std::to_string(group(i));
+                whole += whole.empty() ? (g == "0" ? "" : g) : std::string(4 - std::min<std::size_t>(4, g.size()), '0') + g;
+            }
+            std::string fraction;
+            for (int i = weight + 1; static_cast<int>(fraction.size()) < scale; ++i) {
+                const std::string g = std::to_string(group(i));
+                fraction += std::string(4 - std::min<std::size_t>(4, g.size()), '0') + g;
+            }
+            fraction.resize(static_cast<std::size_t>(scale));
+            return (sign != 0 ? "-" : "") + (whole.empty() ? "0" : whole) + (scale > 0 ? "." + fraction : "");
+        }
+        break;
+    default:
+        break;
     }
     return std::nullopt;
 }
 
-std::string format_param_literal(const std::optional<std::string> &val) {
-    if (!val.has_value()) return "NULL";
-    const std::string &s = *val;
-    bool is_num = !s.empty();
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        const char ch = s[i];
-        if (i == 0 && (ch == '-' || ch == '+')) {
-            if (s.size() == 1) is_num = false;
-            continue;
-        }
-        if (!std::isdigit(static_cast<unsigned char>(ch)) && ch != '.') {
-            is_num = false;
-            break;
-        }
+// A value of a result in binary form. Empty when the type has none here.
+std::optional<std::string> to_binary(std::uint32_t oid, const std::string &text) {
+    std::string out;
+    const auto integer = [&](int bytes) {
+        append_big_endian(out, static_cast<std::uint64_t>(std::strtoll(text.c_str(), nullptr, 10)), bytes);
+        return out;
+    };
+    switch (oid) {
+    case kText:
+    case kVarchar:
+    case kBpchar:
+    case kName:
+    case kChar:
+        return text;
+    case kBool:
+        return std::string(1, text == "t" ? '\1' : '\0');
+    case kInt2:
+        return integer(2);
+    case kInt4:
+    case kOid:
+        return integer(4);
+    case kInt8:
+        return integer(8);
+    case kFloat4: {
+        const float f = std::strtof(text.c_str(), nullptr);
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        append_big_endian(out, bits, 4);
+        return out;
     }
-    if (is_num) return s;
-    std::string out = "'";
-    for (char ch : s) {
-        if (ch == '\'') out += "''";
-        else out.push_back(ch);
+    case kFloat8: {
+        const double d = std::strtod(text.c_str(), nullptr);
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &d, sizeof(bits));
+        append_big_endian(out, bits, 8);
+        return out;
     }
-    out.push_back('\'');
-    return out;
+    case kBytea: {
+        const auto digit = [](char c) { return static_cast<unsigned>(c <= '9' ? c - '0' : c - 'a' + 10); };
+        for (std::size_t i = 2; i + 1 < text.size(); i += 2) out += static_cast<char>((digit(text[i]) << 4U) | digit(text[i + 1]));
+        return out;
+    }
+    case kInt2Array:
+    case kTextArray:
+    case kOidArray: {
+        const std::uint32_t item = oid == kInt2Array ? kInt2 : oid == kTextArray ? kText : kOid;
+        const std::vector<std::string> items = pg_array_items(text);
+        append_big_endian(out, items.empty() ? 0 : 1, 4);
+        append_big_endian(out, 0, 4);
+        append_big_endian(out, item, 4);
+        if (items.empty()) return out;
+        append_big_endian(out, items.size(), 4);
+        append_big_endian(out, 1, 4);
+        for (const std::string &i : items) {
+            const std::string value = to_binary(item, i).value_or("");
+            append_big_endian(out, value.size(), 4);
+            out += value;
+        }
+        return out;
+    }
+    default:
+        return std::nullopt;
+    }
 }
 
-std::string substitute_pg_params(std::string_view sql, const std::vector<std::optional<std::string>> &params) {
-    std::string out;
-    out.reserve(sql.size() + 32);
-    bool in_sq = false;
+struct Param {
+    std::optional<std::string> value;
+    std::uint32_t oid = 0;
+};
+
+// A number that the server may want as a text: the client did not name its type, or the
+// column is a DECIMAL, whose values the server compares and stores as texts.
+bool is_open(const Param &p) {
+    switch (p.oid) {
+    case 0:
+    case kUnknown:
+    case kInt2:
+    case kInt4:
+    case kInt8:
+    case kOid:
+    case kFloat4:
+    case kFloat8:
+    case kNumeric:
+        return p.value && is_number(*p.value);
+    default:
+        return false;
+    }
+}
+
+// The value as it is written in the SQL.
+std::string literal(const Param &p, bool as_text) {
+    if (!p.value) return "NULL";
+    if (is_open(p)) return as_text ? sql_text(*p.value) : *p.value;
+    if (p.oid == kBool) {
+        const std::string low = lower_copy(*p.value);
+        return low == "t" || low == "true" || low == "1" || low == "on" || low == "yes" ? "TRUE" : "FALSE";
+    }
+    return sql_text(*p.value);
+}
+
+// Calls found(begin, end, number) for each $1, $2, … outside texts, names and comments.
+template <typename Found> void each_placeholder(std::string_view sql, Found found) {
     for (std::size_t i = 0; i < sql.size(); ++i) {
         const char ch = sql[i];
-        if (in_sq) {
-            out.push_back(ch);
-            if (ch == '\'' && i + 1 < sql.size() && sql[i + 1] == '\'') out.push_back(sql[++i]);
-            else if (ch == '\'') in_sq = false;
-            continue;
+        if (ch == '\'' || ch == '"') {
+            i = std::min(sql.find(ch, i + 1), sql.size());
+        } else if (sql.substr(i, 2) == "--") {
+            i = std::min(sql.find('\n', i), sql.size());
+        } else if (sql.substr(i, 2) == "/*") {
+            i = std::min(sql.find("*/", i + 2), sql.size());
+        } else if (ch == '$' && i + 1 < sql.size() && std::isdigit(static_cast<unsigned char>(sql[i + 1]))) {
+            std::size_t end = i + 1;
+            std::size_t number = 0;
+            while (end < sql.size() && end < i + 7 && std::isdigit(static_cast<unsigned char>(sql[end]))) number = number * 10 + static_cast<std::size_t>(sql[end++] - '0');
+            found(i, end, number);
+            i = end - 1;
         }
-        if (ch == '\'') {
-            in_sq = true;
-            out.push_back(ch);
-            continue;
-        }
-        if (ch == '$' && i + 1 < sql.size() && std::isdigit(static_cast<unsigned char>(sql[i + 1]))) {
-            std::size_t j = i + 1;
-            std::size_t idx = 0;
-            while (j < sql.size() && std::isdigit(static_cast<unsigned char>(sql[j]))) {
-                idx = idx * 10 + static_cast<std::size_t>(sql[j] - '0');
-                ++j;
-            }
-            if (idx >= 1 && idx <= params.size()) {
-                out += format_param_literal(params[idx - 1]);
-                i = j - 1;
-                continue;
-            }
-        }
-        out.push_back(ch);
     }
-    return out;
+}
+
+// Bit n of as_text decides for the n-th open value.
+std::string with_params(std::string_view sql, const std::vector<Param> &params, unsigned as_text) {
+    std::vector<std::string> values;
+    unsigned open = 0;
+    for (const Param &p : params) {
+        values.push_back(literal(p, ((as_text >> std::min(open, 4U)) & 1U) != 0));
+        if (is_open(p)) ++open;
+    }
+    std::string out;
+    std::size_t done = 0;
+    each_placeholder(sql, [&](std::size_t begin, std::size_t end, std::size_t number) {
+        if (number < 1 || number > values.size()) return;
+        out += sql.substr(done, begin - done);
+        out += values[number - 1];
+        done = end;
+    });
+    return out + std::string(sql.substr(done));
 }
 
 struct PreparedStmt {
@@ -285,7 +428,11 @@ struct PreparedStmt {
 };
 
 struct Portal {
-    std::string bound_sql;
+    std::string sql;
+    std::vector<Param> params;
+    std::vector<std::uint16_t> formats;
+    std::optional<PgResult> result; // filled by Describe or by the first Execute
+    std::size_t next_row = 0;
 };
 
 bool read_startup_packet(SocketHandle sock, std::map<std::string, std::string> &params) {
@@ -343,266 +490,197 @@ std::string read_cstr_at(const std::vector<std::uint8_t> &buf, std::size_t &pos)
     return s;
 }
 
-} // namespace
 
-void MetadataCache::record_create_table(const TableMeta &tbl) {
-    std::lock_guard<std::mutex> lk(mu_);
-    tables_[tbl.name] = tbl;
+bool wrong_type(const std::string &error) {
+    for (const char *text : {"Literal type does not match", "Expression type does not match", "Incompatible types"})
+        if (error.find(text) != std::string::npos) return true;
+    return false;
 }
 
-void MetadataCache::record_drop_table(const std::string &name) {
-    std::lock_guard<std::mutex> lk(mu_);
-    tables_.erase(name);
+// The words in front of a statement that returns rows.
+bool returns_rows(std::string_view sql) {
+    const std::string low = lower_copy(strip_leading_comments(sql));
+    const std::string command = low.substr(0, low.find_first_not_of("abcdefghijklmnopqrstuvwxyz_"));
+    return command == "select" || command == "with" || command == "show" || command == "explain" || command == "call";
 }
-
-std::vector<TableMeta> MetadataCache::snapshot() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    std::vector<TableMeta> out;
-    out.reserve(tables_.size());
-    for (const auto &kv : tables_) out.push_back(kv.second);
-    return out;
-}
-
-namespace {
 
 class SessionRunner {
 public:
-    SessionRunner(SocketHandle sock, ugarit_client_t *client, std::string user, std::string db, MetadataCache &meta)
-        : sock_(sock), client_(client), user_(std::move(user)), db_(std::move(db)), meta_(meta) {}
+    SessionRunner(SocketHandle sock, ugarit_client_t *client, std::string user, std::string db)
+        : sock_(sock), client_(client), catalog_(client, std::move(user), std::move(db)) {}
 
-    bool execute_statement(std::string_view raw_stmt, bool send_row_desc, bool send_cmd_tag, bool &ok_out) {
-        ok_out = true;
+    PgResult run(std::string_view raw_stmt) {
+        PgResult out;
         const std::string stmt = strip_leading_comments(raw_stmt);
-        if (stmt.empty()) {
-            return send_empty_query(sock_);
-        }
+        if (stmt.empty()) return out;
         const std::string low = lower_copy(stmt);
-
-        if (low.rfind("set ", 0) == 0 || low.rfind("reset ", 0) == 0 ||
-            low.rfind("discard ", 0) == 0 || low.rfind("deallocate ", 0) == 0 ||
-            low.rfind("unlisten ", 0) == 0) {
-            return send_cmd_tag ? send_command_complete(sock_, "SET") : true;
-        }
-        std::string exec_stmt = stmt;
         const std::string command = low.substr(0, low.find_first_not_of("abcdefghijklmnopqrstuvwxyz_"));
+
+        if (command == "set" || command == "reset" || command == "discard" || command == "deallocate" || command == "unlisten") {
+            out.tag = "SET";
+            return out;
+        }
+        if (command == "show") {
+            std::string name = trim_copy(low.substr(4));
+            while (!name.empty() && name.back() == ';') name.pop_back();
+            if (name == "transaction isolation level") name = "transaction_isolation";
+            if (const auto value = pg_setting(name)) {
+                out.has_rows = true;
+                out.cols = {{name, kText, -1}};
+                out.rows = {{*value}};
+                out.tag = "SHOW";
+                return out;
+            }
+        }
+        if (PgCatalog::handles(stmt)) return catalog_.query(stmt);
+
         const bool is_begin = (command == "begin" || command == "start");
         const bool is_commit = (command == "commit" || command == "end");
         const bool is_rollback_to = (command == "rollback" && low.find(" to ") != std::string::npos);
         const bool is_rollback = (!is_rollback_to && (command == "rollback" || command == "abort"));
-        const bool is_savepoint = (command == "savepoint");
-        const bool is_release = (command == "release");
-        if (command == "end") exec_stmt = "COMMIT";
-        else if (command == "abort") exec_stmt = "ROLLBACK";
 
-        if (low.rfind("show ", 0) == 0) {
-            const std::string param = trim_copy(low.substr(5));
-            std::string val = "on";
-            if (param == "server_version") val = "16.0 (Ugarit-DBMS v1.0.0)";
-            else if (param == "server_version_num") val = "160000";
-            else if (param == "search_path") val = "public";
-            else if (param == "transaction_isolation" || param == "default_transaction_isolation") val = "repeatable read";
-            else if (param == "client_encoding" || param == "server_encoding") val = "UTF8";
-            else if (param == "max_identifier_length") val = "63";
-            if (send_row_desc && !send_row_description(sock_, {{param, 25, -1}})) return false;
-            if (!send_data_row(sock_, {val})) return false;
-            return send_cmd_tag ? send_command_complete(sock_, "SELECT 1") : true;
-        }
-
-        if (low.find(" from ") == std::string::npos && low.rfind("select ", 0) == 0) {
-            if (low.find("version()") != std::string::npos) {
-                return emit_single_row("version", "PostgreSQL 16.0 (Ugarit-DBMS v1.0.0)", 25, -1, send_row_desc, send_cmd_tag);
-            }
-            if (low.find("current_database()") != std::string::npos) {
-                return emit_single_row("current_database", db_, 25, -1, send_row_desc, send_cmd_tag);
-            }
-            if (low.find("current_schema") != std::string::npos) {
-                return emit_single_row("current_schema", "public", 25, -1, send_row_desc, send_cmd_tag);
-            }
-            if (low.find("current_user") != std::string::npos || low.find("session_user") != std::string::npos) {
-                return emit_single_row("current_user", user_, 25, -1, send_row_desc, send_cmd_tag);
-            }
-            if (low == "select 1" || low == "select 1 as ok") {
-                return emit_single_row("ok", "1", 20, 8, send_row_desc, send_cmd_tag);
-            }
-        }
-
-        if (low.find("pg_catalog") != std::string::npos ||
-            low.find("pg_database") != std::string::npos ||
-            low.find("pg_namespace") != std::string::npos ||
-            low.find("pg_class") != std::string::npos ||
-            low.find("pg_attribute") != std::string::npos ||
-            low.find("pg_type") != std::string::npos ||
-            low.find("pg_roles") != std::string::npos ||
-            low.find("pg_settings") != std::string::npos ||
-            low.find("information_schema") != std::string::npos) {
-            return handle_metadata_query(low, send_row_desc, send_cmd_tag);
-        }
-
-        ugarit_result_t *res = nullptr;
-        const ugarit_status_t st = ugarit_client_execute(client_, exec_stmt.c_str(), exec_stmt.size(), &res);
-        if (st != UGARIT_OK) {
-            ok_out = false;
-            if (is_commit || is_rollback) {
-                tx_status_ = 'I';
-            } else if (tx_status_ == 'T') {
-                tx_status_ = 'E';
-            }
-            std::uint32_t detail = 0;
-            char err_buf[512]{};
-            ugarit_client_last_error(client_, &detail, err_buf, sizeof(err_buf));
-            std::string msg = err_buf[0] ? std::string(err_buf) : ("Ugarit error code " + std::to_string(st));
-            if (res) ugarit_result_free(res);
-            return send_error_response(sock_, "ERROR", map_ugarit_status_to_sqlstate(st), msg);
+        out = run_upstream(client_, command == "end" ? "COMMIT" : command == "abort" ? "ROLLBACK" : stmt);
+        if (!out.error.empty()) {
+            if (is_commit || is_rollback) tx_status_ = 'I';
+            else if (tx_status_ == 'T') tx_status_ = 'E';
+            return out;
         }
         if (is_begin || is_rollback_to) tx_status_ = 'T';
         else if (is_commit || is_rollback) tx_status_ = 'I';
+        if (command != "select" && command != "insert" && command != "update" && command != "delete") catalog_.invalidate();
 
-        if (auto ct = try_parse_create_table(stmt)) {
-            meta_.record_create_table(*ct);
-        } else if (auto dt = try_parse_drop_table(stmt)) {
-            meta_.record_drop_table(*dt);
-        }
-
-        const std::size_t ncols = res ? ugarit_result_column_count(res) : 0;
-        const std::size_t nrows = res ? ugarit_result_row_count(res) : 0;
-        const std::uint64_t affected = res ? ugarit_result_affected_rows(res) : 0;
-
-        bool io_ok = true;
-        if (ncols > 0) {
-            if (send_row_desc) {
-                std::vector<PgColumnDesc> cols;
-                cols.reserve(ncols);
-                for (std::size_t c = 0; c < ncols; ++c) {
-                    const char *cname = ugarit_result_column_name(res, c);
-                    const PgOidInfo oi = map_ugarit_col_to_pg(ugarit_result_column_type(res, c));
-                    cols.push_back({cname ? cname : ("col_" + std::to_string(c)), oi.oid, oi.size});
-                }
-                io_ok = send_row_description(sock_, cols);
-            }
-            for (std::size_t r = 0; io_ok && r < nrows; ++r) {
-                std::vector<std::optional<std::string>> fields;
-                fields.reserve(ncols);
-                for (std::size_t c = 0; c < ncols; ++c) {
-                    const std::uint8_t vt = ugarit_result_value_type(res, r, c);
-                    if (vt == UGARIT_VAL_NULL) {
-                        fields.push_back(std::nullopt);
-                    } else if (vt == UGARIT_VAL_INT64) {
-                        std::int64_t iv = 0;
-                        ugarit_result_get_int64(res, r, c, &iv);
-                        fields.push_back(std::to_string(iv));
-                    } else if (vt == UGARIT_VAL_DOUBLE) {
-                        double dv = 0.0;
-                        ugarit_result_get_double(res, r, c, &dv);
-                        std::ostringstream oss;
-                        oss << dv;
-                        fields.push_back(oss.str());
-                    } else if (vt == UGARIT_VAL_BOOL) {
-                        int bv = 0;
-                        ugarit_result_get_bool(res, r, c, &bv);
-                        fields.push_back(bv ? "t" : "f");
-                    } else {
-                        const char *txt = nullptr;
-                        std::size_t tlen = 0;
-                        ugarit_result_get_text(res, r, c, &txt, &tlen);
-                        fields.push_back(txt ? std::string(txt, tlen) : std::string());
-                    }
-                }
-                io_ok = send_data_row(sock_, fields);
-            }
-            if (io_ok && send_cmd_tag) {
-                io_ok = send_command_complete(sock_, "SELECT " + std::to_string(nrows));
-            }
+        if (out.has_rows) {
+            out.tag = "SELECT " + std::to_string(out.rows.size());
         } else {
-            if (send_cmd_tag) {
-                std::string tag = "OK";
-                if (is_begin) tag = "BEGIN";
-                else if (is_commit) tag = "COMMIT";
-                else if (is_rollback || is_rollback_to) tag = "ROLLBACK";
-                else if (is_savepoint) tag = "SAVEPOINT";
-                else if (is_release) tag = "RELEASE";
-                else if (low.rfind("insert ", 0) == 0) tag = "INSERT 0 " + std::to_string(affected);
-                else if (low.rfind("update ", 0) == 0) tag = "UPDATE " + std::to_string(affected);
-                else if (low.rfind("delete ", 0) == 0) tag = "DELETE " + std::to_string(affected);
-                else if (low.rfind("create ", 0) == 0) tag = "CREATE";
-                else if (low.rfind("drop ", 0) == 0) tag = "DROP";
-                else if (low.rfind("alter ", 0) == 0) tag = "ALTER";
-                io_ok = send_command_complete(sock_, tag);
+            const std::string affected = out.tag;
+            if (is_begin) out.tag = "BEGIN";
+            else if (is_commit) out.tag = "COMMIT";
+            else if (is_rollback || is_rollback_to) out.tag = "ROLLBACK";
+            else if (command == "insert") out.tag = "INSERT 0 " + affected;
+            else if (command == "update") out.tag = "UPDATE " + affected;
+            else if (command == "delete") out.tag = "DELETE " + affected;
+            else if (command == "savepoint" || command == "release" || command == "create" || command == "drop" || command == "alter" || command == "call") {
+                out.tag = command;
+                for (char &c : out.tag) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            } else {
+                out.tag = "OK";
             }
         }
-        if (res) ugarit_result_free(res);
-        return io_ok;
+        return out;
     }
 
-    char tx_status() const noexcept { return tx_status_; }
+    // Runs a statement with its values. When the server says that the type of a value does
+    // not fit, the open values are tried as texts.
+    PgResult run(std::string_view sql, const std::vector<Param> &params) {
+        unsigned open = 0;
+        for (const Param &p : params)
+            if (is_open(p)) ++open;
+        const char before = tx_status_;
+        PgResult out = run(with_params(sql, params, 0));
+        for (unsigned as_text = 1; as_text < (1U << std::min(open, 5U)) && wrong_type(out.error); ++as_text) {
+            tx_status_ = before;
+            out = run(with_params(sql, params, as_text));
+        }
+        return out;
+    }
+
+    bool send_error(const PgResult &r) { return send_error_response(sock_, "ERROR", r.sqlstate, r.error); }
+
+    bool send_description(const PgResult &r, const std::vector<std::uint16_t> &formats) {
+        if (!r.has_rows) return send_no_data(sock_);
+        std::vector<PgColumnDesc> cols = r.cols;
+        for (std::size_t i = 0; i < cols.size(); ++i) cols[i].format = format_of(formats, i);
+        return send_row_description(sock_, cols);
+    }
+
+    // Sends the next rows, all of them when limit is 0.
+    bool send_rows(const PgResult &r, const std::vector<std::uint16_t> &formats, std::size_t &next, std::size_t limit) {
+        const std::size_t end = limit == 0 ? r.rows.size() : std::min(r.rows.size(), next + limit);
+        for (; next < end; ++next) {
+            PgRow row = r.rows[next];
+            for (std::size_t i = 0; i < row.size(); ++i) {
+                if (!row[i] || format_of(formats, i) == 0) continue;
+                row[i] = to_binary(r.cols[i].type_oid, *row[i]);
+                if (!row[i]) return send_error_response(sock_, "ERROR", "0A000", "Column " + r.cols[i].name + " has no binary format");
+            }
+            if (!send_data_row(sock_, row)) return false;
+        }
+        if (next < r.rows.size()) return send_portal_suspended(sock_);
+        return r.tag.empty() ? send_empty_query(sock_) : send_command_complete(sock_, r.tag);
+    }
+
+    [[nodiscard]] char tx_status() const noexcept { return tx_status_; }
 
 private:
-    bool emit_single_row(std::string col, std::string val, std::uint32_t oid, std::int16_t sz,
-                         bool send_row_desc, bool send_cmd_tag) {
-        if (send_row_desc && !send_row_description(sock_, {{std::move(col), oid, sz}})) return false;
-        if (!send_data_row(sock_, {std::move(val)})) return false;
-        return send_cmd_tag ? send_command_complete(sock_, "SELECT 1") : true;
-    }
-
-    bool handle_metadata_query(const std::string &low, bool send_row_desc, bool send_cmd_tag) {
-        std::vector<PgColumnDesc> cols;
-        std::vector<std::vector<std::optional<std::string>>> rows;
-
-        if (low.find("information_schema.schemata") != std::string::npos) {
-            cols = {{"catalog_name", 25, -1}, {"schema_name", 25, -1}, {"schema_owner", 25, -1}};
-            rows = {{db_, std::string("public"), user_}};
-        } else if (low.find("pg_namespace") != std::string::npos) {
-            cols = {{"oid", 20, 8}, {"nspname", 25, -1}, {"nspowner", 20, 8}};
-            rows = {{std::string("2200"), std::string("public"), std::string("10")}};
-        } else if (low.find("pg_database") != std::string::npos) {
-            cols = {{"oid", 20, 8}, {"datname", 25, -1}, {"encoding", 20, 8}, {"datcollate", 25, -1}};
-            rows = {{std::string("1"), db_, std::string("6"), std::string("en_US.UTF-8")}};
-        } else if (low.find("information_schema.tables") != std::string::npos) {
-            cols = {
-                {"table_catalog", 25, -1}, {"table_schema", 25, -1},
-                {"table_name", 25, -1}, {"table_type", 25, -1},
-            };
-            for (const auto &t : meta_.snapshot()) {
-                rows.push_back({db_, std::string("public"), t.name, std::string("BASE TABLE")});
-            }
-        } else if (low.find("information_schema.columns") != std::string::npos) {
-            cols = {
-                {"table_catalog", 25, -1}, {"table_schema", 25, -1},
-                {"table_name", 25, -1}, {"column_name", 25, -1},
-                {"ordinal_position", 20, 8}, {"data_type", 25, -1},
-            };
-            for (const auto &t : meta_.snapshot()) {
-                for (std::size_t i = 0; i < t.columns.size(); ++i) {
-                    rows.push_back({db_, std::string("public"), t.name, t.columns[i].name, std::to_string(i + 1), t.columns[i].data_type});
-                }
-            }
-        } else if (low.find("pg_class") != std::string::npos) {
-            cols = {{"oid", 20, 8}, {"relname", 25, -1}, {"relnamespace", 20, 8}, {"relkind", 25, -1}};
-            const auto tbls = meta_.snapshot();
-            for (std::size_t i = 0; i < tbls.size(); ++i) {
-                rows.push_back({std::to_string(16384 + i), tbls[i].name, std::string("2200"), std::string("r")});
-            }
-        } else {
-            cols = {{"name", 25, -1}, {"value", 25, -1}};
-        }
-
-        if (send_row_desc && !send_row_description(sock_, cols)) return false;
-        for (const auto &r : rows) {
-            if (!send_data_row(sock_, r)) return false;
-        }
-        return send_cmd_tag ? send_command_complete(sock_, "SELECT " + std::to_string(rows.size())) : true;
+    static std::uint16_t format_of(const std::vector<std::uint16_t> &formats, std::size_t i) {
+        return formats.empty() ? 0 : formats.size() == 1 ? formats[0] : i < formats.size() ? formats[i] : 0;
     }
 
     SocketHandle sock_;
     ugarit_client_t *client_;
-    std::string user_;
-    std::string db_;
-    MetadataCache &meta_;
+    PgCatalog catalog_;
     char tx_status_ = 'I';
 };
 
 } // namespace
 
-void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, MetadataCache &meta_cache, std::uint32_t conn_id) {
+PgResult run_upstream(ugarit_client_t *client, const std::string &sql) {
+    PgResult out;
+    ugarit_result_t *res = nullptr;
+    const ugarit_status_t st = ugarit_client_execute(client, sql.c_str(), sql.size(), &res);
+    if (st != UGARIT_OK) {
+        std::uint32_t detail = 0;
+        std::array<char, 512> message{};
+        ugarit_client_last_error(client, &detail, message.data(), message.size());
+        out.error = message[0] != '\0' ? std::string(message.data()) : "Ugarit error code " + std::to_string(st);
+        out.sqlstate = map_ugarit_status_to_sqlstate(st);
+        if (res != nullptr) ugarit_result_free(res);
+        return out;
+    }
+    if (res == nullptr) return out;
+    const std::size_t ncols = ugarit_result_column_count(res);
+    const std::size_t nrows = ugarit_result_row_count(res);
+    out.has_rows = ncols > 0;
+    out.tag = std::to_string(ugarit_result_affected_rows(res));
+    for (std::size_t c = 0; c < ncols; ++c) {
+        const char *name = ugarit_result_column_name(res, c);
+        const PgOidInfo type = map_ugarit_col_to_pg(ugarit_result_column_type(res, c));
+        out.cols.push_back({name != nullptr ? name : "col_" + std::to_string(c), type.oid, type.size});
+    }
+    for (std::size_t r = 0; r < nrows; ++r) {
+        PgRow row;
+        row.reserve(ncols);
+        for (std::size_t c = 0; c < ncols; ++c) {
+            const std::uint8_t type = ugarit_result_value_type(res, r, c);
+            if (type == UGARIT_VAL_NULL) {
+                row.push_back(std::nullopt);
+            } else if (type == UGARIT_VAL_INT64) {
+                std::int64_t v = 0;
+                ugarit_result_get_int64(res, r, c, &v);
+                row.push_back(std::to_string(v));
+            } else if (type == UGARIT_VAL_DOUBLE) {
+                double v = 0.0;
+                ugarit_result_get_double(res, r, c, &v);
+                row.push_back(number_text(v));
+            } else if (type == UGARIT_VAL_BOOL) {
+                int v = 0;
+                ugarit_result_get_bool(res, r, c, &v);
+                row.push_back(v != 0 ? "t" : "f");
+            } else {
+                const char *text = nullptr;
+                std::size_t len = 0;
+                ugarit_result_get_text(res, r, c, &text, &len);
+                const std::string_view value(text != nullptr ? text : "", text != nullptr ? len : 0);
+                row.push_back(out.cols[c].type_oid == kBytea ? hex_text(value) : std::string(value));
+            }
+        }
+        out.rows.push_back(std::move(row));
+    }
+    ugarit_result_free(res);
+    return out;
+}
+
+void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::uint32_t conn_id) {
     std::map<std::string, std::string> startup;
     if (!read_startup_packet(sock, startup)) {
         close_socket(sock);
@@ -660,7 +738,7 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, Metadat
     }
 
     bool ok = send_auth_ok(sock) &&
-              send_parameter_status(sock, "server_version", "16.0 (Ugarit-DBMS v1.0.0)") &&
+              send_parameter_status(sock, "server_version", *pg_setting("server_version")) &&
               send_parameter_status(sock, "server_encoding", "UTF8") &&
               send_parameter_status(sock, "client_encoding", "UTF8") &&
               send_parameter_status(sock, "DateStyle", "ISO, MDY") &&
@@ -670,7 +748,7 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, Metadat
               send_backend_key_data(sock, conn_id, 0x55474152U) &&
               send_ready_for_query(sock, 'I');
 
-    SessionRunner runner(sock, client, user, db, meta_cache);
+    SessionRunner runner(sock, client, user, db);
     std::unordered_map<std::string, PreparedStmt> stmts;
     std::unordered_map<std::string, Portal> portals;
 
@@ -680,66 +758,94 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, Metadat
             break;
         }
         if (discard_until_sync && tag != 'S') continue;
+        // After an error, everything up to the next Sync is skipped.
+        const auto refuse = [&](const char *sqlstate, const std::string &message) {
+            discard_until_sync = true;
+            return send_error_response(sock, "ERROR", sqlstate, message);
+        };
         if (tag == 'Q') {
             std::size_t pos = 0;
-            const std::string qsql = read_cstr_at(body, pos);
-            const auto parts = split_sql_statements(qsql);
-            if (parts.empty()) {
-                ok = send_empty_query(sock) && send_ready_for_query(sock, runner.tx_status());
-            } else {
-                for (const auto &part : parts) {
-                    bool stmt_ok = true;
-                    if (!runner.execute_statement(part, true, true, stmt_ok)) {
-                        ok = false;
-                        break;
-                    }
-                    if (!stmt_ok) break;
+            const auto parts = split_sql_statements(read_cstr_at(body, pos));
+            if (parts.empty()) ok = send_empty_query(sock);
+            for (const auto &part : parts) {
+                const PgResult r = runner.run(part);
+                std::size_t next = 0;
+                if (!r.error.empty()) {
+                    ok = runner.send_error(r);
+                    break;
                 }
-                if (ok) ok = send_ready_for_query(sock, runner.tx_status());
+                ok = (!r.has_rows || runner.send_description(r, {})) && runner.send_rows(r, {}, next, 0);
+                if (!ok) break;
             }
+            ok = ok && send_ready_for_query(sock, runner.tx_status());
         } else if (tag == 'P') {
             std::size_t pos = 0;
             const std::string sname = read_cstr_at(body, pos);
-            const std::string psql = read_cstr_at(body, pos);
-            std::vector<std::uint32_t> oids;
+            PreparedStmt stmt{read_cstr_at(body, pos), {}};
             if (pos + 2 <= body.size()) {
                 const std::uint16_t np = read_u16_be(body.data() + pos);
                 pos += 2;
-                for (std::uint16_t i = 0; i < np && pos + 4 <= body.size(); ++i) {
-                    oids.push_back(read_u32_be(body.data() + pos));
-                    pos += 4;
-                }
+                for (std::uint16_t i = 0; i < np && pos + 4 <= body.size(); ++i, pos += 4) stmt.param_oids.push_back(read_u32_be(body.data() + pos));
             }
-            stmts[sname] = PreparedStmt{psql, std::move(oids)};
+            each_placeholder(stmt.sql, [&](std::size_t, std::size_t, std::size_t number) {
+                if (number <= 65535 && number > stmt.param_oids.size()) stmt.param_oids.resize(number, 0);
+            });
+            stmts[sname] = std::move(stmt);
             ok = send_parse_complete(sock);
         } else if (tag == 'B') {
             std::size_t pos = 0;
             const std::string pname = read_cstr_at(body, pos);
             const std::string sname = read_cstr_at(body, pos);
-            if (pos + 2 <= body.size()) {
-                const std::uint16_t nf = read_u16_be(body.data() + pos);
-                pos += 2 + static_cast<std::size_t>(nf) * 2;
-            }
-            std::vector<std::optional<std::string>> params;
-            if (pos + 2 <= body.size()) {
-                const std::uint16_t np = read_u16_be(body.data() + pos);
-                pos += 2;
-                for (std::uint16_t i = 0; i < np && pos + 4 <= body.size(); ++i) {
-                    const std::int32_t plen = read_i32_be(body.data() + pos);
-                    pos += 4;
-                    if (plen < 0) {
-                        params.push_back(std::nullopt);
-                    } else if (pos + static_cast<std::size_t>(plen) <= body.size()) {
-                        params.push_back(std::string(reinterpret_cast<const char *>(body.data() + pos), static_cast<std::size_t>(plen)));
-                        pos += static_cast<std::size_t>(plen);
-                    }
+            bool complete = true;
+            const auto number = [&]() -> std::uint16_t {
+                if (pos + 2 > body.size()) {
+                    complete = false;
+                    return 0;
                 }
-            }
-            auto it = stmts.find(sname);
+                pos += 2;
+                return read_u16_be(body.data() + pos - 2);
+            };
+            const auto it = stmts.find(sname);
             if (it == stmts.end()) {
-                ok = send_error_response(sock, "ERROR", "26000", "Prepared statement not found: " + sname);
+                ok = refuse("26000", "Prepared statement not found: " + sname);
+                continue;
+            }
+            Portal portal{it->second.sql, {}, {}, std::nullopt, 0};
+            std::vector<std::uint16_t> param_formats(number());
+            for (std::uint16_t &f : param_formats) f = number();
+            const std::uint16_t np = number();
+            std::string problem;
+            for (std::uint16_t i = 0; i < np && complete; ++i) {
+                if (pos + 4 > body.size()) {
+                    complete = false;
+                    break;
+                }
+                const std::int32_t len = read_i32_be(body.data() + pos);
+                pos += 4;
+                Param p{std::nullopt, i < it->second.param_oids.size() ? it->second.param_oids[i] : 0};
+                if (len >= 0) {
+                    if (static_cast<std::size_t>(len) > body.size() - pos) {
+                        complete = false;
+                        break;
+                    }
+                    const std::string_view bytes(reinterpret_cast<const char *>(body.data() + pos), static_cast<std::size_t>(len));
+                    pos += static_cast<std::size_t>(len);
+                    const std::uint16_t format = param_formats.size() == 1 ? param_formats[0] : i < param_formats.size() ? param_formats[i] : 0;
+                    p.value = format == 0 ? std::string(bytes) : from_binary(p.oid, bytes);
+                    if (!p.value) problem = "Parameter $" + std::to_string(i + 1) + " has a binary format that is not supported (type " + std::to_string(p.oid) + ")";
+                }
+                portal.params.push_back(std::move(p));
+            }
+            portal.formats.resize(complete ? number() : 0);
+            for (std::uint16_t &f : portal.formats) f = number();
+            if (!complete) {
+                ok = refuse("08P01", "Incomplete Bind message");
+            } else if (portal.params.size() < it->second.param_oids.size()) {
+                ok = refuse("08P01", "The statement needs " + std::to_string(it->second.param_oids.size()) + " parameters");
+            } else if (!problem.empty()) {
+                ok = refuse("0A000", problem);
             } else {
-                portals[pname] = Portal{substitute_pg_params(it->second.sql, params)};
+                portals[pname] = std::move(portal);
                 ok = send_bind_complete(sock);
             }
         } else if (tag == 'D') {
@@ -747,25 +853,64 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, Metadat
             const char kind = (pos < body.size()) ? static_cast<char>(body[pos++]) : 'S';
             const std::string name = read_cstr_at(body, pos);
             if (kind == 'S') {
-                auto it = stmts.find(name);
+                const auto it = stmts.find(name);
                 if (it == stmts.end()) {
-                    ok = send_error_response(sock, "ERROR", "26000", "Prepared statement not found: " + name);
+                    ok = refuse("26000", "Prepared statement not found: " + name);
+                    continue;
+                }
+                const auto &oids = it->second.param_oids;
+                std::vector<std::uint32_t> shown = oids;
+                std::replace(shown.begin(), shown.end(), 0U, static_cast<std::uint32_t>(kText));
+                PgResult r;
+                // CALL can change data, so its columns are only known when it runs.
+                if (returns_rows(it->second.sql) && lower_copy(strip_leading_comments(it->second.sql)).rfind("call", 0) != 0) {
+                    // The values are not known yet: NULL, and 1 where the server wants a value.
+                    std::vector<Param> values(oids.size());
+                    for (std::size_t i = 0; i < oids.size(); ++i) values[i].oid = oids[i];
+                    const char *guess = "1";
+                    r = runner.run(it->second.sql, values);
+                    if (!r.error.empty() && !oids.empty() && runner.tx_status() != 'E') {
+                        for (Param &p : values) p.value = guess;
+                        r = runner.run(it->second.sql, values);
+                    }
+                }
+                if (!r.error.empty()) {
+                    discard_until_sync = true;
+                    ok = runner.send_error(r);
                 } else {
-                    ok = send_parameter_description(sock, it->second.param_oids) && send_no_data(sock);
+                    ok = send_parameter_description(sock, shown) && runner.send_description(r, {});
                 }
             } else {
-                ok = send_no_data(sock);
+                const auto it = portals.find(name);
+                if (it == portals.end()) {
+                    ok = refuse("34000", "Portal not found: " + name);
+                    continue;
+                }
+                Portal &portal = it->second;
+                if (!portal.result && returns_rows(portal.sql)) portal.result = runner.run(portal.sql, portal.params);
+                if (portal.result && !portal.result->error.empty()) {
+                    discard_until_sync = true;
+                    ok = runner.send_error(*portal.result);
+                } else {
+                    ok = portal.result ? runner.send_description(*portal.result, portal.formats) : send_no_data(sock);
+                }
             }
         } else if (tag == 'E') {
             std::size_t pos = 0;
             const std::string pname = read_cstr_at(body, pos);
-            auto it = portals.find(pname);
+            const std::uint32_t limit = pos + 4 <= body.size() ? read_u32_be(body.data() + pos) : 0;
+            const auto it = portals.find(pname);
             if (it == portals.end()) {
-                ok = send_error_response(sock, "ERROR", "34000", "Portal not found: " + pname);
+                ok = refuse("34000", "Portal not found: " + pname);
+                continue;
+            }
+            Portal &portal = it->second;
+            if (!portal.result) portal.result = runner.run(portal.sql, portal.params);
+            if (!portal.result->error.empty()) {
+                discard_until_sync = true;
+                ok = runner.send_error(*portal.result);
             } else {
-                bool stmt_ok = true;
-                ok = runner.execute_statement(it->second.bound_sql, true, true, stmt_ok);
-                discard_until_sync = !stmt_ok;
+                ok = runner.send_rows(*portal.result, portal.formats, portal.next_row, limit);
             }
         } else if (tag == 'C') {
             std::size_t pos = 0;
@@ -778,9 +923,11 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, Metadat
             // Flush: responses are already sent synchronously.
         } else if (tag == 'S') {
             discard_until_sync = false;
+            // A portal lives until its transaction ends.
+            if (runner.tx_status() == 'I') portals.clear();
             ok = send_ready_for_query(sock, runner.tx_status());
         } else {
-            ok = send_error_response(sock, "ERROR", "0A000", "Unsupported PGWire frontend message");
+            ok = refuse("0A000", "Unsupported PGWire frontend message");
         }
     }
 

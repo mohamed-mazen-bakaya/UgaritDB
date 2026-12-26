@@ -40,6 +40,7 @@ struct PgColumnDesc {
     std::string name;
     std::uint32_t type_oid = 25;
     std::int16_t type_size = -1;
+    std::uint16_t format = 0; // 0 text, 1 binary
 };
 
 struct PgOidInfo {
@@ -60,6 +61,7 @@ bool send_row_description(SocketHandle sock, const std::vector<PgColumnDesc> &co
 bool send_data_row(SocketHandle sock, const std::vector<std::optional<std::string>> &fields);
 bool send_command_complete(SocketHandle sock, std::string_view tag);
 bool send_empty_query(SocketHandle sock);
+bool send_portal_suspended(SocketHandle sock);
 bool send_no_data(SocketHandle sock);
 bool send_parse_complete(SocketHandle sock);
 bool send_bind_complete(SocketHandle sock);

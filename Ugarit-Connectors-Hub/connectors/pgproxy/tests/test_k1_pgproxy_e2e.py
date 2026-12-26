@@ -115,6 +115,94 @@ def pg_simple_query(s: socket.socket, sql: str) -> tuple[list[str], list[list[st
     return cols, rows, err
 
 
+def extended(s, sql, params=(), oids=(), formats=(), result_formats=(), limit=0):
+    """Parse, Bind, Describe, Execute and Sync in one go, the way the PostgreSQL drivers do it."""
+    count = lambda values, code: struct.pack("!H", len(values)) + b"".join(struct.pack(code, v) for v in values)
+    send_msg(s, "P", b"\x00" + sql.encode() + b"\x00" + count(oids, "!I"))
+    values = b"".join(struct.pack("!i", -1) if v is None else struct.pack("!i", len(v)) + v for v in params)
+    send_msg(s, "B", b"\x00\x00" + count(formats, "!H") + struct.pack("!H", len(params)) + values + count(result_formats, "!H"))
+    send_msg(s, "D", b"P\x00")
+    send_msg(s, "E", b"\x00" + struct.pack("!I", limit))
+    send_msg(s, "S", b"")
+    tags, rows = "", []
+    while not tags.endswith("Z"):
+        tag, body = read_msg(s)
+        tags += tag
+        if tag == "D":
+            row, pos = [], 2
+            for _ in range(struct.unpack_from("!H", body)[0]):
+                size = struct.unpack_from("!i", body, pos)[0]
+                pos += 4
+                row.append(None if size < 0 else body[pos:pos + size])
+                pos += max(size, 0)
+            rows.append(row)
+    return tags, rows
+
+
+def check_drivers(s):
+    """What the drivers of Java, Python and others send: binary values and row limits."""
+    for sql in ("CREATE TABLE typed (id BIGINT PRIMARY KEY, name TEXT, price DECIMAL(10,2), rate DOUBLE, ok BOOLEAN, day DATE)",):
+        assert pg_simple_query(s, sql)[2] is None
+    numeric = lambda *parts: struct.pack(f"!{len(parts)}h", *parts)
+    for i in range(1, 4):
+        tags, _ = extended(s, "INSERT INTO typed VALUES ($1, $2, $3, $4, $5, $6)",
+                           (struct.pack("!q", i), b"5", numeric(2, 0, 0, 2, 19, 9000), struct.pack("!d", 0.1), b"\x01", struct.pack("!i", 9501)),
+                           (20, 1043, 1700, 701, 16, 1082), (1, 0, 1, 1, 1, 1))
+        assert tags == "12nCZ", tags
+    text = [b"2", b"5", b"19.90", b"0.1", b"t", b"2026-01-05"]
+    assert extended(s, "SELECT * FROM typed WHERE id = $1", (b"2",)) == ("12TDCZ", [text])
+    # A value without a type can be a number or a text.
+    assert extended(s, "SELECT * FROM typed WHERE id = $1 AND name = $2", (b"2", b"5")) == ("12TDCZ", [text])
+    tags, rows = extended(s, "SELECT id, rate, ok, name FROM typed WHERE id = $1", (struct.pack("!i", 2),), (23,), (1,), (1,))
+    assert rows == [[struct.pack("!q", 2), struct.pack("!d", 0.1), b"\x01", b"5"]], rows
+    tags, rows = extended(s, "SELECT id FROM typed ORDER BY id", limit=2)
+    assert tags == "12TDDsZ" and len(rows) == 2, tags
+    assert extended(s, "SELECT id FROM typed WHERE id = $1", (b"xx",), (600,), (1,))[0] == "1EZ"
+    assert extended(s, "SELECT id FROM typed WHERE id = $1")[0] == "1EZ"
+    assert extended(s, "SELECT nothing FROM typed")[0] == "12EZ"
+    assert extended(s, "SELECT id FROM typed WHERE name = $1", (b"5'; DROP TABLE typed; --",), (20,)) == ("12TCZ", [])
+
+
+def check_catalog(s):
+    """The system tables, asked the way that psql, DBeaver, HeidiSQL and the Java driver ask."""
+    def query(sql):
+        _, rows, err = pg_simple_query(s, sql)
+        assert err is None, (sql, err)
+        return rows
+
+    for sql in ("CREATE TABLE child (id BIGINT PRIMARY KEY, typed_id BIGINT REFERENCES typed(id), note TEXT NOT NULL)",
+                "CREATE INDEX child_typed ON child (typed_id)", "CREATE VIEW cheap AS SELECT id, name FROM typed WHERE rate < 1"):
+        err = pg_simple_query(s, sql)[2]
+        assert err is None, (sql, err)
+    assert query("SELECT relname, relkind FROM pg_catalog.pg_class WHERE relname IN ('child', 'cheap', 'child_typed') ORDER BY 1") == [
+        ["cheap", "v"], ["child", "r"], ["child_typed", "i"]]
+    columns = "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_catalog.pg_attribute a WHERE a.attrelid = '{}'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+    assert query(columns.format("public.child")) == [["id", "bigint", "t"], ["typed_id", "bigint", "f"], ["note", "text", "t"]]
+    assert query(columns.format("cheap"))[0][:2] == ["id", "bigint"]
+    assert query("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = ANY (ARRAY['r', 'p']) "
+                 "AND c.relname OPERATOR(pg_catalog.~) '^(child)$' COLLATE pg_catalog.default AND n.nspname !~ '^pg_toast'") == [["child"]]
+    assert query("SELECT conname, conkey, confkey, pg_get_constraintdef(oid, true) FROM pg_constraint WHERE contype = 'f'") == [
+        ["child_foreign_key_1", "{2}", "{1}", "FOREIGN KEY (typed_id) REFERENCES typed(id) ON DELETE RESTRICT"]]
+    # HeidiSQL reads foreign keys with unnest, the Java driver reads primary keys with _pg_expandarray.
+    assert query("SELECT string_agg(a.attname, ',' ORDER BY o.pos), string_agg(o.pos::text, ',') FROM pg_constraint k JOIN LATERAL unnest(k.conkey) "
+                 "WITH ORDINALITY AS o(num, pos) ON TRUE JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = o.num WHERE k.contype = 'f'") == [["typed_id", "1"]]
+    assert query("SELECT r.name, r.seq FROM (SELECT a.attname AS name, a.attnum AS num, (information_schema._pg_expandarray(i.indkey)).n AS seq, "
+                 "information_schema._pg_expandarray(i.indkey) AS keys FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_index i ON a.attrelid = i.indrelid "
+                 "WHERE i.indisprimary AND a.attrelid = 'child'::regclass) r WHERE r.num = (r.keys).x") == [["id", "1"]]
+    assert query("SELECT s.r FROM generate_series(1, 3) AS s(r), pg_namespace n WHERE n.nspname = 'public' ORDER BY s.r") == [["1"], ["2"], ["3"]]
+    assert query('SELECT "table_name", "data_type" FROM "information_schema"."columns" WHERE column_name = \'price\'') == [["typed", "numeric"]]
+    assert query("SELECT current_setting('server_version_num')::int >= 160000, current_schema(), current_user") == [["1", "public", "operator"]]
+    # The tables of the server that PostgreSQL does not have, and its own SHOW.
+    assert pg_simple_query(s, "SELECT * FROM information_schema.audit_log")[2] is None
+    assert "child" in {row[0] for row in query("SHOW TABLES")}
+    assert query("SHOW server_encoding") == [["UTF8"]]
+    # A query that cannot be translated is an error, not a wrong answer.
+    for sql in ("SELECT no_such_column FROM pg_class", "SELECT (oid FROM pg_class", "SELECT oid] FROM pg_class WHERE a OPERATOR(", "SELECT unnest( FROM pg_class"):
+        assert pg_simple_query(s, sql)[2] is not None, sql
+    # Several statements with a transaction in one message
+    assert pg_simple_query(s, "BEGIN; INSERT INTO child VALUES (1, 1, 'x'); ROLLBACK; SELECT COUNT(*) FROM child")[1] == [["0"]]
+
+
 def main(admin_bin: str, server_bin: str, pgproxy_bin: str) -> int:
     pw = "PgProxySecret-K1-2026!"
     with tempfile.TemporaryDirectory() as td:
@@ -264,7 +352,7 @@ def main(admin_bin: str, server_bin: str, pgproxy_bin: str) -> int:
                 assert err is None and rows == [["1", "250"]], f"Unexpected CALL: {rows} {err}"
 
                 _, tbl_rows, err = pg_simple_query(s, "SELECT table_name FROM information_schema.tables")
-                names = {r[2] for r in tbl_rows}
+                names = {r[0] for r in tbl_rows}
                 assert err is None and "sales" in names and "depts" in names, f"Missing metadata tables: {tbl_rows}"
 
                 # 4. Extended Query (Parse / Bind / Describe / Execute / Sync)
@@ -274,14 +362,16 @@ def main(admin_bin: str, server_bin: str, pgproxy_bin: str) -> int:
                 assert read_msg(s)[0] == "2"
                 send_msg(s, "D", b"Sst1\x00")
                 assert read_msg(s)[0] == "t"
-                assert read_msg(s)[0] == "n"
-                send_msg(s, "E", b"p1\x00\x00\x00\x00\x00")
                 assert read_msg(s)[0] == "T"
+                send_msg(s, "E", b"p1\x00\x00\x00\x00\x00")
                 t_d, p_d = read_msg(s)
                 assert t_d == "D" and b"Engineering" in p_d
                 assert read_msg(s)[0] == "C"
                 send_msg(s, "S", b"")
                 assert read_msg(s)[0] == "Z"
+
+                check_drivers(s)
+                check_catalog(s)
 
                 # 5. Error recovery on same connection
                 _, _, err = pg_simple_query(s, "SELECT * FROM missing_tbl")

@@ -176,7 +176,7 @@ bool send_row_description(SocketHandle sock, const std::vector<PgColumnDesc> &co
         append_u32_be(p, c.type_oid);
         append_u16_be(p, static_cast<std::uint16_t>(c.type_size));
         append_i32_be(p, -1);
-        append_u16_be(p, 0);
+        append_u16_be(p, c.format);
     }
     return send_pg_message(sock, 'T', p);
 }
@@ -203,6 +203,10 @@ bool send_command_complete(SocketHandle sock, std::string_view tag) {
 
 bool send_empty_query(SocketHandle sock) {
     return send_pg_message(sock, 'I', {});
+}
+
+bool send_portal_suspended(SocketHandle sock) {
+    return send_pg_message(sock, 's', {});
 }
 
 bool send_no_data(SocketHandle sock) {
