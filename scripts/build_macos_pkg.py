@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 import release_sums
+import write_sbom
 
 
 def run(cmd: list[str], cwd: str | None = None, input_text: str | None = None) -> subprocess.CompletedProcess:
@@ -124,6 +125,7 @@ def main() -> int:
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     run(["cmake", "--install", str(build_dir), "--prefix", str(stage_dir / "usr" / "local")])
+    write_sbom.write(stage_dir / "usr" / "local")
 
     launch_dir = stage_dir / "Library" / "LaunchDaemons"
     launch_dir.mkdir(parents=True, exist_ok=True)

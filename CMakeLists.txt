@@ -38,6 +38,7 @@ if(NOT UGARIT_HAVE_C23_FEATURES)
 endif()
 
 option(UGARIT_WERROR "Treat compiler warnings as errors (ON in dev/CI presets, OFF for packagers)" OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # For scripts/static_analysis.py
 set(UGARIT_EDITION "Enterprise" CACHE STRING "Ugarit edition: Enterprise or Lite")
 set_property(CACHE UGARIT_EDITION PROPERTY STRINGS "Enterprise" "Lite")
 option(UGARIT_ENABLE_ASAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer (Linux/Clang)" OFF)
@@ -276,7 +277,7 @@ if(UGARIT_BUILD_TESTS)
         add_test(NAME audit_server_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
-        set_tests_properties(audit_server_${_case} PROPERTIES TIMEOUT 180)
+        set_tests_properties(audit_server_${_case} PROPERTIES TIMEOUT 180 RUN_SERIAL ON) # They measure time
     endforeach()
 
     add_executable(d7_column_store_test tests/test_d7_column_store.cpp)

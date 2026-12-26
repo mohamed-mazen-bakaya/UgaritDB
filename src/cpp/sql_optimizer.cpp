@@ -597,7 +597,7 @@ void format_explain_plan(const PhysicalPlan &plan, QueryResult &out) {
         case ScanMethod::IndexEq:
             op = bs.row_storage ? "SCAN_ROW" : "SCAN_COLUMN";
             break;
-        case ScanMethod::RowScan: op = "SCAN_ROW"; break;
+        case ScanMethod::RowScan: break;
         case ScanMethod::ViewScan: op = "SCAN_VIEW"; break;
         case ScanMethod::VirtualScan: op = "SCAN_VIRTUAL"; break;
         case ScanMethod::ValuesRow: op = "VALUES_ROW"; break;

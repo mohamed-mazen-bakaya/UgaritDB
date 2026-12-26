@@ -135,6 +135,27 @@ in one transaction and queues its entries for reclamation. For earlier
 catalog-only definitions, reads scan and writes require dropping and
 recreating the index through SQL.
 
+A query on a row table reads its primary key, or an index on one or more columns,
+when `WHERE` compares those columns with values by `=` and `AND`. An index on
+several columns also serves its first columns alone if the others are `NOT NULL`.
+Every table drops the rows that fail a comparison before a join. `EXPLAIN` shows
+both as `INDEX_LOOKUP` and `FILTER_PUSHED`. Column tables are always scanned.
+Indexes on several columns from 1.0.0 stay correct for uniqueness, but queries
+use them only after `DROP INDEX` and `CREATE INDEX`.
+
+`CREATE SCHEMA sales` allows tables and views named `sales.orders` in every
+statement. Names without a schema belong to `public`. `DROP SCHEMA` refuses a
+schema that still has tables or views. Sequences and routines have no schema.
+
+Range and hash partitions check and label rows. The rows of all partitions are
+stored together, so `PARTITION_PRUNE` in `EXPLAIN` saves no reading. Labels from
+`LABEL ON COLUMN` are a note in the catalog and restrict nothing; use masking
+policies, row policies and column grants for that.
+
+`LAG(value, offset, default)` and `LEAD` read other rows of a window. In
+UgaritScript, `t = SELECT ...` fills a table variable, and `:t` can stand for a
+table in any `SELECT` and in `INSERT ... SELECT`.
+
 Run `d3_sql_row_test` to check row and index results, overlapping writes,
 schema conflicts, and power-loss recovery. D4 adds role-based authorization.
 
@@ -323,6 +344,12 @@ cmake --preset windows-clang-debug
 cmake --build --preset windows-clang-debug
 ctest --preset windows-clang-debug --output-on-failure
 ```
+
+`python3 scripts/static_analysis.py build/<Clang preset>` runs the Clang static
+analyzer over the library and the programs, and CI does the same. The packages
+contain a list of their components, `sbom.spdx.json`, written by
+`scripts/write_sbom.py`. `python3 scripts/release_sums.py <folder>` checks the
+checksums of all packages in a folder.
 
 The DBMS CMake version is the v1 series version. The stage and revision in
 versions.json identify the development snapshot. The archive pin and embedded

@@ -16,6 +16,7 @@ GUID_NS = uuid.UUID("9c0c8e90-7a12-4a45-8c8f-3a0d12a34b56")
 MSYS_BIN = pathlib.Path(os.environ.get("UGARIT_MSYS2_BIN") or r"C:\msys64\clang64\bin")
 
 import release_sums
+import write_sbom
 
 
 def run(cmd: list[str], env: dict[str, str] | None = None, input_text: str | None = None, cwd: str | None = None) -> subprocess.CompletedProcess:
@@ -302,6 +303,7 @@ def main() -> int:
 
     dlls = collect_msys_runtime_dlls(stage_dir / "bin", env)
     print(f"Bundled runtime DLLs ({len(dlls)}): {', '.join(dlls)}")
+    write_sbom.write(stage_dir, str(MSYS_BIN / "openssl.exe"))
 
     refs: list[str] = []
     bin_xml = build_components("Bin", list((stage_dir / "bin").iterdir()), refs)

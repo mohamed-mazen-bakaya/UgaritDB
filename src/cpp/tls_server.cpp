@@ -129,7 +129,8 @@ bool load_private_key(SSL_CTX *context, const std::string &path) {
         ~PemBuffer() { ugarit_crypto_cleanse(bytes.data(), bytes.size()); }
     } pem;
     const auto size = std::fread(pem.bytes.data(), 1, pem.bytes.size(), file.get());
-    if (!size || std::ferror(file.get()) || std::fgetc(file.get()) != EOF) return false;
+    if (!size || std::ferror(file.get()) ||
+        (!std::feof(file.get()) && std::fgetc(file.get()) != EOF)) return false;
     std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new_mem_buf(pem.bytes.data(), static_cast<int>(size)), BIO_free);
     if (!bio) return false;
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(

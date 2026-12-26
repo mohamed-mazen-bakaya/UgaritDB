@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 
 import release_sums
+import write_sbom
 
 
 def run(cmd: list[str], cwd: str | None = None, input_text: str | None = None) -> subprocess.CompletedProcess:
@@ -398,6 +399,7 @@ def main() -> int:
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     run(["cmake", "--install", str(root / "build" / "linux-clang-release"), "--prefix", str(stage_dir)])
+    write_sbom.write(stage_dir)
 
     out_dir = pathlib.Path(args.out_dir) if args.out_dir else (root / "releases-zips")
     out_dir.mkdir(parents=True, exist_ok=True)

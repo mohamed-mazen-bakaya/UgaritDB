@@ -149,7 +149,7 @@ CASES = {case.__name__: case for case in (quick_replies, idle_connections, state
 def edition_limit(limit):
     """The edition decided nothing. Lite serves 16 sessions, Enterprise 1024."""
     def case(programs, root):
-        with Server(programs, root, "most", f"workers = {limit}") as server:
+        with Server(programs, root, "most", f"workers = {limit}", "queue = 100") as server:
             sessions = []
             try:
                 for number in range(min(limit, 80)):
