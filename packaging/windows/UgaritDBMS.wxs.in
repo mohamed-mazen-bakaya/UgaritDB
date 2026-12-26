@@ -52,10 +52,11 @@
 
     <DirectoryRef Id="BINDIR">
       <Component Id="CmpPathEnv" Guid="7C9C5F7A-9F20-41B5-9C6E-18B9A6D4D001" Win64="yes">
+        <!-- wixl reads Permanent the wrong way round: "yes" gives the entry that is removed with the program. -->
         <Environment Id="UgaritPathEnv"
                      Name="PATH"
                      Value="[BINDIR]"
-                     Permanent="no"
+                     Permanent="yes"
                      Part="last"
                      Action="set"
                      System="yes" />

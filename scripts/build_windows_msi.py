@@ -310,6 +310,9 @@ def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
     prop_tbl = run([msiinfo, "export", str(msi_path), "Property"], env=msys_env).stdout
     assert "SAME_VERSION_INSTALLED" in prop_tbl, f"Missing SAME_VERSION_INSTALLED in Property/SecureCustomProperties:\n{prop_tbl}"
 
+    environment = run([msiinfo, "export", str(msi_path), "Environment"], env=msys_env).stdout
+    assert "\t=-*PATH\t" in environment, f"Removing the program would leave its folder in the PATH:\n{environment}"
+
     features = run([msiinfo, "export", str(msi_path), "Feature"], env=msys_env).stdout
     for name in connectors.CONNECTORS:
         assert re.search(rf"^Connector_{name}\tProductFeature\t.*\t100\t", features, re.MULTILINE), f"Wrong feature for {name}:\n{features}"
