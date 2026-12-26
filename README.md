@@ -152,7 +152,8 @@ keys abort the write transaction, including earlier rows in the same INSERT
 or UPDATE. A primary-key change moves the row to its new key in the same
 transaction. Effective row writes hold a shared schema guard until the
 transaction ends. Independent rows can be written by overlapping transactions.
-Competing writes to the same row or unique index key fail with a conflict.
+Competing writes to the same row or unique index key fail with a conflict, or
+wait, see [Waiting for locks](#waiting-for-locks).
 DDL takes an exclusive catalog lock and rejects snapshots that missed a
 guarded write. Keyless inserts use generated 128-bit IDs. Rows created by the
 earlier sequence-based engine remain readable and writable.
@@ -214,6 +215,38 @@ statement while one of their tables has no statistics.
 
 `INDEX_LOOKUP` names the index, and `FILTER_PUSHED` the conditions that a table
 checks before a join. Text ranges in column tables use only the primary key.
+
+### Waiting for locks
+
+A change of a row that another open transaction has changed returns an error at
+once. `SET lock_timeout = '5s'` lets the statements of a session wait instead.
+The value is a number of milliseconds or a text with `ms`, `s` or `min`;
+`RESET lock_timeout` or 0 goes back to the error at once, and `SHOW lock_timeout`
+shows the value. Reading never waits. The time limit of statements and cancel end a
+wait too.
+
+| Statement | Effect until the transaction ends |
+| --- | --- |
+| `SELECT ... FOR UPDATE [OF t] [NOWAIT \| WAIT seconds]` | Locks the rows of the result, so that no other session changes or locks them |
+| `SELECT ... FOR SHARE [OF t] [NOWAIT \| WAIT seconds]` | Keeps the rows as they are; many sessions can hold it on a row |
+| `LOCK TABLE t [, ...] [IN EXCLUSIVE MODE] [NOWAIT \| WAIT seconds]` | No other session changes or locks rows of the table |
+| `LOCK TABLE t [, ...] IN SHARE MODE [NOWAIT \| WAIT seconds]` | Nobody changes the table; many sessions can hold it |
+
+`FOR UPDATE` and `FOR SHARE` need `SELECT` and `UPDATE` on the table, and a query
+whose rows are rows of its tables, so no `DISTINCT`, `UNION`, `GROUP BY` or
+aggregates. `LOCK TABLE` needs `BEGIN` before it, and `UPDATE`, or for
+`IN SHARE MODE` only `SELECT`.
+
+A statement on its own, and the first statement of a transaction, reads the
+newest rows after it has waited. A later statement of a transaction keeps the
+snapshot of the transaction, so if the row has changed meanwhile it fails with
+"Transaction conflict; retry the transaction". Lock the rows with the first
+statement to avoid that.
+
+When sessions wait for each other, the one that closes the circle gets the error
+"Deadlock detected; retry the transaction" and the others go on. `ROLLBACK`, or
+`ROLLBACK TO SAVEPOINT`, gives back the locks taken since.
+`information_schema.locks` shows administrators who holds and who waits for what.
 
 ### Notes on SQL
 
@@ -281,7 +314,7 @@ a masked column.
 `nextval` and `currval` need `GRANT USAGE ON SEQUENCE sequence_name TO role`.
 Numbers do not follow transactions, so a rollback leaves a gap. The catalog
 views and `SHOW TABLES` list the objects that the user holds a privilege on.
-`SHOW HEALTH` and the `metrics`, `health`, `slow_queries` and `audit_log` views
+`SHOW HEALTH` and the `metrics`, `health`, `locks`, `slow_queries` and `audit_log` views
 need an administrator.
 
 Text functions count characters of UTF-8 text, and build at most 16 MiB of text.
@@ -292,7 +325,8 @@ statement; the server sets them from `statement_timeout_seconds` (300) and
 An audit policy logs every statement that reaches its table, also through a
 join, view, routine or trigger. A statement that cannot be logged fails. Entries
 stay when the transaction is rolled back. `ROLLBACK TO SAVEPOINT` restores what
-the transaction had written at the savepoint, on the same snapshot.
+the transaction had written at the savepoint, on the same snapshot, and frees the
+locks taken since.
 
 Use the authenticated API for application SQL. The existing raw transaction
 and catalog APIs remain trusted embedding interfaces. Test with
@@ -403,14 +437,14 @@ command-line tool, and a test-only C++ client.
 ## Framework Consumption
 - **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
-- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v10`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
+- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v11`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
 - **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
 - **CMake integration:** `CMakeLists.txt` builds the Framework with `add_subdirectory(... EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
 - **Installed SDK scope:** Prebuilt installed `find_package()` SDK distribution is deferred to the C17-stable `libugarit.h` package in Release v4.
 
 ## Quick Build
 ```bash
-git clone --branch v10 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
+git clone --branch v11 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
 git clone https://git.intelligent-business-solutions.com/ibs/ugaritdb.git
 cd ugaritdb
 cmake --preset windows-clang-debug

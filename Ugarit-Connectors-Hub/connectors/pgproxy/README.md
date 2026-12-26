@@ -3,7 +3,8 @@
 - **Target Clients:** **DBeaver Community**, **DbGate Community**, **HeidiSQL**, `psql`
 - **Protocol:** PostgreSQL v3 wire protocol (`127.0.0.1` loopback listener by default) translating `pg_catalog` / `information_schema` introspection and Simple/Extended Query messages to `UgaritDB` over TLS 1.3 + SCRAM-SHA-256-PLUS (`libugarit.h`).
 - **System tables:** the adapter fills `pg_catalog` and `information_schema` from the server with the rights of the connected user and answers the queries of the clients with SQLite, which is linked into the program. A query that it cannot translate gives an error. Schemas appear as schemas.
-- **search_path:** `SET`, `SET LOCAL`, `RESET`, `SHOW`, `set_config` and the connection option `-c search_path=sales,public` work. The other settings of PostgreSQL are accepted and have no effect.
+- **search_path:** `SET`, `SET LOCAL`, `RESET`, `SHOW`, `set_config` and the connection option `-c search_path=sales,public` work. The other settings of PostgreSQL except `lock_timeout` are accepted and have no effect.
+- **Locks:** `SELECT ... FOR UPDATE`, `LOCK TABLE` and `lock_timeout` work as in UgaritDB, so a `lock_timeout` of 0 means an error at once, and not an endless wait. `SET LOCAL lock_timeout` has no effect. A deadlock has the SQLSTATE `40P01`, and a lock that was not free in time `55P03`.
 - **Cancel:** the stop button of a client, `Ctrl+C` in `psql` and the time limits that drivers set with a cancel request end the statement with the SQLSTATE `57014`.
 - **COPY:** `COPY table TO STDOUT` and `COPY (SELECT ...) TO STDOUT` send text or CSV, with the options `HEADER`, `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE`. `COPY ... FROM STDIN` is not supported.
 - **Checked with:** DBeaver 26.3, HeidiSQL 12.23, `psql` 17, the PostgreSQL drivers of Java (42.7) and Python (psycopg 3.2)

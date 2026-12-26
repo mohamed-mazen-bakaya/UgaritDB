@@ -24,6 +24,10 @@ extern "C" {
 
 /* The detail of ugarit_client_last_error for a statement that was cancelled. */
 #define UGARIT_DETAIL_CANCELLED 100U
+/* Details of UGARIT_ERR_WRITE_BUSY: the lock was not free within lock_timeout,
+ * and two transactions waited for each other. */
+#define UGARIT_DETAIL_LOCK_TIMEOUT 9U
+#define UGARIT_DETAIL_DEADLOCK 10U
 
 typedef struct ugarit_client ugarit_client_t;
 typedef struct ugarit_result ugarit_result_t;

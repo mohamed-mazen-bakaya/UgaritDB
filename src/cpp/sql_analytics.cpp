@@ -153,9 +153,19 @@ struct TableSource {
     bool is_cte = false;
     bool is_derived = false;
     double estimated_rows = 0.0; // For EXPLAIN, which reads nothing
+    bool with_key = false;       // Each row ends with the key to lock, for FOR UPDATE
 
     [[nodiscard]] double row_count() const { return rows.empty() ? estimated_rows : static_cast<double>(rows.size()); }
 };
+
+// No name in a statement can be this one.
+constexpr std::string_view lock_key_column = "\x01lock";
+
+std::string row_lock_key(const TableSchema &table, TableStorageKind kind, const std::string &id) {
+    // Every change of a row writes this key.
+    return (kind == TableStorageKind::Column ? "__coldelta/" : "__row/") + std::to_string(table.table_id) +
+           (kind == TableStorageKind::Column ? "/" : "/r/") + id;
+}
 
 // The estimate of the query that was planned last, when EXPLAIN runs nothing.
 bool plan_only() { return statement_context.trace != nullptr && statement_context.trace->plan_only; }
@@ -1798,23 +1808,24 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
                   const std::vector<Value> *keys = nullptr) {
     if (scan.stop_after == 0U) return Status::Ok();
     const sql_planner::TableAccess table{&src.schema, &stored.meta, src.kind};
-    const auto add_row = [&](std::vector<Value> &&cells, bool &done) -> Status {
+    const auto add_row = [&](const std::string &id, std::vector<Value> &&cells, bool &done) -> Status {
         ++rows_read;
         for (const auto &filter : scan.filters) {
             if (!filter(cells[filter.column])) return Status::Ok();
         }
+        if (src.with_key) cells.push_back(row_lock_key(src.schema, src.kind, id));
         const auto status = statement_limits.charge(row_bytes(cells));
         if (status.ok()) src.rows.push_back(std::move(cells));
         done = scan.stop_after == src.rows.size();
         return status;
     };
     const std::string prefix = "__row/" + std::to_string(src.schema.table_id) + "/r/";
-    const auto decode = [&](const Bytes &data, bool &done) -> Status {
+    const auto decode = [&](const std::string &id, const Bytes &data, bool &done) -> Status {
         std::vector<Value> cells;
         if (!decode_row_record(data, src.schema, cells)) {
             return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + src.table_name);
         }
-        return add_row(std::move(cells), done);
+        return add_row(id, std::move(cells), done);
     };
 
     bool done = false;
@@ -1843,7 +1854,7 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
             auto status = qctx.store.get(qctx.tx, prefix + id, &found, &data);
             if (!status.ok()) return status;
             if (!found) return error(UGARIT_ERR_CORRUPTION, "SQL index points to a missing row");
-            return decode(data, stop);
+            return decode(id, data, stop);
         });
         if (!st.ok()) return st;
     }
@@ -1858,13 +1869,13 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
             for (const auto &id : ids) {
                 const auto row = exported.find(id);
                 if (row == exported.end()) return error(UGARIT_ERR_CORRUPTION, "SQL index points to a missing row");
-                st = add_row(std::move(row->second), done);
+                st = add_row(id, std::move(row->second), done);
                 if (!st.ok()) return st;
                 if (done) break;
             }
         } else {
             for (auto &[id, cells] : exported) {
-                st = add_row(std::move(cells), done);
+                st = add_row(id, std::move(cells), done);
                 if (!st.ok()) return st;
                 if (done) break;
             }
@@ -1876,12 +1887,12 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
             st = qctx.store.get(qctx.tx, prefix + id, &found, &data);
             if (!st.ok()) return st;
             if (!found) return error(UGARIT_ERR_CORRUPTION, "SQL index points to a missing row");
-            st = decode(data, done);
+            st = decode(id, data, done);
             if (!st.ok()) return st;
         }
     } else if (!scan.index) {
         st = sql_storage::visit_prefix(qctx.store, qctx.tx, prefix, done,
-                                       [&](MvccRow &&row, bool &stop) { return decode(row.value, stop); });
+                                       [&](MvccRow &&row, bool &stop) { return decode(row.key.substr(prefix.size()), row.value, stop); });
         if (!st.ok()) return st;
     }
     return Status::Ok();
@@ -1927,7 +1938,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
                                TableSource &src) {
     if (!qctx.caller_is_admin &&
         (tname.text == "information_schema.audit_log" || tname.text == "information_schema.slow_queries" ||
-         tname.text == "information_schema.metrics" || tname.text == "information_schema.health")) {
+         tname.text == "information_schema.metrics" || tname.text == "information_schema.locks" || tname.text == "information_schema.health")) {
         return error(UGARIT_ERR_PERMISSION_DENIED, tname.text + " requires administrator permission");
     }
     src.table_name = tname.text;
@@ -2250,6 +2261,54 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         src.rows.push_back({std::string("slow_queries_total"), static_cast<std::int64_t>(ms.slow_queries_total)});
         src.rows.push_back({std::string("vacuum_runs"), static_cast<std::int64_t>(ms.vacuum_runs)});
         src.rows.push_back({std::string("analyze_runs"), static_cast<std::int64_t>(ms.analyze_runs)});
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.locks") {
+        src.schema.columns = {
+            {"transaction_id", ColumnType::INT64, false, false},
+            {"username", ColumnType::TEXT, false, false},
+            {"table_name", ColumnType::TEXT, true, false},
+            {"lock_target", ColumnType::TEXT, false, false},
+            {"lock_mode", ColumnType::TEXT, false, false},
+            {"is_granted", ColumnType::BOOL, false, false},
+            {"lock_count", ColumnType::INT64, false, false},
+            {"waiting_ms", ColumnType::INT64, true, false},
+        };
+        std::vector<TableSchema> tables;
+        const auto status = qctx.catalog.list_tables(qctx.tx, &tables);
+        if (!status.ok()) return status;
+        std::map<std::string, std::string, std::less<>> names;
+        for (const auto &table : tables) names[std::to_string(table.table_id)] = table.name;
+        constexpr std::string_view table_key = "__sys/tables/";
+        std::map<std::vector<Value>, std::pair<std::int64_t, std::int64_t>> groups; // Number of locks, longest wait
+        for (const auto &lock : qctx.store.locks(100000U)) {
+            const std::string_view key = lock.key;
+            Value table = std::monostate{};
+            std::string target = "INTERNAL";
+            if (key.starts_with(table_key)) {
+                table = std::string(key.substr(table_key.size()));
+                target = "TABLE";
+            } else if (const auto slash = key.find('/'); slash != std::string_view::npos) {
+                const auto id = key.substr(slash + 1U, key.find('/', slash + 1U) - slash - 1U);
+                const auto name = names.find(id);
+                if (name != names.end()) table = name->second;
+                const auto kind = key.substr(0, slash);
+                if (kind == "__row" || kind == "__coldelta") target = "ROW";
+                else if (kind == "__idx" || kind == "__midx" || kind == "__colidx") target = "INDEX";
+            }
+            // Whoever changes rows of a table keeps its definition as it is.
+            const char *mode = lock.mode == framework::LockMode::EXCLUSIVE ? "EXCLUSIVE"
+                             : lock.mode == framework::LockMode::GUARD && target == "TABLE" ? "ROWS" : "SHARE";
+            auto &[number, wait] = groups[{static_cast<std::int64_t>(lock.tx_id), lock.owner, std::move(table), std::move(target),
+                                           std::string(mode), lock.granted}];
+            ++number;
+            wait = std::max(wait, static_cast<std::int64_t>(lock.waiting.count()));
+        }
+        for (const auto &[group, numbers] : groups) {
+            auto &row = src.rows.emplace_back(group);
+            row.push_back(numbers.first);
+            row.push_back(std::get<bool>(group.back()) ? Value{std::monostate{}} : Value{numbers.second});
+        }
         return Status::Ok();
     }
     if (tname.text == "information_schema.slow_queries") {
@@ -2692,6 +2751,23 @@ Status read_from(QueryContext &qctx, const Select &select, const sql_planner::Lo
         return Status::Ok();
     }
 
+    // A column after all others for each table whose rows get locked
+    std::vector<std::size_t> key_column(count, 0U);
+    for (std::size_t s = 0; select.locks && s < count; ++s) {
+        const auto &of = select.locks->of;
+        if (!of.empty() && std::none_of(of.begin(), of.end(), [&](const auto &name) { return name.text == tables[s].alias; })) continue;
+        if (!stored[s].used) {
+            return error(UGARIT_ERR_INVALID_ARG, "FOR UPDATE and FOR SHARE lock rows of tables, and " + tables[s].alias +
+                                                     " is none. Name the tables with OF");
+        }
+        // Holds off LOCK TABLE and changes of the table's definition.
+        status = qctx.store.lock_key(qctx.tx, "__sys/tables/" + tables[s].schema.name, framework::LockMode::GUARD);
+        if (!status.ok()) return status;
+        tables[s].with_key = true;
+        key_column[s] = cols.size();
+        cols.push_back({tables[s].alias, tables[s].table_name, {std::string(lock_key_column), ColumnType::TEXT, true, false}, {}});
+    }
+
     // What the results hold that are in memory already. After a join only its own rows stay.
     std::size_t held = 0;
     for (const auto &table : tables) held += rows_bytes(table.rows);
@@ -2716,6 +2792,10 @@ Status read_from(QueryContext &qctx, const Select &select, const sql_planner::Lo
         for (std::size_t c = 0; c < sources[s].columns; ++c) {
             place[sources[s].first_column + c] = now.size();
             now.push_back(cols[sources[s].first_column + c]);
+        }
+        if (tables[s].with_key) {
+            place[key_column[s]] = now.size();
+            now.push_back(cols[key_column[s]]);
         }
     };
     append(plan.first);
@@ -2755,7 +2835,7 @@ Status read_from(QueryContext &qctx, const Select &select, const sql_planner::Lo
         statement_limits.memory = before + held + next_bytes;
         if (traced) trace->rows_after[i] = rows.size();
     }
-    if (plan.reordered) {
+    if (plan.reordered || (select.locks && count > 1U)) {
         // The columns stand in the order of the statement again.
         for (auto &row : rows) {
             std::vector<Value> ordered(row.size());
@@ -2775,6 +2855,21 @@ Status execute_select_single(QueryContext &qctx,
                              std::vector<CombinedCol> *out_col_meta = nullptr,
                              std::vector<sql::OrderByItem> *order_by = nullptr) {
     if (depth > 16U) return error(UGARIT_ERR_LIMIT_EXCEEDED, "Subquery recursion depth exceeded");
+    if (select.locks) {
+        std::vector<const Expr *> calls;
+        for (const auto &item : select.items) collect_aggregates(item.expr.get(), calls);
+        if (!select.has_from || select.distinct || !select.unions.empty() || !select.group_by_exprs.empty() || select.having_expr || !calls.empty()) {
+            return error(UGARIT_ERR_INVALID_ARG, "FOR UPDATE and FOR SHARE need a query whose rows are rows of its tables, without "
+                                                 "DISTINCT, UNION, GROUP BY or aggregate functions");
+        }
+        for (const auto &name : select.locks->of) {
+            const auto names = [&](const sql::Name &table, const std::optional<sql::Name> &alias) { return name.text == (alias ? alias->text : table.text); };
+            if (!names(select.table, select.table_alias) &&
+                std::none_of(select.joins.begin(), select.joins.end(), [&](const auto &join) { return names(join.table, join.alias); })) {
+                return error(UGARIT_ERR_NOT_FOUND, "FOR UPDATE OF names no table of FROM: " + name.text);
+            }
+        }
+    }
 
     // Materialize CTEs if present on this SELECT
     CteEnv local_ctes = qctx.cte_env;
@@ -2982,6 +3077,7 @@ Status execute_select_single(QueryContext &qctx,
     std::vector<OutItem> out_items;
     if (select.all_columns) {
         for (std::size_t i = 0; i < combined_cols.size(); ++i) {
+            if (combined_cols[i].def.name == lock_key_column) continue;
             OutItem oi;
             oi.source_alias = combined_cols[i].source_alias;
             oi.source_table = combined_cols[i].source_table;
@@ -3000,6 +3096,7 @@ Status execute_select_single(QueryContext &qctx,
                                         ? &CombinedCol::source_alias : &CombinedCol::source_table;
                 for (std::size_t i = 0; i < combined_cols.size(); ++i) {
                     if (item.qualifier && combined_cols[i].*source != item.qualifier->text) continue;
+                    if (combined_cols[i].def.name == lock_key_column) continue;
                     any = true;
                     OutItem oi;
                     oi.source_alias = combined_cols[i].source_alias;
@@ -3040,6 +3137,15 @@ Status execute_select_single(QueryContext &qctx,
                 out_items.push_back(std::move(oi));
             }
         }
+    }
+    for (std::size_t i = 0; select.locks && i < combined_cols.size(); ++i) {
+        if (combined_cols[i].def.name != lock_key_column) continue;
+        OutItem key;
+        key.name = lock_key_column;
+        key.def = combined_cols[i].def;
+        key.star_col_idx = i;
+        key.is_star_col = true;
+        out_items.push_back(std::move(key));
     }
     for (const auto &oi : out_items) {
         if (!charge(6U) || !charge(oi.def.name.size())) {
@@ -3765,7 +3871,23 @@ Status Database::execute_analytics_select_locked(MvccTransaction &tx,
             return call_routine_as(tx, sql::RoutineKind::Function, fn_name, fargs,
                                    caller_user, caller_is_admin, 0U, fn_out, result_budget);
         }};
-    return execute_select_internal(qctx, select, nullptr, 0U, out, out_exts);
+    const auto status = execute_select_internal(qctx, select, nullptr, 0U, out, out_exts);
+    if (!status.ok() || !select.locks) return status;
+    std::size_t columns = out.columns.size();
+    while (columns > 0U && out.columns[columns - 1U].name == lock_key_column) --columns;
+    out.columns.resize(columns);
+    if (out_exts && out_exts->size() > columns) out_exts->resize(columns);
+    const auto mode = select.locks->exclusive ? framework::LockMode::EXCLUSIVE : framework::LockMode::GUARD;
+    for (auto &row : out.rows) {
+        for (std::size_t i = columns; i < row.size(); ++i) {
+            const auto *key = std::get_if<std::string>(&row[i]); // None where an outer join found no row
+            if (key == nullptr) continue;
+            const auto locked = store_->lock_key(tx, *key, mode);
+            if (!locked.ok()) return locked;
+        }
+        row.resize(columns);
+    }
+    return Status::Ok();
 }
 
 Status Database::eval_row_check_locked(MvccTransaction &tx,

@@ -255,6 +255,13 @@ def check_path(s, port, password):
     query("SELECT set_config('search_path', '', false)")
     assert pg_simple_query(s, "SELECT * FROM child")[2] is not None and query("SELECT current_schema()") == [[None]]
     query("RESET ALL")
+    query("SET lock_timeout = '250ms'")
+    assert query("SHOW lock_timeout") == [["250ms"]]
+    query("RESET ALL")
+    assert query("SHOW lock_timeout") == [["0"]]
+    query("SET SESSION lock_timeout TO 100")
+    query("DISCARD ALL")
+    assert query("SHOW lock_timeout") == [["0"]]
     assert query("SHOW search_path") == [["public"]] and pg_simple_query(s, "SELECT price FROM child")[2] is not None
     other = pg_connect(port, "operator", password, options="-c search_path=sales")
     assert pg_simple_query(other, "SELECT price FROM child")[1] == [["4.50"]]

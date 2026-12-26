@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 
-TEXT_EXTS = {".c", ".h", ".cpp", ".hpp", ".py", ".txt", ".json", ".yml", ".yaml", ".md", ".dict"}
+TEXT_EXTS = {".c", ".h", ".cpp", ".hpp", ".py", ".txt", ".json", ".yml", ".yaml", ".md", ".dict", ".svg", ".ai"}
 TEXT_NAMES = {"CMakeLists.txt", "CMakePresets.json", ".clang-tidy", ".gitignore", ".gitmodules"}
 LEGACY_TREE_FORMAT = "legacy-v1"
 LF_TREE_FORMAT = "lf-v2"
@@ -101,12 +101,13 @@ def resolve_tag_commit(repo_dir: str, tag: str) -> str:
 def changed_since(repo_dir: str, commit: str) -> list[str]:
     """Files of the folder that differ from the commit, and files that Git does not know."""
     listed = run_git(repo_dir, "diff", "--name-only", commit, "--")
-    return (listed + "\n" + run_git(repo_dir, "ls-files", "--others", "--exclude-standard")).split("\n")
+    listed += "\n" + run_git(repo_dir, "ls-files", "--others", "--exclude-standard")
+    return [rel for rel in listed.split("\n") if rel]
 
 
 def is_documentation(rel: str) -> bool:
     # A packaged release still needs the exact commit, see package_release_zip.py.
-    return not rel or rel == "README.md" or rel.startswith(("assets/logo/", "ugarit-framework-logo/"))
+    return rel == "README.md" or rel.startswith(("assets/logo/", "ugarit-framework-logo/"))
 
 
 def main() -> int:

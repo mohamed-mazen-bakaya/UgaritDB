@@ -442,6 +442,7 @@ struct RowAccess {
     bool inserting = false;
     bool all_columns = false;
     std::vector<std::string> columns{}; // Read by a SELECT access
+    bool locking = false; // By LOCK TABLE, FOR UPDATE or FOR SHARE
 };
 
 constexpr auto select_privilege = static_cast<std::uint8_t>(TablePrivilege::Select);
@@ -451,7 +452,7 @@ constexpr auto select_privilege = static_cast<std::uint8_t>(TablePrivilege::Sele
 bool reads_only(const sql::Statement &statement) {
     return std::holds_alternative<sql::Select>(statement) || std::holds_alternative<sql::Explain>(statement) ||
            std::holds_alternative<sql::ShowHealth>(statement) || std::holds_alternative<sql::ShowTables>(statement) ||
-           std::holds_alternative<sql::TxControl>(statement);
+           std::holds_alternative<sql::TxControl>(statement) || std::holds_alternative<sql::LockTable>(statement);
 }
 
 // COPY ... TO STDOUT reads tables like a SELECT. The other forms reach files.
@@ -463,7 +464,7 @@ const sql::Select *copied_to_client(const sql::Statement &statement) {
 bool is_data_statement(const sql::Statement &statement) {
     return std::holds_alternative<sql::Select>(statement) || std::holds_alternative<sql::Explain>(statement) ||
            std::holds_alternative<sql::Insert>(statement) || std::holds_alternative<sql::Update>(statement) ||
-           std::holds_alternative<sql::Delete>(statement) || copied_to_client(statement) != nullptr;
+           std::holds_alternative<sql::Delete>(statement) || std::holds_alternative<sql::LockTable>(statement) || copied_to_client(statement) != nullptr;
 }
 
 // Lists every table and column that a statement can reach, by the same scoping
@@ -476,7 +477,25 @@ public:
         : store_(store), tx_(tx), catalog_(catalog), out_(out), depth_(depth) {}
 
     Status statement(const sql::Statement &statement) {
-        if (const auto *read = std::get_if<sql::Select>(&statement)) return select(*read, {});
+        if (const auto *read = std::get_if<sql::Select>(&statement)) {
+            const auto status = select(*read, {});
+            if (!status.ok() || !read->locks) return status;
+            // Who holds up the changes of others must be allowed to change something.
+            const auto lock = [&](const sql::Name &table, const std::optional<sql::Name> &alias, bool derived) {
+                const auto &of = read->locks->of;
+                const auto &name = alias ? alias->text : table.text;
+                if (derived || (!of.empty() && std::ranges::none_of(of, [&](const auto &item) { return item.text == name; }))) return;
+                out_.push_back({table.text, static_cast<std::uint8_t>(TablePrivilege::Update), false, false, {}, true});
+            };
+            lock(read->table, read->table_alias, read->from_subquery != nullptr);
+            for (const auto &join : read->joins) lock(join.table, join.alias, join.derived_subquery != nullptr);
+            return status;
+        }
+        if (const auto *lock = std::get_if<sql::LockTable>(&statement)) {
+            const auto needed = lock->exclusive ? TablePrivilege::Update : TablePrivilege::Select;
+            for (const auto &table : lock->tables) out_.push_back({table.text, static_cast<std::uint8_t>(needed), false, true, {}, true});
+            return Status::Ok();
+        }
         if (const auto *copied = copied_to_client(statement)) return select(*copied, {});
         if (const auto *explain = std::get_if<sql::Explain>(&statement)) {
             return explain->select ? select(*explain->select, {}) : Status::Ok();
@@ -759,7 +778,7 @@ Status read_table_grants(const MvccStore &store, const MvccTransaction &tx, std:
 
 Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
                       const std::vector<std::string> &roles, const std::vector<RowAccess> &accesses) {
-    static constexpr std::array<std::string_view, 4> monitoring{"audit_log", "slow_queries", "metrics", "health"};
+    static constexpr std::array<std::string_view, 5> monitoring{"audit_log", "slow_queries", "metrics", "health", "locks"};
     constexpr std::string_view catalog_schema = "information_schema.";
     for (const auto &access : accesses) {
         if (access.mask == 0) continue;
@@ -807,7 +826,9 @@ void add_events(const std::vector<RowAccess> &accesses, bool explain, std::vecto
     std::string changed;
     for (const auto &access : accesses) {
         AuditEvent event{explain ? "EXPLAIN" : "SELECT", access.table};
-        if ((access.mask & ~select_privilege) != 0) {
+        if (access.locking) {
+            event.action = "LOCK";
+        } else if ((access.mask & ~select_privilege) != 0) {
             changed = access.table;
             if (access.mask == static_cast<std::uint8_t>(TablePrivilege::Insert)) event.action = "INSERT";
             else if (access.mask == static_cast<std::uint8_t>(TablePrivilege::Update)) event.action = "UPDATE";
@@ -863,63 +884,16 @@ AuditEvent describe(const sql::Statement &statement) {
     }, statement);
 }
 
-// A copy of what a transaction has written. The core library has no savepoints
-// and does not list the writes of a transaction, so this reaches its map with
-// an explicit instantiation, which may name a private member.
-auto &pending_writes(MvccTransaction &tx);
-template <auto Member>
-struct PendingWritesAccess {
-    friend auto &pending_writes(MvccTransaction &tx) { return tx.*Member; }
-};
-template struct PendingWritesAccess<&MvccTransaction::write_set_>;
-
-using SavedWrites = std::map<std::string, std::optional<Bytes>>; // No value for a deleted key
-
-SavedWrites save_writes(MvccTransaction &tx) {
-    SavedWrites saved;
-    for (const auto &[key, write] : pending_writes(tx)) {
-        saved.emplace_hint(saved.end(), key, write.deleted ? std::nullopt : std::optional<Bytes>(write.value));
-    }
-    return saved;
-}
-
-// The snapshot stays, and so do the locks: a key first written after the
-// savepoint gets the value it has in the snapshot, which reader sees.
-Status restore_writes(MvccStore &store, MvccTransaction &tx, const MvccTransaction &reader, const SavedWrites &saved) {
-    SavedWrites restore;
-    for (const auto &[key, write] : pending_writes(tx)) {
-        const auto before = saved.find(key);
-        if (before != saved.end()) {
-            restore.emplace(key, before->second);
-            continue;
-        }
-        bool found = false;
-        Bytes value;
-        const auto status = store.get(reader, key, &found, &value);
-        if (!status.ok()) return status;
-        restore.emplace(key, found ? std::optional<Bytes>(std::move(value)) : std::nullopt);
-    }
-    for (const auto &[key, value] : restore) {
-        const auto status = value ? store.put(tx, key, *value) : store.del(tx, key);
-        if (!status.ok()) return status;
-    }
-    return Status::Ok();
-}
-
 } // namespace
 
 struct SessionTxState {
-    struct Savepoint {
-        std::string name;
-        SavedWrites writes;
-    };
-
     std::mutex mu;
     bool active = false;
     bool failed = false;
     framework::MvccTransaction tx;
-    framework::MvccTransaction reader; // Same snapshot as tx, without its writes
-    std::vector<Savepoint> savepoints;
+    bool fresh = false; // Nothing has used its snapshot yet
+    std::vector<std::string> savepoints; // The names of the savepoints of tx, by their number
+    std::chrono::milliseconds lock_timeout{0};
     std::unordered_map<std::string, std::string> prepared_statements;
     std::unordered_map<std::string, std::int64_t> sequence_values;
     std::vector<std::string> search_path{"public"};
@@ -1517,6 +1491,25 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         out.rows.push_back({std::move(text)});
         return record_and_return(Status::Ok());
     }
+    if (const auto *timeout = std::get_if<sql::SetLockTimeout>(&statement)) {
+        SessionTxState *txs = session.tx_state_.get();
+        if (!txs) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Session does not support SET"));
+        std::lock_guard<std::mutex> lk(txs->mu);
+        txs->lock_timeout = std::chrono::milliseconds(timeout->milliseconds);
+        out = {};
+        return record_and_return(Status::Ok());
+    }
+    if (std::holds_alternative<sql::ShowLockTimeout>(statement)) {
+        std::int64_t milliseconds = 0;
+        if (SessionTxState *txs = session.tx_state_.get()) {
+            std::lock_guard<std::mutex> lk(txs->mu);
+            milliseconds = txs->lock_timeout.count();
+        }
+        out = {};
+        out.columns.push_back({"lock_timeout", framework::ColumnType::TEXT, false, false});
+        out.rows.push_back({milliseconds == 0 ? std::string("0") : std::to_string(milliseconds) + "ms"});
+        return record_and_return(Status::Ok());
+    }
     if (const auto *exec = std::get_if<sql::ExecuteStmt>(&statement)) {
         SessionTxState *txs = session.tx_state_.get();
         if (!txs) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Session does not support EXECUTE"));
@@ -1600,6 +1593,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
 
     std::vector<std::string> search_path;
     std::string rewritten;
+    std::chrono::milliseconds lock_wait{0};
     // Strict lock order: tx_state->mu BEFORE lifecycle_mu_.
     // On autocommit statements (no active transaction and not TxControl),
     // release tx_lock before acquiring lifecycle_mu_ so concurrent callers
@@ -1609,6 +1603,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     if (tx_state) {
         tx_lock = std::unique_lock<std::mutex>(tx_state->mu);
         search_path = tx_state->search_path;
+        lock_wait = tx_state->lock_timeout;
         const bool is_tx_ctrl = std::holds_alternative<sql::TxControl>(statement);
         if (!is_tx_ctrl && !tx_state->active) {
             tx_lock.unlock();
@@ -1624,7 +1619,6 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
 
     const auto end_transaction = [&] {
         if (tx_state->tx.is_active()) store_->abort(tx_state->tx);
-        if (tx_state->reader.is_active()) store_->abort(tx_state->reader);
         tx_state->active = false;
         tx_state->failed = false;
         tx_state->savepoints.clear();
@@ -1780,15 +1774,11 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         switch (txc->kind) {
         case sql::TxControlKind::Begin:
             if (tx_state->active) return error(UGARIT_ERR_INVALID_ARG, "Transaction already active");
-            do {
-                status = store_->begin(&tx_state->tx);
-                if (status.ok()) status = store_->begin(&tx_state->reader);
-                if (!status.ok()) {
-                    end_transaction();
-                    return status;
-                }
-            } while (tx_state->tx.snapshot_ts() != tx_state->reader.snapshot_ts());
+            status = store_->begin(&tx_state->tx);
+            if (!status.ok()) return status;
+            tx_state->tx.set_owner(session.username_);
             tx_state->active = true;
+            tx_state->fresh = true;
             out = {};
             return Status::Ok();
         case sql::TxControlKind::Commit:
@@ -1815,31 +1805,32 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             if (!tx_state->active || tx_state->failed) {
                 return error(UGARIT_ERR_INVALID_ARG, "SAVEPOINT requires an active healthy transaction");
             }
-            tx_state->savepoints.push_back({txc->savepoint_name, save_writes(tx_state->tx)});
+            if (std::size_t number = 0; !(status = store_->set_savepoint(tx_state->tx, &number)).ok()) return status;
+            tx_state->savepoints.push_back(txc->savepoint_name);
             out = {};
             return Status::Ok();
         case sql::TxControlKind::Release: {
             if (!tx_state->active || tx_state->failed) {
                 return error(UGARIT_ERR_INVALID_ARG, "RELEASE SAVEPOINT requires an active healthy transaction");
             }
-            auto it = std::find_if(tx_state->savepoints.rbegin(), tx_state->savepoints.rend(),
-                                   [&](const auto &sp) { return sp.name == txc->savepoint_name; });
+            const auto it = std::find(tx_state->savepoints.rbegin(), tx_state->savepoints.rend(), txc->savepoint_name);
             if (it == tx_state->savepoints.rend()) {
                 return error(UGARIT_ERR_NOT_FOUND, "Unknown savepoint: " + txc->savepoint_name);
             }
             tx_state->savepoints.erase(std::next(it).base(), tx_state->savepoints.end());
+            status = store_->release_savepoint(tx_state->tx, tx_state->savepoints.size());
+            if (!status.ok()) return status;
             out = {};
             return Status::Ok();
         }
         case sql::TxControlKind::RollbackTo: {
             if (!tx_state->active) return error(UGARIT_ERR_INVALID_ARG, "No active transaction");
-            auto it = std::find_if(tx_state->savepoints.rbegin(), tx_state->savepoints.rend(),
-                                   [&](const auto &sp) { return sp.name == txc->savepoint_name; });
+            const auto it = std::find(tx_state->savepoints.rbegin(), tx_state->savepoints.rend(), txc->savepoint_name);
             if (it == tx_state->savepoints.rend()) {
                 return error(UGARIT_ERR_NOT_FOUND, "Unknown savepoint: " + txc->savepoint_name);
             }
             tx_state->savepoints.erase(it.base(), tx_state->savepoints.end());
-            status = restore_writes(*store_, tx_state->tx, tx_state->reader, tx_state->savepoints.back().writes);
+            status = store_->rollback_to_savepoint(tx_state->tx, tx_state->savepoints.size() - 1U);
             tx_state->failed = !status.ok();
             if (!status.ok()) return status;
             schema_epoch_.fetch_add(1U, std::memory_order_release);
@@ -1876,8 +1867,60 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         audited = !policy.empty();
     }
     const bool in_block = tx_state && tx_state->active;
+    const auto *query = std::get_if<sql::Select>(&statement);
+    const auto *lock_table = std::get_if<sql::LockTable>(&statement);
+    if (lock_table && !in_block) {
+        return record_and_return(error(UGARIT_ERR_INVALID_ARG, "LOCK TABLE holds its locks until the transaction ends, so it needs BEGIN before it"));
+    }
+    const bool takes_locks = lock_table || (query && query->locks);
+    if (query && query->locks && query->locks->wait_ms) lock_wait = std::chrono::milliseconds(*query->locks->wait_ms);
+    if (lock_table && lock_table->wait_ms) lock_wait = std::chrono::milliseconds(*lock_table->wait_ms);
+    // These end the transaction themselves.
+    if (std::holds_alternative<sql::CreateUser>(statement) || std::holds_alternative<sql::AlterUserPassword>(statement)) lock_wait = {};
+    const bool may_repeat = lock_wait.count() > 0 || takes_locks;
     const StatementContextScope context(
-        {audited ? &events : nullptr, tx_state ? &tx_state->sequence_values : nullptr, in_block, 0U});
+        {audited ? &events : nullptr, tx_state ? &tx_state->sequence_values : nullptr, in_block || may_repeat, 0U});
+
+    // Runs the statement, and again after each lock that it had to wait for. It
+    // waits without a lock on the database, so that the holder can go on. The locks
+    // it got stay, so every round comes further. fresh says that nobody has seen the
+    // snapshot yet: then a newer one is taken, and rows that the holder has changed
+    // are no conflict.
+    bool closed = false;
+    const auto run = [&](MvccTransaction &tx, sql::QueryResult &result, bool provision, bool fresh) -> Status {
+        if (!may_repeat) return run_statement_in_tx(tx, statement, result, provision);
+        for (unsigned stale = 0;;) {
+            std::size_t savepoint = 0;
+            auto st = store_->set_savepoint(tx, &savepoint);
+            if (st.ok()) st = run_statement_in_tx(tx, statement, result, provision);
+            if (!tx.is_active()) return st;
+            const bool wait = st.code == UGARIT_ERR_WRITE_BUSY && tx.conflict() && lock_wait.count() > 0;
+            const bool renew = st.code == UGARIT_ERR_STALE_SNAPSHOT && fresh && ++stale < 100U;
+            if (!wait && !renew) {
+                const auto released = store_->release_savepoint(tx, savepoint);
+                return st.ok() ? released : st;
+            }
+            st = store_->rollback_to_savepoint(tx, savepoint);
+            if (st.ok()) st = store_->release_savepoint(tx, savepoint);
+            if (!st.ok()) return st;
+            if (wait) {
+                if (write_lock.owns_lock()) write_lock.unlock();
+                if (read_lock.owns_lock()) read_lock.unlock();
+                const auto waited = MvccStore::wait_for(tx, *tx.conflict(), std::chrono::steady_clock::now() + lock_wait,
+                                                        [] { return statement_limits.check_now(); });
+                { const std::lock_guard gate(gate_); }
+                read_lock.lock();
+                closed = !open_ || session.database_scope_.lock() != session_scope_;
+                if (closed) return error(UGARIT_ERR_PERMISSION_DENIED, "Database session expired");
+                if (!waited.ok()) return waited;
+            }
+            if (fresh) st = store_->refresh(tx);
+            if (!st.ok()) return st;
+            events.clear();
+            result = {};
+            statement_limits.memory = 0U;
+        }
+    };
 
     if (in_block) {
         if (tx_state->failed) {
@@ -1887,7 +1930,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             return record_and_return(error(UGARIT_ERR_INVALID_ARG, "VACUUM cannot run inside a transaction"));
         }
         sql::QueryResult result;
-        status = run_statement_in_tx(tx_state->tx, statement, result, false);
+        status = run(tx_state->tx, result, false, std::exchange(tx_state->fresh, false));
+        if (closed) return record_and_return(status);
         // Logged at once, because the transaction may be rolled back.
         const auto logged = commit_audit_events_locked(session.username_, events, status.ok() ? "ALLOW" : "DENY");
         if (status.ok()) status = logged;
@@ -1916,8 +1960,10 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     MvccTransaction tx;
     status = store_->begin(&tx);
     if (!status.ok()) return record_and_return(status);
+    tx.set_owner(session.username_);
     sql::QueryResult result;
-    status = run_statement_in_tx(tx, statement, result, true);
+    status = run(tx, result, true, true);
+    if (closed) return record_and_return(status);
     if (status.ok()) status = flush_sequences_locked();
     if (status.ok()) status = append_audit_events_locked(tx, session.username_, events, "ALLOW");
     if (status.ok()) status = store_->commit(tx);

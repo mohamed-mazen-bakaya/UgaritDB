@@ -623,6 +623,20 @@ private:
         const std::string command = low.substr(0, low.find_first_not_of("abcdefghijklmnopqrstuvwxyz_"));
 
         if (command == "set" || command == "reset" || command == "discard" || command == "deallocate" || command == "unlisten") {
+            const auto after = [&](std::string_view word) { // The rest behind SET [SESSION] or RESET
+                std::string rest = trim_copy(low.substr(word.size()));
+                if (rest.starts_with("session ")) rest = trim_copy(rest.substr(8));
+                return rest;
+            };
+            const std::string rest = after(command);
+            if (rest.starts_with("lock_timeout")) {
+                out = run_upstream(client_, stmt);
+                out.tag = "SET";
+                return out;
+            }
+            if ((command == "discard" || command == "reset") && rest.starts_with("all")) {
+                if (out = run_upstream(client_, "RESET lock_timeout"); !out.error.empty()) return out;
+            }
             if (auto path = parse_path_command(stmt)) return set_path(std::move(*path));
             out.tag = "SET";
             return out;
@@ -647,7 +661,7 @@ private:
             std::string name = trim_copy(low.substr(4));
             while (!name.empty() && name.back() == ';') name.pop_back();
             if (name == "transaction isolation level") name = "transaction_isolation";
-            const auto value = name == "search_path" ? path_text(catalog_.path().schemas) : pg_setting(name);
+            const auto value = name == "search_path" ? path_text(catalog_.path().schemas) : name == "lock_timeout" ? std::nullopt : pg_setting(name);
             if (value) {
                 out.has_rows = true;
                 out.cols = {{name, kText, -1}};
@@ -769,7 +783,9 @@ PgResult run_upstream(ugarit_client_t *client, const std::string &sql) {
         std::array<char, 512> message{};
         ugarit_client_last_error(client, &detail, message.data(), message.size());
         out.error = message[0] != '\0' ? std::string(message.data()) : "Ugarit error code " + std::to_string(st);
-        out.sqlstate = detail == UGARIT_DETAIL_CANCELLED ? "57014" : map_ugarit_status_to_sqlstate(st);
+        out.sqlstate = detail == UGARIT_DETAIL_CANCELLED ? "57014"
+            : st == UGARIT_ERR_WRITE_BUSY && detail == UGARIT_DETAIL_DEADLOCK ? "40P01"
+            : st == UGARIT_ERR_WRITE_BUSY && detail == UGARIT_DETAIL_LOCK_TIMEOUT ? "55P03" : map_ugarit_status_to_sqlstate(st);
         if (res != nullptr) ugarit_result_free(res);
         return out;
     }

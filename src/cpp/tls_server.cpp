@@ -520,6 +520,8 @@ std::string sanitize_wire_error_message(const Status &status, bool pre_auth) {
     case UGARIT_ERR_STALE_GENERATION:
         return "Database state changed";
     case UGARIT_ERR_WRITE_BUSY:
+        if (status.detail == framework::StatusDetail::DEADLOCK) return "Deadlock detected; retry the transaction";
+        if (status.detail == framework::StatusDetail::LOCK_TIMEOUT) return "The lock was not free in time; retry the transaction";
         return "Database is busy; retry the statement";
     case UGARIT_ERR_STALE_SNAPSHOT:
         return "Transaction conflict; retry the transaction";

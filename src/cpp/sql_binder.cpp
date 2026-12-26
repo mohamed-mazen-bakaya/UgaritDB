@@ -273,6 +273,17 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"metric_value", ColumnType::INT64, false, false}};
         return true;
     }
+    if (t == "information_schema.locks") {
+        cols = {{"transaction_id", ColumnType::INT64, false, false},
+                {"username", ColumnType::TEXT, false, false},
+                {"table_name", ColumnType::TEXT, true, false},
+                {"lock_target", ColumnType::TEXT, false, false},
+                {"lock_mode", ColumnType::TEXT, false, false},
+                {"is_granted", ColumnType::BOOL, false, false},
+                {"lock_count", ColumnType::INT64, false, false},
+                {"waiting_ms", ColumnType::INT64, true, false}};
+        return true;
+    }
     if (t == "information_schema.slow_queries") {
         cols = {{"seq", ColumnType::INT64, false, false},
                 {"timestamp_utc", ColumnType::TEXT, false, false},

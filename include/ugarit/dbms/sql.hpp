@@ -167,6 +167,19 @@ struct SetSearchPath {
 };
 struct ShowSearchPath {};
 
+// How long a statement waits for a lock. 0 means an error at once.
+struct SetLockTimeout {
+    std::int64_t milliseconds = 0;
+};
+struct ShowLockTimeout {};
+
+// Held until the transaction ends.
+struct LockTable {
+    std::vector<Name> tables;
+    bool exclusive = true;
+    std::optional<std::int64_t> wait_ms = std::nullopt;
+};
+
 struct DropIndex {
     Name name;
     Name table;
@@ -367,6 +380,13 @@ struct SetOp {
     std::shared_ptr<Select> right;
 };
 
+// FOR UPDATE and FOR SHARE. No list means the rows of every table in FROM.
+struct RowLocks {
+    bool exclusive = true;
+    std::vector<Name> of{};
+    std::optional<std::int64_t> wait_ms = std::nullopt; // NOWAIT is 0. Without a value the session decides.
+};
+
 struct Select {
     Name table;
     bool all_columns = false;
@@ -389,6 +409,7 @@ struct Select {
     std::shared_ptr<Expr> having_expr;
     std::vector<OrderByItem> order_by{};
     std::vector<SetOp> unions{};
+    std::optional<RowLocks> locks = std::nullopt;
 };
 
 struct Insert {
@@ -545,7 +566,8 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                PrepareStmt, ExecuteStmt, DeallocateStmt, AnalyzeTable, VacuumStmt, ShowHealth,
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
-                               ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase>;
+                               ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase,
+                               SetLockTimeout, ShowLockTimeout, LockTable>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {

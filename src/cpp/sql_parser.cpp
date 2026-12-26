@@ -497,11 +497,16 @@ private:
         if (accept("show")) {
             if (accept("health")) return ShowHealth{};
             if (accept("search_path")) return ShowSearchPath{};
+            if (accept("lock_timeout")) return ShowLockTimeout{};
             expect("tables");
             return ShowTables{};
         }
         if (accept("set")) {
             (void)accept("session");
+            if (accept("lock_timeout")) {
+                if (!accept(Kind::Equal)) expect("to");
+                return SetLockTimeout{accept("default") ? 0 : duration()};
+            }
             expect("search_path");
             if (!accept(Kind::Equal)) expect("to");
             SetSearchPath path;
@@ -513,8 +518,23 @@ private:
             return path;
         }
         if (accept("reset")) {
+            if (accept("lock_timeout")) return SetLockTimeout{};
             expect("search_path");
             return SetSearchPath{};
+        }
+        if (accept("lock")) {
+            (void)accept("table");
+            LockTable lock;
+            do {
+                lock.tables.push_back(object_name());
+            } while (accept(Kind::Comma));
+            if (accept("in")) {
+                lock.exclusive = !accept("share");
+                if (lock.exclusive) expect("exclusive");
+                expect("mode");
+            }
+            lock.wait_ms = lock_wait();
+            return lock;
         }
         if (accept("vacuum")) return VacuumStmt{};
         if (accept("backup")) {
@@ -572,8 +592,8 @@ private:
             const bool logical = !analyze && accept("logical");
             return Explain{std::make_shared<Select>(explain_target()), analyze, logical};
         }
-        if (accept("with")) return with_select();
-        if (accept("select")) return select();
+        if (accept("with")) return with_locks(with_select());
+        if (accept("select")) return with_locks(select());
         if (accept("insert")) return insert();
         if (accept("update")) return update();
         if (accept("delete")) {
@@ -1185,6 +1205,7 @@ private:
                 current_.text == "returning") {
                 return std::nullopt;
             }
+            if (is_from_table && current_.text == "for") return std::nullopt;
             if (is_from_table || current_.text != "from") {
                 return declared_name();
             }
@@ -1944,6 +1965,54 @@ private:
         if (result.limit && accept("offset")) result.offset = row_count("OFFSET");
         return result;
     }
+
+    Select with_locks(Select query) {
+        if (!accept("for")) return query;
+        RowLocks locks;
+        locks.exclusive = !accept("share");
+        if (locks.exclusive) expect("update");
+        if (accept("of")) {
+            do {
+                locks.of.push_back(name());
+            } while (accept(Kind::Comma));
+        }
+        locks.wait_ms = lock_wait();
+        query.locks = std::move(locks);
+        return query;
+    }
+
+    std::optional<std::int64_t> lock_wait() {
+        if (accept("nowait")) return 0;
+        if (!accept("wait")) return std::nullopt;
+        const auto offset = current_.offset;
+        const auto seconds = row_count("WAIT");
+        if (seconds > max_wait_ms / 1000U) throw ParseError{offset, "WAIT is longer than 24 days"};
+        return static_cast<std::int64_t>(seconds * 1000U);
+    }
+
+    // Milliseconds, or a text with a unit: '500ms', '5s' or '2min'
+    std::int64_t duration() {
+        const auto offset = current_.offset;
+        std::size_t number = 0;
+        std::size_t unit = 1;
+        if (current_.kind == Kind::String) {
+            const auto text = take().text;
+            const auto [end, code] = std::from_chars(text.data(), text.data() + text.size(), number);
+            const auto name = std::string_view(text).substr(static_cast<std::size_t>(end - text.data()));
+            if (name == "s") unit = 1000U;
+            else if (name == "min") unit = 60000U;
+            else if (!name.empty() && name != "ms") number = max_wait_ms + 1U;
+            if (code != std::errc{}) number = max_wait_ms + 1U;
+        } else {
+            number = row_count("lock_timeout");
+        }
+        if (number > max_wait_ms / unit) {
+            throw ParseError{offset, "lock_timeout is a number of milliseconds, or a text such as '500ms', '5s' or '2min'"};
+        }
+        return static_cast<std::int64_t>(number * unit);
+    }
+
+    static constexpr std::size_t max_wait_ms = std::numeric_limits<std::int32_t>::max();
 
     Update update() {
         Update result{object_name(), {}, {}, {}};

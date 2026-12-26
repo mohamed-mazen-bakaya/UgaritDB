@@ -1322,6 +1322,18 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         out = std::move(res);
         return Status::Ok();
     }
+    if (const auto *lock = std::get_if<sql::LockTable>(&statement)) {
+        out = {};
+        for (const auto &name : lock->tables) {
+            framework::TableSchema table;
+            status = catalog_->get_table(tx, name.text, &table);
+            if (status.ok()) {
+                status = store_->lock_key(tx, "__sys/tables/" + table.name, lock->exclusive ? framework::LockMode::EXCLUSIVE : framework::LockMode::SHARE);
+            }
+            if (!status.ok()) return status;
+        }
+        return Status::Ok();
+    }
     if (const auto *copy = std::get_if<sql::CopyTable>(&statement)) {
         status = execute_copy_locked(tx, *copy, out, result_budget, caller_user, caller_is_admin);
         if (!status.ok()) discard_locked(tx);
