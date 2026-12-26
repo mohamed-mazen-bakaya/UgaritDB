@@ -344,6 +344,16 @@ std::string format_type(std::int64_t oid, std::int64_t mod) {
 }
 
 // The number of an object stays the same as long as its name does.
+// The server gives the tables of a schema as "sales.orders", and those of public without a schema.
+std::string schema_of(const std::string &name) {
+    const std::size_t dot = name.find('.');
+    return dot == std::string::npos ? "public" : name.substr(0, dot);
+}
+std::string base_of(const std::string &name) {
+    const std::size_t dot = name.find('.');
+    return dot == std::string::npos ? name : name.substr(dot + 1);
+}
+
 class Oids {
 public:
     std::int64_t get(const std::string &kind, const std::string &name) {
@@ -369,6 +379,7 @@ std::string ident(const std::string &name) {
     for (const char c : name) out += c == '"' ? "\"\"" : std::string(1, c);
     return out + "\"";
 }
+std::string full_ident(const std::string &name) { return (schema_of(name) == "public" ? "" : ident(schema_of(name)) + ".") + ident(base_of(name)); }
 
 std::string quote(std::string_view text) {
     std::string out = "'";
@@ -986,7 +997,7 @@ void fn_quote_literal(sqlite3_context *c, int n, sqlite3_value **v) {
     if (n > 0 && !null(v[0])) give(c, quote(arg(v[0])));
 }
 void fn_viewdef(sqlite3_context *c, int n, sqlite3_value **v) {
-    if (n > 0) lookup(c, "SELECT w.definition FROM pg_catalog.pg_views w JOIN pg_catalog.pg_class k ON k.relname = w.viewname WHERE k.relkind = 'v' AND k.oid = ?1", {v[0]});
+    if (n > 0) lookup(c, "SELECT w.definition FROM pg_catalog.pg_views w JOIN pg_catalog.pg_class k ON k.relname = w.viewname JOIN pg_catalog.pg_namespace s ON s.oid = k.relnamespace AND s.nspname = w.schemaname WHERE k.relkind = 'v' AND k.oid = ?1", {v[0]});
 }
 void fn_constraintdef(sqlite3_context *c, int n, sqlite3_value **v) {
     if (n > 0) lookup(c, "SELECT ugarit_definition FROM pg_catalog.pg_constraint WHERE oid = ?1", {v[0]});
@@ -997,7 +1008,7 @@ void fn_indexdef(sqlite3_context *c, int n, sqlite3_value **v) {
         lookup(c, "SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = ?1 AND attnum = ?2", {v[0], v[1]});
     else
         lookup(c, "SELECT x.indexdef FROM pg_catalog.pg_indexes x JOIN pg_catalog.pg_class k ON k.relname = x.indexname JOIN pg_catalog.pg_index i "
-                  "ON i.indexrelid = k.oid JOIN pg_catalog.pg_class r ON r.oid = i.indrelid AND r.relname = x.tablename WHERE k.oid = ?1", {v[0]});
+                  "ON i.indexrelid = k.oid JOIN pg_catalog.pg_class r ON r.oid = i.indrelid AND r.relname = x.tablename JOIN pg_catalog.pg_namespace s ON s.oid = r.relnamespace AND s.nspname = x.schemaname WHERE k.oid = ?1", {v[0]});
 }
 void fn_userbyid(sqlite3_context *c, int n, sqlite3_value **v) {
     if (n > 0) lookup(c, "SELECT rolname FROM pg_catalog.pg_roles WHERE oid = ?1", {v[0]});
@@ -1050,9 +1061,14 @@ void fn_oid(sqlite3_context *c, int n, sqlite3_value **v) {
     const char *sql = type == "regnamespace" ? "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = ?1"
                       : type == "regrole"    ? "SELECT oid FROM pg_catalog.pg_roles WHERE rolname = ?1"
                       : type == "regproc"    ? "SELECT oid FROM pg_catalog.pg_proc WHERE proname = ?1"
-                                             : "SELECT oid FROM pg_catalog.pg_class WHERE relname = ?1 ORDER BY relkind = 'i'";
+                                             : "SELECT k.oid FROM pg_catalog.pg_class k JOIN pg_catalog.pg_namespace s ON s.oid = k.relnamespace "
+                                               "WHERE k.relname = ?1 AND s.nspname = ?2 ORDER BY k.relkind = 'i'";
     if (sqlite3_prepare_v2(sqlite3_context_db_handle(c), sql, -1, &st, nullptr) != SQLITE_OK) return;
     sqlite3_bind_text(st, 1, name.data(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
+    if (type == "regclass") {
+        if (schema.empty()) schema = "public";
+        sqlite3_bind_text(st, 2, schema.data(), static_cast<int>(schema.size()), SQLITE_TRANSIENT);
+    }
     if (sqlite3_step(st) == SQLITE_ROW) sqlite3_result_int64(c, sqlite3_column_int64(st, 0));
     else if (type == "regproc") give(c, name); // typinput and the like hold the names of the functions
     sqlite3_finalize(st);
@@ -1067,7 +1083,8 @@ void fn_name(sqlite3_context *c, int n, sqlite3_value **v) {
     lookup(c, type == "regnamespace" ? "SELECT nspname FROM pg_catalog.pg_namespace WHERE oid = ?1"
               : type == "regrole"    ? "SELECT rolname FROM pg_catalog.pg_roles WHERE oid = ?1"
               : type == "regproc"    ? "SELECT proname FROM pg_catalog.pg_proc WHERE oid = ?1"
-                                     : "SELECT relname FROM pg_catalog.pg_class WHERE oid = ?1", {v[0]});
+                                     : "SELECT CASE WHEN s.nspname = 'public' THEN '' ELSE s.nspname || '.' END || k.relname FROM pg_catalog.pg_class k "
+                                       "JOIN pg_catalog.pg_namespace s ON s.oid = k.relnamespace WHERE k.oid = ?1", {v[0]});
 }
 
 void fn_array(sqlite3_context *c, int n, sqlite3_value **v) {
@@ -1341,6 +1358,7 @@ bool PgCatalog::load(std::string &error) {
                               "ORDER BY table_name, index_name, ordinal_position", false);
     const auto views = read("SELECT table_name, view_definition FROM information_schema.views", false);
     const auto routines = read("SELECT routine_name, routine_type FROM information_schema.routines ORDER BY routine_name", false);
+    const auto schemata = read("SELECT schema_name FROM information_schema.schemata ORDER BY schema_name", false);
     const auto sequences = read("SELECT sequence_name, current_value, increment_by FROM information_schema.sequences", false);
 
     struct Col {
@@ -1416,14 +1434,20 @@ bool PgCatalog::load(std::string &error) {
     Oids oids;
     const std::string owner = num(kOwnerOid);
     const std::string pub = num(kPublicSchema);
-    const std::string schema = "public";
+    const std::string schema = "public"; // of procedures, functions and sequences
+    const auto schema_oid = [&](const std::string &name) { return name == "public" ? pub : num(oids.get("schema", name)); };
+    std::set<std::string> schemas{"public"};
+    for (const PgRow &r : schemata)
+        if (text(r, 0) != "information_schema") schemas.insert(text(r, 0));
+    for (const auto &entry : all) schemas.insert(schema_of(entry.first));
 
     w.into("pg_catalog.pg_namespace", "oid,nspname,nspowner")
         .row({num(kSystemSchema), "pg_catalog", owner})
-        .row({pub, schema, owner})
         .row({num(kInformationSchema), "information_schema", owner});
+    for (const std::string &name : schemas) w.row({schema_oid(name), name, owner});
     w.into("information_schema.schemata", "catalog_name,schema_name,schema_owner");
-    for (const char *name : {"public", "information_schema"}) w.row({db_name_, name, user_});
+    for (const std::string &name : schemas) w.row({db_name_, name, user_});
+    w.row({db_name_, "information_schema", user_});
     w.into("pg_catalog.pg_database", "oid,datname,datdba,encoding,datlocprovider,datistemplate,datallowconn,dathasloginevt,datconnlimit,datfrozenxid,"
                                      "datminmxid,dattablespace,datcollate,datctype")
         .row({num(kDatabaseOid), db_name_, owner, "6", "c", "0", "1", "0", "-1", "1", "1", "1663", "C.UTF-8", "C.UTF-8"});
@@ -1464,7 +1488,7 @@ bool PgCatalog::load(std::string &error) {
     for (const Key &k : constraints) {
         if (k.type == "FOREIGN KEY") continue;
         if (const auto it = all.find(k.table); it != all.end()) it->second.indexed = true;
-        index_list.push_back({k.table, k.type == "PRIMARY KEY" ? k.table + "_pkey" : k.name, true, k.type == "PRIMARY KEY", k.cols});
+        index_list.push_back({k.table, k.type == "PRIMARY KEY" ? base_of(k.table) + "_pkey" : k.name, true, k.type == "PRIMARY KEY", k.cols});
     }
     for (const Index &x : index_list)
         if (const auto it = all.find(x.table); it != all.end()) it->second.indexed = true;
@@ -1472,15 +1496,15 @@ bool PgCatalog::load(std::string &error) {
     const char *class_columns = "oid,relname,relnamespace,reltype,reloftype,relowner,relam,relfilenode,reltablespace,relpages,reltuples,relallvisible,"
                                 "reltoastrelid,relhasindex,relisshared,relpersistence,relkind,relnatts,relchecks,relhasrules,relhastriggers,relhassubclass,"
                                 "relrowsecurity,relforcerowsecurity,relispopulated,relreplident,relispartition,relrewrite,relfrozenxid,relminmxid";
-    const auto class_row = [&](const std::string &oid, const std::string &name, const char *kind, std::size_t cols, bool indexed) {
+    const auto class_row = [&](const std::string &oid, const std::string &space, const std::string &name, const char *kind, std::size_t cols, bool indexed) {
         const char *am = *kind == 'r' ? "2" : *kind == 'i' ? "403" : "0";
-        w.row({oid, name, pub, "0", "0", owner, am, oid, "0", "0", "-1", "0", "0", indexed ? "1" : "0", "0", "p", kind, num(static_cast<std::int64_t>(cols)), "0",
+        w.row({oid, name, schema_oid(space), "0", "0", owner, am, oid, "0", "0", "-1", "0", "0", indexed ? "1" : "0", "0", "p", kind, num(static_cast<std::int64_t>(cols)), "0",
                *kind == 'v' ? "1" : "0", "0", "0", "0", "0", "1", "d", "0", "0", "0", "0"});
     };
     w.into("pg_catalog.pg_class", class_columns);
-    for (const auto &[name, t] : all) class_row(table_oid(name), name, t.kind.c_str(), t.cols.size(), t.indexed);
-    for (const Index &x : index_list) class_row(index_oid(x.table, x.name), x.name, "i", x.cols.size(), false);
-    for (const PgRow &r : sequences) class_row(num(oids.get("sequence", text(r, 0))), text(r, 0), "S", 3, false);
+    for (const auto &[name, t] : all) class_row(table_oid(name), schema_of(name), base_of(name), t.kind.c_str(), t.cols.size(), t.indexed);
+    for (const Index &x : index_list) class_row(index_oid(x.table, x.name), schema_of(x.table), x.name, "i", x.cols.size(), false);
+    for (const PgRow &r : sequences) class_row(num(oids.get("sequence", text(r, 0))), schema, text(r, 0), "S", 3, false);
 
     w.into("pg_catalog.pg_attribute", "attrelid,attname,atttypid,attlen,attnum,attcacheoff,atttypmod,attndims,attbyval,attalign,attstorage,attcompression,"
                                       "attnotnull,atthasdef,atthasmissing,attidentity,attgenerated,attisdropped,attislocal,attinhcount,attstattarget,attcollation");
@@ -1505,7 +1529,7 @@ bool PgCatalog::load(std::string &error) {
             if (t.cols[i].def) w.row({num(oids.get("default", name + "." + t.cols[i].name)), table_oid(name), num(static_cast<std::int64_t>(i + 1)), t.cols[i].def});
 
     w.into("information_schema.tables", "table_catalog,table_schema,table_name,table_type,is_insertable_into,is_typed,storage_kind");
-    for (const auto &[name, t] : all) w.row({db_name_, schema, name, t.kind == "v" ? "VIEW" : "BASE TABLE", yes_no(t.kind != "v"), "NO", t.storage});
+    for (const auto &[name, t] : all) w.row({db_name_, schema_of(name), base_of(name), t.kind == "v" ? "VIEW" : "BASE TABLE", yes_no(t.kind != "v"), "NO", t.storage});
     w.into("information_schema.columns", "table_catalog,table_schema,table_name,column_name,ordinal_position,column_default,is_nullable,data_type,"
                                          "character_maximum_length,numeric_precision,numeric_precision_radix,numeric_scale,udt_catalog,udt_schema,udt_name,"
                                          "dtd_identifier,is_self_referencing,is_identity,is_generated,is_updatable,sensitivity_label");
@@ -1516,7 +1540,7 @@ bool PgCatalog::load(std::string &error) {
             const int bits = oid == 20 ? 64 : oid == 23 ? 32 : oid == 21 ? 16 : oid == 701 ? 53 : 0;
             const std::string number = num(static_cast<std::int64_t>(i + 1));
             std::optional<std::string> none;
-            w.row({db_name_, schema, name, c.name, number, c.def, yes_no(c.nullable), c.type.type->sql_name, c.type.length ? num(c.type.length) : none,
+            w.row({db_name_, schema_of(name), base_of(name), c.name, number, c.def, yes_no(c.nullable), c.type.type->sql_name, c.type.length ? num(c.type.length) : none,
                    bits ? num(bits) : c.type.precision ? num(c.type.precision) : none, bits ? "2" : c.type.precision ? "10" : none,
                    oid == 1700 && c.type.precision ? num(c.type.scale) : bits && oid != 701 ? "0" : none, db_name_, "pg_catalog", c.type.type->name, number, "NO",
                    "NO", "NEVER", yes_no(t.kind != "v"), c.label});
@@ -1524,18 +1548,18 @@ bool PgCatalog::load(std::string &error) {
     }
     w.into("pg_catalog.pg_tables", "schemaname,tablename,tableowner,hasindexes,hasrules,hastriggers,rowsecurity");
     for (const auto &[name, t] : all)
-        if (t.kind != "v") w.row({schema, name, user_, t.indexed ? "1" : "0", "0", "0", "0"});
+        if (t.kind != "v") w.row({schema_of(name), base_of(name), user_, t.indexed ? "1" : "0", "0", "0", "0"});
     for (const char *table : {"pg_catalog.pg_stat_user_tables", "pg_catalog.pg_stat_all_tables"}) {
         w.into(table, "relid,schemaname,relname");
         for (const auto &[name, t] : all)
-            if (t.kind != "v") w.row({table_oid(name), schema, name});
+            if (t.kind != "v") w.row({table_oid(name), schema_of(name), base_of(name)});
     }
     w.into("pg_catalog.pg_views", "schemaname,viewname,viewowner,definition");
     for (const auto &[name, t] : all)
-        if (t.kind == "v") w.row({schema, name, user_, t.view});
+        if (t.kind == "v") w.row({schema_of(name), base_of(name), user_, t.view});
     w.into("information_schema.views", "table_catalog,table_schema,table_name,view_definition,check_option,is_updatable,is_insertable_into");
     for (const auto &[name, t] : all)
-        if (t.kind == "v") w.row({db_name_, schema, name, t.view, "NONE", "NO", "NO"});
+        if (t.kind == "v") w.row({db_name_, schema_of(name), base_of(name), t.view, "NONE", "NO", "NO"});
 
     // Keys and indexes
     const auto numbers = [&](const std::string &table, const std::vector<std::string> &cols) {
@@ -1558,26 +1582,26 @@ bool PgCatalog::load(std::string &error) {
     }
     w.into("pg_catalog.pg_indexes", "schemaname,tablename,indexname,indexdef");
     for (const Index &x : index_list)
-        w.row({schema, x.table, x.name, std::string("CREATE ") + (x.unique ? "UNIQUE " : "") + "INDEX " + ident(x.name) + " ON public." + ident(x.table) +
+        w.row({schema_of(x.table), base_of(x.table), x.name, std::string("CREATE ") + (x.unique ? "UNIQUE " : "") + "INDEX " + ident(x.name) + " ON " + ident(schema_of(x.table)) + "." + ident(base_of(x.table)) +
                                             " USING btree (" + names(x.cols) + ")"});
 
-    const auto key_name = [](const Key &k) { return k.type == "PRIMARY KEY" ? k.table + "_pkey" : k.type == "FOREIGN KEY" ? k.table + "_" + k.name : k.name; };
+    const auto key_name = [](const Key &k) { return k.type == "PRIMARY KEY" ? base_of(k.table) + "_pkey" : k.type == "FOREIGN KEY" ? base_of(k.table) + "_" + k.name : k.name; };
     w.into("pg_catalog.pg_constraint", "oid,conname,connamespace,contype,condeferrable,condeferred,convalidated,conrelid,contypid,conindid,conparentid,confrelid,"
                                        "confupdtype,confdeltype,confmatchtype,conislocal,coninhcount,connoinherit,conkey,confkey,ugarit_definition");
     for (const Key &k : constraints) {
         const bool foreign = k.type == "FOREIGN KEY";
         std::string definition = k.type + " (" + names(k.cols) + ")";
-        if (foreign) definition += " REFERENCES " + ident(k.other) + "(" + names(k.others) + ")" + (k.rule.empty() ? "" : " ON DELETE " + k.rule);
+        if (foreign) definition += " REFERENCES " + full_ident(k.other) + "(" + names(k.others) + ")" + (k.rule.empty() ? "" : " ON DELETE " + k.rule);
         std::optional<std::string> others;
         if (foreign) others = array_text(numbers(k.other, k.others));
         const char *rule = k.rule == "CASCADE" ? "c" : k.rule == "SET NULL" ? "n" : k.rule == "RESTRICT" ? "r" : k.rule == "SET DEFAULT" ? "d" : "a";
-        w.row({num(oids.get("constraint", k.table + "." + k.name)), key_name(k), pub, foreign ? "f" : k.type == "PRIMARY KEY" ? "p" : "u", "0", "0", "1",
-               table_oid(k.table), "0", index_oid(foreign ? k.other : k.table, foreign ? k.other + "_pkey" : key_name(k)), "0", foreign ? table_oid(k.other) : "0",
+        w.row({num(oids.get("constraint", k.table + "." + k.name)), key_name(k), schema_oid(schema_of(k.table)), foreign ? "f" : k.type == "PRIMARY KEY" ? "p" : "u", "0", "0", "1",
+               table_oid(k.table), "0", index_oid(foreign ? k.other : k.table, foreign ? base_of(k.other) + "_pkey" : key_name(k)), "0", foreign ? table_oid(k.other) : "0",
                foreign ? "a" : " ", foreign ? rule : " ", foreign ? "s" : " ", "1", "0", "1", array_text(numbers(k.table, k.cols)), others, definition});
     }
     w.into("information_schema.table_constraints", "constraint_catalog,constraint_schema,constraint_name,table_catalog,table_schema,table_name,"
                                                    "constraint_type,is_deferrable,initially_deferred,enforced");
-    for (const Key &k : constraints) w.row({db_name_, schema, key_name(k), db_name_, schema, k.table, k.type, "NO", "NO", "YES"});
+    for (const Key &k : constraints) w.row({db_name_, schema_of(k.table), key_name(k), db_name_, schema_of(k.table), base_of(k.table), k.type, "NO", "NO", "YES"});
     w.into("information_schema.key_column_usage", "constraint_catalog,constraint_schema,constraint_name,table_catalog,table_schema,table_name,column_name,"
                                                   "ordinal_position,position_in_unique_constraint,constraint_type,referenced_table_name,referenced_column_name,delete_rule");
     for (const Key &k : constraints) {
@@ -1585,18 +1609,19 @@ bool PgCatalog::load(std::string &error) {
             const std::string n = num(static_cast<std::int64_t>(i + 1));
             const bool foreign = i < k.others.size();
             std::optional<std::string> none;
-            w.row({db_name_, schema, key_name(k), db_name_, schema, k.table, k.cols[i], n, foreign ? n : none, k.type, foreign ? k.other : none,
+            w.row({db_name_, schema_of(k.table), key_name(k), db_name_, schema_of(k.table), base_of(k.table), k.cols[i], n, foreign ? n : none, k.type, foreign ? k.other : none,
                    foreign ? k.others[i] : none, foreign ? k.rule : none});
         }
     }
     w.into("information_schema.constraint_column_usage", "table_catalog,table_schema,table_name,column_name,constraint_catalog,constraint_schema,constraint_name");
     for (const Key &k : constraints)
         for (const std::string &c : k.type == "FOREIGN KEY" ? k.others : k.cols)
-            w.row({db_name_, schema, k.type == "FOREIGN KEY" ? k.other : k.table, c, db_name_, schema, key_name(k)});
+            w.row({db_name_, schema_of(k.type == "FOREIGN KEY" ? k.other : k.table), base_of(k.type == "FOREIGN KEY" ? k.other : k.table), c, db_name_,
+                   schema_of(k.table), key_name(k)});
     w.into("information_schema.referential_constraints", "constraint_catalog,constraint_schema,constraint_name,unique_constraint_catalog,"
                                                          "unique_constraint_schema,unique_constraint_name,match_option,update_rule,delete_rule");
     for (const Key &k : constraints)
-        if (k.type == "FOREIGN KEY") w.row({db_name_, schema, key_name(k), db_name_, schema, k.other + "_pkey", "NONE", "NO ACTION", k.rule});
+        if (k.type == "FOREIGN KEY") w.row({db_name_, schema_of(k.table), key_name(k), db_name_, schema_of(k.other), base_of(k.other) + "_pkey", "NONE", "NO ACTION", k.rule});
 
     // Procedures, functions and sequences
     w.into("pg_catalog.pg_proc", "oid,proname,pronamespace,proowner,prolang,procost,prorows,provariadic,prokind,prosecdef,proleakproof,proisstrict,proretset,"

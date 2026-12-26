@@ -672,6 +672,11 @@ PgResult run_upstream(ugarit_client_t *client, const std::string &sql) {
                 ugarit_result_get_text(res, r, c, &text, &len);
                 const std::string_view value(text != nullptr ? text : "", text != nullptr ? len : 0);
                 row.push_back(out.cols[c].type_oid == kBytea ? hex_text(value) : std::string(value));
+                // Such as CASE WHEN a THEN 0 ELSE price END. A client could not read the text as a number.
+                if (out.cols[c].type_oid == kInt8 || out.cols[c].type_oid == kFloat8 || out.cols[c].type_oid == kBool) {
+                    out.cols[c].type_oid = kText;
+                    out.cols[c].type_size = -1;
+                }
             }
         }
         out.rows.push_back(std::move(row));

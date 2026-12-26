@@ -199,6 +199,23 @@ def check_catalog(s):
     # A query that cannot be translated is an error, not a wrong answer.
     for sql in ("SELECT no_such_column FROM pg_class", "SELECT (oid FROM pg_class", "SELECT oid] FROM pg_class WHERE a OPERATOR(", "SELECT unnest( FROM pg_class"):
         assert pg_simple_query(s, sql)[2] is not None, sql
+    # Tables in a schema, and the type of a calculation with DECIMAL values
+    for sql in ("CREATE SCHEMA sales", "CREATE SCHEMA empty", "CREATE TABLE sales.child (id BIGINT PRIMARY KEY, typed_id BIGINT REFERENCES typed(id), price DECIMAL(8,2))",
+                "CREATE TABLE sales.item (id BIGINT PRIMARY KEY, child BIGINT REFERENCES sales.child(id))", "INSERT INTO sales.child VALUES (3, 1, '4.50')",
+                "CREATE VIEW sales.costs AS SELECT id * price AS cost FROM sales.child"):
+        query(sql)
+    assert query("SELECT n.nspname, c.relname FROM pg_class c RIGHT JOIN pg_namespace n ON n.oid = c.relnamespace AND c.relkind IN ('r', 'v') "
+                 "WHERE n.nspname IN ('sales', 'empty') ORDER BY 1, 2") == [["empty", None], ["sales", "child"], ["sales", "costs"], ["sales", "item"]]
+    assert query(columns.format("sales.child"))[2][:2] == ["price", "numeric(8,2)"] and query(columns.format("child"))[2][0] == "note"
+    assert query("SELECT table_schema FROM information_schema.tables WHERE table_name = 'child' ORDER BY 1") == [["public"], ["sales"]]
+    assert query("SELECT conrelid::regclass, conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' AND conrelid = 'sales.item'::regclass") == [
+        ["sales.item", "item_foreign_key_1", "FOREIGN KEY (child) REFERENCES sales.child(id) ON DELETE RESTRICT"]]
+    assert query("SELECT pg_get_viewdef('sales.costs'::regclass)")[0][0]
+    assert query('SELECT "child"."id" FROM "sales"."child"') == [["3"]]
+    for sql, value in (("SELECT id * price FROM sales.child", b"13.50"), ("SELECT SUM(cost) FROM sales.costs", b"13.50"),
+                       ("SELECT CASE WHEN id = 1 THEN 0 ELSE price END FROM sales.child", b"4.50")):
+        answer = extended(s, sql, result_formats=(1,))
+        assert answer[1] == [[value]], (sql, answer)
     # Several statements with a transaction in one message
     assert pg_simple_query(s, "BEGIN; INSERT INTO child VALUES (1, 1, 'x'); ROLLBACK; SELECT COUNT(*) FROM child")[1] == [["0"]]
 
