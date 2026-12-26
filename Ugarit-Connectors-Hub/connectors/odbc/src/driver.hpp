@@ -63,10 +63,13 @@ struct Environment : Handle {
     SQLINTEGER version = SQL_OV_ODBC3;
 };
 
+struct Statement;
+
 struct Connection : Handle {
     explicit Connection(Environment &owner) : Handle(SQL_HANDLE_DBC), environment(owner) {}
-    Rows run(const std::string &sql, SQLLEN *affected = nullptr); // As given, without starting a transaction
-    Rows execute(const std::string &sql, SQLLEN *affected);
+    Rows run(const std::string &sql, SQLLEN *affected = nullptr, const Statement *owner = nullptr); // As given, without starting a transaction
+    Rows execute(const std::string &sql, SQLLEN *affected, const Statement *owner);
+    void cancel(const Statement &owner) noexcept; // Any thread may call this while the statement runs.
     void end_transaction(bool commit);
 
     Environment &environment;
@@ -75,6 +78,10 @@ struct Connection : Handle {
     bool in_transaction = false;
     SQLUINTEGER login_timeout = 0;
     std::string dsn, server, user;
+
+private:
+    std::mutex running_mutex;
+    const Statement *running = nullptr;
 };
 
 // Bound columns and parameters.
@@ -90,8 +97,6 @@ struct Binding {
     std::string pieces; // From SQLPutData
     bool pieces_null = false;
 };
-
-struct Statement;
 
 struct Descriptor : Handle {
     enum class Kind { row, parameter, row_description, parameter_description };
@@ -134,7 +139,7 @@ struct Statement : Handle {
     bool read_done = false;
     std::size_t waiting = 0;  // Parameter that SQLPutData fills, from 1
     bool asked = false;       // SQLParamData has named it
-    SQLULEN position = 0, extended_size = 1, max_rows = 0, cursor = SQL_CURSOR_STATIC;
+    SQLULEN position = 0, extended_size = 1, max_rows = 0, time_limit = 0, cursor = SQL_CURSOR_STATIC;
     std::string cursor_name;
     Descriptor ard{*this, Descriptor::Kind::row}, apd{*this, Descriptor::Kind::parameter};
     Descriptor ird{*this, Descriptor::Kind::row_description}, ipd{*this, Descriptor::Kind::parameter_description};
@@ -144,6 +149,7 @@ private:
     std::string with_parameters(SQLULEN set) const;
     bool needs_data(std::size_t index) const;
     void finish();
+    Rows execute(const std::string &text, SQLLEN *count); // Within the time limit
 };
 
 // Writes a value in the C type of the program. For SQLGetData in parts, read

@@ -27,6 +27,11 @@ async function main() {
   ]);
   assert.deepStrictEqual(result.columns.map(column => column.dataType), ['BIGINT', 'DOUBLE', 'TEXT', 'BOOLEAN', 'TEXT']);
 
+  await client.query("CREATE TABLE js_blob (id BIGINT PRIMARY KEY, b BLOB)");
+  await client.query("INSERT INTO js_blob VALUES (1, X'00ff27'), (2, X''), (3, NULL)");
+  const blobs = await client.query('SELECT b FROM js_blob ORDER BY id');
+  assert.deepStrictEqual(blobs.rows, [[Buffer.from([0, 255, 39])], [Buffer.alloc(0)], [null]]);
+
   // Statements that are sent together do not mix, and an error ends only its own.
   const [one, missing, two] = await Promise.allSettled(['SELECT 1', 'SELECT * FROM js_missing', 'SELECT 2'].map(sql => client.query(sql)));
   assert.strictEqual(one.value.rows[0][0], 1);

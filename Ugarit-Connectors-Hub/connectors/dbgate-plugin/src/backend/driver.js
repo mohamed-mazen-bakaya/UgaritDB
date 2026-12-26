@@ -10,8 +10,11 @@ const columnsOf = result => {
   return columns;
 };
 
-// Numbers that JavaScript cannot hold are passed on as text.
-const cell = value => (typeof value === 'bigint' ? { $bigint: value.toString() } : value);
+// Numbers that JavaScript cannot hold are passed on as text, and bytes as base64.
+const cell = value => {
+  if (typeof value === 'bigint') return { $bigint: value.toString() };
+  return Buffer.isBuffer(value) ? { $binary: { base64: value.toString('base64') } } : value;
+};
 const rowsOf = (result, columns) => result.rows.map(row => Object.fromEntries(row.map((value, i) => [columns[i].columnName, cell(value)])));
 
 const word = sql => {

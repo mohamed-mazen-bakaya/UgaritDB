@@ -1,11 +1,13 @@
 package ugarit.jdbc;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringWriter;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.sql.BatchUpdateException;
+import java.sql.Blob;
 import java.sql.Connection;
 import java.sql.Date;
 import java.sql.ParameterMetaData;
@@ -13,6 +15,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.sql.Time;
@@ -22,6 +25,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** The methods of java.sql.Statement, and of PreparedStatement if there are pieces of a statement. */
 final class UgaritStatement {
@@ -38,6 +45,20 @@ final class UgaritStatement {
     private int fetchSize;
     private boolean closed;
     private boolean closeOnCompletion;
+    private int queryTimeout; // Seconds, 0 for none
+
+    /** Cancels statements that reach their time limit. */
+    private static final class Clock {
+        static final ScheduledThreadPoolExecutor RUN = new ScheduledThreadPoolExecutor(1, work -> {
+            Thread thread = new Thread(work, "ugarit-query-timeout");
+            thread.setDaemon(true);
+            return thread;
+        });
+
+        static {
+            RUN.setRemoveOnCancelPolicy(true);
+        }
+    }
 
     UgaritStatement(UgaritConnection connection, Connection owner, String[] pieces) {
         this.connection = connection;
@@ -63,7 +84,7 @@ final class UgaritStatement {
         rows = null;
         rowsProxy = null;
         updated = -1;
-        Wire.Result result = connection.run(sql);
+        Wire.Result result = limited(sql);
         if (result.names().length == 0) {
             updated = result.affected();
             return false;
@@ -74,6 +95,34 @@ final class UgaritStatement {
         rows = new UgaritResultSet(result, this);
         rowsProxy = Proxies.wrap(ResultSet.class, rows);
         return true;
+    }
+
+    private Wire.Result limited(String sql) throws SQLException {
+        if (queryTimeout == 0) return connection.run(sql, this);
+        AtomicBoolean late = new AtomicBoolean();
+        ScheduledFuture<?> limit = Clock.RUN.schedule(() -> {
+            late.set(true);
+            try {
+                cancel();
+            } catch (SQLException broken) {
+                // The waiting thread notices it too.
+            }
+        }, queryTimeout, TimeUnit.SECONDS);
+        try {
+            return connection.run(sql, this);
+        } catch (SQLException error) {
+            if (late.get() && "57014".equals(error.getSQLState())) {
+                throw new SQLTimeoutException("The statement was stopped after " + queryTimeout + " seconds", "57014", error.getErrorCode(), error);
+            }
+            throw error;
+        } finally {
+            limit.cancel(false);
+        }
+    }
+
+    /** Another thread may call this while the statement runs. */
+    void cancel() throws SQLException {
+        connection.wire.cancel(this);
     }
 
     private String plain(String sql) throws SQLException {
@@ -275,11 +324,13 @@ final class UgaritStatement {
     }
 
     void setQueryTimeout(int seconds) throws SQLException {
-        if (seconds != 0) throw Proxies.unsupported("a time limit for one statement. Use setNetworkTimeout");
+        check();
+        if (seconds < 0) throw new SQLException("The time limit cannot be negative", "HY024");
+        queryTimeout = seconds;
     }
 
     int getQueryTimeout() {
-        return 0;
+        return queryTimeout;
     }
 
     void setMaxFieldSize(int size) {
@@ -441,6 +492,43 @@ final class UgaritStatement {
     }
 
     void setCharacterStream(int index, Reader value, long length) throws SQLException {
+        set(index, read(value, length), Types.OTHER);
+    }
+
+    private static byte[] read(InputStream stream, long limit) throws SQLException {
+        if (stream == null) return null;
+        try {
+            return stream.readNBytes((int) Math.min(limit, Integer.MAX_VALUE));
+        } catch (IOException error) {
+            throw new SQLException("The parameter could not be read", "HY000", error);
+        }
+    }
+
+    void setBytes(int index, byte[] value) throws SQLException {
+        set(index, value, Types.OTHER);
+    }
+
+    void setBlob(int index, Blob value) throws SQLException {
+        set(index, value, Types.OTHER);
+    }
+
+    void setBlob(int index, InputStream value) throws SQLException {
+        set(index, read(value, Long.MAX_VALUE), Types.OTHER);
+    }
+
+    void setBlob(int index, InputStream value, long length) throws SQLException {
+        set(index, read(value, length), Types.OTHER);
+    }
+
+    void setBinaryStream(int index, InputStream value) throws SQLException {
+        set(index, read(value, Long.MAX_VALUE), Types.OTHER);
+    }
+
+    void setBinaryStream(int index, InputStream value, int length) throws SQLException {
+        set(index, read(value, length), Types.OTHER);
+    }
+
+    void setBinaryStream(int index, InputStream value, long length) throws SQLException {
         set(index, read(value, length), Types.OTHER);
     }
 

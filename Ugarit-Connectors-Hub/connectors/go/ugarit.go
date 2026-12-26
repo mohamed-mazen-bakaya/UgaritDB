@@ -30,6 +30,7 @@ typedef struct ugarit_connect_options {
 uint32_t ugarit_client_abi_version(void);
 ugarit_status_t ugarit_client_connect(const ugarit_connect_options_t *opts, ugarit_client_t **out_client);
 ugarit_status_t ugarit_client_execute(ugarit_client_t *client, const char *sql, size_t sql_len, ugarit_result_t **out_result);
+ugarit_status_t ugarit_client_cancel(ugarit_client_t *client);
 ugarit_status_t ugarit_client_last_error(const ugarit_client_t *client, uint32_t *out_detail, char *buf, size_t buf_len);
 void ugarit_client_close(ugarit_client_t *client);
 uint64_t ugarit_result_affected_rows(const ugarit_result_t *res);
@@ -171,8 +172,8 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, err
 	}
 	version := uint32(C.ugarit_client_abi_version())
-	if version>>16 != 1 {
-		return nil, fmt.Errorf("ugarit: the client library has the ABI %d.%d, but 1.x is needed", version>>16, version>>8&0xff)
+	if version>>16 != 1 || version>>8&0xff < 2 {
+		return nil, fmt.Errorf("ugarit: the client library has the ABI %d.%d, but 1.2 is needed", version>>16, version>>8&0xff)
 	}
 	config := c.config
 	if config.User == "" || config.Password == "" || config.CAFile == "" {
@@ -217,6 +218,8 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 	return &conn{client: client}, nil
 }
 
+const detailCancelled = 100
+
 type conn struct {
 	client *C.ugarit_client_t
 	broken bool
@@ -224,7 +227,6 @@ type conn struct {
 }
 
 func (c *conn) run(ctx context.Context, query string, args []driver.NamedValue) (*C.ugarit_result_t, error) {
-	// The library cannot stop a statement that is already running.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -241,7 +243,26 @@ func (c *conn) run(ctx context.Context, query string, args []driver.NamedValue) 
 	data := C.CString(text)
 	defer C.free(unsafe.Pointer(data))
 	var result *C.ugarit_result_t
+	finished, watched := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watched)
+		select {
+		case <-finished:
+			return
+		case <-ctx.Done():
+		}
+		for { // Again and again, because the statement may not have started yet.
+			C.ugarit_client_cancel(c.client)
+			select {
+			case <-finished:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}()
 	status := C.ugarit_client_execute(c.client, data, C.size_t(len(text)), &result)
+	close(finished)
+	<-watched
 	if status == 0 {
 		return result, nil
 	}
@@ -250,6 +271,9 @@ func (c *conn) run(ctx context.Context, query string, args []driver.NamedValue) 
 	C.ugarit_client_last_error(c.client, &detail, &message[0], C.size_t(len(message)))
 	if status == StatusIO || status == StatusPoisoned || status == StatusTLS {
 		c.broken = true // database/sql opens a new connection. The statement is not repeated, as it may have run.
+	}
+	if detail == detailCancelled && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return nil, &Error{Status: int(status), Detail: uint32(detail), Message: C.GoString(&message[0])}
 }
@@ -437,9 +461,14 @@ func (r *rows) Next(target []driver.Value) error {
 			var data *C.char
 			var size C.size_t
 			status = C.ugarit_result_get_text(r.result, row, column, &data, &size)
-			target[i] = ""
+			var value []byte
 			if status == 0 && size != 0 {
-				target[i] = string(unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size)))
+				value = unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size))
+			}
+			if C.ugarit_result_column_type(r.result, column) == 4 {
+				target[i] = append([]byte{}, value...)
+			} else {
+				target[i] = string(value)
 			}
 		}
 		if status != 0 {

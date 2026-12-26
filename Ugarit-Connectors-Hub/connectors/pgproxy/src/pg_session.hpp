@@ -14,6 +14,7 @@ struct UpstreamConfig {
     std::string client_cert_file;
     std::string client_key_file;
     std::string alpn_protocol = "ugarit-dbms-v1";
+    std::uint32_t max_sessions = 32;
 };
 
 void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::uint32_t conn_id);

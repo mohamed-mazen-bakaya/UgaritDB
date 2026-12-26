@@ -9,6 +9,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 
@@ -54,13 +56,17 @@ def send_msg(sock: socket.socket, tag: str, payload: bytes = b"") -> None:
     sock.sendall(tag.encode("ascii") + struct.pack("!I", 4 + len(payload)) + payload)
 
 
-def pg_connect(port: int, user: str, password: str, db: str = "ugarit") -> socket.socket:
+keys: dict[socket.socket, bytes] = {}  # what a client sends to cancel
+
+
+def pg_connect(port: int, user: str, password: str, db: str = "ugarit", options: str = "") -> socket.socket:
     s = socket.create_connection(("127.0.0.1", port), timeout=15)
     # SSLRequest -> expect 'N'
     s.sendall(struct.pack("!II", 8, 80877103))
     assert recv_exact(s, 1) == b"N"
 
-    kv = b"".join([b"user\x00", user.encode(), b"\x00database\x00", db.encode(), b"\x00\x00"])
+    kv = b"".join([b"user\x00", user.encode(), b"\x00database\x00", db.encode(), b"\x00"]
+                  + ([b"options\x00", options.encode(), b"\x00"] if options else []) + [b"\x00"])
     s.sendall(struct.pack("!II", 8 + len(kv), 196608) + kv)
 
     tag, body = read_msg(s)
@@ -75,6 +81,8 @@ def pg_connect(port: int, user: str, password: str, db: str = "ugarit") -> socke
 
     while True:
         tag, body = read_msg(s)
+        if tag == "K":
+            keys[s] = body
         if tag == "Z":
             break
     return s
@@ -218,6 +226,101 @@ def check_catalog(s):
         assert answer[1] == [[value]], (sql, answer)
     # Several statements with a transaction in one message
     assert pg_simple_query(s, "BEGIN; INSERT INTO child VALUES (1, 1, 'x'); ROLLBACK; SELECT COUNT(*) FROM child")[1] == [["0"]]
+
+
+def check_path(s, port, password):
+    def query(sql):
+        _, rows, err = pg_simple_query(s, sql)
+        assert err is None, (sql, err)
+        return rows
+
+    query('CREATE SCHEMA "My schema"')
+    query('CREATE TABLE "My schema".thing (id BIGINT PRIMARY KEY)')
+    assert query("SELECT pg_table_is_visible('sales.item'::regclass), pg_table_is_visible('child'::regclass)") == [["0", "1"]] or \
+        query("SELECT pg_table_is_visible('sales.item'::regclass), pg_table_is_visible('child'::regclass)") == [["f", "t"]]
+    query("SET search_path TO sales, public")
+    assert query("SHOW search_path") == [["sales, public"]] and query("SELECT current_setting('search_path')") == [["sales, public"]]
+    assert query("SELECT current_schema(), current_schemas(true)") == [["sales", "{pg_catalog,sales,public}"]]
+    assert query("SELECT current_schema") == [["sales"]]
+    assert query("SELECT price FROM child") == [["4.50"]]
+    assert query("SELECT 'child'::regclass = 'sales.child'::regclass, 'public.child'::regclass::text")[0][1] == "public.child"
+    assert query("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'sales' AND relkind = 'r' AND pg_table_is_visible(c.oid) ORDER BY 1") == [["child"], ["item"]]
+    query("BEGIN")
+    query("SET LOCAL search_path = 'My schema'")
+    assert query("SELECT COUNT(*) FROM thing") == [["0"]] and query("SHOW search_path") == [['"My schema"']]
+    query("COMMIT")
+    assert query("SHOW search_path") == [["sales, public"]] and query("SELECT price FROM child") == [["4.50"]]
+    query("SELECT pg_catalog.set_config('search_path', '\"My schema\"', false)")
+    assert query("SELECT COUNT(*) FROM thing") == [["0"]]
+    query("SELECT set_config('search_path', '', false)")
+    assert pg_simple_query(s, "SELECT * FROM child")[2] is not None and query("SELECT current_schema()") == [[None]]
+    query("RESET ALL")
+    assert query("SHOW search_path") == [["public"]] and pg_simple_query(s, "SELECT price FROM child")[2] is not None
+    other = pg_connect(port, "operator", password, options="-c search_path=sales")
+    assert pg_simple_query(other, "SELECT price FROM child")[1] == [["4.50"]]
+    other.close()
+
+
+def check_copy(s):
+    def copy(sql, message="Q"):
+        if message == "Q":
+            send_msg(s, "Q", sql.encode() + b"\x00")
+        else:
+            for tag, body in (("P", b"\x00" + sql.encode() + b"\x00\x00\x00"), ("B", bytes(8)), ("D", b"P\x00"), ("E", bytes(5)), ("S", b"")):
+                send_msg(s, tag, body)
+        tags, text = "", b""
+        while not tags.endswith("Z"):
+            tag, body = read_msg(s)
+            if tag != "d" or not tags.endswith("d"):
+                tags += tag
+            text += body if tag == "d" else b""
+        return tags, text
+
+    odd = 'a\tb\\c\nd "e", \u00e9'
+    for sql in ("CREATE TABLE copied (id BIGINT PRIMARY KEY, t TEXT, b BLOB, ok BOOLEAN)", "INSERT INTO copied VALUES (2, NULL, NULL, FALSE), (3, '', X'', NULL)"):
+        assert pg_simple_query(s, sql)[2] is None
+    blob = bytes([0, 255, 39, 92, 10])
+    insert = "INSERT INTO copied VALUES ($1, $2, $3, $4)"
+    assert extended(s, insert, (b"1", odd.encode(), blob, b"t"), (20, 25, 17, 16), (0, 0, 1, 0))[0] == "12nCZ"
+    assert extended(s, insert, (b"4", b"x", b"\\x00FF", b"t"), (20, 25, 17, 16))[0] == "12nCZ"
+    assert extended(s, insert, (b"5", b"x", b"a\\\\\\000", b"t"), (20, 25, 17, 16))[0] == "12nCZ"
+    assert extended(s, "SELECT b FROM copied WHERE id <> 2 AND id <> 3 ORDER BY id", result_formats=(1,))[1] == [[blob], [b"\x00\xff"], [b"a\\\x00"]]
+    assert extended(s, "SELECT id FROM copied WHERE b = $1", (blob,), (17,), (1,))[1] == [[b"1"]]
+    text = 'a\\tb\\\\c\\nd "e", \u00e9'
+    assert copy("COPY (SELECT * FROM copied WHERE id < 4 ORDER BY id) TO STDOUT") == (
+        "HdcCZ", f"1\t{text}\t\\\\x00ff275c0a\tt\n2\t\\N\t\\N\tf\n3\t\t\\\\x\t\\N\n".encode())
+    csv = '1,"a\tb\\c\nd ""e"", \u00e9"\n2,\n3,""\n'.encode()
+    for message in "QE":
+        assert copy("COPY (SELECT id, t FROM copied WHERE id < 4 ORDER BY id) TO STDOUT (FORMAT csv)", message)[1] == csv
+    tags, lines = copy("copy public.copied (id, ok) to stdout with csv header delimiter as ';' null 'nothing'")
+    assert tags == "HdcCZ" and lines.splitlines()[0] == b"id;ok" and b"3;nothing" in lines.splitlines(), lines
+    for sql in ("COPY copied TO STDOUT (FORMAT binary)", "COPY no_such_table TO STDOUT", "COPY copied FROM STDIN"):
+        assert copy(sql)[0] == "EZ", sql
+
+
+def check_cancel(s, port, password):
+    assert pg_simple_query(s, "CREATE TABLE many (id BIGINT PRIMARY KEY)")[2] is None
+    assert pg_simple_query(s, "INSERT INTO many VALUES " + ", ".join(f"({i})" for i in range(300)))[2] is None
+    endless = ("SELECT count(*) FROM many a WHERE (SELECT count(*) FROM many b JOIN many c ON b.id < c.id WHERE b.id > a.id) > 5")
+
+    def cancel(key):
+        with socket.create_connection(("127.0.0.1", port), timeout=15) as c:
+            c.sendall(struct.pack("!II", 16, 80877102) + key)
+            assert c.recv(1) == b""
+
+    other = pg_connect(port, "operator", password)
+    wrong = keys[s][:4] + bytes(b ^ 1 for b in keys[s][4:])
+    start = time.monotonic()
+    timers = [threading.Timer(0.2, cancel, (wrong,)), threading.Timer(0.3, cancel, (keys[other],)), threading.Timer(1.0, cancel, (keys[s],))]
+    for timer in timers:
+        timer.start()
+    err = pg_simple_query(s, endless)[2]
+    took = time.monotonic() - start
+    for timer in timers:
+        timer.join()
+    assert err and "C57014" in err and 0.9 < took < 10, (err, took)
+    assert pg_simple_query(s, "SELECT COUNT(*) FROM many")[1] == [["300"]]
+    other.close()
 
 
 def main(admin_bin: str, server_bin: str, pgproxy_bin: str) -> int:
@@ -389,6 +492,9 @@ def main(admin_bin: str, server_bin: str, pgproxy_bin: str) -> int:
 
                 check_drivers(s)
                 check_catalog(s)
+                check_path(s, px_port, pw)
+                check_copy(s)
+                check_cancel(s, px_port, pw)
 
                 # 5. Error recovery on same connection
                 _, _, err = pg_simple_query(s, "SELECT * FROM missing_tbl")

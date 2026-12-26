@@ -195,6 +195,18 @@ bool send_data_row(SocketHandle sock, const std::vector<std::optional<std::strin
     return send_pg_message(sock, 'D', p);
 }
 
+bool send_copy_out(SocketHandle sock, std::size_t columns, const std::vector<std::string> &lines) {
+    std::vector<std::uint8_t> p;
+    p.push_back(0); // Text
+    append_u16_be(p, static_cast<std::uint16_t>(columns));
+    for (std::size_t i = 0; i < columns; ++i) append_u16_be(p, 0);
+    if (!send_pg_message(sock, 'H', p)) return false;
+    for (const std::string &line : lines) {
+        if (!send_pg_message(sock, 'd', std::vector<std::uint8_t>(line.begin(), line.end()))) return false;
+    }
+    return send_pg_message(sock, 'c', {});
+}
+
 bool send_command_complete(SocketHandle sock, std::string_view tag) {
     std::vector<std::uint8_t> p;
     append_cstr(p, tag);

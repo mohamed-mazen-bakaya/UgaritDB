@@ -45,11 +45,35 @@ fn transactions(db: &mut Connection) {
     assert_eq!(count(&mut other), Some(1));
 }
 
+fn binary_and_cancel(db: &mut Connection) {
+    let data = b"\x00\xff'\\\n";
+    db.execute("CREATE TABLE rs_blob (id BIGINT PRIMARY KEY, b BLOB)", &[]).unwrap();
+    db.execute("INSERT INTO rs_blob VALUES (1, ?), (2, ?)", &[data[..].into(), Vec::<u8>::new().into()]).unwrap();
+    let rows = db.query("SELECT b FROM rs_blob ORDER BY id", &[]).unwrap().rows;
+    assert_eq!((rows[0][0].as_bytes(), rows[1][0].as_bytes()), (Some(&data[..]), Some(&[][..])));
+
+    db.execute("CREATE TABLE rs_many (id BIGINT PRIMARY KEY)", &[]).unwrap();
+    let many: Vec<String> = (0..300).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO rs_many VALUES {}", many.join(", ")), &[]).unwrap();
+    let canceller = db.canceller();
+    canceller.cancel(); // Nothing runs.
+    let start = std::time::Instant::now();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        canceller.cancel();
+    });
+    let endless = "SELECT COUNT(*) FROM rs_many a WHERE (SELECT COUNT(*) FROM rs_many b JOIN rs_many c ON b.id < c.id WHERE b.id > a.id) > 5";
+    assert!(db.query(endless, &[]).unwrap_err().is_cancelled() && start.elapsed().as_secs() < 10);
+    other.join().unwrap();
+    assert_eq!(db.query("SELECT COUNT(*) FROM rs_many", &[]).unwrap().rows[0][0].as_i64(), Some(300));
+}
+
 #[test]
 fn against_the_server() {
     let mut db = config().connect().unwrap();
     values(&mut db);
     transactions(&mut db);
+    binary_and_cancel(&mut db);
     assert_eq!(db.query("SELECT * FROM no_such_table_rs", &[]).unwrap_err().status, Error::NOT_FOUND);
     assert!(!format!("{:?}", config()).contains(&config().password));
     std::thread::spawn(move || db.execute("SELECT 1", &[]).unwrap()).join().unwrap();

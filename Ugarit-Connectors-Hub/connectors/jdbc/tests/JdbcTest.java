@@ -188,6 +188,72 @@ public final class JdbcTest {
         same(list(run.executeQuery("SELECT id FROM j_tx ORDER BY id"), "id"), "2 | 4 | 5 |");
     }
 
+    static void binary(Connection db) throws Exception {
+        byte[] bytes = {0, -1, 39, 92, 10, -128};
+        for (String kind : new String[] {"ROW", "COLUMN"}) {
+            String table = "j_blob_" + kind;
+            db.createStatement().execute("CREATE " + kind + " TABLE " + table + " (id BIGINT PRIMARY KEY, b BLOB)");
+            try (PreparedStatement insert = db.prepareStatement("INSERT INTO " + table + " VALUES (?, ?)")) {
+                insert.setInt(1, 1);
+                insert.setBytes(2, bytes);
+                insert.executeUpdate();
+                insert.setInt(1, 2);
+                insert.setBinaryStream(2, new java.io.ByteArrayInputStream(bytes), 2);
+                insert.executeUpdate();
+                insert.setInt(1, 3);
+                insert.setNull(2, Types.BLOB);
+                insert.executeUpdate();
+            }
+            ResultSet rows = db.createStatement().executeQuery("SELECT b FROM " + table + " ORDER BY id");
+            same(rows.getMetaData().getColumnType(1), Types.BLOB);
+            rows.next();
+            same(java.util.Arrays.equals(rows.getBytes("b"), bytes) && java.util.Arrays.equals((byte[]) rows.getObject(1), bytes), true);
+            same(rows.getBlob(1).length(), (long) bytes.length);
+            same(rows.getString(1), "\\x00ff275c0a80");
+            rows.next();
+            same(rows.getBinaryStream(1).readAllBytes().length, 2);
+            rows.next();
+            same(rows.getBytes(1) == null && rows.wasNull(), true);
+        }
+    }
+
+    static void cancel(Connection db) throws Exception {
+        Statement run = db.createStatement();
+        run.execute("CREATE TABLE j_many (id BIGINT PRIMARY KEY)");
+        StringBuilder values = new StringBuilder("INSERT INTO j_many VALUES (0)");
+        for (int i = 1; i < 300; i++) values.append(", (").append(i).append(')');
+        run.execute(values.toString());
+        String endless = "SELECT count(*) FROM j_many a WHERE (SELECT count(*) FROM j_many b JOIN j_many c ON b.id < c.id WHERE b.id > a.id) > 5";
+        run.cancel(); // Nothing runs.
+        start(() -> {
+            try {
+                Thread.sleep(300);
+                run.cancel();
+            } catch (InterruptedException | SQLException error) {
+                throw new AssertionError(error);
+            }
+        });
+        long start = System.nanoTime();
+        same(fails(SQLException.class, () -> run.executeQuery(endless)).getSQLState(), "57014");
+        run.setQueryTimeout(1);
+        fails(java.sql.SQLTimeoutException.class, () -> run.executeQuery(endless));
+        if (System.nanoTime() - start > 10_000_000_000L) throw new AssertionError("The statements were not stopped in time");
+        same(list(run.executeQuery("SELECT count(*) AS n FROM j_many"), "n"), "300 |");
+    }
+
+    static void schemas(Connection db) throws Exception {
+        Statement run = db.createStatement();
+        run.execute("CREATE SCHEMA \"j \"\"x\"");
+        run.execute("CREATE TABLE \"j \"\"x\".here (id BIGINT)");
+        same(db.getSchema(), "public");
+        fails(SQLException.class, () -> run.executeQuery("SELECT * FROM here"));
+        db.setSchema("j \"x");
+        same(db.getSchema(), "j \"x");
+        same(list(run.executeQuery("SELECT count(*) AS n FROM here"), "n"), "0 |");
+        db.setSchema("public");
+        fails(SQLException.class, () -> run.executeQuery("SELECT * FROM here"));
+    }
+
     static void errors(Connection db) throws Exception {
         Statement run = db.createStatement();
         SQLException missing = fails(SQLSyntaxErrorException.class, () -> run.executeQuery("SELECT * FROM no_such_table_j"));
@@ -292,6 +358,9 @@ public final class JdbcTest {
             values(db);
             parameters(db);
             transactions(db);
+            binary(db);
+            cancel(db);
+            schemas(db);
             errors(db);
             catalog(db);
             db.close();

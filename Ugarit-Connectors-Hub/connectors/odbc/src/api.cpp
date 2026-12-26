@@ -236,10 +236,11 @@ const char *type_name(SQLSMALLINT type) {
     }
 }
 
-const char *quote_of(SQLSMALLINT type) { return is_text(type) ? "'" : ""; }
+const char *quote_of(SQLSMALLINT type) { return is_text(type) || type == SQL_LONGVARBINARY ? "'" : ""; }
 
 SQLLEN display_size(const Column &column) {
-    return column.type == SQL_BIT ? 1 : column.type == SQL_BIGINT ? 20 : column.type == SQL_INTEGER ? 11 : column.type == SQL_DOUBLE ? 24 : static_cast<SQLLEN>(column.size);
+    return column.type == SQL_BIT ? 1 : column.type == SQL_BIGINT ? 20 : column.type == SQL_INTEGER ? 11 : column.type == SQL_DOUBLE ? 24
+         : static_cast<SQLLEN>(column.size) * (column.type == SQL_LONGVARBINARY ? 2 : 1); // As hexadecimal digits
 }
 
 SQLLEN octet_length(const Column &column) {
@@ -260,7 +261,7 @@ std::variant<std::string, SQLLEN> column_field(const Column &column, SQLUSMALLIN
     case SQL_DESC_BASE_TABLE_NAME: return std::string();
     case SQL_DESC_TYPE_NAME:
     case SQL_DESC_LOCAL_TYPE_NAME: return std::string(type_name(column.type));
-    case SQL_DESC_LITERAL_PREFIX:
+    case SQL_DESC_LITERAL_PREFIX: return std::string(column.type == SQL_LONGVARBINARY ? "X" : "") + quote_of(column.type);
     case SQL_DESC_LITERAL_SUFFIX: return std::string(quote_of(column.type));
     case SQL_DESC_CONCISE_TYPE:
     case SQL_DESC_TYPE: return SQLLEN{column.type};
@@ -611,10 +612,9 @@ UGARIT_ODBC SQLPutData(SQLHSTMT raw, SQLPOINTER data, SQLLEN length) {
 UGARIT_ODBC SQLCancel(SQLHSTMT raw) {
     auto *handle = static_cast<Handle *>(raw);
     if (!handle || handle->type != SQL_HANDLE_STMT) return SQL_INVALID_HANDLE;
-    // The protocol cannot stop a statement that another thread is running.
-    const std::unique_lock lock(handle->mutex, std::try_to_lock);
-    if (!lock) return SQL_ERROR;
-    static_cast<Statement *>(handle)->cancel_data();
+    auto &statement = *static_cast<Statement *>(handle);
+    if (const std::unique_lock lock(handle->mutex, std::try_to_lock); lock) statement.cancel_data();
+    else statement.connection.cancel(statement); // Another thread is running it.
     return SQL_SUCCESS;
 }
 
@@ -653,7 +653,7 @@ UGARIT_ODBC SQLSetStmtAttrW(SQLHSTMT raw, SQLINTEGER attribute, SQLPOINTER value
         case SQL_ATTR_CURSOR_SCROLLABLE: statement.cursor = number == SQL_SCROLLABLE ? SQL_CURSOR_STATIC : SQL_CURSOR_FORWARD_ONLY; return SQL_SUCCESS;
         case SQL_ATTR_CURSOR_SENSITIVITY: return number == SQL_UNSPECIFIED ? SQL_SUCCESS : only(SQL_INSENSITIVE);
         case SQL_ATTR_CONCURRENCY: return only(SQL_CONCUR_READ_ONLY);
-        case SQL_ATTR_QUERY_TIMEOUT:
+        case SQL_ATTR_QUERY_TIMEOUT: statement.time_limit = std::min<SQLULEN>(number, 31536000U); return SQL_SUCCESS;
         case SQL_ATTR_MAX_LENGTH: return only(0U);
         case SQL_ATTR_USE_BOOKMARKS:
         case SQL_ATTR_ASYNC_ENABLE:
@@ -689,6 +689,7 @@ UGARIT_ODBC SQLGetStmtAttrW(SQLHSTMT raw, SQLINTEGER attribute, SQLPOINTER value
         case SQL_ATTR_PARAM_STATUS_PTR: return value_out(statement.ipd.status, value);
         case SQL_ATTR_PARAMS_PROCESSED_PTR: return value_out(statement.ipd.processed, value);
         case SQL_ATTR_MAX_ROWS: return value_out(statement.max_rows, value);
+        case SQL_ATTR_QUERY_TIMEOUT: return value_out(statement.time_limit, value);
         case SQL_ATTR_ROW_NUMBER: return value_out(static_cast<SQLULEN>(statement.rowset + 1), value);
         case SQL_ATTR_CURSOR_TYPE: return value_out(statement.cursor, value);
         case SQL_ATTR_CURSOR_SCROLLABLE: return value_out(static_cast<SQLULEN>(statement.cursor == SQL_CURSOR_STATIC ? SQL_SCROLLABLE : SQL_NONSCROLLABLE), value);
@@ -697,7 +698,6 @@ UGARIT_ODBC SQLGetStmtAttrW(SQLHSTMT raw, SQLINTEGER attribute, SQLPOINTER value
         case SQL_ATTR_RETRIEVE_DATA: return value_out(SQLULEN{SQL_RD_ON}, value);
         case SQL_ATTR_ROW_OPERATION_PTR:
         case SQL_ATTR_PARAM_OPERATION_PTR:
-        case SQL_ATTR_QUERY_TIMEOUT:
         case SQL_ATTR_MAX_LENGTH:
         case SQL_ATTR_KEYSET_SIZE:
         case SQL_ATTR_NOSCAN:

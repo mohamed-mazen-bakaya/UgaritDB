@@ -186,6 +186,7 @@ SQLSMALLINT default_type(SQLSMALLINT sql_type) {
     case SQL_TYPE_DATE: return SQL_C_TYPE_DATE;
     case SQL_TYPE_TIMESTAMP: return SQL_C_TYPE_TIMESTAMP;
     case SQL_DECIMAL: return SQL_C_CHAR;
+    case SQL_LONGVARBINARY: return SQL_C_BINARY;
     default: return SQL_C_WCHAR;
     }
 }
@@ -202,9 +203,10 @@ SQLRETURN store(Handle &handle, const Cell &cell, const Column &column, SQLSMALL
     if (indicator && indicator != octets) *indicator = 0;
     if (c_type == SQL_C_DEFAULT) c_type = default_type(column.type);
     bool lost = false;
+    const auto shown = [&] { return column.type == SQL_LONGVARBINARY ? to_hex(text_of(cell)) : text_of(cell); };
     switch (c_type) {
-    case SQL_C_CHAR: return put_text(handle, to_narrow(text_of(cell)), data, size, octets, read, true);
-    case SQL_C_WCHAR: return put_text(handle, to_utf16(text_of(cell)), data, size, octets, read, true);
+    case SQL_C_CHAR: return put_text(handle, to_narrow(shown()), data, size, octets, read, true);
+    case SQL_C_WCHAR: return put_text(handle, to_utf16(shown()), data, size, octets, read, true);
     case SQL_C_BINARY: {
         const auto *text = std::get_if<std::string>(&cell);
         if (!text) refuse(column);

@@ -4,9 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace ugarit::odbc {
 namespace {
@@ -119,6 +122,8 @@ T load(const void *data) {
     return out;
 }
 
+bool binary_type(SQLSMALLINT type) { return type == SQL_BINARY || type == SQL_VARBINARY || type == SQL_LONGVARBINARY; }
+
 bool number_type(SQLSMALLINT type) {
     return type == SQL_BIT || type == SQL_TINYINT || type == SQL_SMALLINT || type == SQL_INTEGER || type == SQL_BIGINT ||
            type == SQL_REAL || type == SQL_FLOAT || type == SQL_DOUBLE;
@@ -142,27 +147,77 @@ std::string date_text(int year, unsigned month, unsigned day) {
 
 bool returns_rows(const std::string &word) { return word == "select" || word == "with"; }
 
+// Cancels a statement that runs longer than its time limit.
+class Limit {
+public:
+    Limit(const Statement &statement, SQLULEN seconds) {
+        if (seconds == 0U) return;
+        thread_ = std::thread([this, &statement, seconds] {
+            std::unique_lock lock(mutex_);
+            if (changed_.wait_for(lock, std::chrono::seconds(seconds), [&] { return done_; })) return;
+            late_ = true;
+            // Again and again, because the statement may still wait for the connection.
+            do statement.connection.cancel(statement);
+            while (!changed_.wait_for(lock, std::chrono::milliseconds(50), [&] { return done_; }));
+        });
+    }
+    ~Limit() { (void)stop(); }
+    Limit(const Limit &) = delete;
+    Limit &operator=(const Limit &) = delete;
+
+    bool stop() { // True if the time was over
+        if (thread_.joinable()) {
+            {
+                const std::lock_guard lock(mutex_);
+                done_ = true;
+            }
+            changed_.notify_one();
+            thread_.join();
+        }
+        return late_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool done_ = false, late_ = false;
+    std::thread thread_;
+};
+
 } // namespace
 
 void fail(const char *state, std::string message, SQLINTEGER native) { throw Failure{{state, std::move(message), native}}; }
 
-Rows Connection::run(const std::string &sql, SQLLEN *affected) {
+void Connection::cancel(const Statement &owner) noexcept {
+    const std::lock_guard lock(running_mutex);
+    if (running == &owner) (void)ugarit_client_cancel(client.get());
+}
+
+Rows Connection::run(const std::string &sql, SQLLEN *affected, const Statement *owner) {
     const std::lock_guard lock(mutex); // Statements share the connection.
     if (!client) fail("08003", "The connection is not open");
     ugarit_result_t *raw = nullptr;
+    const auto set_running = [&](const Statement *statement) {
+        const std::lock_guard change(running_mutex);
+        running = statement;
+    };
+    set_running(owner);
     const auto status = ugarit_client_execute(client.get(), sql.data(), sql.size(), &raw);
+    set_running(nullptr);
     const std::unique_ptr<ugarit_result_t, decltype(&ugarit_result_free)> result(raw, ugarit_result_free);
     if (status != UGARIT_OK) {
         char text[4200];
-        (void)ugarit_client_last_error(client.get(), nullptr, text, sizeof(text));
+        std::uint32_t detail = 0;
+        (void)ugarit_client_last_error(client.get(), &detail, text, sizeof(text));
         const std::string message = text;
+        if (detail == UGARIT_DETAIL_CANCELLED) fail("HY008", message, status);
         fail(state_of(status, message), message.empty() ? "The server refused the statement" : message, status);
     }
     if (affected) *affected = static_cast<SQLLEN>(ugarit_result_affected_rows(raw));
     return read_result(raw);
 }
 
-Rows Connection::execute(const std::string &sql, SQLLEN *affected) {
+Rows Connection::execute(const std::string &sql, SQLLEN *affected, const Statement *owner) {
     const std::lock_guard lock(mutex);
     std::size_t end = 0;
     const auto word = first_word(sql, &end);
@@ -173,7 +228,7 @@ Rows Connection::execute(const std::string &sql, SQLLEN *affected) {
         in_transaction = true;
     }
     if (begins && in_transaction && !autocommit) return {}; // The driver has already opened it.
-    auto out = run(sql, affected);
+    auto out = run(sql, affected, owner);
     if (begins || ends) in_transaction = begins;
     return out;
 }
@@ -218,6 +273,17 @@ void Statement::open(Rows rows) {
     if (is_open) affected = static_cast<SQLLEN>(result.rows.size());
 }
 
+Rows Statement::execute(const std::string &text, SQLLEN *count) {
+    Limit limit(*this, time_limit);
+    try {
+        return connection.execute(text, count, this);
+    } catch (const Failure &failure) {
+        if (limit.stop() && failure.diagnostic.state == "HY008")
+            fail("HYT00", "The statement was stopped after " + std::to_string(time_limit) + " seconds", failure.diagnostic.native);
+        throw;
+    }
+}
+
 // Columns of a prepared query that has not run yet.
 void Statement::describe() {
     if (is_open || described) return;
@@ -226,7 +292,7 @@ void Statement::describe() {
         std::string text = sql;
         for (auto at = parameters.rbegin(); at != parameters.rend(); ++at) text.replace(*at, 1U, "NULL");
         while (!text.empty() && (text.back() == ';' || text.back() == ' ' || text.back() == '\n' || text.back() == '\r')) text.pop_back();
-        auto rows = connection.execute("SELECT * FROM (" + text + "\n) ugarit_columns LIMIT 0", nullptr);
+        auto rows = execute("SELECT * FROM (" + text + "\n) ugarit_columns LIMIT 0", nullptr);
         for (auto &column : rows.columns) {
             if (column.type != SQL_WVARCHAR) continue;
             column.type = SQL_WLONGVARCHAR; // Its longest text is not known yet.
@@ -246,12 +312,15 @@ std::string Statement::literal(const Binding &parameter, SQLULEN set) const {
     const char *data = pieces ? parameter.pieces.data() : element(static_cast<char *>(parameter.data), apd, set, c_size(parameter));
     if (!data) fail("HY009", "A parameter has no value");
     SQLSMALLINT c_type = parameter.c_type;
-    if (c_type == SQL_C_DEFAULT) c_type = SQL_C_CHAR;
+    const bool binary = binary_type(parameter.sql_type);
+    if (c_type == SQL_C_DEFAULT) c_type = binary ? SQL_C_BINARY : SQL_C_CHAR;
     std::string text;
     switch (c_type) {
+    case SQL_C_BINARY:
     case SQL_C_CHAR: {
         const std::size_t size = pieces ? parameter.pieces.size() : !octets || *octets == SQL_NTS ? std::strlen(data) : static_cast<std::size_t>(*octets);
-        text = from_narrow({data, size});
+        if (c_type == SQL_C_BINARY && binary) return "X'" + to_hex({data, size}) + "'";
+        text = c_type == SQL_C_BINARY ? std::string(data, size) : from_narrow({data, size});
         break;
     }
     case SQL_C_WCHAR: {
@@ -314,6 +383,10 @@ std::string Statement::literal(const Binding &parameter, SQLULEN set) const {
     }
     default: fail("HYC00", "UgaritDB cannot store parameters of this type yet");
     }
+    if (binary) { // A text holds the bytes as hexadecimal digits.
+        if (text.size() % 2U != 0U || text.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) fail("22018", "The parameter is not a hexadecimal text");
+        return "X'" + text + "'";
+    }
     if (!number_type(parameter.sql_type)) return quote_literal(text);
     if (parameter.sql_type == SQL_BIT) {
         const auto value = lower(text);
@@ -354,7 +427,7 @@ void Statement::finish() {
         if (ipd.processed) *ipd.processed = set + 1U;
         SQLLEN count = 0;
         try {
-            rows = connection.execute(with_parameters(set), &count);
+            rows = execute(with_parameters(set), &count);
         } catch (const Failure &) {
             if (ipd.status) {
                 ipd.status[set] = SQL_PARAM_ERROR;
@@ -417,7 +490,7 @@ void Statement::add_data(SQLPOINTER data, SQLLEN length) {
     if (!data) fail("HY009", "There is no data");
     if (parameter.c_type == SQL_C_WCHAR) {
         if (length == SQL_NTS) length = static_cast<SQLLEN>(std::char_traits<char16_t>::length(static_cast<const char16_t *>(data)) * 2U);
-    } else if (parameter.c_type != SQL_C_CHAR && parameter.c_type != SQL_C_DEFAULT) {
+    } else if (parameter.c_type != SQL_C_CHAR && parameter.c_type != SQL_C_BINARY && parameter.c_type != SQL_C_DEFAULT) {
         length = c_size(parameter);
     } else if (length == SQL_NTS) {
         length = static_cast<SQLLEN>(std::strlen(static_cast<const char *>(data)));

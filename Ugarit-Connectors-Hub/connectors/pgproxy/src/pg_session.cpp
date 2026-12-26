@@ -1,14 +1,18 @@
 #include "pg_session.hpp"
 
 #include "pg_catalog.hpp"
+#include "pg_commands.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <random>
 #include <unordered_map>
 
 namespace ugarit::connectors::pgproxy {
@@ -348,6 +352,23 @@ std::optional<std::string> to_binary(std::uint32_t oid, const std::string &text)
     }
 }
 
+// The bytes of a bytea value in text form: \\x00ff, or the older form with \\000.
+std::string bytes_of(const std::string &text) {
+    if (text.rfind("\\x", 0) == 0) return *to_binary(kBytea, lower_copy(text));
+    std::string out;
+    const auto octal = [&](std::size_t i) { return i < text.size() && text[i] >= '0' && text[i] <= '7'; };
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && octal(i + 1) && octal(i + 2) && octal(i + 3)) {
+            out += static_cast<char>((text[i + 1] - '0') * 64 + (text[i + 2] - '0') * 8 + (text[i + 3] - '0'));
+            i += 3;
+        } else {
+            if (text[i] == '\\' && i + 1 < text.size()) ++i;
+            out += text[i];
+        }
+    }
+    return out;
+}
+
 struct Param {
     std::optional<std::string> value;
     std::uint32_t oid = 0;
@@ -380,6 +401,7 @@ std::string literal(const Param &p, bool as_text) {
         const std::string low = lower_copy(*p.value);
         return low == "t" || low == "true" || low == "1" || low == "on" || low == "yes" ? "TRUE" : "FALSE";
     }
+    if (p.oid == kBytea) return "X'" + hex_text(bytes_of(*p.value)).substr(2) + "'";
     return sql_text(*p.value);
 }
 
@@ -435,6 +457,52 @@ struct Portal {
     std::size_t next_row = 0;
 };
 
+// The open sessions, so that a CancelRequest on another connection finds its own.
+class Sessions {
+public:
+    // The secret that the client must send to cancel.
+    std::uint32_t add(std::uint32_t id, ugarit_client_t *client) {
+        const std::uint32_t secret = std::random_device{}();
+        const std::lock_guard lock(mutex_);
+        open_[id] = {secret, client};
+        return secret;
+    }
+    void remove(std::uint32_t id) {
+        const std::lock_guard lock(mutex_);
+        open_.erase(id);
+    }
+    void cancel(std::uint32_t id, std::uint32_t secret) {
+        const std::lock_guard lock(mutex_);
+        const auto it = open_.find(id);
+        if (it != open_.end() && it->second.first == secret) (void)ugarit_client_cancel(it->second.second);
+    }
+
+private:
+    std::mutex mutex_;
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, ugarit_client_t *>> open_;
+};
+
+Sessions &sessions() {
+    static Sessions all;
+    return all;
+}
+
+// The search_path in the options of a connection: -c search_path=sales,public
+std::optional<std::string> path_option(const std::string &options) {
+    std::vector<std::string> words(1);
+    for (std::size_t i = 0; i < options.size(); ++i) {
+        if (options[i] == '\\' && i + 1 < options.size()) words.back() += options[++i];
+        else if (std::isspace(static_cast<unsigned char>(options[i]))) words.emplace_back();
+        else words.back() += options[i];
+    }
+    std::optional<std::string> out;
+    for (const std::string &word : words) {
+        const std::size_t from = word.rfind("-c", 0) == 0 || word.rfind("--", 0) == 0 ? 2 : 0;
+        if (lower_copy(word.substr(from, 12)) == "search_path=") out = word.substr(from + 12);
+    }
+    return out;
+}
+
 bool read_startup_packet(SocketHandle sock, std::map<std::string, std::string> &params) {
     for (;;) {
         std::uint8_t len_buf[4]{};
@@ -450,6 +518,7 @@ bool read_startup_packet(SocketHandle sock, std::map<std::string, std::string> &
             continue;
         }
         if (code == 80877102U) { // CancelRequest
+            if (body.size() == 12) sessions().cancel(read_u32_be(body.data() + 4), read_u32_be(body.data() + 8));
             return false;
         }
         if (code != 196608U) { // Protocol 3.0
@@ -507,9 +576,46 @@ bool returns_rows(std::string_view sql) {
 class SessionRunner {
 public:
     SessionRunner(SocketHandle sock, ugarit_client_t *client, std::string user, std::string db)
-        : sock_(sock), client_(client), catalog_(client, std::move(user), std::move(db)) {}
+        : sock_(sock), client_(client), user_(user), catalog_(client, std::move(user), std::move(db)) {}
+
+    PgResult set_path(std::vector<std::string> schemas) {
+        for (std::string &schema : schemas)
+            if (schema == "$user") schema = user_;
+        PgResult out = run_upstream(client_, path_sql(schemas));
+        if (out.error.empty()) {
+            catalog_.path().schemas = std::move(schemas);
+            catalog_.invalidate();
+        }
+        out.tag = "SET";
+        return out;
+    }
 
     PgResult run(std::string_view raw_stmt) {
+        PgResult out = run_statement(raw_stmt);
+        if (tx_status_ == 'I' && path_after_) {
+            const std::vector<std::string> before = std::move(*path_after_);
+            path_after_.reset();
+            if (PgResult r = set_path(before); !r.error.empty() && out.error.empty()) out = std::move(r);
+        }
+        return out;
+    }
+
+private:
+    PgResult set_path(PathCommand command) {
+        if (command.local) {
+            if (tx_status_ == 'I') { // It would end with this statement.
+                PgResult out;
+                out.tag = "SET";
+                return out;
+            }
+            if (!path_after_) path_after_ = catalog_.path().schemas;
+        } else {
+            path_after_.reset();
+        }
+        return set_path(std::move(command.schemas));
+    }
+
+    PgResult run_statement(std::string_view raw_stmt) {
         PgResult out;
         const std::string stmt = strip_leading_comments(raw_stmt);
         if (stmt.empty()) return out;
@@ -517,14 +623,32 @@ public:
         const std::string command = low.substr(0, low.find_first_not_of("abcdefghijklmnopqrstuvwxyz_"));
 
         if (command == "set" || command == "reset" || command == "discard" || command == "deallocate" || command == "unlisten") {
+            if (auto path = parse_path_command(stmt)) return set_path(std::move(*path));
             out.tag = "SET";
             return out;
+        }
+        if (command == "copy") {
+            if (const auto copy = parse_copy_out(stmt)) {
+                if (!copy->error.empty()) {
+                    out.error = copy->error;
+                    out.sqlstate = "0A000";
+                    return out;
+                }
+                out = run_statement(copy->query);
+                if (!out.error.empty()) return out;
+                out.tag = "COPY " + std::to_string(out.rows.size());
+                out.copy = copy_lines(*copy, out);
+                out.rows.clear();
+                out.has_rows = false;
+                return out;
+            }
         }
         if (command == "show") {
             std::string name = trim_copy(low.substr(4));
             while (!name.empty() && name.back() == ';') name.pop_back();
             if (name == "transaction isolation level") name = "transaction_isolation";
-            if (const auto value = pg_setting(name)) {
+            const auto value = name == "search_path" ? path_text(catalog_.path().schemas) : pg_setting(name);
+            if (value) {
                 out.has_rows = true;
                 out.cols = {{name, kText, -1}};
                 out.rows = {{*value}};
@@ -532,7 +656,15 @@ public:
                 return out;
             }
         }
-        if (PgCatalog::handles(stmt)) return catalog_.query(stmt);
+        if (PgCatalog::handles(stmt)) {
+            SearchPath &path = catalog_.path();
+            path.wanted.reset();
+            out = catalog_.query(stmt);
+            if (out.error.empty() && path.wanted) {
+                if (PgResult r = set_path({parse_path(*path.wanted), path.wanted_local}); !r.error.empty()) return r;
+            }
+            return out;
+        }
 
         const bool is_begin = (command == "begin" || command == "start");
         const bool is_commit = (command == "commit" || command == "end");
@@ -569,6 +701,7 @@ public:
         return out;
     }
 
+public:
     // Runs a statement with its values. When the server says that the type of a value does
     // not fit, the open values are tried as texts.
     PgResult run(std::string_view sql, const std::vector<Param> &params) {
@@ -595,6 +728,7 @@ public:
 
     // Sends the next rows, all of them when limit is 0.
     bool send_rows(const PgResult &r, const std::vector<std::uint16_t> &formats, std::size_t &next, std::size_t limit) {
+        if (r.copy && !send_copy_out(sock_, r.cols.size(), *r.copy)) return false;
         const std::size_t end = limit == 0 ? r.rows.size() : std::min(r.rows.size(), next + limit);
         for (; next < end; ++next) {
             PgRow row = r.rows[next];
@@ -618,7 +752,9 @@ private:
 
     SocketHandle sock_;
     ugarit_client_t *client_;
+    std::string user_;
     PgCatalog catalog_;
+    std::optional<std::vector<std::string>> path_after_; // SET LOCAL: the search_path when the transaction ends
     char tx_status_ = 'I';
 };
 
@@ -633,7 +769,7 @@ PgResult run_upstream(ugarit_client_t *client, const std::string &sql) {
         std::array<char, 512> message{};
         ugarit_client_last_error(client, &detail, message.data(), message.size());
         out.error = message[0] != '\0' ? std::string(message.data()) : "Ugarit error code " + std::to_string(st);
-        out.sqlstate = map_ugarit_status_to_sqlstate(st);
+        out.sqlstate = detail == UGARIT_DETAIL_CANCELLED ? "57014" : map_ugarit_status_to_sqlstate(st);
         if (res != nullptr) ugarit_result_free(res);
         return out;
     }
@@ -691,6 +827,16 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::ui
         close_socket(sock);
         return;
     }
+    static std::atomic<std::uint32_t> open_sessions{0};
+    struct Count {
+        std::uint32_t number = ++open_sessions;
+        ~Count() { --open_sessions; }
+    } const count;
+    if (count.number > upstream.max_sessions) {
+        send_error_response(sock, "FATAL", "53300", "Too many connections");
+        close_socket(sock);
+        return;
+    }
 
     const std::string user = startup.count("user") ? startup["user"] : "operator";
     const std::string db = startup.count("database") ? startup["database"] : "ugarit";
@@ -742,6 +888,13 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::ui
         return;
     }
 
+    SessionRunner runner(sock, client, user, db);
+    std::optional<std::string> path = startup.count("options") ? path_option(startup["options"]) : std::nullopt;
+    if (startup.count("search_path")) path = startup["search_path"];
+    PgResult start;
+    if (path) start = runner.set_path(parse_path(*path));
+    const std::uint32_t secret = sessions().add(conn_id, client);
+
     bool ok = send_auth_ok(sock) &&
               send_parameter_status(sock, "server_version", *pg_setting("server_version")) &&
               send_parameter_status(sock, "server_encoding", "UTF8") &&
@@ -750,10 +903,10 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::ui
               send_parameter_status(sock, "TimeZone", "UTC") &&
               send_parameter_status(sock, "standard_conforming_strings", "on") &&
               send_parameter_status(sock, "integer_datetimes", "on") &&
-              send_backend_key_data(sock, conn_id, 0x55474152U) &&
-              send_ready_for_query(sock, 'I');
+              send_backend_key_data(sock, conn_id, secret) &&
+              (start.error.empty() || send_error_response(sock, "FATAL", start.sqlstate, start.error)) &&
+              start.error.empty() && send_ready_for_query(sock, 'I');
 
-    SessionRunner runner(sock, client, user, db);
     std::unordered_map<std::string, PreparedStmt> stmts;
     std::unordered_map<std::string, Portal> portals;
 
@@ -936,6 +1089,7 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::ui
         }
     }
 
+    sessions().remove(conn_id);
     ugarit_client_close(client);
     close_socket(sock);
 }

@@ -17,5 +17,6 @@ The crate is not published. Use it with a path in `Cargo.toml`:
 Set `UGARIT_CLIENT_LIB_DIR` to the folder of the library when you build. When the
 program runs, the library must be on `PATH` (Windows) or `LD_LIBRARY_PATH` (Linux).
 
-DECIMAL, DATE and TIMESTAMP values are text. A transaction that is dropped without
+DECIMAL, DATE and TIMESTAMP values are text, and BLOB values are bytes. `db.canceller()`
+gives another thread the means to stop a running statement. A transaction that is dropped without
 `commit()` is rolled back.

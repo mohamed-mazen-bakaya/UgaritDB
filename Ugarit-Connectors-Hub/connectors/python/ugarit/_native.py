@@ -6,7 +6,7 @@ from pathlib import Path
 
 import cffi
 
-ABI = (1, 1)
+ABI = (1, 2)
 
 ffi = cffi.FFI()
 ffi.cdef("""
@@ -29,6 +29,7 @@ typedef struct ugarit_connect_options {
 uint32_t ugarit_client_abi_version(void);
 ugarit_status_t ugarit_client_connect(const ugarit_connect_options_t *opts, ugarit_client_t **out_client);
 ugarit_status_t ugarit_client_execute(ugarit_client_t *client, const char *sql, size_t sql_len, ugarit_result_t **out_result);
+ugarit_status_t ugarit_client_cancel(ugarit_client_t *client);
 ugarit_status_t ugarit_client_create_user(ugarit_client_t *client, const char *username, const char *password, int is_admin);
 ugarit_status_t ugarit_client_change_password(ugarit_client_t *client, const char *username, const char *new_password);
 ugarit_status_t ugarit_client_last_error(const ugarit_client_t *client, uint32_t *out_detail, char *buf, size_t buf_len);

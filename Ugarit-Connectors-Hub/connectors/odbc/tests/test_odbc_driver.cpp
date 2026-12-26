@@ -7,11 +7,13 @@
 #include <sqlext.h>
 #include <sqlucode.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -256,6 +258,60 @@ void arrays_and_pieces(SQLHDBC connection) {
     CHECK(s.value("SELECT t FROM odbc_array WHERE id = 4") == "in parts");
 }
 
+void binary(SQLHDBC connection) {
+    Statement s(connection);
+    s.run("CREATE TABLE odbc_blob (id BIGINT PRIMARY KEY, b BLOB)");
+    unsigned char bytes[] = {0, 255, 39, 92, 10};
+    char digits[] = "00ff";
+    SQLLEN size = sizeof(bytes), ends = SQL_NTS, later = SQL_LEN_DATA_AT_EXEC(0), length = 0;
+    OK(SQL_HANDLE_STMT, s.handle, SQLBindParameter(s.handle, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_LONGVARBINARY, 100, 0, bytes, sizeof(bytes), &size));
+    OK(SQL_HANDLE_STMT, s.handle, SQLExecDirectA(s.handle, text("INSERT INTO odbc_blob VALUES (1, ?)"), SQL_NTS));
+    OK(SQL_HANDLE_STMT, s.handle, SQLBindParameter(s.handle, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARBINARY, 100, 0, digits, 0, &ends));
+    OK(SQL_HANDLE_STMT, s.handle, SQLExecDirectA(s.handle, text("INSERT INTO odbc_blob VALUES (2, ?)"), SQL_NTS));
+    digits[0] = 'x';
+    CHECK(s.state(SQLExecDirectA(s.handle, text("INSERT INTO odbc_blob VALUES (3, ?)"), SQL_NTS)) == "22018");
+    OK(SQL_HANDLE_STMT, s.handle, SQLBindParameter(s.handle, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_LONGVARBINARY, 100, 0, bytes, 0, &later));
+    CHECK(SQLExecDirectA(s.handle, text("INSERT INTO odbc_blob VALUES (3, ?)"), SQL_NTS) == SQL_NEED_DATA);
+    SQLPOINTER asked = nullptr;
+    CHECK(SQLParamData(s.handle, &asked) == SQL_NEED_DATA);
+    OK(SQL_HANDLE_STMT, s.handle, SQLPutData(s.handle, bytes, 2));
+    OK(SQL_HANDLE_STMT, s.handle, SQLPutData(s.handle, bytes + 2, 3));
+    OK(SQL_HANDLE_STMT, s.handle, SQLParamData(s.handle, &asked));
+    OK(SQL_HANDLE_STMT, s.handle, SQLFreeStmt(s.handle, SQL_RESET_PARAMS));
+
+    s.run("SELECT b FROM odbc_blob ORDER BY id");
+    unsigned char back[8] = {};
+    CHECK(s.next());
+    CHECK(SQLGetData(s.handle, 1, SQL_C_BINARY, back, 3, &length) == SQL_SUCCESS_WITH_INFO && length == 5);
+    OK(SQL_HANDLE_STMT, s.handle, SQLGetData(s.handle, 1, SQL_C_DEFAULT, back + 3, 5, &length));
+    CHECK(length == 2 && std::memcmp(back, bytes, sizeof(bytes)) == 0);
+    CHECK(s.next() && s.get(1) == "00FF");
+    CHECK(s.next() && s.get(1) == "00FF275C0A");
+}
+
+void cancel(SQLHDBC connection) {
+    Statement s(connection);
+    s.run("CREATE TABLE odbc_many (id BIGINT PRIMARY KEY)");
+    std::string many = "INSERT INTO odbc_many VALUES (0)";
+    for (int i = 1; i < 300; ++i) many += ", (" + std::to_string(i) + ")";
+    s.run(many);
+    const std::string endless = "SELECT COUNT(*) FROM odbc_many a WHERE (SELECT COUNT(*) FROM odbc_many b JOIN odbc_many c ON b.id < c.id WHERE b.id > a.id) > 5";
+    OK(SQL_HANDLE_STMT, s.handle, SQLCancel(s.handle)); // Nothing runs.
+    const auto start = std::chrono::steady_clock::now();
+    std::thread other([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        (void)SQLCancel(s.handle);
+    });
+    (void)SQLFreeStmt(s.handle, SQL_CLOSE);
+    const auto code = SQLExecDirectA(s.handle, text(endless), SQL_NTS);
+    other.join();
+    CHECK(s.state(code) == "HY008");
+    OK(SQL_HANDLE_STMT, s.handle, SQLSetStmtAttr(s.handle, SQL_ATTR_QUERY_TIMEOUT, reinterpret_cast<SQLPOINTER>(1), 0));
+    CHECK(s.state(SQLExecDirectA(s.handle, text(endless), SQL_NTS)) == "HYT00");
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
+    CHECK(s.value("SELECT COUNT(*) FROM odbc_many") == "300");
+}
+
 void transactions(SQLHDBC connection) {
     Statement s(connection);
     s.run("CREATE TABLE odbc_tx (id BIGINT PRIMARY KEY)");
@@ -343,6 +399,8 @@ int main(int argc, char **argv) {
     values(connection);
     injection(connection);
     arrays_and_pieces(connection);
+    binary(connection);
+    cancel(connection);
     transactions(connection);
     catalog(connection);
     information(connection);

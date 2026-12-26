@@ -1,9 +1,11 @@
 package ugarit
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"net/url"
 	"os"
@@ -77,10 +79,49 @@ func TestValues(t *testing.T) {
 			t.Fatal(err, text, none)
 		}
 	}
-	for _, bad := range []any{math.NaN(), math.Inf(1), []byte("x")} {
+	for _, bad := range []any{math.NaN(), math.Inf(1)} {
 		if _, err := db.Exec("SELECT ?", bad); err == nil {
 			t.Fatalf("%v was accepted", bad)
 		}
+	}
+}
+
+func TestBinary(t *testing.T) {
+	db := open(t)
+	data := []byte("\x00\xff'\\\n")
+	for _, kind := range []string{"ROW", "COLUMN"} {
+		table := "go_blob_" + kind
+		must(t, db, "CREATE "+kind+" TABLE "+table+" (id BIGINT PRIMARY KEY, b BLOB)")
+		must(t, db, "INSERT INTO "+table+" VALUES (1, ?), (2, ?), (3, ?)", data, []byte{}, []byte(nil))
+		for id, want := range map[int][]byte{1: data, 2: {}, 3: nil} {
+			var got []byte
+			if err := db.QueryRow("SELECT b FROM "+table+" WHERE id = ?", id).Scan(&got); err != nil || !bytes.Equal(got, want) || (got == nil) != (want == nil) {
+				t.Fatal(id, err, got)
+			}
+		}
+	}
+}
+
+func TestCancel(t *testing.T) {
+	db := open(t)
+	db.SetMaxOpenConns(1)
+	must(t, db, "CREATE TABLE go_many (id BIGINT PRIMARY KEY)")
+	must(t, db, "INSERT INTO go_many VALUES (0)"+func() (out string) {
+		for i := 1; i < 300; i++ {
+			out += fmt.Sprintf(", (%d)", i)
+		}
+		return out
+	}())
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := db.ExecContext(ctx, "SELECT COUNT(*) FROM go_many a WHERE (SELECT COUNT(*) FROM go_many b JOIN go_many c ON b.id < c.id WHERE b.id > a.id) > 5")
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 10*time.Second {
+		t.Fatal(err, time.Since(start))
+	}
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM go_many").Scan(&n); err != nil || n != 300 {
+		t.Fatal(err, n)
 	}
 }
 

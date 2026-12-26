@@ -8,6 +8,7 @@ pub enum Value {
     Int(i64),
     Double(f64),
     Text(String),
+    Bytes(Vec<u8>),
 }
 
 impl Value {
@@ -43,6 +44,13 @@ impl Value {
         }
     }
 
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Value::Bytes(value) => Some(value),
+            _ => None,
+        }
+    }
+
     fn literal(&self) -> Result<String, Error> {
         // Without the space, "-?" with a negative number would start a comment.
         let number = |text: String| if text.starts_with('-') { format!(" {text}") } else { text };
@@ -53,6 +61,7 @@ impl Value {
             Value::Double(value) if value.is_finite() => number(format!("{value:e}")),
             Value::Double(_) => return Err(Error::driver("NaN and infinity cannot be stored")),
             Value::Text(value) => format!("'{}'", value.replace('\'', "''")),
+            Value::Bytes(value) => format!("X'{}'", value.iter().map(|byte| format!("{byte:02x}")).collect::<String>()),
         })
     }
 }
@@ -67,7 +76,7 @@ macro_rules! from {
     };
 }
 from!(bool => Bool, i64 => Int, i32 => Int, i16 => Int, i8 => Int, u32 => Int, u16 => Int, u8 => Int, f64 => Double, f32 => Double,
-      &str => Text, String => Text);
+      &str => Text, String => Text, &[u8] => Bytes, Vec<u8> => Bytes);
 
 impl<T: Into<Value>> From<Option<T>> for Value {
     fn from(value: Option<T>) -> Self {

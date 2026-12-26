@@ -1,10 +1,14 @@
 package ugarit.jdbc;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.sql.Blob;
 import java.sql.Date;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -23,7 +27,9 @@ import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Calendar;
+import java.util.HexFormat;
 import java.util.Map;
+import javax.sql.rowset.serial.SerialBlob;
 
 /** The methods of java.sql.ResultSet. All rows are in memory, so it can move freely. */
 final class UgaritResultSet implements Proxies.Fallback {
@@ -146,6 +152,27 @@ final class UgaritResultSet implements Proxies.Fallback {
         return value;
     }
 
+    /** Bytes are shown as \\x00ff. */
+    private static String text(Object value) {
+        return value instanceof byte[] bytes ? "\\x" + HexFormat.of().formatHex(bytes) : value.toString();
+    }
+
+    byte[] getBytes(int column) throws SQLException {
+        Object value = cell(column);
+        if (value == null) return null;
+        return value instanceof byte[] bytes ? bytes.clone() : value.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    InputStream getBinaryStream(int column) throws SQLException {
+        byte[] value = getBytes(column);
+        return value == null ? null : new ByteArrayInputStream(value);
+    }
+
+    Blob getBlob(int column) throws SQLException {
+        byte[] value = getBytes(column);
+        return value == null ? null : new SerialBlob(value);
+    }
+
     boolean wasNull() {
         return wasNull;
     }
@@ -160,7 +187,7 @@ final class UgaritResultSet implements Proxies.Fallback {
 
     String getString(int column) throws SQLException {
         Object value = cell(column);
-        return value == null ? null : value.toString();
+        return value == null ? null : text(value);
     }
 
     String getNString(int column) throws SQLException {
@@ -292,7 +319,9 @@ final class UgaritResultSet implements Proxies.Fallback {
         if (value == null) return null;
         Object out;
         if (type.isInstance(value)) out = value;
-        else if (type == String.class) out = value.toString();
+        else if (type == String.class) out = text(value);
+        else if (type == byte[].class) out = getBytes(column);
+        else if (type == Blob.class) out = getBlob(column);
         else if (type == Long.class) out = getLong(column);
         else if (type == Integer.class) out = getInt(column);
         else if (type == Short.class) out = getShort(column);
@@ -426,6 +455,7 @@ final class UgaritResultSet implements Proxies.Fallback {
                 case Wire.INT64 -> "java.lang.Long";
                 case Wire.DOUBLE -> "java.lang.Double";
                 case Wire.BOOL -> "java.lang.Boolean";
+                case Wire.BLOB -> "[B";
                 default -> "java.lang.String";
             };
         }

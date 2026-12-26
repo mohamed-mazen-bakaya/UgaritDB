@@ -28,4 +28,7 @@ std::vector<std::size_t> parameter_positions(std::string_view sql);
 // The first word of a statement in lower case, after comments.
 std::string first_word(std::string_view sql, std::size_t *end = nullptr);
 
+
+std::string to_hex(std::string_view bytes); // As 00FF
+
 } // namespace ugarit::odbc

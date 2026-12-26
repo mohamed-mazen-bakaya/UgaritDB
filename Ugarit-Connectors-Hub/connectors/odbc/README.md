@@ -38,5 +38,6 @@ DRIVER={UgaritDB};Server=127.0.0.1;Port=5433;UID=operator;PWD=...;CAFile=C:\ugar
 - `DECIMAL`, `DATE` and `TIMESTAMP` columns of a query are described as text, because the server sends them as text.
   Programs can read them as numbers and dates. `SQLColumns` gives their real types.
 - Parameters are input only. The driver writes them into the statement as checked and quoted literals.
-- UgaritDB cannot store binary values yet. Transactions use snapshot isolation only.
-- `SQLCancel` cannot stop a running statement.
+- `BLOB` columns are `SQL_LONGVARBINARY`. Read as text, they give hexadecimal digits.
+- Transactions use snapshot isolation only.
+- `SQLCancel` from another thread and `SQL_ATTR_QUERY_TIMEOUT` stop a running statement.

@@ -208,4 +208,15 @@ std::string replace_escapes(std::string_view sql) {
     return out;
 }
 
+std::string to_hex(std::string_view bytes) {
+    std::string out;
+    out.reserve(bytes.size() * 2U);
+    for (const char c : bytes) {
+        const auto byte = static_cast<unsigned char>(c);
+        out += "0123456789ABCDEF"[byte >> 4U];
+        out += "0123456789ABCDEF"[byte & 15U];
+    }
+    return out;
+}
+
 } // namespace ugarit::odbc

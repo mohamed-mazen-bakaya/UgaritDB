@@ -6,9 +6,14 @@ class Dumper extends SqlDumper {
     else if (typeof value === 'bigint') this.putRaw(value.toString());
     else if (value instanceof Date) this.putStringValue(value.toISOString().slice(0, 19).replace('T', ' '));
     else if (value && value.$decimal) this.putStringValue(value.$decimal);
+    else if (value instanceof Uint8Array) this.putByteArrayValue(value);
     // The server takes these types as text only.
     else if (typeof value === 'number' && /decimal|numeric|date|timestamp/i.test(dataType || '')) this.putStringValue(value.toString());
     else super.putValue(value, dataType);
+  }
+
+  putByteArrayValue(bytes) {
+    this.putRaw(`X'${Array.from(bytes || [], byte => byte.toString(16).padStart(2, '0')).join('')}'`);
   }
 
   beginTransaction() {

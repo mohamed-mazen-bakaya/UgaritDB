@@ -159,6 +159,20 @@ table in any `SELECT` and in `INSERT ... SELECT`.
 Run `d3_sql_row_test` to check row and index results, overlapping writes,
 schema conflicts, and power-loss recovery. D4 adds role-based authorization.
 
+### Notes on SQL
+
+- **Binary values:** `X'00FF'` is a value of a `BLOB` column. `HEX`, `UNHEX` and `OCTET_LENGTH` work on it.
+  A `BLOB` column cannot have an index.
+- **Numbers:** The division of two whole numbers gives a whole number, so `7 / 2` is 3. Write `7 / 2.0` for 3.5.
+- **`SELECT DISTINCT ... ORDER BY`** sorts by columns or expressions of the result, also if they were renamed.
+- **`COPY table TO STDOUT`** or `COPY (SELECT ...) TO STDOUT` returns the rows as lines of CSV.
+- **`DROP TABLE name CASCADE`** also drops the foreign keys of other tables that point to it.
+- **`SET search_path TO sales, public`** chooses the schemas for names without a schema, for this session. New
+  tables go to the first one. `SHOW` and `RESET search_path` work too. Bodies of routines, views and
+  triggers do not use the path of the caller.
+- **Cancel:** Ctrl+C in `ugarit-cli` stops the running statement and keeps the connection. Programs call
+  `ugarit_client_cancel()` from another thread. The cancelled statement changes nothing.
+
 ## D4 authentication and roles
 
 An operator calls `Database::bootstrap_admin(username, password)` once per
@@ -315,13 +329,15 @@ All frames use the Framework's 12-byte UGWF header with version and flags
 | AUTH_SERVER_FINAL (4) | SCRAM server signature |
 | QUERY (16) | One SQL statement |
 | RESULT (17) | Affected row count (u64), column count (u32), then row count (u32). Each column has a length-prefixed name, type byte, and flag byte. Then come row values. |
-| ERROR (255) | Status code (u32) and status detail (u32) |
+| CANCEL (18) | Empty. Stops the statement that runs on this connection. It has no answer of its own. |
+| ERROR (255) | Status code (u32), status detail (u32) and a length-prefixed message. The detail of a cancelled statement is 100. |
 
 Length-prefixed strings use a u32 byte count. Column type bytes follow
 `ColumnType`. Column flags use bit 0 for nullable and bit 1 for primary key.
 Each value has a tag byte followed by its data. Tags 0 to 4 represent NULL
 (no data), boolean (one byte), signed BIGINT (eight bytes), DOUBLE (eight
-IEEE 754 bytes), and length-prefixed text, respectively.
+IEEE 754 bytes), and length-prefixed text, respectively. Values of a BLOB column
+have the tag of text and hold the bytes as they are.
 
 Run `d5_loopback_tls_test` to verify certificate checks, SCRAM and channel
 binding, queue capacity, independent concurrent clients, the result size cap,
@@ -331,15 +347,16 @@ command-line tool, and a test-only C++ client.
 ## Framework Consumption
 - **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
-- **Pinned Git submodule:** `third_party/Ugarit-Framwork` is pinned to `v8` for the verifier lookup. The manifest in [`versions.json`](versions.json) records the commit and tree digest. CTest and CI run [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
-- **GitHub Actions checkout:** The workflow reads the dependency commit from the DBMS gitlink and checks it out using the repository Actions secret `FRAMEWORK_SUBMODULE_SSH_KEY`. The corresponding deploy key has read-only access to the private Framework repository.
+- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v9`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
 - **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
-- **CMake integration:** `CMakeLists.txt` consumes the submodule with `add_subdirectory(third_party/Ugarit-Framwork EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
+- **CMake integration:** `CMakeLists.txt` builds the Framework with `add_subdirectory(... EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
 - **Installed SDK scope:** Prebuilt installed `find_package()` SDK distribution is deferred to the C17-stable `libugarit.h` package in Release v4.
 
 ## Quick Build
 ```bash
-git clone --recurse-submodules https://github.com/mohamed-mazen-bakaya/Ugarit-DBMS.git
+git clone --branch v9 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
+git clone https://git.intelligent-business-solutions.com/ibs/ugaritdb.git
+cd ugaritdb
 cmake --preset windows-clang-debug
 cmake --build --preset windows-clang-debug
 ctest --preset windows-clang-debug --output-on-failure

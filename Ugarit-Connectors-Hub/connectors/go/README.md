@@ -23,5 +23,5 @@ The module is not published. Point to this folder in your `go.mod`:
 Tell the linker where the library is with `CGO_LDFLAGS=-L<folder>`. When the program
 runs, the library must be on `PATH` (Windows) or `LD_LIBRARY_PATH` (Linux).
 
-DECIMAL, DATE and TIMESTAMP values are returned as strings. A context stops waiting
-only before a statement starts, not while it runs.
+DECIMAL, DATE and TIMESTAMP values are returned as strings, and BLOB values as `[]byte`.
+When a context ends, the server stops the running statement.

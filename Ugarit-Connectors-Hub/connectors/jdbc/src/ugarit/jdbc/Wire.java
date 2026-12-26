@@ -36,7 +36,7 @@ final class Wire {
     static final int BLOB = 4;
     static final int BOOL = 5;
 
-    /** Cells are Long, Double, Boolean, String or null. */
+    /** Cells are Long, Double, Boolean, String, byte[] or null. */
     record Result(long affected, String[] names, int[] types, Object[][] rows) {}
 
     private record Frame(int type, byte[] payload) {}
@@ -50,12 +50,15 @@ final class Wire {
     private static final int SERVER_FINAL = 4;
     private static final int QUERY = 16;
     private static final int RESULT = 17;
+    private static final int CANCEL = 18;
+    private static final int CANCELLED = 100; // Detail of the error
     private static final int ERROR = 255;
 
     private final Socket socket;
     private final DataInputStream in;
     private final DataOutputStream out;
     private volatile boolean closed;
+    private Object running; // The owner of the statement that the server works on. Guarded by out.
 
     private Wire(Tls.Channel channel) {
         socket = channel.socket();
@@ -164,9 +167,13 @@ final class Wire {
         return out;
     }
 
-    synchronized Result query(String sql) throws SQLException {
+    Result query(String sql) throws SQLException {
+        return query(sql, null);
+    }
+
+    synchronized Result query(String sql, Object owner) throws SQLException {
         try {
-            Frame answer = exchange(QUERY, sql.getBytes(StandardCharsets.UTF_8));
+            Frame answer = exchange(QUERY, sql.getBytes(StandardCharsets.UTF_8), owner);
             if (answer.type != RESULT) throw damaged();
             return decode(answer.payload);
         } catch (IOException | BufferUnderflowException | NegativeArraySizeException error) {
@@ -176,20 +183,49 @@ final class Wire {
     }
 
     private String ask(int type, String text, int expected) throws IOException, SQLException {
-        Frame answer = exchange(type, text.getBytes(StandardCharsets.UTF_8));
+        Frame answer = exchange(type, text.getBytes(StandardCharsets.UTF_8), null);
         if (answer.type != expected) throw damaged();
         return new String(answer.payload, StandardCharsets.UTF_8);
     }
 
-    private Frame exchange(int type, byte[] payload) throws IOException, SQLException {
-        if (closed) throw new SQLNonTransientConnectionException("The connection is closed", "08003");
-        if (payload.length > MAX_PAYLOAD) throw new SQLException("The statement is larger than 16 MiB", "54000", 10);
+    /** Stops the statement of this owner. Its thread gets an error, or the result if that was ready. */
+    void cancel(Object owner) throws SQLException {
+        synchronized (out) {
+            if (running != owner) return;
+            try {
+                send(CANCEL, new byte[0]);
+            } catch (IOException error) {
+                throw new SQLNonTransientConnectionException("The connection is broken: " + error.getMessage(), "08006", error);
+            }
+        }
+    }
+
+    private void send(int type, byte[] payload) throws IOException {
         out.writeInt(MAGIC);
         out.writeShort(VERSION);
         out.writeShort(type);
         out.writeInt(payload.length);
         out.write(payload);
         out.flush();
+    }
+
+    private Frame exchange(int type, byte[] payload, Object owner) throws IOException, SQLException {
+        if (closed) throw new SQLNonTransientConnectionException("The connection is closed", "08003");
+        if (payload.length > MAX_PAYLOAD) throw new SQLException("The statement is larger than 16 MiB", "54000", 10);
+        synchronized (out) {
+            send(type, payload);
+            running = owner;
+        }
+        try {
+            return receive();
+        } finally {
+            synchronized (out) {
+                running = null;
+            }
+        }
+    }
+
+    private Frame receive() throws IOException, SQLException {
         int magic = in.readInt();
         int version = in.readUnsignedShort();
         int answer = in.readUnsignedShort();
@@ -208,13 +244,14 @@ final class Wire {
     private static SQLException error(ByteBuffer data) throws IOException {
         if (data.remaining() < 8) throw damaged();
         int code = data.getInt();
-        data.getInt(); // Detail
+        int detail = data.getInt();
         if (code < 1 || code > 13) throw damaged();
         String text = "The server refused the statement";
         if (data.hasRemaining()) {
             if (data.remaining() < 4 || data.getInt() != data.remaining()) throw damaged();
             if (data.hasRemaining()) text = StandardCharsets.UTF_8.decode(data).toString();
         }
+        if (detail == CANCELLED) return new SQLException(text, "57014", code);
         String lower = text.toLowerCase(Locale.ROOT);
         boolean key = lower.contains("constraint") || lower.contains("duplicate") || lower.contains("not null");
         return switch (code) {
@@ -251,7 +288,7 @@ final class Wire {
                     case 1 -> data.get() != 0;
                     case 2 -> data.getLong();
                     case 3 -> data.getDouble();
-                    case 4 -> text(data);
+                    case 4 -> types[c] == BLOB ? bytes(data) : text(data);
                     default -> throw damaged();
                 };
             }
@@ -260,12 +297,16 @@ final class Wire {
         return new Result(affected, names, types, cells);
     }
 
-    private static String text(ByteBuffer data) throws IOException {
+    private static byte[] bytes(ByteBuffer data) throws IOException {
         int length = data.getInt();
         if (length < 0 || length > data.remaining()) throw damaged();
-        String out = new String(data.array(), data.position(), length, StandardCharsets.UTF_8);
-        data.position(data.position() + length);
+        byte[] out = new byte[length];
+        data.get(out);
         return out;
+    }
+
+    private static String text(ByteBuffer data) throws IOException {
+        return new String(bytes(data), StandardCharsets.UTF_8);
     }
 
     int timeout() throws SQLException {

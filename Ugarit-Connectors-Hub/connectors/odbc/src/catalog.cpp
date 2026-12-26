@@ -71,7 +71,7 @@ struct Type {
 constexpr Type types[] = {
     {"BOOLEAN", SQL_BIT, 1, nullptr, nullptr, 0, 0},
     {"BIGINT", SQL_BIGINT, 19, nullptr, nullptr, 0, 10},
-    {"BLOB", SQL_LONGVARBINARY, 16777216, nullptr, nullptr, 0, 0},
+    {"BLOB", SQL_LONGVARBINARY, 16777216, "X'", nullptr, 0, 0},
     {"TEXT", SQL_WLONGVARCHAR, 16777216, "'", nullptr, 0, 0},
     {"DECIMAL", SQL_DECIMAL, 18, "'", "precision,scale", 18, 10},
     {"INTEGER", SQL_INTEGER, 10, nullptr, nullptr, 0, 10},
@@ -252,9 +252,10 @@ Rows list_types(SQLSMALLINT wanted) {
     std::sort(sorted.begin(), sorted.end(), [](const auto &left, const auto &right) { return left.type < right.type; });
     for (const auto &type : sorted) {
         if (wanted != SQL_ALL_TYPES && wanted != type.type) continue;
-        const Cell quote = type.prefix ? Cell(std::string(type.prefix)) : null_cell;
+        const Cell prefix = type.prefix ? Cell(std::string(type.prefix)) : null_cell;
+        const Cell suffix = type.prefix ? Cell(std::string("'")) : null_cell;
         const bool numeric = type.radix != 0;
-        out.rows.push_back({std::string(type.name), number(type.type), number(type.size), quote, quote,
+        out.rows.push_back({std::string(type.name), number(type.type), number(type.size), prefix, suffix,
                             type.parameters ? Cell(std::string(type.parameters)) : null_cell, number(SQL_NULLABLE),
                             number(type.type == SQL_WVARCHAR || type.type == SQL_WLONGVARCHAR ? SQL_TRUE : SQL_FALSE),
                             number(type.type == SQL_LONGVARBINARY ? SQL_PRED_NONE : SQL_SEARCHABLE), numeric ? number(SQL_FALSE) : null_cell,

@@ -1,5 +1,7 @@
 #include "pg_catalog.hpp"
 
+#include "pg_commands.hpp"
+
 #include <sqlite3.h>
 
 #include <algorithm>
@@ -600,6 +602,7 @@ void cast(Tokens &out, const std::string &type) {
     static const std::unordered_set<std::string> integers{"int", "int2", "int4", "int8", "integer", "bigint", "smallint", "oid"};
     static const std::unordered_set<std::string> reals{"numeric", "float", "float4", "float8", "real", "double", "decimal"};
     static const std::unordered_set<std::string> texts{"text", "varchar", "character", "name"};
+    if (texts.count(type) && from < out.size() && out[from].low == "ug_oid") wrap(out, from, "ug_name", {symbol(","), {Kind::text, "regclass", {}}});
     const char *target = integers.count(type) ? "INTEGER" : reals.count(type) ? "REAL" : texts.count(type) ? "TEXT" : nullptr;
     if (target != nullptr) wrap(out, from, "CAST", {word("AS"), word(target)});
 }
@@ -870,9 +873,13 @@ Tokens rewrite(Tokens t, const Names &names) {
                 continue;
             }
             if (before != "." && before != "as" && !is(t, i + 1, "(") && !is(t, i + 1, ".")) {
+                if (s == "current_schema") {
+                    append(out, {word(s), symbol("("), symbol(")")});
+                    if (before == "select" || before == ",") append(out, {word("AS"), word(s)});
+                    continue;
+                }
                 const char *value = s == "current_user" || s == "session_user" || s == "current_role" ? names.user.c_str()
                                     : s == "current_catalog"                                         ? names.db.c_str()
-                                    : s == "current_schema"                                          ? "public"
                                                                                                      : nullptr;
                 if (value != nullptr) {
                     out.push_back({Kind::text, value, {}});
@@ -937,6 +944,7 @@ const std::unordered_set<std::string> &catalog_functions() {
 struct Context {
     std::string user;
     std::string db;
+    SearchPath *path;
 };
 
 Context &context(sqlite3_context *c) { return *static_cast<Context *>(sqlite3_user_data(c)); }
@@ -974,18 +982,71 @@ void fn_first(sqlite3_context *c, int n, sqlite3_value **v) {
 }
 void fn_version(sqlite3_context *c, int, sqlite3_value **) { give(c, "PostgreSQL 16.0 (Ugarit-DBMS v1.0.0)"); }
 void fn_database(sqlite3_context *c, int, sqlite3_value **) { give(c, context(c).db); }
-void fn_schema(sqlite3_context *c, int, sqlite3_value **) { give(c, "public"); }
-void fn_schemas(sqlite3_context *c, int n, sqlite3_value **v) { give(c, n > 0 && sqlite3_value_int(v[0]) ? "{pg_catalog,public}" : "{public}"); }
+
+// The first column of the first row, as text.
+std::optional<std::string> find(sqlite3_context *c, const char *sql, std::initializer_list<std::string> args) {
+    sqlite3_stmt *st = nullptr;
+    std::optional<std::string> out;
+    if (sqlite3_prepare_v2(sqlite3_context_db_handle(c), sql, -1, &st, nullptr) != SQLITE_OK) return out;
+    int i = 0;
+    for (const std::string &a : args) sqlite3_bind_text(st, ++i, a.data(), static_cast<int>(a.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_type(st, 0) != SQLITE_NULL)
+        out = std::string(reinterpret_cast<const char *>(sqlite3_column_text(st, 0)), static_cast<std::size_t>(sqlite3_column_bytes(st, 0)));
+    sqlite3_finalize(st);
+    return out;
+}
+constexpr const char *kTableOid = "SELECT k.oid FROM pg_catalog.pg_class k JOIN pg_catalog.pg_namespace s ON s.oid = k.relnamespace "
+                                  "WHERE k.relname = ?1 AND s.nspname = ?2 ORDER BY k.relkind = 'i'";
+
+// The schemas of search_path that exist.
+std::vector<std::string> schemas_of_path(sqlite3_context *c) {
+    std::vector<std::string> out;
+    for (const std::string &s : context(c).path->schemas)
+        if (find(c, "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = ?1", {s})) out.push_back(s);
+    return out;
+}
+void fn_schema(sqlite3_context *c, int, sqlite3_value **) {
+    const auto schemas = schemas_of_path(c);
+    if (!schemas.empty()) give(c, schemas[0]);
+}
+void fn_schemas(sqlite3_context *c, int n, sqlite3_value **v) {
+    auto schemas = schemas_of_path(c);
+    if (n > 0 && sqlite3_value_int(v[0]) && std::find(schemas.begin(), schemas.end(), "pg_catalog") == schemas.end()) schemas.insert(schemas.begin(), "pg_catalog");
+    give(c, array_text(schemas));
+}
+
+// A table can be named without its schema when no earlier schema of search_path has the name.
+bool visible(sqlite3_context *c, const std::string &schema, const std::string &table) {
+    if (schema == "pg_catalog") return true;
+    for (const std::string &s : context(c).path->schemas) {
+        if (s == schema) return true;
+        if (find(c, kTableOid, {table, s})) return false;
+    }
+    return false;
+}
+void fn_visible(sqlite3_context *c, int n, sqlite3_value **v) {
+    if (n < 1 || null(v[0])) return;
+    const std::string oid = arg(v[0]);
+    const auto table = find(c, "SELECT relname FROM pg_catalog.pg_class WHERE oid = CAST(?1 AS INTEGER)", {oid});
+    const auto schema = find(c, "SELECT s.nspname FROM pg_catalog.pg_class k JOIN pg_catalog.pg_namespace s ON s.oid = k.relnamespace WHERE k.oid = CAST(?1 AS INTEGER)", {oid});
+    sqlite3_result_int(c, !table || !schema || visible(c, *schema, *table));
+}
 void fn_encoding(sqlite3_context *c, int, sqlite3_value **) { give(c, "UTF8"); }
 void fn_now(sqlite3_context *c, int, sqlite3_value **) { lookup(c, "SELECT strftime('%Y-%m-%d %H:%M:%f+00', 'now')", {}); }
 
 void fn_setting(sqlite3_context *c, int n, sqlite3_value **v) {
     if (n == 0) return;
-    if (const auto s = pg_setting(arg(v[0]))) give(c, *s);
+    if (lower(arg(v[0])) == "search_path") give(c, path_text(context(c).path->schemas));
+    else if (const auto s = pg_setting(arg(v[0]))) give(c, *s);
     else if (n < 2 || !sqlite3_value_int(v[1])) sqlite3_result_error(c, ("unrecognized configuration parameter \"" + arg(v[0]) + "\"").c_str(), -1);
 }
 void fn_set_config(sqlite3_context *c, int n, sqlite3_value **v) {
-    if (n > 1) sqlite3_result_value(c, v[1]);
+    if (n < 2) return;
+    if (lower(arg(v[0])) == "search_path") {
+        context(c).path->wanted = arg(v[1]);
+        context(c).path->wanted_local = n > 2 && sqlite3_value_int(v[2]) != 0;
+    }
+    sqlite3_result_value(c, v[1]);
 }
 void fn_format_type(sqlite3_context *c, int n, sqlite3_value **v) {
     if (n > 0 && !null(v[0])) give(c, format_type(sqlite3_value_int64(v[0]), n > 1 && !null(v[1]) ? sqlite3_value_int64(v[1]) : -1));
@@ -1057,18 +1118,18 @@ void fn_oid(sqlite3_context *c, int n, sqlite3_value **v) {
     if (type == "regclass" && schema != "public") {
         if (const auto it = system.find(name); it != system.end()) return sqlite3_result_int64(c, it->second);
     }
+    if (type == "regclass") {
+        const std::vector<std::string> schemas = schema.empty() ? context(c).path->schemas : std::vector<std::string>{schema};
+        for (const std::string &s : schemas)
+            if (const auto oid = find(c, kTableOid, {name, s})) return sqlite3_result_int64(c, std::stoll(*oid));
+        return;
+    }
     sqlite3_stmt *st = nullptr;
     const char *sql = type == "regnamespace" ? "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = ?1"
                       : type == "regrole"    ? "SELECT oid FROM pg_catalog.pg_roles WHERE rolname = ?1"
-                      : type == "regproc"    ? "SELECT oid FROM pg_catalog.pg_proc WHERE proname = ?1"
-                                             : "SELECT k.oid FROM pg_catalog.pg_class k JOIN pg_catalog.pg_namespace s ON s.oid = k.relnamespace "
-                                               "WHERE k.relname = ?1 AND s.nspname = ?2 ORDER BY k.relkind = 'i'";
+                                             : "SELECT oid FROM pg_catalog.pg_proc WHERE proname = ?1";
     if (sqlite3_prepare_v2(sqlite3_context_db_handle(c), sql, -1, &st, nullptr) != SQLITE_OK) return;
     sqlite3_bind_text(st, 1, name.data(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
-    if (type == "regclass") {
-        if (schema.empty()) schema = "public";
-        sqlite3_bind_text(st, 2, schema.data(), static_cast<int>(schema.size()), SQLITE_TRANSIENT);
-    }
     if (sqlite3_step(st) == SQLITE_ROW) sqlite3_result_int64(c, sqlite3_column_int64(st, 0));
     else if (type == "regproc") give(c, name); // typinput and the like hold the names of the functions
     sqlite3_finalize(st);
@@ -1080,11 +1141,16 @@ void fn_name(sqlite3_context *c, int n, sqlite3_value **v) {
     const std::string type = arg(v[1]);
     if (sqlite3_value_type(v[0]) == SQLITE_TEXT) return sqlite3_result_value(c, v[0]);
     if (type == "regtype") return give(c, format_type(sqlite3_value_int64(v[0]), -1));
-    lookup(c, type == "regnamespace" ? "SELECT nspname FROM pg_catalog.pg_namespace WHERE oid = ?1"
-              : type == "regrole"    ? "SELECT rolname FROM pg_catalog.pg_roles WHERE oid = ?1"
-              : type == "regproc"    ? "SELECT proname FROM pg_catalog.pg_proc WHERE oid = ?1"
-                                     : "SELECT CASE WHEN s.nspname = 'public' THEN '' ELSE s.nspname || '.' END || k.relname FROM pg_catalog.pg_class k "
-                                       "JOIN pg_catalog.pg_namespace s ON s.oid = k.relnamespace WHERE k.oid = ?1", {v[0]});
+    if (type == "regnamespace" || type == "regrole" || type == "regproc") {
+        lookup(c, type == "regnamespace" ? "SELECT nspname FROM pg_catalog.pg_namespace WHERE oid = ?1"
+                  : type == "regrole"    ? "SELECT rolname FROM pg_catalog.pg_roles WHERE oid = ?1"
+                                         : "SELECT proname FROM pg_catalog.pg_proc WHERE oid = ?1", {v[0]});
+        return;
+    }
+    const std::string oid = arg(v[0]);
+    const auto table = find(c, "SELECT relname FROM pg_catalog.pg_class WHERE oid = CAST(?1 AS INTEGER)", {oid});
+    const auto schema = find(c, "SELECT s.nspname FROM pg_catalog.pg_class k JOIN pg_catalog.pg_namespace s ON s.oid = k.relnamespace WHERE k.oid = CAST(?1 AS INTEGER)", {oid});
+    if (table && schema) give(c, (visible(c, *schema, *table) ? "" : *schema + ".") + *table);
 }
 
 void fn_array(sqlite3_context *c, int n, sqlite3_value **v) {
@@ -1210,7 +1276,7 @@ constexpr std::pair<const char *, Function> kFunctions[] = {
     {"pg_my_temp_schema", fn_zero}, {"pg_relation_is_publishable", fn_zero}, {"pg_stat_get_numscans", fn_zero},
     {"pg_table_size", fn_zero}, {"pg_relation_size", fn_zero}, {"pg_total_relation_size", fn_zero}, {"pg_indexes_size", fn_zero},
     {"pg_database_size", fn_zero}, {"pg_tablespace_size", fn_zero},
-    {"pg_table_is_visible", fn_true}, {"pg_type_is_visible", fn_true}, {"pg_function_is_visible", fn_true}, {"pg_statistics_obj_is_visible", fn_true},
+    {"pg_table_is_visible", fn_visible}, {"pg_type_is_visible", fn_true}, {"pg_function_is_visible", fn_true}, {"pg_statistics_obj_is_visible", fn_true},
     {"has_schema_privilege", fn_true}, {"has_table_privilege", fn_true}, {"has_database_privilege", fn_true}, {"has_column_privilege", fn_true},
     {"has_any_column_privilege", fn_true}, {"has_function_privilege", fn_true}, {"has_sequence_privilege", fn_true}, {"pg_has_role", fn_true},
 };
@@ -1295,6 +1361,8 @@ bool PgCatalog::handles(std::string_view sql) {
             if (from || t[i - 1].low != ",") return true;
         } else if (is(t, i + 1, "(") && (catalog_functions().count(s) || s.rfind("pg_", 0) == 0) && (i == 0 || t[i - 1].low != ".")) {
             function = true;
+        } else if (s == "regclass" && i > 0 && t[i - 1].low == "::") {
+            function = true;
         } else if (s == "current_schema" || s == "session_user" || s == "current_catalog") {
             function = true;
         } else if (s == "from") {
@@ -1326,7 +1394,7 @@ bool PgCatalog::open(std::string &error) {
     }
     bool ok = run(sql);
     for (const auto &[name, function] : kFunctions) {
-        ok = ok && sqlite3_create_function_v2(db_, name, -1, SQLITE_UTF8, new Context{user_, db_name_}, function, nullptr, nullptr,
+        ok = ok && sqlite3_create_function_v2(db_, name, -1, SQLITE_UTF8, new Context{user_, db_name_, &path_}, function, nullptr, nullptr,
                                               [](void *p) { delete static_cast<Context *>(p); }) == SQLITE_OK;
     }
     ok = ok && sqlite3_create_function_v2(db_, "array_agg", 1, SQLITE_UTF8, nullptr, nullptr, agg_step, agg_final, nullptr) == SQLITE_OK;
@@ -1463,7 +1531,10 @@ bool PgCatalog::load(std::string &error) {
     w.into("pg_catalog.pg_collation", "oid,collname,collnamespace,collowner,collprovider,collisdeterministic,collencoding")
         .row({"100", "default", num(kSystemSchema), owner, "d", "1", "-1"});
     w.into("pg_catalog.pg_settings", "name,setting,category,context,vartype,source,boot_val,reset_val,pending_restart");
-    for (const auto &[name, value] : kSettings) w.row({name, value, "UgaritDB", "internal", "string", "default", value, value, "0"});
+    for (const auto &[name, value] : kSettings) {
+        const std::string current = std::string_view(name) == "search_path" ? path_text(path_.schemas) : value;
+        w.row({name, current, "UgaritDB", "internal", "string", "default", value, value, "0"});
+    }
     w.into("pg_catalog.pg_stat_activity", "datid,datname,pid,usesysid,usename,state,query,backend_type")
         .row({num(kDatabaseOid), db_name_, "1", owner, user_, "active", "", "client backend"});
     w.into("pg_catalog.pg_get_keywords", "word,catcode,barelabel,catdesc,baredesc");

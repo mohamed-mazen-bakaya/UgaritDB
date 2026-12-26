@@ -20,6 +20,7 @@ struct PgResult {
     bool has_rows = false; // the statement returns rows, maybe none
     std::vector<PgColumnDesc> cols;
     std::vector<PgRow> rows;
+    std::optional<std::vector<std::string>> copy; // the lines of COPY ... TO STDOUT
     std::string tag;
     std::string sqlstate; // filled when the statement failed
     std::string error;
@@ -33,6 +34,13 @@ std::vector<std::string> pg_array_items(std::string_view s);
 
 // The value of a PostgreSQL setting, for SHOW, current_setting and pg_settings.
 std::optional<std::string> pg_setting(std::string_view name);
+
+// The current search_path, and the one that set_config has asked for.
+struct SearchPath {
+    std::vector<std::string> schemas{"public"};
+    std::optional<std::string> wanted;
+    bool wanted_local = false;
+};
 
 // The system tables of PostgreSQL (pg_catalog and information_schema), filled from the
 // information_schema of the server with the rights of the connected user. The queries of
@@ -48,6 +56,7 @@ public:
     [[nodiscard]] static bool handles(std::string_view sql);
     PgResult query(std::string_view sql);
     void invalidate() noexcept { loaded_.reset(); }
+    SearchPath &path() noexcept { return path_; }
 
 private:
     bool open(std::string &error);
@@ -56,6 +65,7 @@ private:
     ugarit_client_t *client_;
     std::string user_;
     std::string db_name_;
+    SearchPath path_;
     sqlite3 *db_ = nullptr;
     std::optional<std::chrono::steady_clock::time_point> loaded_;
 };

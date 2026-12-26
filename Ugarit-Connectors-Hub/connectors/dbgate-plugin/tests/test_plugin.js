@@ -93,6 +93,14 @@ async function main() {
   const saved = (await driver.query(db, 'SELECT * FROM dg_child')).rows;
   assert.deepStrictEqual(saved, [{ a: { $bigint: '9223372036854775807' }, b: "it's", p: 1, ok: true, m: '12.50', at: '2026-01-02 03:04:05' }]);
 
+  // Bytes, in the form that DbGate keeps them in and as a Buffer
+  await driver.query(db, 'CREATE TABLE dg_blob (id BIGINT PRIMARY KEY, b BLOB)');
+  const binary = driver.createDumper();
+  binary.put('^insert ^into %f ^values (1, %v), (2, %v)', { pureName: 'dg_blob' }, { $binary: { base64: 'AP8n' } }, Buffer.from([0, 255, 39]));
+  await driver.query(db, binary.s);
+  const bytes = (await driver.query(db, 'SELECT b FROM dg_blob')).rows;
+  assert.deepStrictEqual(bytes, [{ b: { $binary: { base64: 'AP8n' } } }, { b: { $binary: { base64: 'AP8n' } } }]);
+
   // Import, export and paging
   const name = { schemaName: 'public', pureName: 'dg_import' };
   const load = async (rows, options) => {

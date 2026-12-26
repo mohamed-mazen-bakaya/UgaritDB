@@ -8,6 +8,7 @@ add_executable(ugarit-pgproxy
     src/pg_wire.cpp
     src/pg_session.cpp
     src/pg_catalog.cpp
+    src/pg_commands.cpp
 )
 
 set_target_properties(ugarit-pgproxy PROPERTIES

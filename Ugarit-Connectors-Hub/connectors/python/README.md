@@ -18,6 +18,7 @@ db.close()
 - Parameters use `?`. The driver writes them as quoted SQL literals.
 - A transaction starts with the first statement. End it with `commit()` or `rollback()`, or use `autocommit=True`.
 - `DECIMAL`, `DATE` and `TIMESTAMP` results are `str`, because the server sends them as text.
-- UgaritDB cannot store binary values yet, so `bytes` parameters are refused.
+- `BLOB` values are `bytes`, also as parameters.
+- `db.cancel()` stops the statement that another thread runs on the connection. The error has the detail `ugarit.CANCELLED`.
 - When a statement fails in a transaction, call `rollback()`.
 - The wheel holds the client library. To use another one, set `UGARIT_CLIENT_LIBRARY` to its path.

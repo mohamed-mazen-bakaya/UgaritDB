@@ -21,7 +21,7 @@ const dialect = {
   implicitNullDeclaration: true,
   // Objects of the schema public have no schema in their names.
   quoteIdentifier: name => `"${String(name).replace(/"/g, '""')}"`,
-  predefinedDataTypes: ['BIGINT', 'INTEGER', 'DOUBLE', 'DECIMAL(18,2)', 'TEXT', 'VARCHAR', 'BOOLEAN', 'DATE', 'TIMESTAMP'],
+  predefinedDataTypes: ['BIGINT', 'INTEGER', 'DOUBLE', 'DECIMAL(18,2)', 'TEXT', 'VARCHAR', 'BOOLEAN', 'DATE', 'TIMESTAMP', 'BLOB'],
 };
 
 const fields = ['server', 'port', 'user', 'password', 'isReadOnly'];

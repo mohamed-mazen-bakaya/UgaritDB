@@ -1307,11 +1307,12 @@ Status Database::apply_search_path_locked(const MvccTransaction &tx, const std::
         auto it = schemas.find(table.text);
         if (it == schemas.end()) {
             std::string chosen;
+            bool found = false;
             for (const auto &schema : path) {
                 const auto name = schema == "public" ? table.text : schema + "." + table.text;
                 framework::TableSchema ignored;
                 status = catalog_->get_table(tx, name, &ignored);
-                bool found = status.ok();
+                found = status.ok();
                 if (!found && status.code != UGARIT_ERR_NOT_FOUND) return status;
                 for (const auto &key : {sql_meta::view_key(name), sql_meta::matview_key(name)}) {
                     if (found) break;
@@ -1321,6 +1322,12 @@ Status Database::apply_search_path_locked(const MvccTransaction &tx, const std::
                 if (!found) continue;
                 if (schema != "public") chosen = schema;
                 break;
+            }
+            if (!found && std::find(path.begin(), path.end(), "public") == path.end()) {
+                // Without a schema the name would mean the table in public.
+                const auto first = std::find_if(path.begin(), path.end(), [](const auto &schema) { return !schema.empty(); });
+                if (first == path.end()) return error(UGARIT_ERR_NOT_FOUND, "Table not found: " + table.text + " (search_path is empty)");
+                chosen = *first;
             }
             it = schemas.emplace(table.text, std::move(chosen)).first;
         }

@@ -5,6 +5,8 @@ import decimal
 import os
 import re
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -67,11 +69,39 @@ class Driver(unittest.TestCase):
         for parameters in ((), (1, 2), "x", {"a": 1}):
             with self.assertRaises(ugarit.ProgrammingError):
                 self.cur.execute("SELECT ?", parameters)
-        with self.assertRaises(ugarit.NotSupportedError):
-            self.cur.execute("SELECT ?", (b"x",))
         for bad in (float("nan"), 2**63):
             with self.assertRaises(ugarit.DataError):
                 self.cur.execute("SELECT ?", (bad,))
+
+    def test_binary(self):
+        data = b"\x00\xff'\\\n"
+        for kind in ("ROW", "COLUMN"):
+            t = self.table + kind
+            self.cur.execute(f"CREATE {kind} TABLE {t} (id BIGINT PRIMARY KEY, b BLOB)")
+            self.cur.executemany(f"INSERT INTO {t} VALUES (?, ?)", [(1, data), (2, bytearray(b"")), (3, None), (4, memoryview(data)[1:3])])
+            self.assertEqual(self.rows(f"SELECT b FROM {t} ORDER BY id"), [(data,), (b"",), (None,), (data[1:3],)])
+            self.assertEqual(self.cur.description[0][1], ugarit.BINARY)
+            self.assertEqual(self.rows(f"SELECT id FROM {t} WHERE b = ?", (data,)), [(1,)])
+
+    def test_cancel(self):
+        t = self.table
+        self.cur.execute(f"CREATE TABLE {t} (id BIGINT PRIMARY KEY)")
+        self.cur.execute(f"INSERT INTO {t} VALUES " + ", ".join(f"({i})" for i in range(300)))
+        self.db.commit()
+        self.db.cancel()  # Nothing runs.
+        timer = threading.Timer(0.3, self.db.cancel)
+        start = time.monotonic()
+        timer.start()
+        with self.assertRaises(ugarit.OperationalError) as caught:
+            self.cur.execute(f"SELECT COUNT(*) FROM {t} a WHERE (SELECT COUNT(*) FROM {t} b JOIN {t} c ON b.id < c.id WHERE b.id > a.id) > 5")
+        self.assertLess(time.monotonic() - start, 10)
+        timer.join()
+        self.assertEqual(caught.exception.detail, ugarit.CANCELLED)
+        self.db.rollback()
+        self.assertEqual(self.rows(f"SELECT COUNT(*) FROM {t}"), [(300,)])
+        self.db.close()
+        with self.assertRaises(ugarit.InterfaceError):
+            self.db.cancel()
 
     def test_transactions(self):
         self.cur.execute(f"CREATE TABLE {self.table} (id BIGINT PRIMARY KEY)")

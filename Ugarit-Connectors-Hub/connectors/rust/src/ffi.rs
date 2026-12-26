@@ -30,11 +30,13 @@ extern "C" {
     pub fn ugarit_client_abi_version() -> u32;
     pub fn ugarit_client_connect(options: *const ConnectOptions, client: *mut *mut Client) -> i32;
     pub fn ugarit_client_execute(client: *mut Client, sql: *const c_char, length: usize, result: *mut *mut Result) -> i32;
+    pub fn ugarit_client_cancel(client: *mut Client) -> i32;
     pub fn ugarit_client_last_error(client: *const Client, detail: *mut u32, text: *mut c_char, size: usize) -> i32;
     pub fn ugarit_client_close(client: *mut Client);
     pub fn ugarit_result_affected_rows(result: *const Result) -> u64;
     pub fn ugarit_result_column_count(result: *const Result) -> usize;
     pub fn ugarit_result_column_name(result: *const Result, column: usize) -> *const c_char;
+    pub fn ugarit_result_column_type(result: *const Result, column: usize) -> u8;
     pub fn ugarit_result_row_count(result: *const Result) -> usize;
     pub fn ugarit_result_value_type(result: *const Result, row: usize, column: usize) -> u8;
     pub fn ugarit_result_get_int64(result: *const Result, row: usize, column: usize, out: *mut i64) -> i32;

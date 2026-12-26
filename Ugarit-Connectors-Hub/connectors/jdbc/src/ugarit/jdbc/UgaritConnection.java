@@ -58,7 +58,11 @@ final class UgaritConnection {
     }
 
     /** Runs a statement, in a transaction of its own only with autocommit. */
-    synchronized Wire.Result run(String sql) throws SQLException {
+    Wire.Result run(String sql) throws SQLException {
+        return run(sql, null);
+    }
+
+    synchronized Wire.Result run(String sql, Object owner) throws SQLException {
         check();
         String command = Sql.command(sql);
         boolean begins = command.equals("begin") || command.equals("start");
@@ -68,7 +72,7 @@ final class UgaritConnection {
             inTransaction = true;
         }
         if (begins && !autocommit && inTransaction) return new Wire.Result(0, new String[0], new int[0], new Object[0][]);
-        Wire.Result result = wire.query(sql);
+        Wire.Result result = wire.query(sql, owner);
         if (begins || ends) inTransaction = begins;
         return result;
     }
@@ -213,12 +217,17 @@ final class UgaritConnection {
     }
 
     void setSchema(String name) throws SQLException {
-        if (!"public".equals(name)) throw Proxies.unsupported("another current schema than public");
+        if (name == null) wire.query("RESET search_path");
+        else wire.query("SET search_path TO " + Sql.name(name) + (name.equals("public") ? "" : ", public"));
     }
 
     String getSchema() throws SQLException {
         check();
-        return "public";
+        String path = (String) wire.query("SHOW search_path").rows()[0][0];
+        if (!path.startsWith("\"")) return path.split(",", 2)[0];
+        int end = 1;
+        while (end < path.length() && (path.charAt(end) != '"' || path.startsWith("\"\"", end))) end += path.charAt(end) == '"' ? 2 : 1;
+        return path.substring(1, end).replace("\"\"", "\"");
     }
 
     void setTransactionIsolation(int level) throws SQLException {

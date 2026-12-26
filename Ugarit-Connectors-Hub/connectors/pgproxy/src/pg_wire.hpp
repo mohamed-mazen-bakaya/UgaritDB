@@ -59,6 +59,8 @@ bool send_backend_key_data(SocketHandle sock, std::uint32_t pid, std::uint32_t s
 bool send_ready_for_query(SocketHandle sock, char tx_status);
 bool send_row_description(SocketHandle sock, const std::vector<PgColumnDesc> &cols);
 bool send_data_row(SocketHandle sock, const std::vector<std::optional<std::string>> &fields);
+// All of COPY ... TO STDOUT up to the end of the data
+bool send_copy_out(SocketHandle sock, std::size_t columns, const std::vector<std::string> &lines);
 bool send_command_complete(SocketHandle sock, std::string_view tag);
 bool send_empty_query(SocketHandle sock);
 bool send_portal_suspended(SocketHandle sock);

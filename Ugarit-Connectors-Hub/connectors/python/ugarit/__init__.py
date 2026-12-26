@@ -12,6 +12,7 @@ __version__ = "1.0.0"
 apilevel = "2.0"
 threadsafety = 1
 paramstyle = "qmark"
+CANCELLED = 100  # Error.detail after Connection.cancel()
 
 
 class Warning(Exception):
@@ -143,7 +144,7 @@ def _literal(value):
     elif isinstance(value, (_dt.date, _dt.time)):
         value = value.isoformat()
     elif isinstance(value, (bytes, bytearray, memoryview)):
-        raise NotSupportedError("UgaritDB cannot store binary values yet")
+        return "X'" + bytes(value).hex() + "'"
     elif not isinstance(value, str):
         raise ProgrammingError(f"Cannot send a parameter of type {type(value).__name__}")
     return "'" + value.replace("'", "''") + "'"
@@ -206,6 +207,7 @@ class Connection:
     def __init__(self, options, autocommit):
         self._client = None
         self._lock = _threading.Lock()
+        self._open_lock = _threading.Lock()  # Held to cancel and to close, but not while a statement runs.
         self._in_transaction = False
         self._autocommit = bool(autocommit)
         out = _ffi.new("ugarit_client_t **")
@@ -244,6 +246,18 @@ class Connection:
                 _raise(status, _ffi.string(text).decode("utf-8", "replace"), detail[0])
         return _ffi.gc(out[0], _lib.ugarit_result_free)
 
+    def cancel(self):
+        """Stops the statement that another thread runs on this connection.
+
+        That thread gets an OperationalError with the detail CANCELLED, or its result if that was ready.
+        """
+        with self._open_lock:
+            if self._client is None:
+                raise InterfaceError("The connection is closed")
+            status = _lib.ugarit_client_cancel(self._client)
+        if status != 0:
+            _raise(status)
+
     def _execute(self, sql):
         control = _CONTROL.match(sql)
         if control is None:
@@ -276,7 +290,7 @@ class Connection:
     def close(self):
         """Uncommitted changes are rolled back by the server."""
         if self._client is not None:
-            with self._lock:
+            with self._lock, self._open_lock:
                 _ffi.release(self._client)
                 self._client = None
                 self._in_transaction = False
@@ -383,7 +397,9 @@ class Cursor:
         else:
             data, size = _ffi.new("const char **"), _ffi.new("size_t *")
             status = _lib.ugarit_result_get_text(result, row, column, data, size)
-            value = _ffi.unpack(data[0], size[0]).decode("utf-8") if status == 0 and size[0] else ""
+            value = _ffi.unpack(data[0], size[0]) if status == 0 and size[0] else b""
+            if self._types[column] != 4:
+                value = value.decode("utf-8")
         if status != 0:
             _raise(status)
         return value

@@ -288,6 +288,16 @@ void search_path(Fixture &f) {
     SAME("SELECT id FROM orders", "1");
     SAME("SELECT id FROM sales.v ORDER BY id", "2;3"); // The view keeps the table it was made for.
     SAME("EXECUTE p (2)", "0");
+    // A table of public is not found when public is not in the path.
+    for (const char *path : {"SET search_path TO sales", "SET search_path TO ''", "SET search_path TO missing"}) {
+        f.ok(path);
+        f.refused("SELECT * FROM only_public");
+        f.refused("INSERT INTO only_public VALUES (1)");
+        f.ok("WITH c AS (SELECT 1 AS one) SELECT one FROM c");
+        f.ok("SELECT * FROM public.only_public");
+    }
+    f.ok("SET search_path TO sales");
+    f.refused("DROP TABLE only_public");
     f.ok("SET search_path TO missing");
     f.refused("CREATE TABLE nowhere (id BIGINT)");
     f.ok("SET search_path TO DEFAULT");

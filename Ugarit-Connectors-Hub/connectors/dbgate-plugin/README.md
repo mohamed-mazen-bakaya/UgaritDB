@@ -14,6 +14,7 @@ certificate of the server as **CA Cert**. The connection is refused without it.
 ## Limits
 - Write `BEGIN TRANSACTION;` in a script. After `BEGIN` alone, DbGate takes the next statements for one block.
 - `DECIMAL`, `DATE` and `TIMESTAMP` values are shown as text.
+- `BLOB` values are bytes in the data grid and in imports and exports.
 
 ## Build
 ```bash

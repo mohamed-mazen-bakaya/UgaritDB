@@ -82,7 +82,7 @@ function decodeResult(payload) {
         case 4: {
           const size = payload.readUInt32BE(take(4));
           const start = take(size);
-          row.push(payload.toString('utf8', start, start + size));
+          row.push(columns[c].dataType === 'BLOB' ? Buffer.from(payload.subarray(start, start + size)) : payload.toString('utf8', start, start + size));
           break;
         }
         default:

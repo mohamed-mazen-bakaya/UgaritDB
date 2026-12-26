@@ -27,9 +27,15 @@ final class Sql {
         return "'" + text.replace("'", "''") + "'";
     }
 
+    static String name(String text) {
+        return "\"" + text.replace("\"", "\"\"") + "\"";
+    }
+
     static String literal(Object value, int type) throws SQLException {
         if (value == null) return "NULL";
         if (value instanceof Character) value = value.toString();
+        if (value instanceof java.sql.Blob blob) value = blob.getBytes(1, Math.toIntExact(Math.min(blob.length(), Integer.MAX_VALUE)));
+        if (value instanceof byte[] bytes) return "X'" + java.util.HexFormat.of().formatHex(bytes) + "'";
         switch (type) {
             case Types.BIGINT, Types.INTEGER, Types.SMALLINT, Types.TINYINT, Types.DOUBLE, Types.FLOAT, Types.REAL -> {
                 if (value instanceof String text) {

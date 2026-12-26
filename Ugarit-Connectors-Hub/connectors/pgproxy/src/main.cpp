@@ -57,7 +57,6 @@ int main(int argc, char **argv) {
     std::string listen_ip = "127.0.0.1";
     std::uint16_t listen_port = 5432;
     ugarit::connectors::pgproxy::UpstreamConfig upstream;
-    std::uint32_t max_conns = 32;
     bool exit_on_eof = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -82,7 +81,7 @@ int main(int argc, char **argv) {
         } else if (arg == "--client-key" && need(upstream.client_key_file)) {
         } else if (arg == "--alpn" && need(upstream.alpn_protocol)) {
         } else if (arg == "--max-connections" && need(tmp)) {
-            max_conns = static_cast<std::uint32_t>(std::stoul(tmp));
+            upstream.max_sessions = static_cast<std::uint32_t>(std::stoul(tmp));
         } else if (arg == "--exit-on-stdin-eof") {
             exit_on_eof = true;
         } else {
@@ -169,7 +168,8 @@ int main(int argc, char **argv) {
 
         SocketHandle cli = accept(srv, nullptr, nullptr);
         if (cli == kInvalidSocket) continue;
-        if (active.load(std::memory_order_relaxed) >= max_conns) {
+        // Some more than the sessions, because a request to cancel comes on a connection of its own.
+        if (active.load(std::memory_order_relaxed) >= std::uint64_t{upstream.max_sessions} + 16U) {
             send_error_response(cli, "FATAL", "53300", "Too many connections");
             close_socket(cli);
             continue;

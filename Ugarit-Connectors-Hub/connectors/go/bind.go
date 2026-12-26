@@ -2,6 +2,7 @@ package ugarit
 
 import (
 	"database/sql/driver"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -102,7 +103,10 @@ func literal(value driver.Value) (string, error) {
 	case string:
 		return "'" + strings.ReplaceAll(v, "'", "''") + "'", nil
 	case []byte:
-		return "", errors.New("ugarit: UgaritDB cannot store binary values yet")
+		if v == nil {
+			return "NULL", nil
+		}
+		return "X'" + hex.EncodeToString(v) + "'", nil
 	}
 	return "", fmt.Errorf("ugarit: cannot send a parameter of the type %T", value)
 }
