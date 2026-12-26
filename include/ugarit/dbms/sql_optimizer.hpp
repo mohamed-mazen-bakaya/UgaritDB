@@ -60,7 +60,9 @@ struct ScanPlanNode {
     std::string alias;
     ScanMethod method = ScanMethod::RowScan;
     std::vector<std::string> required_columns;
-    std::vector<std::shared_ptr<Expr>> pushed_predicates;
+    std::size_t pushed_comparisons = 0; // Comparisons in WHERE that the scan itself applies
+    std::string index;                  // The index that finds the rows, with its columns
+    bool row_storage = false;
     PartitionPruneInfo partition_prune;
     double estimated_rows = 100.0;
     double estimated_cost = 100.0;

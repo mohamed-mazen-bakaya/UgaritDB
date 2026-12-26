@@ -532,7 +532,9 @@ inline Status normalize_logical_value(const sql::ColumnExtDef &ext, const sql::V
     return Status::Ok();
 }
 
-// Present once every row has its entry under this key plus "/".
+// Present once the rows have their entries under this key plus "/". The value
+// composite_pk_complete says that no row shares its key with another one.
+inline constexpr std::uint8_t composite_pk_complete = 2U;
 inline std::string composite_pk_marker(std::uint64_t table_id) {
     return "__midx/" + std::to_string(table_id) + "/__pk";
 }

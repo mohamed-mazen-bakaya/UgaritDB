@@ -412,6 +412,10 @@ Status Database::stage_create_index(MvccTransaction &tx, const sql::CreateIndex 
             if (!status.ok()) return status;
         }
 
+        // Queries read an index only with this mark, which 1.0.0 did not set.
+        status = store_->put(tx, midx_pfx, {1});
+        if (!status.ok()) return status;
+
         meta.composite_indexes.push_back({create.name.text, std::move(col_names), create.unique});
         return sql_meta::save_table_meta(*store_, tx, table.name, meta);
     }
@@ -702,17 +706,21 @@ Status Database::ensure_composite_pk_index_locked(MvccTransaction &tx, const fra
             }
         }
     }
+    bool unique = true;
     for (const auto &[rid, cells] : rows) {
         std::vector<Value> values;
         for (const auto ordinal : ordinals) values.push_back(cells[ordinal]);
         const auto key = marker + "/" + sql_meta::encode_composite_tuple(values);
         st = store_->get(tx, key, &found, &data);
         if (!st.ok()) return st;
-        if (found) continue; // 1.0.0 could store a duplicate; the first row keeps the entry.
+        if (found) { // 1.0.0 could store a duplicate; the first row keeps the entry.
+            unique = false;
+            continue;
+        }
         st = store_->put(tx, key, Bytes(rid.begin(), rid.end()));
         if (!st.ok()) return st;
     }
-    return store_->put(tx, marker, {1});
+    return store_->put(tx, marker, {unique ? sql_meta::composite_pk_complete : std::uint8_t{1}});
 }
 
 Status Database::check_foreign_keys_locked(MvccTransaction &tx, const framework::TableSchema &table,

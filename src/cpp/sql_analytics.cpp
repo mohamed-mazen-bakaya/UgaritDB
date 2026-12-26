@@ -5,6 +5,7 @@
 #include "checked_arithmetic.hpp"
 #include "recursion_guard.hpp"
 #include "sql_access.hpp"
+#include "sql_access_path.hpp"
 #include "sql_dependencies.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_table_meta.hpp"
@@ -1665,7 +1666,8 @@ Status load_table_source(QueryContext &qctx,
                          const std::shared_ptr<Select> &derived,
                          const EvalScope *outer,
                          std::size_t depth,
-                         TableSource &src) {
+                         TableSource &src,
+                         const Select &query) {
     if (derived) {
         QueryResult sub_res;
         auto st = execute_select_internal(qctx, *derived, outer, depth + 1, sub_res);
@@ -1720,46 +1722,47 @@ Status load_table_source(QueryContext &qctx,
     sql_meta::TableExtendedMeta tmeta;
     st = sql_meta::load_table_meta(qctx.store, qctx.tx, src.schema.name, tmeta);
     if (!st.ok()) return st;
-    src.col_exts = std::move(tmeta.columns);
+    src.col_exts = tmeta.columns;
     st = qctx.get_storage_kind(src.schema.name, src.kind);
     if (!st.ok()) return st;
+    RowSecurity security;
+    st = load_row_security(qctx, src.schema, security);
+    if (!st.ok()) return st;
 
+    auto filters = sql_access_path::comparisons(query, src.alias, src.schema, src.col_exts);
+    // The query compares the mask, not the stored value.
+    std::erase_if(filters, [&](const auto &filter) { return security.masked(filter.column); });
+    const auto add_row = [&](std::vector<Value> &&cells) -> Status {
+        for (const auto &filter : filters) {
+            if (!filter(cells[filter.column])) return Status::Ok();
+        }
+        const auto status = statement_limits.charge(row_bytes(cells));
+        if (status.ok()) src.rows.push_back(std::move(cells));
+        return status;
+    };
     if (src.kind == TableStorageKind::Column) {
         ColumnStore col_store(qctx.store, qctx.catalog);
         std::map<std::string, std::vector<Value>> exported;
         st = col_store.export_rows(qctx.tx, src.schema, exported);
         if (!st.ok()) return st;
-        src.rows.reserve(exported.size());
         for (auto &[rid, cells] : exported) {
             (void)rid;
-            st = statement_limits.charge(row_bytes(cells));
+            st = add_row(std::move(cells));
             if (!st.ok()) return st;
-            src.rows.push_back(std::move(cells));
         }
     } else {
-        const std::string pfx = "__row/" + std::to_string(src.schema.table_id) + "/r/";
-        std::string after;
-        std::vector<MvccRow> page;
-        while (true) {
-            st = qctx.store.scan_prefix_page(qctx.tx, pfx, after, 64U, &page);
-            if (!st.ok()) return st;
-            if (page.empty()) break;
-            after = page.back().key;
-            for (const auto &r : page) {
-                std::vector<Value> cells;
-                if (!decode_row_record(r.value, src.schema, cells)) {
-                    return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + src.table_name);
-                }
-                st = statement_limits.charge(row_bytes(cells));
-                if (!st.ok()) return st;
-                src.rows.push_back(std::move(cells));
+        sql_access_path::Path path;
+        st = sql_access_path::choose(qctx.store, qctx.tx, src.schema, tmeta, filters, path);
+        if (!st.ok()) return st;
+        st = sql_access_path::visit(qctx.store, qctx.tx, src.schema, path, [&](MvccRow &&stored, bool &) -> Status {
+            std::vector<Value> cells;
+            if (!decode_row_record(stored.value, src.schema, cells)) {
+                return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + src.table_name);
             }
-            if (page.size() < 64U) break;
-        }
+            return add_row(std::move(cells));
+        });
+        if (!st.ok()) return st;
     }
-    RowSecurity security;
-    st = load_row_security(qctx, src.schema, security);
-    if (!st.ok()) return st;
     if (security.filters()) {
         std::vector<CombinedCol> cols;
         for (std::size_t ci = 0; ci < src.schema.columns.size(); ++ci) {
@@ -2266,7 +2269,7 @@ Status execute_select_single(QueryContext &qctx,
     } else {
         const auto before_from = statement_limits.memory;
         TableSource left;
-        status = load_table_source(local_ctx, select.table, select.table_alias, select.from_subquery, outer, depth, left);
+        status = load_table_source(local_ctx, select.table, select.table_alias, select.from_subquery, outer, depth, left, select);
         if (!status.ok()) return status;
         for (std::size_t ci = 0; ci < left.schema.columns.size(); ++ci) {
             sql::ColumnExtDef ext = ci < left.col_exts.size() ? left.col_exts[ci] : sql::ColumnExtDef{};
@@ -2278,7 +2281,7 @@ Status execute_select_single(QueryContext &qctx,
             // After a join only its result stays in memory.
             std::size_t next_bytes = 0;
             TableSource right;
-            status = load_table_source(local_ctx, jc.table, jc.alias, jc.derived_subquery, outer, depth, right);
+            status = load_table_source(local_ctx, jc.table, jc.alias, jc.derived_subquery, outer, depth, right, select);
             if (!status.ok()) return status;
             const std::size_t left_width = combined_cols.size();
             const std::size_t right_width = right.schema.columns.size();

@@ -134,9 +134,9 @@ void test_optimizer_and_executor(Database &db, const SqlSession &admin) {
             "WHERE e.salary > 5000 AND d.dname = 'eng'");
         CHECK(plan.constant_folded);
         CHECK(plan.base_scan.has_value());
-        CHECK(!plan.base_scan->pushed_predicates.empty());
+        CHECK(plan.base_scan->pushed_comparisons == 1U);
         CHECK(plan.joins.size() == 1U);
-        CHECK(!plan.joins[0].right_scan.pushed_predicates.empty());
+        CHECK(plan.joins[0].right_scan.pushed_comparisons == 1U);
         CHECK(plan.optimized_select.items[1].expr->kind == sql::Expr::Kind::Literal);
         CHECK(std::get<std::int64_t>(plan.optimized_select.items[1].expr->literal.value) == 3);
         CHECK(plan.optimized_select.items[2].expr->kind == sql::Expr::Kind::Literal);

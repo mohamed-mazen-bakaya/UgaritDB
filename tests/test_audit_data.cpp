@@ -352,6 +352,109 @@ void region_totals(Fixture &f) {
     f.refused("CALL change()");
 }
 
+std::string plan(Fixture &f, const std::string &query) {
+    std::string steps;
+    for (const auto &row : f.ok("EXPLAIN " + query).rows) {
+        steps += std::get<std::string>(row[1]) + ":" + std::get<std::string>(row[2]) + ";";
+    }
+    return steps;
+}
+
+// Queries read indexes, and find the same rows as without them.
+void index_reads(Fixture &f) {
+    f.ok("CREATE ROW TABLE o (a BIGINT, b VARCHAR, c BIGINT, d BIGINT NOT NULL, e BOOLEAN, PRIMARY KEY (a, b))");
+    f.ok("CREATE INDEX o_cd ON o (c, d)");
+    f.ok("CREATE INDEX o_dc ON o (d, c)");
+    f.ok("CREATE UNIQUE INDEX o_acd ON o (a, c, d)");
+    f.ok("CREATE INDEX o_c ON o (c)");
+    f.ok("CREATE ROW TABLE p (id BIGINT PRIMARY KEY, c BIGINT, name VARCHAR)");
+    f.ok("CREATE TABLE q (id BIGINT PRIMARY KEY, c BIGINT, name VARCHAR)");
+    std::uint32_t state = 7;
+    const auto random = [&](std::uint32_t limit) {
+        state = state * 1664525U + 1013904223U;
+        return static_cast<std::int64_t>((state >> 8U) % limit);
+    };
+    const auto number = [&](std::uint32_t limit) { return std::to_string(random(limit)); };
+    for (int i = 0; i < 60; ++i) {
+        const auto row = "(" + std::to_string(i) + ", " + number(5) + ", 'n" + number(4) + "')";
+        f.ok("INSERT INTO p VALUES " + row);
+        f.ok("INSERT INTO q VALUES " + row);
+    }
+    const auto same = [&](const std::string &query, std::size_t least) {
+        // An index cannot serve a comparison with an expression.
+        std::string unindexed;
+        bool quoted = false;
+        for (std::size_t i = 0; i < query.size(); ++i) {
+            if (query[i] == '\'') quoted = !quoted;
+            if (!quoted && query.compare(i, 7, " WHERE ") == 0) {
+                unindexed += " WHERE 1 = CASE WHEN ";
+                i += 6;
+                continue;
+            }
+            if (!quoted && query.compare(i, 7, " ORDER ") == 0) unindexed += " THEN 1 ELSE 0 END";
+            unindexed += query[i];
+        }
+        CHECK(plan(f, unindexed).find("INDEX_LOOKUP") == std::string::npos);
+        CHECK(plan(f, unindexed).find("FILTER_PUSHED") == std::string::npos);
+        const auto rows = f.ok(query).rows;
+        if (rows != f.ok(unindexed).rows || rows.size() < least) {
+            std::cerr << "Different rows: " << query << " -> " << rows.size() << '\n';
+            CHECK(false);
+        }
+    };
+    for (int round = 0; round < 300; ++round) {
+        std::string change;
+        switch (random(6)) {
+        case 0: change = "UPDATE o SET c = " + number(6) + " WHERE a = " + number(12); break;
+        case 1: change = "UPDATE o SET d = d + 1 WHERE b = 'k" + number(4) + "'"; break;
+        case 2: change = "DELETE FROM o WHERE c = " + number(6) + " AND d = " + number(4); break;
+        case 3: change = "UPDATE o SET c = NULL WHERE a = " + number(12); break;
+        default:
+            change = "INSERT INTO o VALUES (" + number(12) + ", 'k" + number(4) + "', " +
+                     (random(5) == 0 ? "NULL" : number(6)) + ", " + number(4) + ", " + (random(2) ? "TRUE" : "FALSE") + ")";
+        }
+        sql::QueryResult ignored;
+        (void)f.db.execute_sql(f.admin, change, ignored); // Duplicate keys are refused
+        if (round % 10 != 9) continue;
+        const std::string order = " ORDER BY a, b";
+        same("SELECT * FROM o WHERE a = " + number(12) + " AND b = 'k" + number(4) + "'" + order, 0);
+        same("SELECT * FROM o WHERE a = " + number(12) + order, 0);
+        same("SELECT * FROM o WHERE c = " + number(6) + " AND d = " + number(4) + order, 0);
+        same("SELECT * FROM o WHERE d = " + number(4) + " AND e" + order, 0);
+        same("SELECT * FROM o WHERE d = " + number(4) + " AND 2 <= a AND b <> 'k1'" + order, 0);
+        same("SELECT * FROM o WHERE a = " + number(12) + " AND d = 1 AND c = " + number(6) + order, 0);
+        for (const std::string join : {"JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"}) {
+            for (const std::string table : {"p", "q"}) {
+                same("SELECT o.a, o.b, x.id FROM o " + join + " " + table + " x ON x.c = o.c WHERE x.id = " + number(60) +
+                         " AND x.name >= 'n1' ORDER BY x.id, o.a, o.b", 0);
+                same("SELECT o.a, o.b, x.id FROM o " + join + " " + table + " x ON x.c = o.c WHERE o.d = " + number(4) +
+                         " ORDER BY x.id, o.a, o.b", 0);
+            }
+        }
+        if (round == 149) f.ok("ALTER TABLE o ADD COLUMN extra BIGINT");
+        if (round == 199) f.ok("ALTER TABLE o DROP COLUMN extra");
+    }
+    f.ok("DELETE FROM o");
+    f.ok("INSERT INTO o VALUES (1, 'x', NULL, 5, TRUE), (1, 'y', 3, 5, TRUE), (2, 'x', 3, 6, FALSE)");
+    same("SELECT * FROM o WHERE d = 5 ORDER BY a, b", 2); // o_dc leaves the row with NULL out
+    same("SELECT * FROM o WHERE c = 3 ORDER BY a, b", 2);
+
+    const auto uses = [&](const std::string &query, const std::string &step) {
+        const auto steps = plan(f, query);
+        if (steps.find(step) == std::string::npos) {
+            std::cerr << query << " -> " << steps << '\n';
+            CHECK(false);
+        }
+    };
+    uses("SELECT * FROM o WHERE a = 1 AND b = 'x'", "SCAN_ROW:o;INDEX_LOOKUP:PRIMARY KEY (a, b);");
+    uses("SELECT * FROM o WHERE a = 1 AND e", "INDEX_LOOKUP:PRIMARY KEY (a);FILTER_PUSHED:1 ");
+    uses("SELECT * FROM o WHERE d = 5 AND c = 3", "INDEX_LOOKUP:o_cd (c, d);");
+    uses("SELECT * FROM p WHERE id = 5 AND c > 1", "INDEX_LOOKUP:PRIMARY KEY (id);FILTER_PUSHED:2 ");
+    uses("SELECT * FROM o JOIN p ON p.c = o.c WHERE p.id = 5", "INDEX_LOOKUP:PRIMARY KEY (id);");
+    CHECK(plan(f, "SELECT * FROM o WHERE d = 5 AND e").find("INDEX_LOOKUP") == std::string::npos);
+    CHECK(plan(f, "SELECT * FROM q WHERE id = 5 AND c > 1").find("SCAN_COLUMN:q;FILTER_PUSHED:2 ") != std::string::npos);
+}
+
 void json_text(Fixture &f) {
     CHECK(text(f, "SELECT json_extract('{\"a\":\"caf\\u00e9 \\\"x\\\"\"}', '$.a')") == "caf\xC3\xA9 \"x\"");
     CHECK(text(f, "SELECT json_extract('[\"\\ud83d\\ude00\\u20AC\"]', '$[0]')") == "\xF0\x9F\x98\x80\xE2\x82\xAC");
@@ -380,6 +483,7 @@ int main(int argc, char **argv) {
                                  {"decimal_sums", decimal_sums},
                                  {"json_text", json_text},
                                  {"lag_and_lead", lag_and_lead},
+                                 {"index_reads", index_reads},
                                  {"region_totals", region_totals},
                                  {"version", version}});
 }

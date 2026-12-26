@@ -200,6 +200,10 @@ void masking(Fixture &f) {
         CHECK(text(f.ok("SELECT ssn FROM " + t).rows[0][0]) == "111"); // Still the real value
         u.ok("UPDATE " + t + " SET ssn = '222' WHERE id = 1");
         CHECK(text(f.ok("SELECT ssn FROM " + t).rows[0][0]) == "222");
+        // An index does not answer for the stored value either.
+        f.ok("CREATE INDEX i_" + t + " ON " + t + " (ssn)");
+        CHECK(u.ok("SELECT id FROM " + t + " WHERE ssn = '222' AND id > 0").empty());
+        CHECK(u.ok("SELECT id FROM " + t + " WHERE ssn = '***' AND id > 0").size() == 1U);
     }
 }
 

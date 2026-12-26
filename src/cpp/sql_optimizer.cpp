@@ -1,5 +1,6 @@
 #include "ugarit/dbms/sql_optimizer.hpp"
 #include "checked_arithmetic.hpp"
+#include "sql_access_path.hpp"
 #include "sql_table_meta.hpp"
 #include "text_functions.hpp"
 
@@ -289,34 +290,6 @@ std::shared_ptr<Expr> fold_expr(const std::shared_ptr<Expr> &e, bool &folded) {
     return cur;
 }
 
-void split_and_conjuncts(const std::shared_ptr<Expr> &e, std::vector<std::shared_ptr<Expr>> &out) {
-    if (!e) return;
-    if (e->kind == Expr::Kind::Binary && e->binary_op == BinaryOp::And) {
-        split_and_conjuncts(e->lhs, out);
-        split_and_conjuncts(e->rhs, out);
-    } else {
-        out.push_back(e);
-    }
-}
-
-void collect_expr_refs(const std::shared_ptr<Expr> &e,
-                       std::vector<std::pair<std::optional<std::string>, std::string>> &refs) {
-    if (!e) return;
-    if (e->kind == Expr::Kind::ColumnRef) {
-        refs.emplace_back(e->qualifier ? std::optional<std::string>(e->qualifier->text) : std::nullopt,
-                          e->column.text);
-        return;
-    }
-    collect_expr_refs(e->lhs, refs);
-    collect_expr_refs(e->rhs, refs);
-    collect_expr_refs(e->third, refs);
-    for (const auto &a : e->args) collect_expr_refs(a, refs);
-    for (const auto &wc : e->when_clauses) {
-        collect_expr_refs(wc.when_expr, refs);
-        collect_expr_refs(wc.then_expr, refs);
-    }
-}
-
 void load_stats(const MvccStore &store, const MvccTransaction &tx, const std::string &table_name, TableStats &out) {
     out = {};
     out.row_count = 100U;
@@ -331,17 +304,6 @@ void load_stats(const MvccStore &store, const MvccTransaction &tx, const std::st
             }
         }
     }
-}
-
-bool is_indexed_col(const std::optional<framework::TableSchema> &ts, std::string_view col) {
-    if (!ts) return false;
-    for (const auto &c : ts->columns) {
-        if (c.name == col && c.primary_key) return true;
-    }
-    for (const auto &idx : ts->indexes) {
-        if (!idx.column_names.empty() && idx.column_names.front() == col) return true;
-    }
-    return false;
 }
 
 } // namespace
@@ -501,10 +463,7 @@ Status optimize_query(
         if (sel.where && sel.where->op == PredicateOp::Equal && plan.base_scan) {
             plan.has_fast_eq_filter = true;
             plan.fast_filter_column = sel.where->column.text;
-            if (is_indexed_col(bound.from->table_schema, sel.where->column.text)) {
-                plan.base_scan->method = ScanMethod::IndexEq;
-                plan.base_scan->estimated_cost = 1.5;
-            } else if (plan.base_scan->method == ScanMethod::ColumnScan) {
+            if (plan.base_scan->method == ScanMethod::ColumnScan) {
                 plan.base_scan->method = ScanMethod::ColumnAvx2Eq;
                 plan.base_scan->estimated_cost *= 0.25;
             }
@@ -564,51 +523,35 @@ Status optimize_query(
             if (!st.ok()) return st;
         }
 
-        // 3. RBO: Predicate Pushdown
-        if (sel.where_expr && plan.base_scan) {
-            std::vector<std::shared_ptr<Expr>> conjuncts;
-            split_and_conjuncts(sel.where_expr, conjuncts);
-            bool pushed_any = false;
-            for (const auto &cj : conjuncts) {
-                std::vector<std::pair<std::optional<std::string>, std::string>> refs;
-                collect_expr_refs(cj, refs);
-                if (refs.empty()) continue;
-                std::unordered_set<std::string> owners;
-                for (const auto &[q, col] : refs) {
-                    if (q) {
-                        owners.insert(*q);
-                    } else {
-                        if (bound.from) {
-                            for (const auto &c : bound.from->columns) {
-                                if (c.name == col) owners.insert(bound.from->alias);
-                            }
-                        }
-                        for (const auto &bj : bound.joins) {
-                            for (const auto &c : bj.source.columns) {
-                                if (c.name == col) owners.insert(bj.source.alias);
-                            }
-                        }
-                    }
-                }
-                if (owners.size() == 1U) {
-                    const std::string &owner = *owners.begin();
-                    if (owner == plan.base_scan->alias || owner == plan.base_scan->table_name) {
-                        plan.base_scan->pushed_predicates.push_back(cj);
-                        pushed_any = true;
-                    } else {
-                        for (auto &jn : plan.joins) {
-                            if (jn.kind == JoinKind::Inner &&
-                                (owner == jn.right_scan.alias || owner == jn.right_scan.table_name)) {
-                                jn.right_scan.pushed_predicates.push_back(cj);
-                                pushed_any = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if (pushed_any) plan.applied_passes.emplace_back("PredicatePushdown");
+        // 3. RBO: Predicate Pushdown and index choice, as the execution makes them
+        const auto access = [&](const BoundSource &src, ScanPlanNode &node) -> Status {
+            if (src.kind != BoundSource::Kind::BaseTable || !src.table_schema) return Status::Ok();
+            sql_meta::TableExtendedMeta meta;
+            auto status = sql_meta::load_table_meta(store, tx, src.name, meta);
+            if (!status.ok()) return status;
+            const auto filters = sql_access_path::comparisons(sel, src.alias, *src.table_schema, meta.columns);
+            node.pushed_comparisons = filters.size();
+            TableStorageKind kind = TableStorageKind::Row;
+            status = get_storage_kind(src.name, kind);
+            if (!status.ok() || kind != TableStorageKind::Row) return status;
+            node.row_storage = true;
+            sql_access_path::Path path;
+            status = sql_access_path::choose(store, tx, *src.table_schema, meta, filters, path);
+            if (!status.ok() || path.name.empty()) return status;
+            node.index = path.name;
+            node.method = ScanMethod::IndexEq;
+            node.estimated_cost = 1.5;
+            return Status::Ok();
+        };
+        st = access(*bound.from, *plan.base_scan);
+        if (!st.ok()) return st;
+        bool pushed_any = plan.base_scan->pushed_comparisons > 0U;
+        for (std::size_t i = 0; i < plan.joins.size(); ++i) {
+            st = access(bound.joins[i].source, plan.joins[i].right_scan);
+            if (!st.ok()) return st;
+            pushed_any = pushed_any || plan.joins[i].right_scan.pushed_comparisons > 0U;
         }
+        if (pushed_any) plan.applied_passes.emplace_back("PredicatePushdown");
 
         plan.estimated_rows = plan.joins.empty() ? plan.base_scan->estimated_rows : plan.joins.back().estimated_rows;
         plan.estimated_cost = plan.base_scan->estimated_cost;
@@ -652,10 +595,7 @@ void format_explain_plan(const PhysicalPlan &plan, QueryResult &out) {
         case ScanMethod::ColumnScan:
         case ScanMethod::ColumnAvx2Eq:
         case ScanMethod::IndexEq:
-            op = (plan.bound.from && plan.bound.from->kind == BoundSource::Kind::BaseTable &&
-                  bs.method != ScanMethod::RowScan)
-                     ? "SCAN_COLUMN"
-                     : "SCAN_ROW";
+            op = bs.row_storage ? "SCAN_ROW" : "SCAN_COLUMN";
             break;
         case ScanMethod::RowScan: op = "SCAN_ROW"; break;
         case ScanMethod::ViewScan: op = "SCAN_VIEW"; break;
@@ -666,9 +606,13 @@ void format_explain_plan(const PhysicalPlan &plan, QueryResult &out) {
         if (bs.partition_prune.pruned) {
             emit("PARTITION_PRUNE", bs.partition_prune.detail);
         }
-        if (!bs.pushed_predicates.empty()) {
-            emit("FILTER_PUSHED", std::to_string(bs.pushed_predicates.size()) + " predicate(s) pushed to " + bs.alias);
-        }
+        const auto emit_access = [&](const ScanPlanNode &scan) {
+            if (!scan.index.empty()) emit("INDEX_LOOKUP", scan.index);
+            if (scan.pushed_comparisons > 0U) {
+                emit("FILTER_PUSHED", std::to_string(scan.pushed_comparisons) + " predicate(s) pushed to " + scan.alias);
+            }
+        };
+        emit_access(bs);
         for (const auto &jn : plan.joins) {
             const char *jk = jn.kind == JoinKind::Inner ? "INNER" :
                              jn.kind == JoinKind::Left ? "LEFT" :
@@ -677,9 +621,10 @@ void format_explain_plan(const PhysicalPlan &plan, QueryResult &out) {
             const char *algo = jn.algorithm == JoinAlgorithm::Cartesian ? "CARTESIAN" :
                                (jn.algorithm == JoinAlgorithm::NestedLoop ? "NESTED_LOOP" : "HASH");
             emit(std::string("JOIN_") + jk, jn.right_scan.table_name + " [" + algo + "]");
+            emit_access(jn.right_scan);
         }
         if (plan.has_fast_eq_filter) {
-            emit("FILTER_FAST", plan.fast_filter_column + " = <literal> (AVX2/Index eligible)");
+            emit("FILTER_FAST", plan.fast_filter_column + " = <literal>");
         } else if (plan.has_residual_filter) {
             emit("FILTER_EXPR", "General SQL predicate");
         }
