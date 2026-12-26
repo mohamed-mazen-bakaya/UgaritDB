@@ -358,6 +358,24 @@ obtained over a trusted channel. To independently anchor the bundled Framework
 pin, pass the versions.json from the published commit to the verifier with
 --versions. Use the independent checksum to authenticate the full archive.
 
+## DBTEST, the sample database
+Every version contains DBTEST, a small made-up company to try and test UgaritDB with: 7 departments, 60 employees,
+200 customers, 120 products and 1,000 orders in the schemas `hr` and `sales`, with foreign keys, views, a
+materialized view, a sequence, a trigger, a function, a procedure and the role `dbtest_reader`. A version always
+creates the same rows. DBTEST is a database of its own, so it needs a new folder and does not touch other data:
+
+```bash
+ugarit-admin create-dbtest --data-dir <new folder> --admin-user operator --admin-password-stdin
+```
+
+The first line of the input is the password for the new administrator. Start `ugarit-server` with a configuration
+that has this folder as `data_dir`, and a port that is free. The script is `dbtest.sql` in the documentation folder.
+To add the same data to an existing database that has no schemas `hr` and `sales`, run it with
+`ugarit-cli ... < dbtest.sql` and the password in `UGARIT_PASSWORD`.
+Other clients can run the script through the PostgreSQL adapter if they send it whole, such as `psql -c "$(cat dbtest.sql)"`.
+Clients that split a script at semicolons, such as `psql -f`, cut the statement of the trigger `products_stock` in two.
+The tests `dbtest_create` and `dbtest_load` check it in every build.
+
 ## Connectors
 [`Ugarit-Connectors-Hub/`](Ugarit-Connectors-Hub/README.md) holds the client connectors, such as the PostgreSQL proxy for DBeaver, DbGate and HeidiSQL. It has its own build and its own package. The Windows and Linux installers take
 that package with `--connectors <file>` and let the user choose:

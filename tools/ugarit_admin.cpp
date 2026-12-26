@@ -5,6 +5,8 @@
 #include "ugarit/framework/filesystem.hpp"
 #include "ugarit/framework/keystore.hpp"
 
+#include "dbtest_sql.hpp"
+
 #ifdef _WIN32
 #include <windows.h>
 #include <wincrypt.h>
@@ -97,11 +99,32 @@ bool read_password_stdin(std::string &out) {
     return !out.empty();
 }
 
+// Every line of the script is a statement, a comment or empty.
+fw::Status load_dbtest(Database &db, const ugarit::dbms::SqlSession &session) {
+    std::string_view script = kDbtestSql;
+    while (!script.empty()) {
+        const auto end = script.find('\n');
+        std::string_view line = script.substr(0, end);
+        script.remove_prefix(end == std::string_view::npos ? script.size() : end + 1U);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        if (line.empty() || line.starts_with("--")) continue;
+        ugarit::dbms::sql::QueryResult result;
+        const auto st = db.execute_sql(session, line, result);
+        if (!st.ok()) {
+            std::cerr << "DBTEST statement failed: " << line.substr(0, 100) << '\n';
+            return st;
+        }
+    }
+    return fw::Status::Ok();
+}
+
 int usage() {
     std::cerr
         << "Usage: ugarit-admin <command> [options]\n"
         << "Commands:\n"
         << "  init --data-dir <dir> [--admin-user <u> --admin-password-stdin] [--keystore-mode auto|dpapi|file0600]\n"
+        << "  create-dbtest --data-dir <new dir> --admin-user <u> --admin-password-stdin [--keystore-mode ...]\n"
+        << "    (a new database with the sample data of DBTEST)\n"
         << "  create-user --data-dir <dir> --admin-user <u> --admin-password-stdin --user <name> [--admin] [--keystore-mode ...]\n"
         << "  change-password --data-dir <dir> --admin-user <u> --admin-password-stdin --user <name> [--keystore-mode ...]\n"
         << "    (the server must be stopped; the new password is the second line of stdin)\n"
@@ -291,8 +314,9 @@ int main(int argc, char **argv) {
 
     const std::uint64_t epoch = has_now_epoch ? now_epoch : now_epoch_s();
 
-    if (cmd == "init") {
-        if (data_dir.empty()) return usage();
+    if (cmd == "init" || cmd == "create-dbtest") {
+        const bool dbtest = cmd == "create-dbtest";
+        if (data_dir.empty() || (dbtest && admin_user.empty())) return usage();
         if (admin_pw_stdin && admin_user.empty()) return usage();
         SecretString pw;
         if (!admin_user.empty()) {
@@ -316,6 +340,11 @@ int main(int argc, char **argv) {
             st = db.open(cfg, nullptr, epoch);
             if (!st.ok()) return fail_status(st);
             st = db.bootstrap_admin(admin_user, pw.value);
+            if (st.ok() && dbtest) {
+                ugarit::dbms::SqlSession session;
+                st = db.authenticate(admin_user, pw.value, session);
+                if (st.ok()) st = load_dbtest(db, session);
+            }
             pw.clear_now();
             if (!st.ok()) {
                 (void)db.close();
@@ -324,7 +353,7 @@ int main(int argc, char **argv) {
             st = db.close();
             if (!st.ok()) return fail_status(st);
         }
-        std::cout << "INIT OK db_uuid=" << uuid_hex(uuid) << '\n';
+        std::cout << (dbtest ? "CREATE_DBTEST OK db_uuid=" : "INIT OK db_uuid=") << uuid_hex(uuid) << '\n';
         return 0;
     }
 

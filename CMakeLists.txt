@@ -138,7 +138,13 @@ if(UGARIT_SANITIZER_FLAGS)
     target_link_options(ugarit_dbms PUBLIC ${UGARIT_SANITIZER_FLAGS})
 endif()
 
+# DBTEST, the sample database, is part of ugarit-admin.
+file(READ packaging/dbtest/dbtest.sql UGARIT_DBTEST_SQL)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS packaging/dbtest/dbtest.sql)
+file(CONFIGURE OUTPUT dbtest_sql.hpp @ONLY CONTENT
+    "inline constexpr char kDbtestSql[] = R\"dbtest(@UGARIT_DBTEST_SQL@)dbtest\";\n")
 add_executable(ugarit-admin tools/ugarit_admin.cpp)
+target_include_directories(ugarit-admin PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 add_executable(ugarit-cli tools/ugarit_cli.cpp)
 add_executable(ugarit-server tools/ugarit_server.cpp)
 set_target_properties(ugarit-admin ugarit-cli ugarit-server PROPERTIES
@@ -278,6 +284,12 @@ if(UGARIT_BUILD_TESTS)
             $<TARGET_FILE:d6_c17_client_e2e>
     )
     set_tests_properties(d6_sdk_cli_e2e_test PROPERTIES TIMEOUT 180)
+    foreach(_case IN ITEMS create load)
+        add_test(NAME dbtest_${_case}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dbtest.py ${_case}
+                    $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
+        set_tests_properties(dbtest_${_case} PROPERTIES TIMEOUT 300)
+    endforeach()
     foreach(_case IN ITEMS quick_replies idle_connections statement_limits create_users edition_limit_${UGARIT_EDITION})
         add_test(NAME audit_server_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
@@ -469,7 +481,7 @@ install(FILES include/ugarit/libugarit.h
 install(FILES ${UGARIT_FRAMEWORK_DIR}/include/ugarit/framework/ugarit_abi.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ugarit/framework
 )
-install(FILES README.md LICENSE
+install(FILES README.md LICENSE packaging/dbtest/dbtest.sql
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )
 if(WIN32)
