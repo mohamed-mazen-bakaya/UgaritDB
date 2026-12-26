@@ -2,7 +2,7 @@
 
 Client connectors, wire bridges and language drivers for **UgaritDB**. The hub
 lives in the UgaritDB repository and builds as a separate package. The UgaritDB
-build and its installers do not include it.
+installers for Windows and Linux take that package and let the user choose connectors.
 
 ## Build and test
 UgaritDB is taken from the parent folder, so there is no commit to pin.

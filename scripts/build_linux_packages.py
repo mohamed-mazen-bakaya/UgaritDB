@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 
+import connectors
 import release_sums
 import write_sbom
 
@@ -25,6 +26,8 @@ RELOAD = "if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; f
 STOP = "if [ -d /run/systemd/system ]; then systemctl disable --now ugarit-dbms.service || true; fi\n"
 RESTART = "if [ -d /run/systemd/system ]; then systemctl try-restart ugarit-dbms.service || true; fi\n"
 SETUP = "/usr/lib/ugarit-dbms/ugarit-dbms-setup"
+CONNECTOR_SHARE = "share/ugarit-dbms/connectors"
+ODBC_REGISTER = f"/usr/{CONNECTOR_SHARE}/odbc/ugarit-odbc-register"
 
 
 def shared_library_packages(programs: list[pathlib.Path]) -> str:
@@ -78,7 +81,14 @@ echo SERVICE CHECK OK
 
 
 def check_installed_service(name: str, package: pathlib.Path, install: str, unit: str, remove: str) -> None:
-    """Installs in a copy of this system that is thrown away, and starts the server the way the service does."""
+    """Installs in a copy of this system, and starts the server the way the service does."""
+    out = run_in_copy([package], INSTALL_CHECK, [unit, install, remove], install)
+    assert "SERVICE CHECK OK" in out, out
+    print(f"SERVICE VERIFY OK [{name}]: clean install, server start as user ugarit, login, second install, removal")
+
+
+def run_in_copy(packages: list[pathlib.Path], check_script: str, arguments: list[str], first: str = "true") -> str:
+    """Runs a check in a copy of this system that is thrown away. The packages are in its folder /tmp."""
     with tempfile.TemporaryDirectory(dir="/var/tmp") as td:
         base = pathlib.Path(td)
         script = (
@@ -86,20 +96,18 @@ def check_installed_service(name: str, package: pathlib.Path, install: str, unit
             f"mount -t overlay overlay -o lowerdir=/,upperdir=upper,workdir=work root && "
             f"mount -t proc proc root/proc && mount --rbind /dev root/dev && "
             f"rm -rf root/tmp root/etc/ugarit-dbms root/var/lib/ugarit-dbms && mkdir -m 1777 root/tmp && "
-            f"cp {package.resolve()} root/tmp/ && "
+            f"cp {' '.join(str(package.resolve()) for package in packages)} root/tmp/ && "
         )
         check = base.parent / f"{base.name}-check.sh"
-        check.write_text(INSTALL_CHECK, encoding="utf-8")
+        check.write_text(check_script, encoding="utf-8")
         try:
             script += (
                 f"cp {check} root/tmp/check.sh && ip link set lo up && "
-                f"chroot root sh -ec 'cd /tmp; {install}; sh check.sh {unit} \"{install}\" \"{remove}\"'"
+                f"chroot root sh -ec 'cd /tmp; {first}; sh check.sh {' '.join(f'\"{argument}\"' for argument in arguments)}'"
             )
-            out = run(["unshare", "--mount", "--pid", "--net", "--fork", "--kill-child", "sh", "-c", script]).stdout
+            return run(["unshare", "--mount", "--pid", "--net", "--fork", "--kill-child", "sh", "-c", script]).stdout
         finally:
             check.unlink()
-        assert "SERVICE CHECK OK" in out, out
-    print(f"SERVICE VERIFY OK [{name}]: clean install, server start as user ugarit, login, second install, removal")
 
 
 def run_e2e_sql_check(bin_dir: pathlib.Path, label: str) -> None:
@@ -187,6 +195,131 @@ def run_e2e_sql_check(bin_dir: pathlib.Path, label: str) -> None:
             if rc != 0:
                 raise RuntimeError(f"[{label}] Server exited with {rc}: {srv.stderr.read()}")
     print(f"E2E VERIFY OK [{label}]: TLS + v1/v2 SQL (Column/Row Join, Aggregate, Convert, UgaritScript) passed")
+
+
+def lay_out_connector(root: pathlib.Path, package: pathlib.Path, name: str, prefix: pathlib.Path, lib: str = "lib") -> None:
+    """Copies the files of one connector to their places under `prefix`."""
+    places = connectors.files(package, name, CONNECTOR_SHARE)
+    if name == "odbc":
+        places[f"{CONNECTOR_SHARE}/odbc/ugarit-odbc-register"] = root / "packaging" / "linux" / "ugarit-odbc-register"
+    for place, source in places.items():
+        target = prefix / (f"{lib}/{place[4:]}" if place.startswith("lib/") else place)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        program = place.startswith("bin/") or target.name == "ugarit-odbc-register"
+        os.chmod(target, 0o755 if program else 0o644)
+
+
+def connector_description(name: str) -> str:
+    if name == "client":
+        return "UgaritDB client library, for the Go and Rust drivers"
+    return "UgaritDB {}, {}".format(*connectors.CONNECTORS[name])
+
+
+def connector_packages() -> list[tuple[str, str]]:
+    """The connectors with the names of their packages. The client library comes first, because others need it."""
+    return [("client", "ugarit-client"), *((name, f"ugarit-connector-{name}") for name in connectors.CONNECTORS)]
+
+
+def build_connector_debs(root: pathlib.Path, package: pathlib.Path, out_dir: pathlib.Path, label: str, version: str, force: bool) -> list[pathlib.Path]:
+    built = []
+    lib = "lib/x86_64-linux-gnu"
+    for name, package_name in connector_packages():
+        deb_root = root / "build" / "linux-connector-deb" / name
+        if deb_root.exists():
+            shutil.rmtree(deb_root)
+        lay_out_connector(root, package, name, deb_root / "usr", lib)
+        (deb_root / "DEBIAN").mkdir()
+        programs = [path for path in (*deb_root.glob("usr/bin/*"), *deb_root.glob(f"usr/{lib}/*.so"))]
+        if name == "python":
+            # The wheel holds the client library.
+            programs = [package / "lib" / "libugarit_client.so"]
+        depends = [shared_library_packages(programs)] if programs else []
+        if name == "odbc":
+            depends.append("odbcinst")
+            for script, when, action in (("postinst", "configure", "add"), ("prerm", "remove", "remove")):
+                path = deb_root / "DEBIAN" / script
+                path.write_text(f'#!/bin/sh\nset -e\nif [ "$1" = {when} ]; then\n'
+                                f"{ODBC_REGISTER} {action} /usr/{lib}/libugaritodbc.so\nfi\n", encoding="utf-8")
+                os.chmod(path, 0o755)
+        if name in connectors.NEED_CLIENT:
+            depends.append(f"ugarit-client (= {version}-1)")
+        architecture = "amd64" if programs else "all"
+        (deb_root / "DEBIAN" / "control").write_text(
+            f"Package: {package_name}\nVersion: {version}-1\nSection: database\nPriority: optional\n"
+            f"Architecture: {architecture}\nMaintainer: Ugarit Project <admin@intelligent-business-solutions.com>\n"
+            + (f"Depends: {', '.join(depends)}\n" if depends else "")
+            + f"Description: {connector_description(name)}\n", encoding="utf-8")
+        path = out_dir / f"{package_name}-{label}-linux-{architecture}.deb"
+        run(["dpkg-deb", "--root-owner-group", "--build", str(deb_root), str(path)])
+        release_sums.record(path, force)
+        built.append(path)
+    return built
+
+
+def build_connector_rpms(root: pathlib.Path, package: pathlib.Path, out_dir: pathlib.Path, label: str, version: str, force: bool) -> list[pathlib.Path]:
+    rpm_top = root / "build" / "linux-connector-rpm"
+    if rpm_top.exists():
+        shutil.rmtree(rpm_top)
+    for folder in ("BUILD", "BUILDROOT", "RPMS", "SOURCES", "SPECS", "SRPMS"):
+        (rpm_top / folder).mkdir(parents=True)
+    built = []
+    for name, package_name in connector_packages():
+        tree = rpm_top / "SOURCES" / name
+        lay_out_connector(root, package, name, tree / "usr", "lib64")
+        places = sorted(path.relative_to(tree).as_posix() for path in tree.rglob("*") if path.is_file())
+        architecture = "x86_64" if any(place.startswith(("usr/bin/", "usr/lib64/")) for place in places) or name == "python" else "noarch"
+        spec = (
+            f"Name: {package_name}\nVersion: {version}\nRelease: 1\nLicense: Proprietary\n"
+            f"Summary: {connector_description(name)}\nBuildArch: {architecture}\n"
+            + ("Requires: unixODBC\nRequires(post): unixODBC\nRequires(preun): unixODBC\n" if name == "odbc" else "")
+            + (f"Requires: ugarit-client = {version}-1\n" if name in connectors.NEED_CLIENT else "")
+            + "%global debug_package %{nil}\n%global __os_install_post %{nil}\n\n"
+            f"%description\n{connector_description(name)}.\n\n"
+            f"%install\ncp -a {tree}/. %{{buildroot}}/\n\n"
+        )
+        if name == "odbc":
+            driver = "/usr/lib64/libugaritodbc.so"
+            spec += (f"%post\n{ODBC_REGISTER} add {driver}\n\n"
+                     f'%preun\nif [ "$1" = 0 ]; then\n{ODBC_REGISTER} remove {driver}\nfi\n\n')
+        spec += "%files\n%defattr(-,root,root)\n" + "".join(f"/{place}\n" for place in places)
+        spec_path = rpm_top / "SPECS" / f"{name}.spec"
+        spec_path.write_text(spec, encoding="utf-8")
+        run(["rpmbuild", "--define", f"_topdir {rpm_top}", "-bb", str(spec_path)])
+        rpm = next((rpm_top / "RPMS" / architecture).glob(f"{package_name}-{version}-*.rpm"))
+        path = out_dir / f"{package_name}-{label}-linux-{architecture}.rpm"
+        shutil.copy2(rpm, path)
+        release_sums.record(path, force)
+        built.append(path)
+    return built
+
+
+CONNECTOR_CHECK = r"""
+set -eux
+share=$1; lib=$2; install=$3; remove=$4; again=$5
+odbcinst -u -d -n UgaritDB >/dev/null 2>&1 || true
+eval "$install"
+PATH=/usr/local/bin:/usr/bin:/bin ugarit-pgproxy --help 2>&1 | grep -q upstream-port
+odbcinst -q -d -n UgaritDB | grep -qxF "Driver=$lib/libugaritodbc.so"
+python3 -c "import ctypes, sys; [ctypes.CDLL(f'{sys.argv[1]}/{name}.so') for name in ('libugarit_client', 'libugaritodbc')]" "$lib"
+for file in jdbc/ugarit-jdbc.jar dbgate-plugin-ugarit/dist/backend.js python/ugarit-*.whl go/ugarit.go rust/src/lib.rs; do
+    [ -f "$share"/$file ]
+done
+eval "$again"
+odbcinst -q -d -n UgaritDB | grep -qxF "Driver=$lib/libugaritodbc.so"
+eval "$remove"
+if odbcinst -q -d -n UgaritDB; then exit 1; fi
+[ ! -e "$lib/libugaritodbc.so" ]
+[ ! -e "$lib/libugarit_client.so" ]
+[ -z "$(find "$share" -type f 2>/dev/null)" ]
+echo CONNECTOR CHECK OK
+"""
+
+
+def check_connectors(name: str, packages: list[pathlib.Path], share: str, lib: str, install: str, remove: str, again: str) -> None:
+    out = run_in_copy(packages, CONNECTOR_CHECK, [share, lib, install, remove, again])
+    assert "CONNECTOR CHECK OK" in out, out
+    print(f"CONNECTOR VERIFY OK [{name}]: install, ODBC registration, second install, removal")
 
 
 def build_deb(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path, label: str, version: str, verify: bool, force: bool) -> pathlib.Path:
@@ -339,7 +472,7 @@ def build_rpm(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
     return rpm_path
 
 
-def build_tarball(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path, label: str, verify: bool, force: bool) -> pathlib.Path:
+def build_tarball(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path, label: str, verify: bool, force: bool, package: pathlib.Path) -> pathlib.Path:
     bundle_name = f"Ugarit-DBMS-{label}-linux-x86_64"
     tar_stage = root / "build" / "linux-tar-stage" / bundle_name
     if tar_stage.parent.exists():
@@ -349,6 +482,12 @@ def build_tarball(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.
         dst = tar_stage / script_name
         shutil.copy2(root / "packaging" / "linux" / script_name, dst)
         os.chmod(dst, 0o755)
+
+    for name in ("client", *connectors.CONNECTORS):
+        lay_out_connector(root, package, name, tar_stage / "connectors" / name)
+        if name != "client":
+            title, purpose = connectors.CONNECTORS[name]
+            (tar_stage / "connectors" / f"{name}.txt").write_text(f"{title}, {purpose}\n", encoding="utf-8")
 
     tar_name = f"{bundle_name}.tar.gz"
     tar_path = out_dir / tar_name
@@ -373,6 +512,10 @@ def build_tarball(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.
         check_installed_service(".tar.gz", tar_path,
                                 f"tar -xzf {tar_name}; bash {bundle_name}/install.sh --prefix /usr/local --service",
                                 "/etc/systemd/system/ugarit-dbms.service", f"bash {bundle_name}/uninstall.sh")
+        installer = f"bash {bundle_name}/install.sh --prefix /usr/local"
+        check_connectors(".tar.gz", [tar_path], f"/usr/local/{CONNECTOR_SHARE}", "/usr/local/lib",
+                         f"tar -xzf {tar_name}; {installer} --connectors all", f"bash {bundle_name}/uninstall.sh",
+                         f"{installer} --connectors odbc,go")
         print("TAR.GZ VERIFY OK: install.sh + E2E SQL + uninstall.sh clean")
     return tar_path
 
@@ -381,6 +524,7 @@ def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", required=True, help="Artifact label, e.g. v2")
+    ap.add_argument("--connectors", type=pathlib.Path, required=True, help="Connectors package for Linux (.tar.gz) of the same version")
     ap.add_argument("--version", default="1.0.0", help="Package version (x.y.z)")
     ap.add_argument("--verify", action="store_true", help="Verify .deb, .rpm, and .tar.gz end-to-end")
     ap.add_argument("--force", action="store_true", help="Overwrite existing sidecars")
@@ -403,10 +547,22 @@ def main() -> int:
 
     out_dir = pathlib.Path(args.out_dir) if args.out_dir else (root / "releases-zips")
     out_dir.mkdir(parents=True, exist_ok=True)
+    package = connectors.unpack(args.connectors, root / "build" / "linux-connectors")
 
     build_deb(root, stage_dir, out_dir, args.label, args.version, args.verify, args.force)
     build_rpm(root, stage_dir, out_dir, args.label, args.version, args.verify, args.force)
-    build_tarball(root, stage_dir, out_dir, args.label, args.verify, args.force)
+    build_tarball(root, stage_dir, out_dir, args.label, args.verify, args.force, package)
+
+    debs = build_connector_debs(root, package, out_dir, args.label, args.version, args.force)
+    rpms = build_connector_rpms(root, package, out_dir, args.label, args.version, args.force)
+    if args.verify:
+        names = " ".join(name for _, name in connector_packages())
+        share = f"/usr/{CONNECTOR_SHARE}"
+        install = f"dpkg -i {' '.join(deb.name for deb in debs)}"
+        check_connectors(".deb", debs, share, "/usr/lib/x86_64-linux-gnu", install, f"dpkg -P {names}", install)
+        # --nodeps, because a Debian build machine has no rpm database.
+        install = f"rpm -U --force --nodeps {' '.join(rpm.name for rpm in rpms)}"
+        check_connectors(".rpm", rpms, share, "/usr/lib64", install, f"rpm -e {names}", install)
     return 0
 
 

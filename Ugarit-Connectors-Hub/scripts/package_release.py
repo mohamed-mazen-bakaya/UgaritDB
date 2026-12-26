@@ -71,6 +71,7 @@ def main() -> int:
         shutil.rmtree(client)
     else:
         build_wheel(stage / "python", [stage / "lib" / "libugarit_client.so"])
+    shutil.copy2(root / "connectors" / "python" / "README.md", stage / "python")
     plugin = root / "connectors" / "dbgate-plugin"
     subprocess.run(["node", "build.js"], cwd=plugin, check=True)
     shutil.copytree(plugin / "dist", stage / "dbgate-plugin-ugarit" / "dist")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build, package, and optionally verify the Windows x64 .msi installer using WiX/wixl."""
 import argparse
+import hashlib
 import os
 import pathlib
 import re
@@ -15,6 +16,7 @@ import zipfile
 GUID_NS = uuid.UUID("9c0c8e90-7a12-4a45-8c8f-3a0d12a34b56")
 MSYS_BIN = pathlib.Path(os.environ.get("UGARIT_MSYS2_BIN") or r"C:\msys64\clang64\bin")
 
+import connectors
 import release_sums
 import write_sbom
 
@@ -67,6 +69,64 @@ def build_components(prefix: str, files: list[pathlib.Path], refs: list[str]) ->
         blocks.append(make_component(cid, fid, f))
         refs.append(f'      <ComponentRef Id="{cid}" />')
     return "\n".join(blocks)
+
+
+ODBC_KEY = r"SOFTWARE\ODBC\ODBCINST.INI"
+ODBC_VALUES = {"Driver": "[#{0}]", "Setup": "[#{0}]", "APILevel": "1", "ConnectFunctions": "YYN",
+               "DriverODBCVer": "03.80", "FileUsage": "0", "SQLLevel": "1"}
+
+
+def connector_xml(package: pathlib.Path) -> dict[str, str]:
+    """The parts of the template for the connectors: their files, features and the page with the checkboxes."""
+    tree: dict = {}
+    components: dict[str, list[str]] = {}
+    for name in ("client", *connectors.CONNECTORS):
+        for place, source in connectors.files(package, name, "connectors").items():
+            key = hashlib.sha256(place.encode()).hexdigest()[:16]
+            registry = ""
+            if place.endswith("/ugaritodbc.dll"):
+                values = [(rf"{ODBC_KEY}\UgaritDB", item, value.format(f"File{key}")) for item, value in ODBC_VALUES.items()]
+                registry = "".join(
+                    f'<RegistryValue Root="HKLM" Key="{path}" Name="{item}" Type="string" Value="{value}" />\n'
+                    for path, item, value in (*values, (rf"{ODBC_KEY}\ODBC Drivers", "UgaritDB", "Installed")))
+            component = (
+                f'<Component Id="Cmp{key}" Guid="{str(uuid.uuid5(GUID_NS, place)).upper()}" Win64="yes">\n'
+                f'<File Id="File{key}" Source={xmlutil.quoteattr(str(source))} KeyPath="yes" />\n{registry}</Component>\n')
+            *folders, _ = place.split("/")
+            node = tree
+            for folder in folders:
+                node = node.setdefault(folder, {})
+            node.setdefault("", []).append(component)
+            components.setdefault(name, []).append(f'<ComponentRef Id="Cmp{key}" />')
+
+    def directories(node: dict, path: str) -> str:
+        text = "".join(node.get("", []))
+        for folder, child in node.items():
+            if folder:
+                place = f"{path}/{folder}"
+                key = hashlib.sha256(place.encode()).hexdigest()[:16]
+                text += f'<Directory Id="Dir{key}" Name="{folder}">\n{directories(child, place)}</Directory>\n'
+        return text
+
+    parts = {"DIRECTORIES": directories({"connectors": tree["connectors"]}, ""),
+             "BIN": "".join(tree["bin"][""]), "LIB": "".join(tree["lib"][""]),
+             "FEATURES": "", "CHECKBOXES": "", "CHOICE": "", "STATES": ""}
+    for index, (name, (title, purpose)) in enumerate(connectors.CONNECTORS.items()):
+        feature, chosen = f"Connector_{name}", f"CONNECTOR_{name.upper()}"
+        refs = components[name] + (components["client"] if name in connectors.NEED_CLIENT else [])
+        parts["FEATURES"] += f'<Feature Id="{feature}" Title="{title}" Level="100">\n{"".join(refs)}\n</Feature>\n'
+        parts["CHECKBOXES"] += (
+            f'<Control Id="{feature}" Type="CheckBox" X="25" Y="{58 + 23 * index}" Width="320" Height="18" '
+            f'CheckBoxValue="1" Property="{chosen}" Text="{title}, {purpose}" />\n')
+        parts["CHOICE"] += (
+            f'<Publish Event="AddLocal" Value="{feature}" Order="{2 * index + 1}" Condition="{chosen}" />\n'
+            f'<Publish Event="Remove" Value="{feature}" Order="{2 * index + 2}" Condition="NOT {chosen}" />\n')
+        # Tick what an older version, the command line or this installation has.
+        parts["STATES"] += "".join(
+            f'<Publish Dialog="{dialog}" Control="{control}" Property="{chosen}" Value="1" Order="{index + 1}" '
+            f'Condition="{state}{feature} = 3" />\n'
+            for dialog, control, state in (("WelcomeDlg", "Next", "&amp;"), ("MaintenanceTypeDlg", "ChangeButton", "!")))
+    return parts
 
 
 def verify_installed_tree(installed_root: pathlib.Path, msys_env: dict[str, str], label: str) -> None:
@@ -229,6 +289,7 @@ def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
     for dlg in (
         "WelcomeDlg",
         "UgaritLicenseDlg",
+        "ConnectorsDlg",
         "VerifyReadyDlg",
         "ProgressDlg",
         "ExitDialog",
@@ -249,16 +310,32 @@ def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
     prop_tbl = run([msiinfo, "export", str(msi_path), "Property"], env=msys_env).stdout
     assert "SAME_VERSION_INSTALLED" in prop_tbl, f"Missing SAME_VERSION_INSTALLED in Property/SecureCustomProperties:\n{prop_tbl}"
 
+    features = run([msiinfo, "export", str(msi_path), "Feature"], env=msys_env).stdout
+    for name in connectors.CONNECTORS:
+        assert re.search(rf"^Connector_{name}\tProductFeature\t.*\t100\t", features, re.MULTILINE), f"Wrong feature for {name}:\n{features}"
+    registry = run([msiinfo, "export", str(msi_path), "Registry"], env=msys_env).stdout
+    assert f"{ODBC_KEY}\\UgaritDB\tDriver\t[#File" in registry, f"The ODBC driver is not registered:\n{registry}"
+
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
         extract_dir = tmp / "extracted"
         extract_dir.mkdir()
-        run(["msiexec", "/a", str(msi_path.resolve()), "/qn", f"TARGETDIR={extract_dir.resolve()}"])
+        # msiexec takes no forward slashes, which the Python of MSYS2 can write.
+        source, target = (str(path.resolve()).replace("/", "\\") for path in (msi_path, extract_dir))
+        run(["msiexec", "/a", source, "/qn", f"TARGETDIR={target}"])
 
         installed_root = extract_dir / "PFiles64" / "Ugarit-DBMS"
         if not installed_root.is_dir():
             installed_root = extract_dir / "Ugarit-DBMS"
         verify_installed_tree(installed_root, msys_env, "win64.msi")
+        for place in ("bin/ugarit_client.dll", "lib/libugarit_client.dll.a", "connectors/odbc/ugaritodbc.dll",
+                      "connectors/jdbc/ugarit-jdbc.jar", "connectors/dbgate-plugin-ugarit/dist/backend.js",
+                      "connectors/go/ugarit.go", "connectors/rust/src/lib.rs"):
+            assert (installed_root / place).is_file(), f"Missing file of a connector: {place}"
+        assert list((installed_root / "connectors" / "python").glob("*.whl")), "Missing Python wheel"
+        proxy = subprocess.run([str(installed_root / "bin" / "ugarit-pgproxy.exe"), "--help"], capture_output=True, text=True,
+                               env={"SYSTEMROOT": os.environ["SYSTEMROOT"], "PATH": r"C:\Windows\System32"})
+        assert "--upstream-port" in proxy.stdout + proxy.stderr, f"ugarit-pgproxy does not start: {proxy}"
 
 
 def build_portable_zip(stage_dir: pathlib.Path, out_dir: pathlib.Path, label: str, force: bool) -> pathlib.Path:
@@ -279,6 +356,7 @@ def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", required=True, help="Artifact label, e.g. v1-D6-r3 or v1")
+    ap.add_argument("--connectors", type=pathlib.Path, required=True, help="Connectors package for win64 (.zip) of the same version")
     ap.add_argument("--version", default="1.0.0", help="MSI product version (x.y.z)")
     ap.add_argument("--verify", action="store_true", help="Verify MSI via msiinfo and msiexec /a")
     ap.add_argument("--portable-zip", action="store_true", help="Also emit portable win64 .zip bundle")
@@ -305,6 +383,11 @@ def main() -> int:
     print(f"Bundled runtime DLLs ({len(dlls)}): {', '.join(dlls)}")
     write_sbom.write(stage_dir, str(MSYS_BIN / "openssl.exe"))
 
+    package = connectors.unpack(args.connectors, root / "build" / "windows-msi-connectors")
+    for dll in (package / "bin").glob("lib*.dll"):
+        assert (stage_dir / "bin" / dll.name).is_file(), f"The connectors need {dll.name}, which UgaritDB does not install"
+    parts = connector_xml(package)
+
     refs: list[str] = []
     bin_xml = build_components("Bin", list((stage_dir / "bin").iterdir()), refs)
     inc_u_xml = build_components("IncUgarit", list((stage_dir / "include" / "ugarit").glob("*.h")), refs)
@@ -321,15 +404,17 @@ def main() -> int:
     wxs_text = (
         tpl.replace("@VERSION@", args.version)
         .replace("@LICENSE_RTF@", str(license_rtf))
-        .replace("@BIN_COMPONENTS@", bin_xml)
+        .replace("@BIN_COMPONENTS@", f"{bin_xml}\n{parts['BIN']}")
         .replace("@INC_UGARIT_COMPONENTS@", inc_u_xml)
         .replace("@INC_FW_COMPONENTS@", inc_fw_xml)
-        .replace("@LIB_COMPONENTS@", lib_xml)
+        .replace("@LIB_COMPONENTS@", f"{lib_xml}\n{parts['LIB']}")
         .replace("@SCRIPT_COMPONENTS@", script_xml)
         .replace("@CONFIG_COMPONENTS@", cfg_xml)
         .replace("@DOC_COMPONENTS@", doc_xml)
         .replace("@COMPONENT_REFS@", "\n".join(refs))
     )
+    for part in ("DIRECTORIES", "FEATURES", "CHECKBOXES", "CHOICE", "STATES"):
+        wxs_text = wxs_text.replace(f"@CONNECTOR_{part}@", parts[part])
 
     wxs_path = root / "build" / "UgaritDBMS.wxs"
     wxs_path.write_text(wxs_text, encoding="utf-8")

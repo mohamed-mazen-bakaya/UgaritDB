@@ -359,8 +359,18 @@ pin, pass the versions.json from the published commit to the verifier with
 --versions. Use the independent checksum to authenticate the full archive.
 
 ## Connectors
-[`Ugarit-Connectors-Hub/`](Ugarit-Connectors-Hub/README.md) holds the client connectors, such as the PostgreSQL proxy for DBeaver, DbGate and HeidiSQL. It has its own build and its own package, and the UgaritDB packages do not include it.
+[`Ugarit-Connectors-Hub/`](Ugarit-Connectors-Hub/README.md) holds the client connectors, such as the PostgreSQL proxy for DBeaver, DbGate and HeidiSQL. It has its own build and its own package. The Windows and Linux installers take
+that package with `--connectors <file>` and let the user choose:
+
+- **Windows (`.msi`):** a page with a checkbox for each connector. To add or remove one later, open UgaritDB in
+  "Installed apps" and choose Change. Without the wizard: `msiexec /i <file>.msi /qn ADDLOCAL=ProductFeature,Connector_odbc,Connector_python`.
+  The files go to `C:\Program Files\Ugarit-DBMS\connectors`. The ODBC driver is registered with Windows.
+- **Linux (`.deb`, `.rpm`):** one package for each connector, `ugarit-connector-<name>`. The Go and Rust packages need `ugarit-client`.
+- **Linux (`.tar.gz`):** `install.sh` asks for each connector, or takes `--connectors odbc,python` or `--connectors all`.
+
+The names are `pgproxy`, `odbc`, `jdbc`, `dbgate`, `python`, `go` and `rust`. No connector is installed unless it is chosen.
+The Python wheel, the DbGate plugin and the JDBC jars then have to be added to Python, DbGate or the Java program, as their README files say.
 
 ## Windows Installer & Service
-- **MSI Package:** `python scripts/build_windows_msi.py --label <label> --verify` builds `releases-zips/Ugarit-DBMS-<label>-win64.msi` via WiX (`wixl`), bundles `ugarit-server.exe`, `ugarit-admin.exe`, `ugarit-cli.exe`, required MSYS2 runtime DLLs, the C17 SDK (`include/ugarit/libugarit.h` + static libs), and PowerShell service scripts, then verifies `msiexec /a` extraction with zero MSYS2 directories on `PATH`.
+- **MSI Package:** `python scripts/build_windows_msi.py --label <label> --connectors <Ugarit-Connectors-...-win64.zip> --verify` builds `releases-zips/Ugarit-DBMS-<label>-win64.msi` via WiX (`wixl`), bundles `ugarit-server.exe`, `ugarit-admin.exe`, `ugarit-cli.exe`, required MSYS2 runtime DLLs, the C17 SDK (`include/ugarit/libugarit.h` + static libs), and PowerShell service scripts, then verifies `msiexec /a` extraction with zero MSYS2 directories on `PATH`.
 - **DPAPI Secret & Config:** `ugarit-admin protect-secret --out <path>` seals the admin password with Windows DPAPI user scope and an owner-only NTFS DACL. `ugarit-server --config <path>` loads settings including `admin_password_dpapi_file`, and `ugarit-server --windows-service --service-name UgaritDBMS --config <path>` runs under the Windows Service Control Manager (`packaging/windows/Install-UgaritService.ps1`).

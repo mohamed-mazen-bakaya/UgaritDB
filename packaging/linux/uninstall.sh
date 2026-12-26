@@ -33,7 +33,13 @@ if [[ -f "$UNIT" ]] && grep -qF "ExecStart=$PREFIX/bin/ugarit-server " "$UNIT"; 
     echo "Kept /etc/ugarit-dbms and /var/lib/ugarit-dbms"
 fi
 
-rm -f "$PREFIX/bin/ugarit-admin" "$PREFIX/bin/ugarit-server" "$PREFIX/bin/ugarit-cli"
+REGISTER="$PREFIX/share/ugarit-dbms/connectors/odbc/ugarit-odbc-register"
+if [[ -f "$REGISTER" && "$(id -u)" -eq 0 ]] && command -v odbcinst >/dev/null; then
+    sh "$REGISTER" remove "$PREFIX/lib/libugaritodbc.so"
+fi
+
+rm -f "$PREFIX/bin/ugarit-admin" "$PREFIX/bin/ugarit-server" "$PREFIX/bin/ugarit-cli" "$PREFIX/bin/ugarit-pgproxy"
+rm -f "$PREFIX/lib/libugarit_client.so" "$PREFIX/lib/libugaritodbc.so"
 rm -f "$PREFIX/lib/libugarit_dbms.a" "$PREFIX/lib/libugarit_framework.a"
 rm -rf "$PREFIX/include/ugarit"
 rm -rf "$PREFIX/share/ugarit-dbms" "$PREFIX/share/doc/UgaritDBMS"

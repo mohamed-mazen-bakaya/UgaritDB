@@ -1,0 +1,29 @@
+#!/bin/sh
+# Adds the UgaritDB driver to unixODBC, or removes it. A driver of this name
+# that is somewhere else is left alone.
+# Usage: ugarit-odbc-register add|remove <path of libugaritodbc.so>
+set -eu
+action=$1
+driver=$2
+
+registered() { odbcinst -q -d -n UgaritDB 2>/dev/null | sed -n 's/^Driver=//p'; }
+
+case "$action" in
+    add)
+        if [ -n "$(registered)" ]; then
+            echo "UgaritDB ODBC driver: already registered as $(registered)"
+        else
+            printf '[UgaritDB]\nDescription=UgaritDB ODBC driver\nDriver=%s\n' "$driver" | odbcinst -i -d -r >/dev/null
+            echo "UgaritDB ODBC driver: registered"
+        fi
+        ;;
+    remove)
+        if [ "$(registered)" = "$driver" ]; then
+            odbcinst -u -d -n UgaritDB >/dev/null
+        fi
+        ;;
+    *)
+        echo "Usage: $0 add|remove <path of libugaritodbc.so>" >&2
+        exit 2
+        ;;
+esac
