@@ -1,5 +1,6 @@
 #include "ugarit/dbms/sql.hpp"
 #include "recursion_guard.hpp"
+#include "text_functions.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -19,6 +20,7 @@ enum class Kind {
     Word,
     Identifier,
     String,
+    Binary,
     Number,
     Left,
     Right,
@@ -143,6 +145,7 @@ public:
         case '"': return quoted(c, Kind::Identifier, start);
         default: break;
         }
+        if ((c == 'x' || c == 'X') && peek() == '\'') return binary(start);
         if (name_start(c)) {
             while (name_start(peek()) || digit(peek())) ++pos_;
             std::string word(input_.substr(start, pos_ - start));
@@ -196,6 +199,18 @@ private:
         throw ParseError{start, kind == Kind::String ? "Unterminated string" : "Unterminated identifier"};
     }
 
+    Token binary(std::size_t start) {
+        const auto digits = ++pos_;
+        const auto end = input_.find('\'', digits);
+        if (end == std::string_view::npos) throw ParseError{start, "Unterminated binary value"};
+        pos_ = end + 1U;
+        std::string bytes;
+        if (!text::from_hex(input_.substr(digits, end - digits), bytes)) {
+            throw ParseError{digits, "A binary value needs pairs of hexadecimal digits"};
+        }
+        return {Kind::Binary, start, std::move(bytes)};
+    }
+
     Token number(std::size_t start) {
         pos_ = start;
         const auto digits_start = pos_;
@@ -224,7 +239,8 @@ private:
 
 class Parser {
 public:
-    explicit Parser(std::string_view input) : lexer_(input), current_(lexer_.next()) {}
+    explicit Parser(std::string_view input, std::map<std::size_t, BareTableName> *bare_names = nullptr)
+        : lexer_(input), current_(lexer_.next()), bare_names_(bare_names) {}
 
     Statement statement() {
         Statement result = start_statement();
@@ -283,8 +299,16 @@ private:
     // A table or view: name, or schema.name. The schema public holds the names without one.
     Name object_name(bool declared = false) {
         auto first = declared ? declared_name() : name();
-        if (!accept(Kind::Dot)) return first;
+        if (!accept(Kind::Dot)) {
+            note_bare_name(first, declared);
+            return first;
+        }
         return in_schema(std::move(first), declared ? declared_name() : name());
+    }
+
+    void note_bare_name(const Name &table, bool declared) {
+        if (!bare_names_ || std::find(cte_names_.begin(), cte_names_.end(), table.text) != cte_names_.end()) return;
+        bare_names_->insert_or_assign(table.offset, BareTableName{table.text, declared});
     }
 
     static Name in_schema(Name schema, Name object) {
@@ -412,6 +436,7 @@ private:
         if (accept("true")) return {true, offset};
         if (accept("false")) return {false, offset};
         if (current_.kind == Kind::String) return {take().text, offset};
+        if (current_.kind == Kind::Binary) return {take().text, offset, true};
         bool negative = false;
         if (accept(Kind::Minus)) negative = true;
         else (void)accept(Kind::Plus);
@@ -459,6 +484,8 @@ private:
             if (accept(Kind::Dot)) {
                 tbl = in_schema(std::move(tbl), std::move(col));
                 col = name();
+            } else {
+                note_bare_name(tbl, false);
             }
             expect("is");
             if (current_.kind != Kind::String) expected("a label string");
@@ -469,8 +496,25 @@ private:
         if (accept("call")) return call_routine();
         if (accept("show")) {
             if (accept("health")) return ShowHealth{};
+            if (accept("search_path")) return ShowSearchPath{};
             expect("tables");
             return ShowTables{};
+        }
+        if (accept("set")) {
+            (void)accept("session");
+            expect("search_path");
+            if (!accept(Kind::Equal)) expect("to");
+            SetSearchPath path;
+            if (accept("default")) return path;
+            do {
+                path.schemas.push_back(current_.kind == Kind::String ? take().text : name().text);
+            } while (accept(Kind::Comma));
+            if (path.schemas.size() > 64U) throw ParseError{current_.offset, "search_path has more than 64 schemas"};
+            return path;
+        }
+        if (accept("reset")) {
+            expect("search_path");
+            return SetSearchPath{};
         }
         if (accept("vacuum")) return VacuumStmt{};
         if (accept("analyze")) {
@@ -1059,20 +1103,42 @@ private:
 
     CopyTable copy_table() {
         CopyTable cp;
-        cp.table = object_name();
         if (accept(Kind::Left)) {
-            do {
-                cp.columns.push_back(name());
-            } while (accept(Kind::Comma));
+            cp.query = parse_subquery_body();
             expect(Kind::Right, "')'");
+        } else {
+            cp.table = object_name();
+            if (accept(Kind::Left)) {
+                do {
+                    cp.columns.push_back(name());
+                } while (accept(Kind::Comma));
+                expect(Kind::Right, "')'");
+            }
         }
-        if (accept("from")) cp.from_file = true;
-        else {
+        if (cp.query || !accept("from")) {
             expect("to");
             cp.from_file = false;
+            if (!cp.query) {
+                cp.query = std::make_shared<Select>();
+                cp.query->table = cp.table;
+                cp.query->all_columns = cp.columns.empty();
+                cp.query->columns = cp.columns;
+                for (const auto &column : cp.columns) {
+                    SelectItem item;
+                    item.column = column;
+                    item.expr = std::make_shared<Expr>();
+                    item.expr->kind = Expr::Kind::ColumnRef;
+                    item.expr->offset = column.offset;
+                    item.expr->column = column;
+                    cp.query->items.push_back(std::move(item));
+                }
+            }
         }
-        if (current_.kind != Kind::String) expected("a file path string");
-        cp.path = take().text;
+        if (cp.from_file || !accept("stdout")) {
+            if (current_.kind != Kind::String) expected(cp.from_file ? "a file path string" : "a file path string or STDOUT");
+            cp.path = take().text;
+            if (cp.path.empty()) expected("a file path that is not empty");
+        }
         (void)accept("with");
         if (accept(Kind::Left)) {
             do {
@@ -1432,6 +1498,13 @@ private:
             node->literal = {take().text, off};
             return measured(std::move(node));
         }
+        if (current_.kind == Kind::Binary) {
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Literal;
+            node->offset = off;
+            node->literal = {take().text, off, true};
+            return measured(std::move(node));
+        }
         if (current_.kind == Kind::Number) {
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Literal;
@@ -1699,6 +1772,7 @@ private:
     Select with_select() {
         std::vector<CteDef> ctes;
         const bool recursive = accept("recursive");
+        const auto outer_names = cte_names_.size();
         do {
             CteDef cte;
             cte.recursive = recursive;
@@ -1711,12 +1785,15 @@ private:
             }
             expect("as");
             expect(Kind::Left, "'('");
+            if (recursive) cte_names_.push_back(cte.name.text);
             cte.query = parse_subquery_body();
+            if (!recursive) cte_names_.push_back(cte.name.text);
             expect(Kind::Right, "')'");
             ctes.push_back(std::move(cte));
         } while (accept(Kind::Comma));
         expect("select");
         auto result = select();
+        cte_names_.resize(outer_names);
         result.ctes = std::move(ctes);
         return result;
     }
@@ -1897,15 +1974,75 @@ private:
             return result;
         }
         expect("values");
+        bool calculated = false;
+        std::vector<std::vector<std::shared_ptr<Expr>>> rows; // Used from the first calculation on
         do {
             expect(Kind::Left, "'('");
             auto &row = result.rows.emplace_back();
+            if (calculated) rows.emplace_back();
             do {
-                row.push_back(literal());
+                auto expr = insert_value(row.emplace_back());
+                if (!expr && !calculated) continue;
+                if (!calculated) {
+                    calculated = true;
+                    for (const auto &before : result.rows) {
+                        auto &values = rows.emplace_back();
+                        for (const auto &value : before) values.push_back(literal_expr(value));
+                    }
+                    rows.back().pop_back();
+                }
+                rows.back().push_back(expr ? std::move(expr) : literal_expr(row.back()));
             } while (accept(Kind::Comma));
             expect(Kind::Right, "')'");
         } while (accept(Kind::Comma));
+        if (calculated) {
+            // The same as INSERT ... SELECT without FROM, one SELECT for each row.
+            for (auto &values : rows) {
+                Select one;
+                one.has_from = false;
+                for (auto &value : values) {
+                    SelectItem item;
+                    item.column = Name{"expr", value->offset};
+                    item.expr = std::move(value);
+                    one.items.push_back(std::move(item));
+                }
+                if (!result.select_source) result.select_source = std::make_shared<Select>(std::move(one));
+                else result.select_source->unions.push_back({true, std::make_shared<Select>(std::move(one))});
+            }
+            result.rows.clear();
+        }
         return result;
+    }
+
+    static std::shared_ptr<Expr> literal_expr(const Literal &value) {
+        auto node = std::make_shared<Expr>();
+        node->kind = Expr::Kind::Literal;
+        node->offset = value.offset;
+        node->literal = value;
+        return node;
+    }
+
+    // Reads a plain value into out, or returns the calculation that stands there.
+    std::shared_ptr<Expr> insert_value(Literal &out) {
+        const auto start = current_.offset;
+        const bool plain = current_.kind == Kind::String || current_.kind == Kind::Binary || current_.kind == Kind::Number ||
+                           current_.kind == Kind::Plus || current_.kind == Kind::Minus ||
+                           (current_.kind == Kind::Word &&
+                            (current_.text == "null" || current_.text == "true" || current_.text == "false"));
+        if (plain) {
+            const bool sign = current_.kind == Kind::Plus || current_.kind == Kind::Minus;
+            if (sign) (void)take();
+            const bool simple = !sign || current_.kind == Kind::Number;
+            lexer_.reset_at(start);
+            current_ = lexer_.next();
+            if (simple) {
+                out = literal();
+                if (current_.kind == Kind::Comma || current_.kind == Kind::Right) return nullptr;
+                lexer_.reset_at(start);
+                current_ = lexer_.next();
+            }
+        }
+        return parse_expr();
     }
 
     CallRoutine call_routine() {
@@ -2059,6 +2196,8 @@ private:
 
     Lexer lexer_;
     Token current_;
+    std::map<std::size_t, BareTableName> *bare_names_;
+    std::vector<std::string> cte_names_; // In scope
     std::size_t expr_depth_ = 0;
     std::size_t select_depth_ = 0;
     std::uint32_t tallest_expr_ = 0;    // In the innermost open subquery
@@ -2067,7 +2206,7 @@ private:
 
 } // namespace
 
-Status parse(std::string_view input, Statement &out) {
+Status parse(std::string_view input, Statement &out, std::map<std::size_t, BareTableName> *bare_names) {
     constexpr std::size_t max_statement_bytes = 1024U * 1024U;
     if (input.size() > max_statement_bytes) {
         return Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, StatusDetail::NONE, "SQL statement exceeds 1 MiB");
@@ -2077,7 +2216,7 @@ Status parse(std::string_view input, Statement &out) {
                              "SQL at byte " + std::to_string(nul) + ": NUL is not allowed");
     }
     try {
-        out = Parser(input).statement();
+        out = Parser(input, bare_names).statement();
     } catch (const ParseError &error) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE,
                              "SQL at byte " + std::to_string(error.offset) + ": " + error.message);

@@ -189,12 +189,11 @@ bool ColumnStore::decode_value(const std::vector<std::uint8_t> &bytes,
         out = std::bit_cast<double>(raw);
         return true;
     case ColumnType::TEXT:
+    case ColumnType::BLOB:
         if (!read_u64(bytes, pos, raw) || raw > bytes.size() - pos) return false;
         out = std::string(reinterpret_cast<const char *>(bytes.data() + pos), static_cast<std::size_t>(raw));
         pos += static_cast<std::size_t>(raw);
         return true;
-    case ColumnType::BLOB:
-        return false;
     }
     return false;
 }
@@ -678,6 +677,18 @@ Status ColumnStore::find_row(const framework::MvccTransaction &tx, const framewo
         return Status::Ok();
     }
     return Status::Ok();
+}
+
+Status ColumnStore::has_row(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                            std::string_view row_id, bool &found) const {
+    Bytes data;
+    auto status = store_.get(tx, delta_prefix(table.table_id) + std::string(row_id), &found, &data);
+    if (!status.ok()) return status;
+    if (found) { // The newest state of the row, or that it was deleted
+        found = data.size() < tombstone_magic.size() || !std::equal(tombstone_magic.begin(), tombstone_magic.end(), data.begin());
+        return Status::Ok();
+    }
+    return store_.get(tx, col_exist_prefix(table.table_id) + std::string(row_id), &found, &data);
 }
 
 Status ColumnStore::update(framework::MvccTransaction &tx,

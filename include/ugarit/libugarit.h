@@ -19,8 +19,11 @@ extern "C" {
 #endif
 
 #define UGARIT_CLIENT_ABI_VERSION_MAJOR 1U
-#define UGARIT_CLIENT_ABI_VERSION_MINOR 1U
+#define UGARIT_CLIENT_ABI_VERSION_MINOR 2U
 #define UGARIT_CLIENT_ABI_VERSION_PATCH 0U
+
+/* The detail of ugarit_client_last_error for a statement that was cancelled. */
+#define UGARIT_DETAIL_CANCELLED 100U
 
 typedef struct ugarit_client ugarit_client_t;
 typedef struct ugarit_result ugarit_result_t;
@@ -66,6 +69,16 @@ UGARIT_API ugarit_status_t ugarit_client_execute(
     const char *sql,
     size_t sql_len,
     ugarit_result_t **out_result);
+
+/*
+ * Stop the statement that another thread runs with ugarit_client_execute on this
+ * client. That call then returns UGARIT_ERR_LIMIT_EXCEEDED with the detail
+ * UGARIT_DETAIL_CANCELLED, or its result if the statement ended first. Without a
+ * running statement nothing happens. This is the only function that may run at the
+ * same time as another one on the same client, but never at the same time as
+ * ugarit_client_close. The connection stays open. Since client ABI 1.2.
+ */
+UGARIT_API ugarit_status_t ugarit_client_cancel(ugarit_client_t *client);
 
 /*
  * Create a user, or give a user a new password of 12 to 1024 bytes. The

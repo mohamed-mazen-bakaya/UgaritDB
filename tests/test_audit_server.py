@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests for the server findings of the 1.0.0 audit (H8, H10, H17, H18), over TLS with the shipped programs."""
 
+import os
 import socket
 import subprocess
 import sys
@@ -145,7 +146,28 @@ def create_users(programs, root):
         assert "1" in server.run("SELECT 1", user="offline", password=app).stdout
 
 
-CASES = {case.__name__: case for case in (quick_replies, idle_connections, statement_limits, create_users)}
+def cancel(programs, root):
+    """Another thread, and a client that has gone, stop the running statement."""
+    rows = ", ".join(f"({i})" for i in range(300))
+    with Server(programs[:3], root, "cancel", "workers = 1", "statement_timeout_seconds = 100") as server:
+        server.run("CREATE TABLE n (id BIGINT PRIMARY KEY)", f"INSERT INTO n VALUES {rows}")
+        command = [programs[3], "cancel", str(server.port), str(server.ca)]
+        settings = {**os.environ, "UGARIT_PASSWORD": ADMIN}
+        result = subprocess.run(command, env=settings, capture_output=True, text=True, timeout=150)
+        assert result.returncode == 0, result.stdout + result.stderr
+        print(result.stdout)
+        command[1] = "endless"
+        gone = subprocess.Popen(command, env=settings, stdout=subprocess.PIPE, text=True)
+        assert gone.stdout.readline().strip() == "running"
+        time.sleep(1)
+        gone.kill()
+        gone.communicate()
+        start = time.monotonic()
+        assert "5" in server.run("SELECT 5").stdout  # It needs the only session
+        assert time.monotonic() - start < 10
+
+
+CASES = {case.__name__: case for case in (cancel, quick_replies, idle_connections, statement_limits, create_users)}
 
 
 def edition_limit(limit):

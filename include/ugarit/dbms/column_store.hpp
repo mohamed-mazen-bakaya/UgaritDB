@@ -70,6 +70,11 @@ public:
                                              bool &known,
                                              std::optional<std::string> &row_id) const;
 
+    [[nodiscard]] framework::Status has_row(const framework::MvccTransaction &tx,
+                                            const framework::TableSchema &table,
+                                            std::string_view row_id,
+                                            bool &found) const;
+
     // UPDATE rows matching predicate
     [[nodiscard]] framework::Status update(framework::MvccTransaction &tx,
                                            const framework::TableSchema &table,

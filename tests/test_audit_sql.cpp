@@ -1,0 +1,322 @@
+// SQL that earlier builds refused or answered differently from other databases.
+#include "audit_fixture.hpp"
+
+#include <cstdio>
+#include <filesystem>
+
+namespace {
+
+const std::vector<std::string> kinds{"ROW", "COLUMN"};
+
+// All rows as text: cells joined with a comma, rows with a semicolon.
+std::string rows(const sql::QueryResult &result) {
+    std::string out;
+    for (const auto &row : result.rows) {
+        if (!out.empty()) out += ';';
+        for (std::size_t i = 0; i < row.size(); ++i) {
+            if (i > 0) out += ',';
+            if (const auto *n = std::get_if<std::int64_t>(&row[i])) out += std::to_string(*n);
+            else if (const auto *s = std::get_if<std::string>(&row[i])) out += *s;
+            else if (const auto *b = std::get_if<bool>(&row[i])) out += *b ? "true" : "false";
+            else if (const auto *d = std::get_if<double>(&row[i])) {
+                char buffer[40];
+                std::snprintf(buffer, sizeof(buffer), "%.17gd", *d);
+                out += buffer;
+            } else out += "NULL";
+        }
+    }
+    return out;
+}
+
+void same(const std::string &got, const std::string &wanted, int line) {
+    if (got == wanted) return;
+    std::cerr << "line " << line << ": got [" << got << "], wanted [" << wanted << "]\n";
+    std::_Exit(EXIT_FAILURE);
+}
+#define SAME(query, wanted) same(rows(f.ok(query)), wanted, __LINE__)
+
+void distinct_order(Fixture &f) {
+    for (const auto &kind : kinds) {
+        const std::string t = "dist_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + t + " (a BIGINT, b BIGINT)");
+        f.ok("INSERT INTO " + t + " VALUES (3, 1), (1, 2), (3, 1), (2, 9), (1, 2)");
+        SAME("SELECT DISTINCT a AS x FROM " + t + " ORDER BY a", "1;2;3");
+        SAME("SELECT DISTINCT a AS x FROM " + t + " ORDER BY a DESC LIMIT 2", "3;2");
+        SAME("SELECT DISTINCT a AS x FROM " + t + " ORDER BY " + t + ".a", "1;2;3");
+        SAME("SELECT DISTINCT a AS x FROM " + t + " ORDER BY x DESC", "3;2;1");
+        SAME("SELECT DISTINCT a + b AS s FROM " + t + " ORDER BY a + b DESC", "11;4;3");
+        SAME("SELECT DISTINCT * FROM " + t + " ORDER BY b DESC", "2,9;1,2;3,1");
+        SAME("SELECT DISTINCT -a AS a FROM " + t + " ORDER BY a", "-3;-2;-1"); // The name of the result comes first
+        SAME("SELECT DISTINCT a AS x FROM " + t + " ORDER BY 1", "1;2;3");
+        SAME("SELECT DISTINCT a AS x, COUNT(*) AS n FROM " + t + " GROUP BY a ORDER BY a DESC", "3,2;2,1;1,2");
+        f.refused("SELECT DISTINCT a AS x FROM " + t + " ORDER BY b"); // b has no single value for an a
+    }
+}
+
+void insert_calculations(Fixture &f) {
+    for (const auto &kind : kinds) {
+        const std::string t = "calc_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + t + " (id BIGINT PRIMARY KEY, n BIGINT, s TEXT)");
+        CHECK(f.ok("INSERT INTO " + t + " VALUES (1, 2 + 3 * 4, 'a' || 'b'), (2, -5, UPPER('x')), (1 + 2, NULL, 'plain')").affected_rows == 3U);
+        SAME("SELECT * FROM " + t + " ORDER BY id", "1,14,ab;2,-5,X;3,NULL,plain");
+        f.ok("INSERT INTO " + t + " (s, id) VALUES (CAST(7 AS TEXT), (SELECT MAX(id) FROM " + t + ") + 1)");
+        SAME("SELECT * FROM " + t + " WHERE id = 4", "4,NULL,7");
+        f.ok("INSERT INTO " + t + " VALUES (5, -(3), CASE WHEN 1 = 1 THEN 'yes' ELSE 'no' END)");
+        SAME("SELECT n, s FROM " + t + " WHERE id = 5", "-3,yes");
+        f.refused("INSERT INTO " + t + " VALUES (1 + 0, 1, 'again')");   // The key exists
+        f.refused("INSERT INTO " + t + " VALUES (9, 1 + 1)");            // A value is missing
+        f.refused("INSERT INTO " + t + " VALUES (9, 1, 'x'), (10, 1 + 1)");
+        f.refused("INSERT INTO " + t + " VALUES (9, n + 1, 'x')");       // There is no row to read n from
+        f.refused("INSERT INTO " + t + " VALUES (9, 1 +, 'x')");
+        CHECK(f.number("SELECT COUNT(*) FROM " + t) == 5);
+        f.ok("PREPARE p AS INSERT INTO " + t + " VALUES ($1, $2 + 1, $3)");
+        f.ok("EXECUTE p (20, 1, 'it''s')");
+        SAME("SELECT n, s FROM " + t + " WHERE id = 20", "2,it's");
+        f.ok("DEALLOCATE p");
+    }
+}
+
+void binary_values(Fixture &f) {
+    const std::string bytes("\x00\xff'\n\x80", 5);
+    for (const auto &kind : kinds) {
+        const std::string t = "bin_" + kind, c = "bin_copy_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + t + " (id BIGINT PRIMARY KEY, b BLOB, s TEXT)");
+        f.ok("INSERT INTO " + t + " VALUES (1, X'00ff270A80', 'one'), (2, NULL, 'two'), (3, x'', 'three'), (4, 'text', 'four')");
+        const auto result = f.ok("SELECT b FROM " + t + " WHERE id = 1");
+        CHECK(result.columns[0].type == fw::ColumnType::BLOB);
+        CHECK(std::get<std::string>(result.rows[0][0]) == bytes);
+        SAME("SELECT id, hex(b), octet_length(b) FROM " + t + " ORDER BY id", "1,00ff270a80,5;2,NULL,NULL;3,,0;4,74657874,4");
+        SAME("SELECT id FROM " + t + " WHERE b = X'00FF270A80'", "1");
+        SAME("SELECT id FROM " + t + " WHERE b IS NULL", "2");
+        f.ok("UPDATE " + t + " SET b = X'0102' WHERE id = 2");
+        f.ok("UPDATE " + t + " SET b = unhex('FFFE') WHERE id = 3");
+        SAME("SELECT hex(b) FROM " + t + " WHERE id IN (2, 3) ORDER BY id", "0102;fffe");
+        SAME("SELECT CAST(b AS TEXT) FROM " + t + " WHERE id = 4", "text");
+        f.refused("SELECT CAST(b AS TEXT) FROM " + t + " WHERE id = 1");
+        f.refused("INSERT INTO " + t + " VALUES (9, X'1', 'odd')");
+        f.refused("INSERT INTO " + t + " VALUES (9, X'zz', 'no digits')");
+        f.refused("INSERT INTO " + t + " VALUES (9, X'00', X'00')"); // Bytes are not text
+        f.refused("INSERT INTO " + t + " VALUES (9, 1, 'number')");
+        f.refused("SELECT unhex('abc')");
+
+        f.ok("CREATE " + kind + " TABLE " + c + " (id BIGINT PRIMARY KEY, b BLOB)");
+        f.ok("INSERT INTO " + c + " SELECT id, b FROM " + t);
+        f.refused("INSERT INTO " + t + " SELECT id + 100, b, b FROM " + t);
+        SAME("SELECT COUNT(*) FROM " + t + " x JOIN " + c + " y ON x.b = y.b", "4");
+        f.ok("PREPARE p AS INSERT INTO " + c + " VALUES ($1, $2)");
+        f.ok("EXECUTE p (50, X'0027ff')");
+        SAME("SELECT hex(b) FROM " + c + " WHERE id = 50", "0027ff");
+        f.ok("DEALLOCATE p");
+
+        // Other storage keeps the bytes.
+        f.refused("CREATE INDEX " + c + "_b ON " + c + " (b)");
+        CHECK(f.db.convert_table_storage(kind == "ROW" ? "bin_row" : "bin_column", kind == "ROW" ? ugarit::dbms::TableStorageKind::Column
+                                                              : ugarit::dbms::TableStorageKind::Row).ok());
+        CHECK(std::get<std::string>(f.ok("SELECT b FROM " + t + " WHERE id = 1").rows[0][0]) == bytes);
+    }
+}
+
+void copy_to_client(Fixture &f) {
+    const auto path = (std::filesystem::temp_directory_path() / "ugarit_copy_test.csv").generic_string();
+    for (const auto &kind : kinds) {
+        const std::string t = "copy_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + t + " (id BIGINT PRIMARY KEY, s TEXT, d DOUBLE, b BLOB, ok BOOLEAN)");
+        f.ok("INSERT INTO " + t + " VALUES (1, 'a,\"b\"', 0.1, X'00ff', TRUE), (2, NULL, 1e300, NULL, FALSE), (3, '', NULL, X'', NULL)");
+        const auto result = f.ok("COPY " + t + " TO STDOUT");
+        CHECK(result.affected_rows == 3U && result.rows.size() == 3U && result.columns.size() == 1U);
+        SAME("COPY " + t + " (id, s) TO STDOUT", "1,\"a,\"\"b\"\"\";2,;3,\"\"");
+        SAME("COPY (SELECT id * 2 AS twice, d FROM " + t + " WHERE id < 3 ORDER BY id DESC) TO STDOUT WITH (FORMAT csv, HEADER)",
+             "twice,d;4,1e+300;2,0.1");
+        f.refused("COPY " + t + " (missing) TO STDOUT");
+        f.refused("COPY " + t + " FROM STDOUT");
+
+        // What COPY writes to a file, COPY reads back.
+        f.ok("COPY " + t + " TO '" + path + "'");
+        f.ok("CREATE " + kind + " TABLE " + t + "_back (id BIGINT PRIMARY KEY, s TEXT, d DOUBLE, b BLOB, ok BOOLEAN)");
+        CHECK(f.ok("COPY " + t + "_back FROM '" + path + "'").affected_rows == 3U);
+        CHECK(rows(f.ok("SELECT * FROM " + t + " ORDER BY id")) == rows(f.ok("SELECT * FROM " + t + "_back ORDER BY id")));
+    }
+    std::filesystem::remove(path);
+
+    // COPY TO STDOUT needs the rights of the SELECT. A file needs an administrator.
+    f.ok("CREATE TABLE secret (id BIGINT PRIMARY KEY)");
+    SqlSession reader;
+    sql::QueryResult result;
+    CHECK(f.db.execute_sql(f.admin, "CREATE USER reader", result, "ReaderPass-2026!").ok());
+    f.ok("CREATE ROLE readers");
+    f.ok("GRANT SELECT ON copy_row TO readers");
+    f.ok("GRANT ROLE readers TO reader");
+    CHECK(f.db.authenticate("reader", "ReaderPass-2026!", reader).ok());
+    CHECK(f.db.execute_sql(reader, "COPY copy_row TO STDOUT", result).ok() && result.rows.size() == 3U);
+    CHECK(!f.db.execute_sql(reader, "COPY secret TO STDOUT", result).ok());
+    CHECK(!f.db.execute_sql(reader, "COPY (SELECT id FROM copy_row UNION SELECT id FROM secret) TO STDOUT", result).ok());
+    CHECK(!f.db.execute_sql(reader, "COPY copy_row TO '" + path + "'", result).ok());
+    CHECK(!f.db.execute_sql(reader, "COPY copy_row FROM '" + path + "'", result).ok());
+    CHECK(!std::filesystem::exists(path));
+}
+
+void drop_cascade(Fixture &f) {
+    for (const auto &kind : kinds) {
+        const std::string p = "dp_" + kind, c = "dc_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + p + " (id BIGINT PRIMARY KEY)");
+        f.ok("CREATE " + kind + " TABLE " + c + " (id BIGINT PRIMARY KEY, p BIGINT REFERENCES " + p + " (id))");
+        f.ok("INSERT INTO " + p + " VALUES (1)");
+        f.ok("INSERT INTO " + c + " VALUES (1, 1)");
+        f.refused("DROP TABLE " + p);
+        f.ok("DROP TABLE " + p + " CASCADE");
+        f.ok("INSERT INTO " + c + " VALUES (2, 77)"); // The key is gone, the rows are not
+        SAME("SELECT * FROM " + c + " ORDER BY id", "1,1;2,77");
+        f.ok("CREATE " + kind + " TABLE " + p + " (id BIGINT PRIMARY KEY)"); // A new table has no old keys
+        f.ok("INSERT INTO " + c + " VALUES (3, 78)");
+        f.ok("DROP TABLE " + p);
+    }
+}
+
+void union_and_division(Fixture &f) {
+    f.ok("CREATE TABLE n (i BIGINT, d DOUBLE)");
+    f.ok("INSERT INTO n VALUES (5, 5.0), (7, 2.5)");
+    SAME("SELECT 5 UNION SELECT 5.0", "5d");
+    SAME("SELECT 5 UNION ALL SELECT 5.0", "5d;5d");
+    SAME("SELECT i AS x FROM n UNION SELECT d FROM n ORDER BY x", "2.5d;5d;7d");
+    CHECK(f.ok("SELECT 5 UNION SELECT 5.0").columns[0].type == fw::ColumnType::DOUBLE);
+    // Large whole numbers stay apart where a DOUBLE cannot hold them.
+    SAME("SELECT 9007199254740993 AS x UNION SELECT 9007199254740992", "9007199254740993;9007199254740992");
+    f.ok("CREATE TABLE pair (x TEXT, y TEXT)");
+    f.ok("INSERT INTO pair VALUES ('a', 'b|S:c'), ('a|S:b', 'c'), ('a', 'b;S:c'), ('a;S:b', 'c'), ('a', 'b|S1:c'), ('a|S1:b', 'c')");
+    CHECK(f.ok("SELECT DISTINCT x, y FROM pair").rows.size() == 6U);
+
+    // Whole numbers divide to a whole number, as constants and from columns.
+    SAME("SELECT 7 / 2, -7 / 2, 7 / -2, 6 / 2, 7.0 / 2, 7 / 2.0", "3,-3,-3,3,3.5d,3.5d");
+    SAME("SELECT i / 2 FROM n ORDER BY 1", "2;3");
+    SAME("SELECT i FROM n WHERE i / 2 = 7 / 2", "7");
+    CHECK(f.ok("SELECT 7 / 2").columns[0].type == fw::ColumnType::INT64);
+    f.refused("SELECT 1 / 0");
+}
+
+void deep_cascades(Fixture &f) {
+    for (const auto &kind : kinds) {
+        // A chain of 3000 rows in one table, and 30 tables that depend on each other
+        const std::string t = "tree_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + t + " (id BIGINT PRIMARY KEY)");
+        f.ok("ALTER TABLE " + t + " ADD COLUMN up BIGINT REFERENCES " + t + " (id) ON DELETE CASCADE");
+        const int length = kind == "ROW" ? 3000 : 200;
+        std::string values = "(0, NULL)";
+        for (int i = 1; i < length; ++i) values += ", (" + std::to_string(i) + ", " + std::to_string(i - 1) + ")";
+        f.ok("INSERT INTO " + t + " VALUES " + values);
+        f.ok("CREATE INDEX " + t + "_up ON " + t + " (up)");
+        f.ok("INSERT INTO " + t + " VALUES (100000, NULL)");
+        f.ok("DELETE FROM " + t + " WHERE id = 0");
+        SAME("SELECT id FROM " + t, "100000");
+
+        // A row that refers to itself, and a circle of three rows
+        f.ok("INSERT INTO " + t + " VALUES (1, NULL), (2, 1), (3, 2), (4, 3), (9, NULL)");
+        f.ok("UPDATE " + t + " SET up = 9 WHERE id = 9");
+        f.ok("UPDATE " + t + " SET up = 3 WHERE id = 1");
+        f.ok("DELETE FROM " + t + " WHERE id = 9");
+        f.ok("DELETE FROM " + t + " WHERE id = 2");
+        SAME("SELECT id FROM " + t, "100000");
+
+        const std::string g = "gen_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + g + "0 (id BIGINT PRIMARY KEY)");
+        f.ok("INSERT INTO " + g + "0 VALUES (1), (2)");
+        for (int i = 1; i < 30; ++i) {
+            const auto name = g + std::to_string(i);
+            f.ok("CREATE " + kind + " TABLE " + name + " (id BIGINT PRIMARY KEY REFERENCES " + g + std::to_string(i - 1) + " (id) ON DELETE CASCADE)");
+            f.ok("INSERT INTO " + name + " VALUES (1), (2)");
+        }
+        f.ok("DELETE FROM " + g + "0 WHERE id = 1");
+        for (const int i : {0, 1, 15, 29}) SAME("SELECT id FROM " + g + std::to_string(i), "2");
+
+        // One statement deletes a row and, through it, a row it would reach later. The trigger runs once a row.
+        const std::string log = "log_" + kind, w = "walk_" + kind;
+        f.ok("CREATE TABLE " + log + " (id BIGINT)");
+        f.ok("CREATE " + kind + " TABLE " + w + " (id BIGINT PRIMARY KEY, up BIGINT REFERENCES " + w + " ON DELETE CASCADE)");
+        f.ok("INSERT INTO " + w + " VALUES (1, NULL), (2, 1), (3, 2)");
+        f.ok("CREATE TRIGGER " + w + "_t AFTER DELETE ON " + w + " FOR EACH ROW AS BEGIN INSERT INTO " + log + " VALUES (:old.id); END");
+        f.ok("DELETE FROM " + w);
+        SAME("SELECT id FROM " + log + " ORDER BY id", "1;2;3");
+        CHECK(f.number("SELECT COUNT(*) FROM " + w) == 0);
+
+        // RESTRICT further down stops everything.
+        const std::string a = "ra_" + kind, b = "rb_" + kind, c = "rc_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + a + " (id BIGINT PRIMARY KEY)");
+        f.ok("CREATE " + kind + " TABLE " + b + " (id BIGINT PRIMARY KEY REFERENCES " + a + " (id) ON DELETE CASCADE)");
+        f.ok("CREATE " + kind + " TABLE " + c + " (id BIGINT PRIMARY KEY REFERENCES " + b + " (id))");
+        for (const auto &name : {a, b, c}) f.ok("INSERT INTO " + name + " VALUES (1)");
+        f.refused("DELETE FROM " + a);
+        for (const auto &name : {a, b, c}) CHECK(f.number("SELECT COUNT(*) FROM " + name) == 1);
+    }
+}
+
+void search_path(Fixture &f) {
+    f.ok("CREATE SCHEMA sales");
+    f.ok("CREATE SCHEMA \"Odd \"\"one\"");
+    f.ok("CREATE TABLE orders (id BIGINT PRIMARY KEY)");
+    f.ok("CREATE TABLE only_public (id BIGINT PRIMARY KEY)");
+    f.ok("INSERT INTO orders VALUES (1)");
+    f.ok("INSERT INTO only_public VALUES (10)");
+    SAME("SHOW search_path", "public");
+    f.ok("SET search_path TO sales, public");
+    SAME("SHOW search_path", "sales, public");
+    SAME("SELECT id FROM orders", "1"); // sales has none yet
+    f.ok("CREATE TABLE orders (id BIGINT PRIMARY KEY, up BIGINT REFERENCES orders (id))");
+    f.ok("CREATE INDEX i ON orders (up)");
+    f.ok("INSERT INTO orders VALUES (2, NULL), (3, 2)");
+    f.refused("INSERT INTO orders VALUES (4, 1)"); // 1 is in public.orders
+    SAME("SELECT orders.id FROM orders ORDER BY orders.id", "2;3");
+    SAME("SELECT o.id, p.id FROM orders o JOIN only_public p ON p.id > o.id WHERE o.id IN (SELECT up FROM orders)", "2,10");
+    SAME("SELECT id FROM public.orders", "1");
+    f.ok("UPDATE orders SET up = 3 WHERE orders.id = 2");
+    f.ok("CREATE VIEW v AS SELECT id FROM orders");
+    f.ok("PREPARE p AS SELECT COUNT(*) FROM orders WHERE id = $1");
+    SAME("EXECUTE p (2)", "1");
+    // The name of a CTE stays a CTE, but not inside its own query.
+    SAME("WITH orders AS (SELECT id + 100 AS id FROM orders) SELECT id FROM orders ORDER BY id", "102;103");
+    SAME("SELECT COUNT(*) FROM orders WHERE 'from orders' <> ''", "2");
+    f.refused("SELECT * FROM nothing");
+    // A transaction sees its own tables.
+    f.ok("BEGIN");
+    f.ok("CREATE TABLE fresh (id BIGINT)");
+    f.ok("INSERT INTO fresh VALUES (5)");
+    f.ok("COMMIT");
+    f.ok("SET SESSION search_path = \"Odd \"\"one\", missing");
+    SAME("SHOW search_path", "\"Odd \"\"one\", missing");
+    f.ok("CREATE TABLE t (id BIGINT)");
+    f.ok("RESET search_path");
+    SAME("SELECT id FROM sales.fresh", "5");
+    SAME("SELECT COUNT(*) FROM \"Odd \"\"one\".t", "0");
+    SAME("SELECT id FROM orders", "1");
+    SAME("SELECT id FROM sales.v ORDER BY id", "2;3"); // The view keeps the table it was made for.
+    SAME("EXECUTE p (2)", "0");
+    f.ok("SET search_path TO missing");
+    f.refused("CREATE TABLE nowhere (id BIGINT)");
+    f.ok("SET search_path TO DEFAULT");
+    f.ok("CREATE TABLE somewhere (id BIGINT)");
+    f.refused("SET other TO 1");
+
+    // It gives no rights.
+    SqlSession user;
+    sql::QueryResult result;
+    CHECK(f.db.execute_sql(f.admin, "CREATE USER reader", result, "ReaderPass-2026!").ok());
+    CHECK(f.db.authenticate("reader", "ReaderPass-2026!", user).ok());
+    CHECK(f.db.execute_sql(user, "SET search_path TO sales", result).ok());
+    CHECK(f.db.execute_sql(user, "SELECT id FROM orders", result).code == UGARIT_ERR_PERMISSION_DENIED);
+    f.ok("CREATE ROLE readers");
+    f.ok("GRANT SELECT ON sales.orders TO readers");
+    f.ok("GRANT readers TO reader");
+    CHECK(f.db.execute_sql(user, "SELECT id FROM orders", result).ok() && result.rows.size() == 2U);
+    SAME("SELECT id FROM orders", "1"); // Another session has its own path.
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    return run_case(argc, argv, {{"distinct_order", distinct_order},
+                                 {"insert_calculations", insert_calculations},
+                                 {"binary_values", binary_values},
+                                 {"copy_to_client", copy_to_client},
+                                 {"drop_cascade", drop_cascade},
+                                 {"union_and_division", union_and_division},
+                                 {"search_path", search_path},
+                                 {"deep_cascades", deep_cascades}});
+}

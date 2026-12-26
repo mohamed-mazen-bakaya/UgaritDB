@@ -90,7 +90,8 @@ bool decode_row_value(const Bytes &bytes, std::size_t &pos, const ColumnDef &col
         out = std::bit_cast<double>(raw);
         return true;
     }
-    case ColumnType::TEXT: {
+    case ColumnType::TEXT:
+    case ColumnType::BLOB: {
         if (bytes.size() - pos < 8U) return false;
         std::uint64_t len = 0;
         for (unsigned s = 0; s < 64; s += 8) len |= static_cast<std::uint64_t>(bytes[pos++]) << s;
@@ -99,8 +100,6 @@ bool decode_row_value(const Bytes &bytes, std::size_t &pos, const ColumnDef &col
         pos += static_cast<std::size_t>(len);
         return true;
     }
-    case ColumnType::BLOB:
-        return false;
     }
     return false;
 }
@@ -193,13 +192,17 @@ std::string value_key(const Value &v) {
         return "I:" + framework::Catalog::encode_int64_ordered(*i);
     }
     if (const auto *d = std::get_if<double>(&v)) {
+        // 5 and 5.0 are equal, so they are one group and one row of UNION.
+        if (std::fabs(*d) <= 9007199254740992.0 && *d == std::trunc(*d)) {
+            return "I:" + framework::Catalog::encode_int64_ordered(static_cast<std::int64_t>(*d));
+        }
         return "D:" + framework::Catalog::encode_double_ordered(*d == 0.0 ? 0.0 : *d);
     }
     if (const auto *b = std::get_if<bool>(&v)) {
         return std::string("B:") + (*b ? "1" : "0");
     }
     if (const auto *s = std::get_if<std::string>(&v)) {
-        return "S:" + *s;
+        return "S" + std::to_string(s->size()) + ":" + *s; // The size keeps texts of a row apart
     }
     return "N";
 }
@@ -364,7 +367,7 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
         if (std::holds_alternative<std::int64_t>(e->literal.value)) return ColumnType::INT64;
         if (std::holds_alternative<double>(e->literal.value)) return ColumnType::DOUBLE;
         if (std::holds_alternative<bool>(e->literal.value)) return ColumnType::BOOL;
-        return ColumnType::TEXT;
+        return e->literal.binary ? ColumnType::BLOB : ColumnType::TEXT;
     case Expr::Kind::ColumnRef: {
         std::size_t idx = 0;
         if (resolve_combined_column(cols, e->qualifier, e->column, idx).ok()) {
@@ -412,7 +415,8 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
         if (!e->args.empty()) return infer_expr_type(e->args[0].get(), cols);
         return ColumnType::INT64;
     case Expr::Kind::FuncCall:
-        if (e->func_name == "count" || e->func_name == "length" || e->func_name == "char_length" ||
+        if (e->func_name == "unhex") return ColumnType::BLOB;
+        if (e->func_name == "count" || e->func_name == "length" || e->func_name == "octet_length" || e->func_name == "char_length" ||
             e->func_name == "instr" || e->func_name == "strpos" || e->func_name == "ascii" ||
             e->func_name == "sign" || e->func_name == "unix_timestamp" || e->func_name == "epoch_seconds") {
             return ColumnType::INT64;
@@ -616,6 +620,23 @@ Status eval_builtin_scalar(QueryContext &qctx,
         if (args.size() != 1) return error(UGARIT_ERR_INVALID_ARG, "LENGTH requires 1 argument");
         if (is_null_val(args[0])) { out = std::monostate{}; return Status::Ok(); }
         out = text::length(to_sql_string(args[0]));
+        return Status::Ok();
+    }
+    if (fn == "octet_length" || fn == "hex" || fn == "unhex") {
+        if (args.size() != 1) return error(UGARIT_ERR_INVALID_ARG, fn + " requires 1 argument");
+        if (is_null_val(args[0])) { out = std::monostate{}; return Status::Ok(); }
+        const auto bytes = to_sql_string(args[0]);
+        std::string result;
+        if (fn == "octet_length") {
+            out = static_cast<std::int64_t>(bytes.size());
+        } else if (fn == "hex") {
+            if (bytes.size() > text::max_bytes / 2U) return text::too_long();
+            out = text::to_hex(bytes);
+        } else if (text::from_hex(bytes, result)) {
+            out = std::move(result);
+        } else {
+            return error(UGARIT_ERR_INVALID_ARG, "unhex needs pairs of hexadecimal digits");
+        }
         return Status::Ok();
     }
     if (fn == "upper" || fn == "ucase" || fn == "lower" || fn == "lcase") {
@@ -1556,9 +1577,14 @@ Status eval_expr(QueryContext &qctx,
         switch (expr.cast_type) {
         case ColumnType::INT64: { std::int64_t iv = 0; st = to_int64(v, iv); if (!st.ok()) return st; out = iv; return Status::Ok(); }
         case ColumnType::DOUBLE: { double dv = 0; st = to_double(v, dv); if (!st.ok()) return st; out = dv; return Status::Ok(); }
-        case ColumnType::TEXT: out = to_sql_string(v); return Status::Ok();
+        case ColumnType::TEXT: {
+            auto value = to_sql_string(v);
+            if (!text::valid_utf8(value)) return error(UGARIT_ERR_INVALID_ARG, "The binary value is not UTF-8 text. Use hex() to show it");
+            out = std::move(value);
+            return Status::Ok();
+        }
         case ColumnType::BOOL: { bool bv = false; st = to_bool(v, bv); if (!st.ok()) return st; out = bv; return Status::Ok(); }
-        case ColumnType::BLOB: return error(UGARIT_ERR_INVALID_ARG, "CAST to BLOB is unsupported");
+        case ColumnType::BLOB: out = to_sql_string(v); return Status::Ok();
         }
         return Status::Ok();
     }
@@ -2254,13 +2280,62 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
 // Cells one join or recursive CTE may hold.
 constexpr std::size_t max_intermediate_cells = 24000000U;
 
+// Whether two expressions of one query always have the same value.
+bool same_expression(const Expr &a, const Expr &b, const std::vector<CombinedCol> &cols) {
+    if (a.kind != b.kind) return false;
+    const auto same = [&](const std::shared_ptr<Expr> &x, const std::shared_ptr<Expr> &y) {
+        return x && y ? same_expression(*x, *y, cols) : !x && !y;
+    };
+    switch (a.kind) {
+    case Expr::Kind::Literal:
+        return a.literal.value == b.literal.value;
+    case Expr::Kind::ColumnRef: {
+        std::size_t x = 0, y = 0;
+        return resolve_combined_column(cols, a.qualifier, a.column, x).ok() &&
+               resolve_combined_column(cols, b.qualifier, b.column, y).ok() && x == y;
+    }
+    case Expr::Kind::Unary:
+        if (a.unary_op != b.unary_op) return false;
+        break;
+    case Expr::Kind::Binary:
+        if (a.binary_op != b.binary_op) return false;
+        break;
+    case Expr::Kind::Cast:
+        if (a.cast_type != b.cast_type) return false;
+        break;
+    case Expr::Kind::FuncCall:
+        if (a.func_name != b.func_name || a.distinct != b.distinct || a.star_arg != b.star_arg) return false;
+        break;
+    case Expr::Kind::Like:
+    case Expr::Kind::Between:
+    case Expr::Kind::InList:
+        if (a.negated != b.negated) return false;
+        break;
+    case Expr::Kind::Case:
+        if (a.when_clauses.size() != b.when_clauses.size()) return false;
+        for (std::size_t i = 0; i < a.when_clauses.size(); ++i) {
+            if (!same(a.when_clauses[i].when_expr, b.when_clauses[i].when_expr) ||
+                !same(a.when_clauses[i].then_expr, b.when_clauses[i].then_expr)) return false;
+        }
+        break;
+    default: // Subqueries and window functions
+        return false;
+    }
+    if (!same(a.lhs, b.lhs) || !same(a.rhs, b.rhs) || !same(a.third, b.third) || a.args.size() != b.args.size()) return false;
+    for (std::size_t i = 0; i < a.args.size(); ++i) {
+        if (!same(a.args[i], b.args[i])) return false;
+    }
+    return true;
+}
+
 Status execute_select_single(QueryContext &qctx,
                              const Select &select,
                              const EvalScope *outer,
                              std::size_t depth,
                              QueryResult &out,
                              bool *already_sorted = nullptr,
-                             std::vector<CombinedCol> *out_col_meta = nullptr) {
+                             std::vector<CombinedCol> *out_col_meta = nullptr,
+                             std::vector<sql::OrderByItem> *order_by = nullptr) {
     if (depth > 16U) return error(UGARIT_ERR_LIMIT_EXCEEDED, "Subquery recursion depth exceeded");
 
     // Materialize CTEs if present on this SELECT
@@ -3283,6 +3358,31 @@ Status execute_select_single(QueryContext &qctx,
         }
     }
 
+    if (select.distinct && order_by) {
+        // Only the selected values are left to sort by, so SELECT DISTINCT a AS b
+        // ... ORDER BY a means the first column. A name of the result comes first.
+        for (auto &key : *order_by) {
+            const auto named = [&](const OutItem &item) {
+                return key.expr->kind == Expr::Kind::ColumnRef && !key.expr->qualifier && item.name == key.expr->column.text;
+            };
+            if (std::any_of(out_items.begin(), out_items.end(), named)) continue;
+            for (std::size_t i = 0; i < out_items.size(); ++i) {
+                const auto &item = out_items[i];
+                std::size_t column = 0;
+                const bool same = item.is_star_col
+                    ? key.expr->kind == Expr::Kind::ColumnRef &&
+                          resolve_combined_column(combined_cols, key.expr->qualifier, key.expr->column, column).ok() &&
+                          column == item.star_col_idx
+                    : same_expression(*key.expr, *item.expr, combined_cols);
+                if (!same) continue;
+                auto ordinal = std::make_shared<Expr>();
+                ordinal->offset = key.expr->offset;
+                ordinal->literal.value = static_cast<std::int64_t>(i + 1U);
+                key.expr = std::move(ordinal);
+                break;
+            }
+        }
+    }
     if (select.distinct) {
         std::unordered_set<std::string> seen;
         std::vector<std::vector<Value>> dedup;
@@ -3315,7 +3415,9 @@ Status execute_select_internal(QueryContext &qctx,
     QueryResult base_res;
     bool already_sorted = false;
     std::vector<CombinedCol> base_col_meta;
-    auto status = execute_select_single(qctx, select, outer, depth, base_res, &already_sorted, &base_col_meta);
+    auto order_by = select.order_by;
+    auto status = execute_select_single(qctx, select, outer, depth, base_res, &already_sorted, &base_col_meta,
+                                        select.unions.empty() ? &order_by : nullptr);
     if (!status.ok()) return status;
 
     if (!select.unions.empty()) {
@@ -3333,6 +3435,20 @@ Status execute_select_internal(QueryContext &qctx,
                 auto &ext = base_col_meta[i].ext_def;
                 if (ext.logical_type != rhs_meta[i].ext_def.logical_type) ext = {};
                 else ext.scale = std::max(ext.scale, rhs_meta[i].ext_def.scale);
+            }
+            for (std::size_t i = 0; i < base_res.columns.size(); ++i) {
+                auto &type = base_res.columns[i].type;
+                const auto other = rhs_res.columns[i].type;
+                if (!((type == ColumnType::INT64 && other == ColumnType::DOUBLE) ||
+                      (type == ColumnType::DOUBLE && other == ColumnType::INT64))) continue;
+                for (auto *rows : {&base_res.rows, &rhs_res.rows}) {
+                    for (auto &row : *rows) {
+                        if (const auto *whole = std::get_if<std::int64_t>(&row[i])) row[i] = static_cast<double>(*whole);
+                    }
+                }
+                if (type == ColumnType::INT64) deduplicated = false;
+                type = ColumnType::DOUBLE;
+                if (i < base_col_meta.size()) base_col_meta[i].def.type = ColumnType::DOUBLE;
             }
             if (u.all) {
                 for (auto &r : rhs_res.rows) base_res.rows.push_back(std::move(r));
@@ -3366,7 +3482,7 @@ Status execute_select_internal(QueryContext &qctx,
         }
     }
 
-    if (!select.order_by.empty() && !already_sorted) {
+    if (!order_by.empty() && !already_sorted) {
         std::vector<CombinedCol> out_cols;
         if (select.unions.empty() && base_col_meta.size() == base_res.columns.size()) {
             out_cols = std::move(base_col_meta);
@@ -3380,7 +3496,7 @@ Status execute_select_internal(QueryContext &qctx,
         std::vector<std::vector<Value>> sort_keys(base_res.rows.size());
         for (std::size_t ri = 0; ri < base_res.rows.size(); ++ri) {
             EvalScope sc{&out_cols, &base_res.rows[ri], outer, nullptr, nullptr};
-            for (const auto &ob : select.order_by) {
+            for (const auto &ob : order_by) {
                 Value kv;
                 if (ob.expr->kind == Expr::Kind::Literal &&
                     std::holds_alternative<std::int64_t>(ob.expr->literal.value)) {
@@ -3400,18 +3516,18 @@ Status execute_select_internal(QueryContext &qctx,
         std::vector<std::size_t> perm(base_res.rows.size());
         for (std::size_t i = 0; i < perm.size(); ++i) perm[i] = i;
         std::stable_sort(perm.begin(), perm.end(), [&](std::size_t a, std::size_t b) {
-            for (std::size_t k = 0; k < select.order_by.size(); ++k) {
+            for (std::size_t k = 0; k < order_by.size(); ++k) {
                 const auto &va = sort_keys[a][k];
                 const auto &vb = sort_keys[b][k];
                 const bool na = is_null_val(va);
                 const bool nb = is_null_val(vb);
                 if (na != nb) {
-                    const bool nf = select.order_by[k].nulls_first.value_or(select.order_by[k].desc);
+                    const bool nf = order_by[k].nulls_first.value_or(order_by[k].desc);
                     return nf ? na : nb;
                 }
                 if (na && nb) continue;
                 const int cmp = compare_values_order(va, vb);
-                if (cmp != 0) return select.order_by[k].desc ? (cmp > 0) : (cmp < 0);
+                if (cmp != 0) return order_by[k].desc ? (cmp > 0) : (cmp < 0);
             }
             return false;
         });
@@ -3644,12 +3760,11 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
             if (const auto *iv = std::get_if<std::int64_t>(&v)) { out_val = static_cast<double>(*iv); return Status::Ok(); }
             break;
         case ColumnType::TEXT:
+        case ColumnType::BLOB:
             if (const auto *sv = std::get_if<std::string>(&v)) { out_val = *sv; return Status::Ok(); }
             break;
         case ColumnType::BOOL:
             if (const auto *bv = std::get_if<bool>(&v)) { out_val = *bv; return Status::Ok(); }
-            break;
-        case ColumnType::BLOB:
             break;
         }
         return error(UGARIT_ERR_INVALID_ARG, "Expression type does not match column " + col.name);
@@ -3856,6 +3971,12 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
 
     std::size_t affected = 0;
     const auto apply = [&](std::span<Change> group) -> Status {
+        if (!is_update && !referenced.empty()) {
+            // An earlier row of this statement may have deleted this one by CASCADE.
+            bool found = false;
+            auto st = row_exists_locked(tx, table, group.front().rid, columnar, found);
+            if (!st.ok() || !found) return st;
+        }
         for (auto &change : group) {
             Status st = Status::Ok();
             if (is_update) {

@@ -290,6 +290,14 @@ if(UGARIT_BUILD_TESTS)
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
         set_tests_properties(dbtest_${_case} PROPERTIES TIMEOUT 300)
     endforeach()
+    add_executable(cancel_client tests/cancel_client.cpp)
+    set_target_properties(cancel_client PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_link_libraries(cancel_client PRIVATE ugarit::client Threads::Threads)
+    target_compile_options(cancel_client PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME audit_server_cancel
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py cancel
+                $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:cancel_client>)
+    set_tests_properties(audit_server_cancel PROPERTIES TIMEOUT 300 RUN_SERIAL ON)
     foreach(_case IN ITEMS quick_replies idle_connections statement_limits create_users edition_limit_${UGARIT_EDITION})
         add_test(NAME audit_server_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
@@ -430,7 +438,8 @@ if(UGARIT_BUILD_TESTS)
         savepoints catalog_visibility verifier_users)
     set(audit_limits_cases text_size statement_time statement_memory unicode_text self_joins)
     set(audit_log_cases checkpoint_by_size checkpoint_by_time log_limit idle_proof)
-    set(UGARIT_AUDIT_TESTS critical data access limits log)
+    set(audit_sql_cases distinct_order insert_calculations binary_values copy_to_client drop_cascade union_and_division search_path deep_cascades)
+    set(UGARIT_AUDIT_TESTS critical data access limits log sql)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

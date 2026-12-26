@@ -323,6 +323,7 @@ private:
     framework::Status execute_copy_locked(framework::MvccTransaction &tx,
                                           const sql::CopyTable &copy,
                                           sql::QueryResult &out,
+                                          std::size_t result_budget,
                                           std::string_view caller_user,
                                           bool caller_is_admin);
     framework::Status fire_triggers_locked(framework::MvccTransaction &tx,
@@ -343,7 +344,13 @@ private:
     framework::Status check_foreign_keys_locked(framework::MvccTransaction &tx,
                                                 const framework::TableSchema &table,
                                                 const std::vector<sql::Value> &row);
-    // new_row is null for DELETE.
+    framework::Status row_exists_locked(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                        std::string_view rid, bool columnar, bool &found) const;
+    framework::Status find_rows_locked(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                       bool columnar, const std::vector<std::size_t> &columns,
+                                       const std::vector<sql::Value> &values,
+                                       std::vector<std::pair<std::string, std::vector<sql::Value>>> &out) const;
+    // new_row is null for DELETE. ON DELETE CASCADE deletes the dependent rows.
     framework::Status enforce_parent_fk_locked(framework::MvccTransaction &tx,
                                                const framework::TableSchema &parent,
                                                std::string_view parent_rid,
@@ -378,6 +385,9 @@ private:
     framework::Status stage_create_partition(framework::MvccTransaction &tx, const sql::CreatePartition &part);
     framework::Status stage_analyze_table(framework::MvccTransaction &tx, const sql::AnalyzeTable &analyze);
     static framework::Status require_schema(framework::MvccStore &store, framework::MvccTransaction &tx, std::string_view name);
+    framework::Status apply_search_path_locked(const framework::MvccTransaction &tx, const std::vector<std::string> &path,
+                                               std::string_view input, sql::Statement &statement,
+                                               std::string &rewritten) const;
     framework::Status stage_create_schema(framework::MvccTransaction &tx, const sql::CreateSchema &schema, std::string_view owner);
     framework::Status stage_drop_schema(framework::MvccTransaction &tx, const sql::DropSchema &schema);
     framework::Status stage_create_sequence(framework::MvccTransaction &tx, const sql::CreateSequence &seq);

@@ -21,6 +21,7 @@
 #include "ugarit/framework/wire_frame.h"
 
 #include "scram_verifier.hpp"
+#include "wire_messages.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -30,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstring>
@@ -122,7 +124,7 @@ private:
 
 bool wait_for_socket(NativeSocket sock, bool write, Clock::time_point deadline) noexcept {
     while (Clock::now() < deadline) {
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
         if (remaining.count() <= 0) return false;
 #ifdef _WIN32
         fd_set fds;
@@ -240,6 +242,26 @@ struct ugarit_client {
     std::uint32_t last_detail = 0;
     std::string last_message;
 
+    enum class Statement : std::uint8_t { None, Running, Cancel, CancelSent };
+    std::atomic<Statement> statement{Statement::None};
+
+    // Waits for the socket. While a statement runs, this thread also sends the
+    // cancel that another thread asks for, because TLS allows only one of them.
+    bool wait(bool write, Clock::time_point deadline) {
+        constexpr auto slice = std::chrono::milliseconds(50);
+        while (Clock::now() < deadline) {
+            auto expected = Statement::Cancel;
+            if (!write && statement.compare_exchange_strong(expected, Statement::CancelSent) &&
+                !send_frame(ugarit::dbms::wire_cancel, {})) {
+                return false;
+            }
+            const auto until = std::min(deadline, Clock::now() + slice);
+            if (wait_for_socket(sock.get(), write, until)) return true;
+            if (Clock::now() < until) return false; // Not a timeout
+        }
+        return false;
+    }
+
     void set_error(ugarit_status_t st, std::uint32_t detail, std::string msg) {
         last_status = st;
         last_detail = detail;
@@ -253,7 +275,7 @@ struct ugarit_client {
             if (rc == 1) return true;
             const int err = SSL_get_error(tls.get(), rc);
             if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return false;
-            if (!wait_for_socket(sock.get(), err == SSL_ERROR_WANT_WRITE, deadline)) return false;
+            if (!wait(err == SSL_ERROR_WANT_WRITE, deadline)) return false;
         }
         return false;
     }
@@ -714,6 +736,11 @@ ugarit_status_t ugarit_client_execute(
             client->set_error(UGARIT_ERR_LIMIT_EXCEEDED, 0, "SQL payload exceeds max_frame_payload_bytes");
             return UGARIT_ERR_LIMIT_EXCEEDED;
         }
+        struct Running {
+            std::atomic<ugarit_client::Statement> &statement;
+            ~Running() { statement = ugarit_client::Statement::None; }
+        } const running{client->statement};
+        client->statement = ugarit_client::Statement::Running;
         if (!client->send_text(UGARIT_WIRE_MSG_QUERY, std::string_view(sql, len))) {
             client->broken = true;
             client->set_error(UGARIT_ERR_TLS, 0, "Failed to send SQL query frame");
@@ -762,6 +789,13 @@ ugarit_status_t ugarit_client_execute(
         client->set_error(UGARIT_ERR_IO, 0, "Unexpected client error");
         return UGARIT_ERR_IO;
     }
+}
+
+ugarit_status_t ugarit_client_cancel(ugarit_client_t *client) {
+    if (!client) return UGARIT_ERR_INVALID_ARG;
+    auto expected = ugarit_client::Statement::Running;
+    (void)client->statement.compare_exchange_strong(expected, ugarit_client::Statement::Cancel);
+    return UGARIT_OK;
 }
 
 ugarit_status_t ugarit_client_create_user(

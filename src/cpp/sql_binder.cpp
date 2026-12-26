@@ -58,13 +58,14 @@ Status bind_literal(const ColumnDef &column, Literal &literal, bool writing) {
         if (std::holds_alternative<double>(value)) return Status::Ok();
         break;
     case ColumnType::TEXT:
+        if (std::holds_alternative<std::string>(value) && !literal.binary) return Status::Ok();
+        break;
+    case ColumnType::BLOB: // A text gives its UTF-8 bytes
         if (std::holds_alternative<std::string>(value)) return Status::Ok();
         break;
     case ColumnType::BOOL:
         if (std::holds_alternative<bool>(value)) return Status::Ok();
         break;
-    case ColumnType::BLOB:
-        break; // This grammar has no binary literal.
     }
     return at(literal.offset, "Literal type does not match column " + column.name);
 }
@@ -476,7 +477,7 @@ Status bind_expr_node(const Expr &expr,
         if (std::holds_alternative<std::int64_t>(expr.literal.value)) out_type = ColumnType::INT64;
         else if (std::holds_alternative<double>(expr.literal.value)) out_type = ColumnType::DOUBLE;
         else if (std::holds_alternative<bool>(expr.literal.value)) out_type = ColumnType::BOOL;
-        else out_type = ColumnType::TEXT;
+        else out_type = expr.literal.binary ? ColumnType::BLOB : ColumnType::TEXT;
         return Status::Ok();
 
     case Expr::Kind::ColumnRef: {
@@ -533,7 +534,8 @@ Status bind_expr_node(const Expr &expr,
         case BinaryOp::Mul:
         case BinaryOp::Div:
         case BinaryOp::Mod:
-            out_type = (lt == ColumnType::DOUBLE || rt == ColumnType::DOUBLE || expr.binary_op == BinaryOp::Div)
+            out_type = (lt == ColumnType::DOUBLE || rt == ColumnType::DOUBLE ||
+                        (expr.binary_op == BinaryOp::Div && (lt != ColumnType::INT64 || rt != ColumnType::INT64)))
                            ? ColumnType::DOUBLE
                            : ColumnType::INT64;
             break;
@@ -673,11 +675,13 @@ Status bind_expr_node(const Expr &expr,
         if (fn == "count" || fn == "row_number" || fn == "rank" || fn == "dense_rank" ||
             fn == "length" || fn == "char_length" || fn == "ascii" || fn == "strpos" ||
             fn == "instr" || fn == "epoch_seconds" || fn == "unix_timestamp" ||
-            fn == "nextval" || fn == "currval" || fn == "json_array_length") {
+            fn == "octet_length" || fn == "nextval" || fn == "currval" || fn == "json_array_length") {
             out_type = ColumnType::INT64;
         } else if (fn == "avg" || fn == "sqrt" || fn == "pow" || fn == "power" || fn == "exp" ||
                    fn == "ln" || fn == "log" || fn == "log10" || fn == "pi") {
             out_type = ColumnType::DOUBLE;
+        } else if (fn == "unhex") {
+            out_type = ColumnType::BLOB;
         } else if (fn == "json_valid") {
             out_type = ColumnType::BOOL;
         } else {
@@ -705,11 +709,11 @@ bool is_builtin_scalar_function(std::string_view fn) {
     static const std::unordered_set<std::string_view> kScalarFns{
         "abs", "ascii", "ceil", "ceiling", "char_length", "chr", "coalesce", "concat", "concat_ws",
         "current_date", "current_timestamp", "current_user", "currval", "epoch_seconds", "exp",
-        "floor", "greatest", "ifnull", "instr", "json_array_length", "json_extract", "json_keys",
+        "floor", "greatest", "hex", "ifnull", "instr", "json_array_length", "json_extract", "json_keys",
         "json_type", "json_valid", "lcase", "least", "left", "length", "ln", "log", "log10",
-        "lower", "lpad", "ltrim", "mod", "nextval", "now", "nullif", "nvl", "pi", "pow", "power",
+        "lower", "lpad", "ltrim", "mod", "nextval", "now", "nullif", "nvl", "octet_length", "pi", "pow", "power",
         "repeat", "replace", "reverse", "right", "round", "rpad", "rtrim", "sign", "sqrt",
-        "strpos", "substr", "substring", "trim", "trunc", "truncate", "ucase", "unix_timestamp",
+        "strpos", "substr", "substring", "trim", "trunc", "truncate", "ucase", "unhex", "unix_timestamp",
         "upper", "version"
     };
     return kScalarFns.contains(lower_fn(fn));

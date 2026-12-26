@@ -44,6 +44,49 @@ inline std::int64_t length(std::string_view s) {
     return count;
 }
 
+inline bool valid_utf8(std::string_view s) {
+    for (std::size_t pos = 0; pos < s.size();) {
+        const auto size = char_size(s, pos);
+        if (size == 1U && static_cast<unsigned char>(s[pos]) >= 0x80U) return false;
+        pos += size;
+    }
+    return true;
+}
+
+inline std::string to_hex(std::string_view bytes) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2U);
+    for (const char c : bytes) {
+        const auto byte = static_cast<unsigned char>(c);
+        out.push_back(digits[byte >> 4U]);
+        out.push_back(digits[byte & 15U]);
+    }
+    return out;
+}
+
+inline bool from_hex(std::string_view hex, std::string &out) {
+    if (hex.size() % 2U != 0U) return false;
+    std::string bytes;
+    bytes.reserve(hex.size() / 2U);
+    unsigned byte = 0;
+    for (std::size_t i = 0; i < hex.size(); ++i) {
+        const char c = hex[i];
+        unsigned digit = 0;
+        if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a') + 10U;
+        else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A') + 10U;
+        else return false;
+        byte = (byte << 4U) | digit;
+        if (i % 2U == 1U) {
+            bytes.push_back(static_cast<char>(byte));
+            byte = 0;
+        }
+    }
+    out = std::move(bytes);
+    return true;
+}
+
 // The byte at which the character with this index starts, or the end of s.
 inline std::size_t offset(std::string_view s, std::int64_t index) {
     std::size_t pos = 0;
@@ -92,7 +135,7 @@ inline std::size_t find(std::string_view s, std::string_view needle, std::size_t
         ++pos;
         if ((compared += needle.size()) > max_bytes) {
             compared = 0;
-            if (statement_limits.out_of_time()) break;
+            if (statement_limits.must_stop()) break;
         }
     }
     return std::string_view::npos;
@@ -216,7 +259,7 @@ inline bool like(std::string_view s, std::string_view pattern) {
     std::size_t star = std::string_view::npos;
     std::size_t star_si = 0;
     for (std::uint32_t steps = 1; si < s.size(); ++steps) {
-        if ((steps & 0xFFFFFU) == 0U && statement_limits.out_of_time()) return false;
+        if ((steps & 0xFFFFFU) == 0U && statement_limits.must_stop()) return false;
         if (pi < pattern.size() && pattern[pi] == '%') {
             star = pi++;
             star_si = si;

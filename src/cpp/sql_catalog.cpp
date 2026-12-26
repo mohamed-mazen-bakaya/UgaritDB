@@ -324,8 +324,12 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
         std::vector<sql::ForeignKeyDef> resolved_fks = create->foreign_keys;
         for (auto &fk : resolved_fks) {
             framework::TableSchema ref_schema;
-            auto st = catalog.get_table(tx, fk.ref_table, &ref_schema);
+            auto st = Status::Ok();
+            const bool to_itself = fk.ref_table == create->table.text; // It does not exist yet.
+            if (to_itself) ref_schema.columns = create->columns;
+            else st = catalog.get_table(tx, fk.ref_table, &ref_schema);
             if (!st.ok()) return st;
+            if (fk.ref_columns.empty() && to_itself) fk.ref_columns = create->composite_pk;
             if (fk.ref_columns.empty()) {
                 for (const auto &rc : ref_schema.columns) {
                     if (rc.primary_key) fk.ref_columns.push_back(rc.name);
@@ -439,7 +443,8 @@ bool decode_alter_row(const std::vector<std::uint8_t> &bytes,
             cells[i] = std::bit_cast<double>(raw);
             break;
         }
-        case ColumnType::TEXT: {
+        case ColumnType::TEXT:
+        case ColumnType::BLOB: {
             if (bytes.size() - pos < 8U) return false;
             std::uint64_t len = 0;
             for (unsigned s = 0; s < 64; s += 8) len |= static_cast<std::uint64_t>(bytes[pos++]) << s;
@@ -448,8 +453,6 @@ bool decode_alter_row(const std::vector<std::uint8_t> &bytes,
             pos += static_cast<std::size_t>(len);
             break;
         }
-        case ColumnType::BLOB:
-            return false;
         }
     }
     return pos == bytes.size();

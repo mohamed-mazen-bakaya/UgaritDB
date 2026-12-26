@@ -13,7 +13,7 @@
     } while (0)
 
 int main(void) {
-    CHECK(ugarit_client_abi_version() == ((1U << 16U) | (1U << 8U) | 0U));
+    CHECK(ugarit_client_abi_version() == ((1U << 16U) | (2U << 8U) | 0U));
     CHECK(UGARIT_COL_INT64 == 1);
     CHECK(UGARIT_COL_DOUBLE == 2);
     CHECK(UGARIT_COL_TEXT == 3);

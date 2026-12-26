@@ -4,6 +4,7 @@
 // triggers run on the same thread, so the SQL inside them sees it too.
 
 #include "ugarit/framework/status.hpp"
+#include "ugarit/libugarit.h"
 
 #include <chrono>
 #include <cstdint>
@@ -46,6 +47,25 @@ private:
     StatementContext previous_;
 };
 
+// Asks whether the client of this thread wants its statement to stop. Set by the
+// server while it runs a statement.
+struct CancelRequest {
+    virtual ~CancelRequest() = default;
+    [[nodiscard]] virtual bool cancelled() = 0;
+};
+
+inline thread_local CancelRequest *cancel_request = nullptr;
+
+class CancelRequestScope {
+public:
+    explicit CancelRequestScope(CancelRequest &request) { cancel_request = &request; }
+    ~CancelRequestScope() { cancel_request = nullptr; }
+    CancelRequestScope(const CancelRequestScope &) = delete;
+    CancelRequestScope &operator=(const CancelRequestScope &) = delete;
+};
+
+inline constexpr auto cancelled_detail = static_cast<framework::StatusDetail>(UGARIT_DETAIL_CANCELLED);
+
 // Time and memory that the statement of this thread may still use. Work without
 // a statement, such as maintenance, has no limits.
 struct StatementLimits {
@@ -60,12 +80,18 @@ struct StatementLimits {
         return deadline != Clock::time_point::max() && Clock::now() >= deadline;
     }
 
+    [[nodiscard]] static bool cancelled() { return cancel_request && cancel_request->cancelled(); }
+    [[nodiscard]] bool must_stop() const { return out_of_time() || cancelled(); }
+
     // Reads the clock on every 256th call only.
     [[nodiscard]] framework::Status check() {
         return (++checks & 255U) == 0U ? check_now() : framework::Status::Ok();
     }
 
     [[nodiscard]] framework::Status check_now() const {
+        if (cancelled()) {
+            return framework::Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, cancelled_detail, "Statement cancelled");
+        }
         if (!out_of_time()) return framework::Status::Ok();
         return framework::Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, framework::StatusDetail::NONE,
                                         "Statement stopped at its time limit");

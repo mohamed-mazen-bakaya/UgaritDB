@@ -127,6 +127,12 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
         sql_meta::TableExtendedMeta ext;
         status = sql_meta::decode_table_meta(m.value, ext);
         if (!status.ok()) return status;
+        if (drop.cascade) { // The other table stays, without its foreign key
+            if (std::erase_if(ext.foreign_keys, [&](const auto &fk) { return fk.ref_table == drop.table.text; }) == 0U) continue;
+            status = sql_meta::save_table_meta(*store_, tx, m.key.substr(std::string_view("__sys/table_meta/").size()), ext);
+            if (!status.ok()) return status;
+            continue;
+        }
         for (const auto &fk : ext.foreign_keys) {
             if (fk.ref_table == drop.table.text) {
                 return Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE,

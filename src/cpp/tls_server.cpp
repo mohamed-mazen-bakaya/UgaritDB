@@ -24,6 +24,8 @@
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/wire_frame.h"
+#include "statement_context.hpp"
+#include "wire_messages.hpp"
 
 #include <openssl/err.h>
 #include <openssl/pem.h>
@@ -262,7 +264,7 @@ int select_protocol(SSL *, const unsigned char **selected, unsigned char *select
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
-class TlsStream {
+class TlsStream : public CancelRequest {
 public:
     TlsStream(SSL *tls, NativeSocket socket, std::stop_token stop, const TlsServerConfig &config)
         : tls_(tls), socket_(socket), stop_(stop), config_(config),
@@ -289,11 +291,16 @@ public:
         std::array<std::uint8_t, UGARIT_WIRE_HEADER_BYTES> buffer{};
         frame_status = UGARIT_OK;
         // An idle client may wait longer than a peer partway through a frame.
+        // The header may have come while the last statement ran.
         auto header = std::span(buffer);
-        if (!read(header.first(1), std::min({expires_, auth_deadline_, Clock::now() + config_.idle_timeout})))
-            return false;
+        std::copy_n(early_.begin(), early_size_, header.begin());
+        if (early_size_ == 0U) {
+            if (!read(header.first(1), std::min({expires_, auth_deadline_, Clock::now() + config_.idle_timeout})))
+                return false;
+            early_size_ = 1U;
+        }
         const auto until = deadline();
-        if (!read(header.subspan(1), until)) return false;
+        if (!read(header.subspan(std::exchange(early_size_, 0U)), until)) return false;
         frame_status = ugarit_wire_decode_header(buffer.data(), &frame.header);
         if (frame_status == UGARIT_OK && frame.header.version_flags != wire_version)
             frame_status = UGARIT_ERR_INVALID_ARG;
@@ -331,6 +338,39 @@ public:
     }
 
     bool stopped() const { return stop_.stop_requested(); }
+
+    void begin_statement() { cancelled_ = false; }
+
+    // Looks for a cancel message, and also stops the statement of a client that
+    // has gone or of a server that stops. Runs on the thread of the statement.
+    bool cancelled() override {
+        if (cancelled_ || stopped()) return true;
+        const auto now = Clock::now();
+        if (now < next_look_) return false;
+        next_look_ = now + std::chrono::milliseconds(20);
+        while (early_size_ < early_.size()) {
+            ERR_clear_error();
+            std::size_t count = 0;
+            const int result = SSL_read_ex(tls_, early_.data() + early_size_, early_.size() - early_size_, &count);
+            if (result != 1) {
+                const int ssl_error = SSL_get_error(tls_, result);
+                cancelled_ = ssl_error != SSL_ERROR_WANT_READ && ssl_error != SSL_ERROR_WANT_WRITE;
+                return cancelled_;
+            }
+            early_size_ += count;
+        }
+        ugarit_wire_header_t header{};
+        if (ugarit_wire_decode_header(early_.data(), &header) == UGARIT_OK && header.version_flags == wire_version &&
+            is_cancel(header)) {
+            early_size_ = 0U;
+            cancelled_ = true;
+        }
+        return cancelled_; // Another message waits for its turn.
+    }
+
+    static bool is_cancel(const ugarit_wire_header_t &header) {
+        return header.msg_type == wire_cancel && header.payload_len == 0U;
+    }
 
 private:
     static constexpr std::size_t first_record = 16384U;
@@ -374,6 +414,10 @@ private:
     const TlsServerConfig &config_;
     Clock::time_point auth_deadline_ = Clock::time_point::max();
     Clock::time_point expires_;
+    std::array<std::uint8_t, UGARIT_WIRE_HEADER_BYTES> early_{};
+    std::size_t early_size_ = 0U;
+    Clock::time_point next_look_{};
+    bool cancelled_ = false;
 };
 
 class ResultPacket {
@@ -829,12 +873,17 @@ private:
                     (void)send_error(stream, error(UGARIT_ERR_LIMIT_EXCEEDED, "Frame exceeds configured maximum"));
                 return;
             }
+            if (TlsStream::is_cancel(frame.header)) continue; // Its statement has ended.
             if (frame.header.msg_type != UGARIT_WIRE_MSG_QUERY) {
                 (void)send_error(stream, error(UGARIT_ERR_INVALID_ARG, "SQL query frame required"));
                 return;
             }
             sql::QueryResult result;
-            status = db.execute_sql_bounded(session, string_view_of(frame.payload), result, {}, config_.max_frame_payload_bytes);
+            {
+                stream.begin_statement();
+                const CancelRequestScope cancel(stream);
+                status = db.execute_sql_bounded(session, string_view_of(frame.payload), result, {}, config_.max_frame_payload_bytes);
+            }
             if (!status.ok()) {
                 if (!send_error(stream, status)) return;
                 continue;

@@ -1,6 +1,8 @@
 #include "ugarit/libugarit.h"
 #include "ugarit/framework/crypto_openssl.h"
 
+#include <atomic>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -46,6 +48,7 @@ int usage() {
         << "  --sql <stmt>        Execute one SQL statement and exit (otherwise read lines from stdin)\n"
         << "  --create-user <name> [--admin]  Create a database user, or an administrator, and exit\n"
         << "  --change-password <name>        Give a database user a new password and exit\n"
+        << "Ctrl+C stops the running statement.\n"
         << "The password of the new user is the next line of stdin, or env UGARIT_NEW_PASSWORD.\n";
     return 2;
 }
@@ -85,7 +88,16 @@ void print_result(const ugarit_result_t *res) {
                 const char *txt = nullptr;
                 std::size_t len = 0;
                 (void)ugarit_result_get_text(res, r, c, &txt, &len);
-                std::cout.write(txt, static_cast<std::streamsize>(len));
+                if (ugarit_result_column_type(res, c) == UGARIT_COL_BLOB) {
+                    constexpr char digits[] = "0123456789abcdef";
+                    std::cout << "\\x";
+                    for (std::size_t i = 0; i < len; ++i) {
+                        const auto byte = static_cast<unsigned char>(txt[i]);
+                        std::cout << digits[byte >> 4U] << digits[byte & 15U];
+                    }
+                } else {
+                    std::cout.write(txt, static_cast<std::streamsize>(len));
+                }
             }
         }
         std::cout << '\n';
@@ -107,9 +119,22 @@ bool read_line(std::string &out) {
     return true;
 }
 
+// Ctrl+C stops the running statement. Without one it ends the program.
+std::atomic<ugarit_client_t *> running{nullptr};
+
+extern "C" void interrupted(int) {
+    ugarit_client_t *client = running;
+    if (!client) std::_Exit(130);
+    (void)ugarit_client_cancel(client);
+    (void)std::signal(SIGINT, interrupted); // Windows forgets it
+}
+
 bool execute_one(ugarit_client_t *client, const std::string &sql) {
     ugarit_result_t *res = nullptr;
-    if (!report(client, ugarit_client_execute(client, sql.data(), sql.size(), &res))) return false;
+    running = client;
+    const auto status = ugarit_client_execute(client, sql.data(), sql.size(), &res);
+    running = nullptr;
+    if (!report(client, status)) return false;
     print_result(res);
     ugarit_result_free(res);
     return true;
@@ -215,6 +240,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    (void)std::signal(SIGINT, interrupted);
     bool ok = true;
     if (sets_password) {
         ok = report(client, create_user.empty()

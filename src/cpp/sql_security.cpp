@@ -3,6 +3,7 @@
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "recursion_guard.hpp"
+#include "text_functions.hpp"
 #include "sql_access.hpp"
 #include "sql_table_meta.hpp"
 #include "scram_verifier.hpp"
@@ -449,10 +450,16 @@ bool reads_only(const sql::Statement &statement) {
            std::holds_alternative<sql::TxControl>(statement);
 }
 
+// COPY ... TO STDOUT reads tables like a SELECT. The other forms reach files.
+const sql::Select *copied_to_client(const sql::Statement &statement) {
+    const auto *copy = std::get_if<sql::CopyTable>(&statement);
+    return copy && !copy->from_file && copy->path.empty() ? copy->query.get() : nullptr;
+}
+
 bool is_data_statement(const sql::Statement &statement) {
     return std::holds_alternative<sql::Select>(statement) || std::holds_alternative<sql::Explain>(statement) ||
            std::holds_alternative<sql::Insert>(statement) || std::holds_alternative<sql::Update>(statement) ||
-           std::holds_alternative<sql::Delete>(statement);
+           std::holds_alternative<sql::Delete>(statement) || copied_to_client(statement) != nullptr;
 }
 
 // Lists every table and column that a statement can reach, by the same scoping
@@ -466,6 +473,7 @@ public:
 
     Status statement(const sql::Statement &statement) {
         if (const auto *read = std::get_if<sql::Select>(&statement)) return select(*read, {});
+        if (const auto *copied = copied_to_client(statement)) return select(*copied, {});
         if (const auto *explain = std::get_if<sql::Explain>(&statement)) {
             return explain->select ? select(*explain->select, {}) : Status::Ok();
         }
@@ -909,6 +917,7 @@ struct SessionTxState {
     std::vector<Savepoint> savepoints;
     std::unordered_map<std::string, std::string> prepared_statements;
     std::unordered_map<std::string, std::int64_t> sequence_values;
+    std::vector<std::string> search_path{"public"};
 };
 
 void Database::discard_locked(MvccTransaction &tx) {
@@ -1265,6 +1274,73 @@ Status Database::commit_audit_events_locked(std::string_view username, const std
     return status.ok() ? store_->commit(tx) : status;
 }
 
+// Writes the schema in front of every table name that has none, as search_path
+// says: the first schema that has the table, or for a new table the first schema
+// that exists.
+Status Database::apply_search_path_locked(const MvccTransaction &tx, const std::vector<std::string> &path,
+                                          std::string_view input, sql::Statement &statement, std::string &rewritten) const {
+    std::map<std::size_t, sql::BareTableName> names;
+    sql::Statement parsed;
+    auto status = sql::parse(input, parsed, &names);
+    if (!status.ok() || names.empty()) return status;
+
+    const auto has = [&](const std::string &key, bool &found) {
+        std::vector<std::uint8_t> ignored;
+        return store_->get(tx, key, &found, &ignored);
+    };
+    std::map<std::string, std::string, std::less<>> schemas; // Of each name, empty for public
+    std::map<std::size_t, std::string> prefixes;
+    for (const auto &[offset, table] : names) {
+        if (!table.declared) continue;
+        bool found = false;
+        for (const auto &schema : path) {
+            found = schema == "public";
+            if (!found) status = has(sql_meta::schema_key(schema), found);
+            if (!status.ok()) return status;
+            if (!found) continue;
+            schemas[table.text] = schema == "public" ? "" : schema;
+            break;
+        }
+        if (!found) return error(UGARIT_ERR_INVALID_ARG, "No schema of search_path exists");
+    }
+    for (const auto &[offset, table] : names) {
+        auto it = schemas.find(table.text);
+        if (it == schemas.end()) {
+            std::string chosen;
+            for (const auto &schema : path) {
+                const auto name = schema == "public" ? table.text : schema + "." + table.text;
+                framework::TableSchema ignored;
+                status = catalog_->get_table(tx, name, &ignored);
+                bool found = status.ok();
+                if (!found && status.code != UGARIT_ERR_NOT_FOUND) return status;
+                for (const auto &key : {sql_meta::view_key(name), sql_meta::matview_key(name)}) {
+                    if (found) break;
+                    status = has(key, found);
+                    if (!status.ok()) return status;
+                }
+                if (!found) continue;
+                if (schema != "public") chosen = schema;
+                break;
+            }
+            it = schemas.emplace(table.text, std::move(chosen)).first;
+        }
+        if (it->second.empty()) continue;
+        auto &prefix = prefixes[offset];
+        prefix = "\"";
+        for (const char c : it->second) prefix.append(c == '"' ? 2U : 1U, c);
+        prefix += "\".";
+    }
+    if (prefixes.empty()) return Status::Ok();
+    std::size_t done = 0;
+    for (const auto &[offset, prefix] : prefixes) {
+        rewritten += input.substr(done, offset - done);
+        rewritten += prefix;
+        done = offset;
+    }
+    rewritten += input.substr(done);
+    return sql::parse(rewritten, statement);
+}
+
 Status Database::execute_sql_bounded(const SqlSession &session, std::string_view input, sql::QueryResult &out,
                                      std::string_view new_user_password, std::size_t result_budget) {
     const auto q_start = std::chrono::steady_clock::now();
@@ -1306,6 +1382,35 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         out = {};
         return record_and_return(Status::Ok());
     }
+    if (const auto *path = std::get_if<sql::SetSearchPath>(&statement)) {
+        SessionTxState *txs = session.tx_state_.get();
+        if (!txs) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Session does not support SET"));
+        std::lock_guard<std::mutex> lk(txs->mu);
+        txs->search_path = path->schemas.empty() ? std::vector<std::string>{"public"} : path->schemas;
+        out = {};
+        return record_and_return(Status::Ok());
+    }
+    if (std::holds_alternative<sql::ShowSearchPath>(statement)) {
+        std::string text = "public";
+        if (SessionTxState *txs = session.tx_state_.get()) {
+            std::lock_guard<std::mutex> lk(txs->mu);
+            text.clear();
+            for (const auto &schema : txs->search_path) {
+                if (!text.empty()) text += ", ";
+                const bool plain = !schema.empty() && !std::isdigit(static_cast<unsigned char>(schema[0])) &&
+                                   std::all_of(schema.begin(), schema.end(), [](unsigned char c) {
+                                       return std::islower(c) || std::isdigit(c) || c == '_';
+                                   });
+                if (!plain) text += '"';
+                for (const char c : schema) text.append(c == '"' ? 2U : 1U, c);
+                if (!plain) text += '"';
+            }
+        }
+        out = {};
+        out.columns.push_back({"search_path", framework::ColumnType::TEXT, false, false});
+        out.rows.push_back({std::move(text)});
+        return record_and_return(Status::Ok());
+    }
     if (const auto *exec = std::get_if<sql::ExecuteStmt>(&statement)) {
         SessionTxState *txs = session.tx_state_.get();
         if (!txs) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Session does not support EXECUTE"));
@@ -1333,6 +1438,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 return (std::signbit(*d) ? " " : "") + text;
             }
             const auto &s = std::get<std::string>(lit.value);
+            if (lit.binary) return "X'" + text::to_hex(s) + "'";
             std::string esc = "'";
             for (char c : s) {
                 if (c == '\'') esc += "''";
@@ -1377,6 +1483,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         return execute_sql_bounded(session, expanded, out, new_user_password, result_budget);
     }
 
+    std::vector<std::string> search_path;
+    std::string rewritten;
     // Strict lock order: tx_state->mu BEFORE lifecycle_mu_.
     // On autocommit statements (no active transaction and not TxControl),
     // release tx_lock before acquiring lifecycle_mu_ so concurrent callers
@@ -1385,6 +1493,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     SessionTxState *tx_state = session.tx_state_.get();
     if (tx_state) {
         tx_lock = std::unique_lock<std::mutex>(tx_state->mu);
+        search_path = tx_state->search_path;
         const bool is_tx_ctrl = std::holds_alternative<sql::TxControl>(statement);
         if (!is_tx_ctrl && !tx_state->active) {
             tx_lock.unlock();
@@ -1525,7 +1634,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         } else if (const auto *sgrant = std::get_if<sql::ChangeSequencePrivilege>(&stmt)) {
             st = change_sequence_privilege(*store_, tx, *sgrant);
         } else if (const auto *copy = std::get_if<sql::CopyTable>(&stmt)) {
-            st = execute_copy_locked(tx, *copy, result, session.username_, user.admin);
+            st = execute_copy_locked(tx, *copy, result, result_budget, session.username_, user.admin);
             if (!st.ok()) discard_locked(tx);
         } else if (const auto *cmv = std::get_if<sql::CreateMaterializedView>(&stmt)) {
             st = stage_create_materialized_view(tx, *cmv, session.username_, user.admin, result_budget);
@@ -1624,6 +1733,18 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         }
         }
         return Status::Ok();
+    }
+
+    if (!search_path.empty() && (search_path.size() > 1U || search_path[0] != "public")) {
+        MvccTransaction latest;
+        const bool in_transaction = tx_state->active && tx_state->tx.is_active();
+        if (!in_transaction) status = store_->begin(&latest);
+        if (status.ok()) {
+            status = apply_search_path_locked(in_transaction ? tx_state->tx : latest, search_path, input, statement, rewritten);
+        }
+        if (latest.is_active()) store_->abort(latest);
+        if (!status.ok()) return record_and_return(status);
+        if (!rewritten.empty()) input = rewritten;
     }
 
     if (max_log_bytes_ != 0U && !reads_only(statement) && log_bytes_ > max_log_bytes_) {

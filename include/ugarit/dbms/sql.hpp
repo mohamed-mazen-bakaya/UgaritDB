@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -13,6 +14,8 @@
 #include <vector>
 
 namespace ugarit::dbms::sql {
+
+struct Select;
 
 struct Name {
     std::string text;
@@ -25,6 +28,7 @@ struct Literal {
     // std::monostate is SQL NULL. A quoted string always remains text.
     Value value;
     std::size_t offset = 0;
+    bool binary = false; // X'00FF': the text holds bytes, for a BLOB column
 };
 
 struct QueryResult {
@@ -147,14 +151,21 @@ struct DropTrigger {
 };
 
 struct CopyTable {
-    Name table;
+    Name table; // Empty for COPY (SELECT ...) TO
     std::vector<Name> columns;
-    std::string path;
+    std::string path; // Empty for TO STDOUT, which gives the lines as rows
     bool from_file = true;
     bool header = false;
+    std::shared_ptr<Select> query; // What COPY TO writes
 };
 
 struct ShowTables {};
+
+// Session settings, not stored. An empty list means the default, public.
+struct SetSearchPath {
+    std::vector<std::string> schemas;
+};
+struct ShowSearchPath {};
 
 struct DropIndex {
     Name name;
@@ -253,7 +264,6 @@ enum class JoinKind { Inner, Left, Right, Full, Cross };
 enum class AggregateFunc { None, CountStar, Count, Sum, Min, Max, Avg };
 
 struct Expr;
-struct Select;
 
 enum class UnaryOp { Neg, Plus, Not, IsNull, IsNotNull };
 enum class BinaryOp { Or, And, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Concat };
@@ -530,10 +540,18 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                PrepareStmt, ExecuteStmt, DeallocateStmt, AnalyzeTable, VacuumStmt, ShowHealth,
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
-                               ChangeSequencePrivilege>;
+                               ChangeSequencePrivilege, SetSearchPath, ShowSearchPath>;
 
-// Parses one statement. The output is replaced only on success.
-[[nodiscard]] framework::Status parse(std::string_view input, Statement &out);
+// A table or view that a statement names without a schema.
+struct BareTableName {
+    std::string text;
+    bool declared = false; // The statement creates it
+};
+
+// Parses one statement. The output is replaced only on success. bare_names
+// receives the table names without a schema by their offset.
+[[nodiscard]] framework::Status parse(std::string_view input, Statement &out,
+                                      std::map<std::size_t, BareTableName> *bare_names = nullptr);
 
 struct BoundPredicate {
     std::size_t column_index;

@@ -230,7 +230,7 @@ std::shared_ptr<Expr> fold_expr(const std::shared_ptr<Expr> &e, bool &folded) {
                     if (rd != 0.0) {
                         if (ints && !checked_div(liv, riv, exact)) return cur;
                         folded = true;
-                        return make_lit_expr((ints && liv % riv == 0) ? Value(exact) : Value(ld / rd), cur->offset);
+                        return make_lit_expr(ints ? Value(exact) : Value(ld / rd), cur->offset); // As with columns
                     }
                     break;
                 case BinaryOp::Mod:

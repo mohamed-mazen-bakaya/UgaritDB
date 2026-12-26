@@ -9,11 +9,15 @@
 #include "sql_access_path.hpp"
 #include "sql_access.hpp"
 #include "sql_table_meta.hpp"
+#include "text_functions.hpp"
 #include "statement_context.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
+#include <limits>
+#include <set>
 #include <fstream>
 #include <map>
 #include <unordered_set>
@@ -116,12 +120,11 @@ bool decode_cell(const Bytes &bytes, std::size_t &pos, const framework::ColumnDe
         out = std::bit_cast<double>(raw);
         return true;
     case ColumnType::TEXT:
+    case ColumnType::BLOB:
         if (!read_u64(bytes, pos, raw) || raw > bytes.size() - pos) return false;
         out = std::string(reinterpret_cast<const char *>(bytes.data() + pos), static_cast<std::size_t>(raw));
         pos += static_cast<std::size_t>(raw);
         return true;
-    case ColumnType::BLOB:
-        return false; // The current grammar supports only NULL for a BLOB cell.
     }
     return false;
 }
@@ -915,6 +918,52 @@ Status Database::fk_referenced_columns_locked(const MvccTransaction &tx, std::st
     return Status::Ok();
 }
 
+Status Database::row_exists_locked(const MvccTransaction &tx, const framework::TableSchema &table, std::string_view rid,
+                                   bool columnar, bool &found) const {
+    if (columnar) return ColumnStore(*store_, *catalog_).has_row(tx, table, rid, found);
+    Bytes ignored;
+    return store_->get(tx, table_prefix(table) + "r/" + std::string(rid), &found, &ignored);
+}
+
+// The rows of table whose columns hold these values, with their row IDs.
+Status Database::find_rows_locked(const MvccTransaction &tx, const framework::TableSchema &table, bool columnar,
+                                  const std::vector<std::size_t> &columns, const std::vector<sql::Value> &values,
+                                  std::vector<std::pair<std::string, std::vector<sql::Value>>> &out) const {
+    out.clear();
+    const auto matches = [&](const std::vector<Value> &cells) {
+        for (std::size_t k = 0; k < columns.size(); ++k) {
+            if (cells[columns[k]] != values[k]) return false;
+        }
+        return true;
+    };
+    if (columnar) {
+        std::map<std::string, std::vector<Value>> rows;
+        const auto st = ColumnStore(*store_, *catalog_).export_rows(tx, table, rows);
+        if (!st.ok()) return st;
+        for (auto &[rid, cells] : rows) {
+            if (matches(cells)) out.emplace_back(rid, std::move(cells));
+        }
+        return Status::Ok();
+    }
+    sql_access_path::Path path;
+    // DOUBLE is left out, because 0.0 and -0.0 are equal but have two keys.
+    if (std::none_of(values.begin(), values.end(), [](const auto &value) { return std::holds_alternative<double>(value); })) {
+        sql_meta::TableExtendedMeta meta;
+        auto st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+        if (!st.ok()) return st;
+        std::vector<sql_access_path::Comparison> wanted;
+        for (std::size_t k = 0; k < columns.size(); ++k) wanted.push_back({columns[k], sql::BinaryOp::Eq, values[k]});
+        st = sql_access_path::choose(*store_, tx, table, meta, wanted, path);
+        if (!st.ok()) return st;
+    }
+    const auto prefix = table_prefix(table).size() + 2U; // "r/"
+    return sql_access_path::visit(*store_, tx, table, path, [&](framework::MvccRow &&row, bool &) -> Status {
+        std::vector<Value> cells;
+        if (decode_row(row.value, table, cells) && matches(cells)) out.emplace_back(row.key.substr(prefix), std::move(cells));
+        return Status::Ok();
+    });
+}
+
 Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
                                           const framework::TableSchema &parent,
                                           std::string_view parent_rid,
@@ -923,133 +972,144 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
                                           std::string_view caller_user,
                                           bool caller_is_admin,
                                           std::size_t depth) {
-    if (depth >= 16U) {
-        return error(UGARIT_ERR_LIMIT_EXCEEDED, "FOREIGN KEY cascade depth exceeded");
-    }
+    struct Reference {
+        std::string child;
+        sql::ForeignKeyDef key;
+    };
+    std::vector<Reference> references;
     std::vector<framework::MvccRow> metas;
     auto st = store_->scan_prefix(tx, "__sys/table_meta/", &metas);
     if (!st.ok()) return st;
-    const std::string_view pfx = "__sys/table_meta/";
-    bool locked = false;
     for (const auto &m : metas) {
-        const std::string child_name = m.key.substr(pfx.size());
-        sql_meta::TableExtendedMeta cmeta;
-        st = sql_meta::decode_table_meta(m.value, cmeta);
+        sql_meta::TableExtendedMeta meta;
+        st = sql_meta::decode_table_meta(m.value, meta);
         if (!st.ok()) return st;
-        for (const auto &fk : cmeta.foreign_keys) {
-            if (fk.ref_table != parent.name) continue;
-            framework::TableSchema child_schema;
-            st = catalog_->get_table(tx, child_name, &child_schema);
+        for (auto &key : meta.foreign_keys) {
+            references.push_back({m.key.substr(std::string_view("__sys/table_meta/").size()), std::move(key)});
+        }
+    }
+
+    // One row whose dependent rows are being handled. A list of these instead of
+    // recursion lets a cascade go as deep as the data does.
+    struct Level {
+        framework::TableSchema table;
+        bool columnar = false;
+        std::string rid;
+        std::vector<Value> cells;
+        std::size_t reference = 0; // The next one to look at
+        bool locked = false;
+        std::vector<std::pair<std::string, std::vector<Value>>> children;
+        framework::TableSchema child;
+        bool child_columnar = false;
+    };
+    std::set<std::pair<std::uint64_t, std::string>> deleting; // Ends a circle of references
+    std::vector<Level> levels(1U);
+    TableStorageKind kind = TableStorageKind::Row;
+    st = get_table_storage_kind_locked(tx, parent.name, kind);
+    if (!st.ok()) return st;
+    levels.back().table = parent;
+    levels.back().columnar = kind == TableStorageKind::Column;
+    levels.back().rid = std::string(parent_rid);
+    levels.back().cells = old_row;
+    if (!new_row) deleting.emplace(parent.table_id, levels.back().rid);
+
+    const auto ordinals = [](const framework::TableSchema &table, const std::vector<std::string> &names,
+                             std::vector<std::size_t> &out) {
+        for (const auto &name : names) {
+            const auto it = std::find_if(table.columns.begin(), table.columns.end(), [&](const auto &c) { return c.name == name; });
+            if (it == table.columns.end()) return false;
+            out.push_back(static_cast<std::size_t>(it - table.columns.begin()));
+        }
+        return true;
+    };
+    const auto fire = [&](const Level &level, sql::TriggerTiming timing) {
+        return fire_triggers_locked(tx, level.table.name, timing, sql::TriggerEvent::Delete, level.table, &level.cells, nullptr,
+                                    caller_user, caller_is_admin, depth + 1U);
+    };
+
+    while (!levels.empty()) {
+        st = statement_limits.check();
+        if (!st.ok()) return st;
+        auto &level = levels.back();
+        if (!level.children.empty()) {
+            auto [rid, cells] = std::move(level.children.back());
+            level.children.pop_back();
+            if (deleting.contains({level.child.table_id, rid})) continue;
+            Level next;
+            next.table = level.child;
+            next.columnar = level.child_columnar;
+            next.rid = std::move(rid);
+            next.cells = std::move(cells);
+            deleting.emplace(next.table.table_id, next.rid);
+            st = statement_limits.charge(row_bytes(next.cells) + sizeof(Level));
             if (!st.ok()) return st;
-
-            std::vector<std::size_t> p_ords, c_ords;
-            for (const auto &rc : fk.ref_columns) {
-                const auto it = std::find_if(parent.columns.begin(), parent.columns.end(),
-                                             [&](const auto &c) { return c.name == rc; });
-                if (it == parent.columns.end()) return error(UGARIT_ERR_CORRUPTION, "Missing parent FK column");
-                p_ords.push_back(static_cast<std::size_t>(it - parent.columns.begin()));
-            }
-            for (const auto &lc : fk.columns) {
-                const auto it = std::find_if(child_schema.columns.begin(), child_schema.columns.end(),
-                                             [&](const auto &c) { return c.name == lc; });
-                if (it == child_schema.columns.end()) return error(UGARIT_ERR_CORRUPTION, "Missing child FK column");
-                c_ords.push_back(static_cast<std::size_t>(it - child_schema.columns.begin()));
-            }
-
-            if (new_row && std::all_of(p_ords.begin(), p_ords.end(), [&](std::size_t ordinal) {
+            st = fire(next, sql::TriggerTiming::Before);
+            if (!st.ok()) return st;
+            levels.push_back(std::move(next));
+            continue;
+        }
+        if (level.reference < references.size()) {
+            const auto &[child_name, fk] = references[level.reference++];
+            if (fk.ref_table != level.table.name) continue;
+            st = catalog_->get_table(tx, child_name, &level.child);
+            if (!st.ok()) return st;
+            std::vector<std::size_t> parent_columns, child_columns;
+            if (!ordinals(level.table, fk.ref_columns, parent_columns)) return error(UGARIT_ERR_CORRUPTION, "Missing parent FK column");
+            if (!ordinals(level.child, fk.columns, child_columns)) return error(UGARIT_ERR_CORRUPTION, "Missing child FK column");
+            if (new_row && std::all_of(parent_columns.begin(), parent_columns.end(), [&](std::size_t ordinal) {
                     return old_row[ordinal] == (*new_row)[ordinal];
                 })) {
                 continue;
             }
+            std::vector<Value> values;
+            for (const auto ordinal : parent_columns) values.push_back(level.cells[ordinal]);
             // NULL refers to nothing, so no child depends on a NULL parent value.
-            if (std::any_of(p_ords.begin(), p_ords.end(), [&](std::size_t ordinal) {
-                    return std::holds_alternative<std::monostate>(old_row[ordinal]);
+            if (std::any_of(values.begin(), values.end(), [](const auto &value) {
+                    return std::holds_alternative<std::monostate>(value);
                 })) {
                 continue;
             }
-
-            if (!locked) {
-                // A row table conflicts on the row key itself.
-                TableStorageKind pkind = TableStorageKind::Row;
-                st = get_table_storage_kind_locked(tx, parent.name, pkind);
+            if (level.columnar && !level.locked) { // A row table conflicts on the row key itself.
+                st = ColumnStore(*store_, *catalog_).lock_row(tx, level.table, level.rid);
                 if (!st.ok()) return st;
-                if (pkind == TableStorageKind::Column) {
-                    st = ColumnStore(*store_, *catalog_).lock_row(tx, parent, parent_rid);
-                    if (!st.ok()) return st;
-                }
-                locked = true;
+                level.locked = true;
             }
-
-            TableStorageKind ckind = TableStorageKind::Row;
-            st = get_table_storage_kind_locked(tx, child_schema.name, ckind);
+            st = get_table_storage_kind_locked(tx, level.child.name, kind);
             if (!st.ok()) return st;
-
-            std::vector<std::pair<std::string, std::vector<Value>>> matching_children;
-            if (ckind == TableStorageKind::Column) {
-                ColumnStore col_store(*store_, *catalog_);
-                std::map<std::string, std::vector<Value>> crows;
-                st = col_store.export_rows(tx, child_schema, crows);
-                if (!st.ok()) return st;
-                for (const auto &[crid, ccells] : crows) {
-                    bool eq = true;
-                    for (std::size_t k = 0; k < p_ords.size(); ++k) {
-                        if (ccells[c_ords[k]] != old_row[p_ords[k]]) { eq = false; break; }
-                    }
-                    if (eq) matching_children.emplace_back(crid, ccells);
-                }
-            } else {
-                const std::string rpfx = table_prefix(child_schema) + "r/";
-                std::vector<framework::MvccRow> raw_rows;
-                st = store_->scan_prefix(tx, rpfx, &raw_rows);
-                if (!st.ok()) return st;
-                for (const auto &rr : raw_rows) {
-                    std::vector<Value> ccells;
-                    if (!decode_row(rr.value, child_schema, ccells)) continue;
-                    bool eq = true;
-                    for (std::size_t k = 0; k < p_ords.size(); ++k) {
-                        if (ccells[c_ords[k]] != old_row[p_ords[k]]) { eq = false; break; }
-                    }
-                    if (eq) matching_children.emplace_back(rr.key, std::move(ccells));
-                }
-            }
-
-            if (matching_children.empty()) continue;
-            if (new_row || fk.on_delete == sql::OnDeleteAction::Restrict) {
-                return error(UGARIT_ERR_INVALID_ARG,
-                             "FOREIGN KEY constraint prevents modification on " + parent.name);
-            }
-
-            // ON DELETE CASCADE
-            std::vector<sql_storage::IndexedColumn> c_indexes;
-            st = sql_storage::load_write_indexes(*store_, tx, child_schema, c_indexes);
+            level.child_columnar = kind == TableStorageKind::Column;
+            st = find_rows_locked(tx, level.child, level.child_columnar, child_columns, values, level.children);
             if (!st.ok()) return st;
-            for (const auto &[crid, ccells] : matching_children) {
-                st = fire_triggers_locked(tx, child_schema.name, sql::TriggerTiming::Before, sql::TriggerEvent::Delete,
-                                          child_schema, &ccells, nullptr, caller_user, caller_is_admin, depth + 1);
-                if (!st.ok()) return st;
-                const std::string comp_rid = ckind == TableStorageKind::Column ? crid : crid.substr((table_prefix(child_schema) + "r/").size());
-                st = enforce_parent_fk_locked(tx, child_schema, comp_rid, ccells, nullptr, caller_user, caller_is_admin, depth + 1);
-                if (!st.ok()) return st;
-                if (ckind == TableStorageKind::Column) {
-                    ColumnStore col_store(*store_, *catalog_);
-                    std::size_t aff = 0;
-                    st = col_store.delete_row_ids(tx, child_schema, {crid}, aff);
-                    if (!st.ok()) return st;
-                } else {
-                    for (const auto &[index, column, physical_name] : c_indexes) {
-                        st = erase_index_entry(*store_, tx, child_schema, index, physical_name, ccells[column], crid);
-                        if (!st.ok()) return st;
-                    }
-                    st = store_->del(tx, crid);
-                    if (!st.ok()) return st;
-                }
-                st = update_composite_indexes_locked(tx, child_schema, comp_rid, &ccells, nullptr);
-                if (!st.ok()) return st;
-                st = fire_triggers_locked(tx, child_schema.name, sql::TriggerTiming::After, sql::TriggerEvent::Delete,
-                                          child_schema, &ccells, nullptr, caller_user, caller_is_admin, depth + 1);
-                if (!st.ok()) return st;
+            std::erase_if(level.children, [&](const auto &row) { return deleting.contains({level.child.table_id, row.first}); });
+            std::reverse(level.children.begin(), level.children.end()); // Taken from the end
+            if (!level.children.empty() && (new_row || fk.on_delete == sql::OnDeleteAction::Restrict)) {
+                return error(UGARIT_ERR_INVALID_ARG, "FOREIGN KEY constraint prevents modification on " + level.table.name);
             }
+            continue;
         }
+        // Nothing depends on this row any more. The caller deletes the first one.
+        if (levels.size() > 1U) {
+            if (level.columnar) {
+                std::size_t affected = 0;
+                st = ColumnStore(*store_, *catalog_).delete_row_ids(tx, level.table, {level.rid}, affected);
+                if (!st.ok()) return st;
+            } else {
+                std::vector<sql_storage::IndexedColumn> indexes;
+                st = sql_storage::load_write_indexes(*store_, tx, level.table, indexes);
+                if (!st.ok()) return st;
+                const auto key = table_prefix(level.table) + "r/" + level.rid;
+                for (const auto &[index, column, physical_name] : indexes) {
+                    st = erase_index_entry(*store_, tx, level.table, index, physical_name, level.cells[column], key);
+                    if (!st.ok()) return st;
+                }
+                st = store_->del(tx, key);
+                if (!st.ok()) return st;
+            }
+            st = update_composite_indexes_locked(tx, level.table, level.rid, &level.cells, nullptr);
+            if (!st.ok()) return st;
+            st = fire(level, sql::TriggerTiming::After);
+            if (!st.ok()) return st;
+        }
+        levels.pop_back();
     }
     return Status::Ok();
 }
@@ -1057,18 +1117,18 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
 Status Database::execute_copy_locked(MvccTransaction &tx,
                                      const sql::CopyTable &copy,
                                      sql::QueryResult &out,
+                                     std::size_t result_budget,
                                      std::string_view caller_user,
                                      bool caller_is_admin) {
-    framework::TableSchema table;
-    auto st = catalog_->get_table(tx, copy.table.text, &table);
-    if (!st.ok()) return st;
-
-    auto format_csv_cell = [](const Value &v) -> std::string {
+    auto format_csv_cell = [](const Value &v, ColumnType type) -> std::string {
         if (std::holds_alternative<std::monostate>(v)) return "";
         std::string s;
-        if (const auto *sv = std::get_if<std::string>(&v)) s = *sv;
+        if (const auto *sv = std::get_if<std::string>(&v)) s = type == ColumnType::BLOB ? "\\x" + text::to_hex(*sv) : *sv;
         else if (const auto *iv = std::get_if<std::int64_t>(&v)) s = std::to_string(*iv);
-        else if (const auto *dv = std::get_if<double>(&v)) s = std::to_string(*dv);
+        else if (const auto *dv = std::get_if<double>(&v)) { // The shortest text that reads back as the same DOUBLE
+            std::array<char, 32> digits{};
+            s.assign(digits.data(), std::to_chars(digits.data(), digits.data() + digits.size(), *dv).ptr);
+        }
         else if (const auto *bv = std::get_if<bool>(&v)) s = *bv ? "true" : "false";
         const bool need_quote = s.find_first_of(",\"\r\n") != std::string::npos || s.empty();
         if (!need_quote) return s;
@@ -1082,59 +1142,58 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
     };
 
     if (!copy.from_file) {
-        std::vector<std::size_t> col_ords;
-        if (copy.columns.empty()) {
-            for (std::size_t i = 0; i < table.columns.size(); ++i) col_ords.push_back(i);
-        } else {
-            for (const auto &cn : copy.columns) {
-                const auto it = std::find_if(table.columns.begin(), table.columns.end(),
-                                             [&](const auto &c) { return c.name == cn.text; });
-                if (it == table.columns.end()) return error(UGARIT_ERR_NOT_FOUND, "Unknown column " + cn.text);
-                col_ords.push_back(static_cast<std::size_t>(it - table.columns.begin()));
-            }
-        }
-        TableStorageKind kind = TableStorageKind::Row;
-        st = get_table_storage_kind_locked(tx, table.name, kind);
+        sql::QueryResult data;
+        const bool to_client = copy.path.empty();
+        auto st = execute_analytics_select_locked(tx, *copy.query, data,
+                                                  to_client ? result_budget : std::numeric_limits<std::size_t>::max(),
+                                                  caller_user, caller_is_admin);
         if (!st.ok()) return st;
-
-        std::vector<std::vector<Value>> rows;
-        if (kind == TableStorageKind::Column) {
-            ColumnStore col_store(*store_, *catalog_);
-            std::map<std::string, std::vector<Value>> exported;
-            st = col_store.export_rows(tx, table, exported);
-            if (!st.ok()) return st;
-            for (auto &[rid, cells] : exported) { (void)rid; rows.push_back(std::move(cells)); }
+        std::ofstream file;
+        sql::QueryResult lines;
+        if (to_client) {
+            lines.columns.push_back({"copy", ColumnType::TEXT, false, false});
         } else {
-            std::vector<framework::MvccRow> raw_rows;
-            st = store_->scan_prefix(tx, table_prefix(table) + "r/", &raw_rows);
-            if (!st.ok()) return st;
-            for (const auto &r : raw_rows) {
-                std::vector<Value> cells;
-                if (!decode_row(r.value, table, cells)) return error(UGARIT_ERR_CORRUPTION, "Invalid row");
-                rows.push_back(std::move(cells));
-            }
+            file.open(copy.path, std::ios::binary | std::ios::trunc);
+            if (!file) return error(UGARIT_ERR_IO, "Cannot open COPY TO file: " + copy.path);
         }
-
-        std::ofstream ofs(copy.path, std::ios::binary | std::ios::trunc);
-        if (!ofs) return error(UGARIT_ERR_IO, "Cannot open COPY TO file: " + copy.path);
+        const auto write = [&](std::string line) -> Status {
+            if (!to_client) {
+                file << line << '\n';
+                return Status::Ok();
+            }
+            const auto bytes = line.size() + 5U;
+            if (bytes > result_budget) return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
+            result_budget -= bytes;
+            lines.rows.push_back({std::move(line)});
+            return Status::Ok();
+        };
         if (copy.header) {
-            for (std::size_t i = 0; i < col_ords.size(); ++i) {
-                if (i > 0) ofs << ',';
-                ofs << table.columns[col_ords[i]].name;
+            std::string line;
+            for (std::size_t i = 0; i < data.columns.size(); ++i) {
+                if (i > 0) line += ',';
+                line += format_csv_cell(data.columns[i].name, ColumnType::TEXT);
             }
-            ofs << '\n';
+            st = write(std::move(line));
+            if (!st.ok()) return st;
         }
-        for (const auto &r : rows) {
-            for (std::size_t i = 0; i < col_ords.size(); ++i) {
-                if (i > 0) ofs << ',';
-                ofs << format_csv_cell(r[col_ords[i]]);
+        for (const auto &row : data.rows) {
+            std::string line;
+            for (std::size_t i = 0; i < row.size(); ++i) {
+                if (i > 0) line += ',';
+                line += format_csv_cell(row[i], data.columns[i].type);
             }
-            ofs << '\n';
+            st = write(std::move(line));
+            if (!st.ok()) return st;
         }
-        if (!ofs.good()) return error(UGARIT_ERR_IO, "Failed writing COPY TO file: " + copy.path);
-        out = sql::QueryResult{{}, {}, rows.size()};
+        if (!to_client && !file.flush()) return error(UGARIT_ERR_IO, "Failed writing COPY TO file: " + copy.path);
+        lines.affected_rows = data.rows.size();
+        out = std::move(lines);
         return Status::Ok();
     }
+
+    framework::TableSchema table;
+    auto st = catalog_->get_table(tx, copy.table.text, &table);
+    if (!st.ok()) return st;
 
     // COPY FROM
     std::ifstream ifs(copy.path, std::ios::binary);
@@ -1222,29 +1281,33 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
         row_lits.reserve(rec.size());
         for (std::size_t ci = 0; ci < rec.size(); ++ci) {
             const auto &col = table.columns[target_ords[ci]];
-            const auto &[quoted, text] = rec[ci];
-            if (!quoted && text.empty()) {
+            const auto &[quoted, field] = rec[ci];
+            if (!quoted && field.empty()) {
                 row_lits.push_back({std::monostate{}, 0U});
                 continue;
             }
             if (col.type == ColumnType::INT64) {
                 std::int64_t iv = 0;
-                const auto *end = text.data() + text.size();
-                auto [ptr, ec] = std::from_chars(text.data(), end, iv);
+                const auto *end = field.data() + field.size();
+                auto [ptr, ec] = std::from_chars(field.data(), end, iv);
                 if (ec != std::errc{} || ptr != end) return error(UGARIT_ERR_INVALID_ARG, "Invalid BIGINT in CSV");
                 row_lits.push_back({iv, 0U});
             } else if (col.type == ColumnType::DOUBLE) {
                 double dv = 0.0;
-                const auto *end = text.data() + text.size();
-                auto [ptr, ec] = std::from_chars(text.data(), end, dv);
+                const auto *end = field.data() + field.size();
+                auto [ptr, ec] = std::from_chars(field.data(), end, dv);
                 if (ec != std::errc{} || ptr != end) return error(UGARIT_ERR_INVALID_ARG, "Invalid DOUBLE in CSV");
                 row_lits.push_back({dv, 0U});
             } else if (col.type == ColumnType::BOOL) {
-                if (text == "true" || text == "1" || text == "t") row_lits.push_back({true, 0U});
-                else if (text == "false" || text == "0" || text == "f") row_lits.push_back({false, 0U});
+                if (field == "true" || field == "1" || field == "t") row_lits.push_back({true, 0U});
+                else if (field == "false" || field == "0" || field == "f") row_lits.push_back({false, 0U});
                 else return error(UGARIT_ERR_INVALID_ARG, "Invalid BOOLEAN in CSV");
+            } else if (col.type == ColumnType::BLOB && field.starts_with("\\x")) {
+                std::string bytes;
+                if (!text::from_hex(std::string_view(field).substr(2U), bytes)) return error(UGARIT_ERR_INVALID_ARG, "Invalid BLOB in CSV");
+                row_lits.push_back({std::move(bytes), 0U, true});
             } else {
-                row_lits.push_back({text, 0U});
+                row_lits.push_back({field, 0U});
             }
         }
         ins.rows.push_back(std::move(row_lits));
@@ -1310,7 +1373,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         return Status::Ok();
     }
     if (const auto *copy = std::get_if<sql::CopyTable>(&statement)) {
-        status = execute_copy_locked(tx, *copy, out, caller_user, caller_is_admin);
+        status = execute_copy_locked(tx, *copy, out, result_budget, caller_user, caller_is_admin);
         if (!status.ok()) discard_locked(tx);
         return status;
     }
@@ -1334,7 +1397,9 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             for (const auto &r : sel_res.rows) {
                 std::vector<sql::Literal> lrow;
                 lrow.reserve(r.size());
-                for (const auto &v : r) lrow.push_back(sql::Literal{v, insert->table.offset});
+                for (std::size_t i = 0; i < r.size(); ++i) {
+                    lrow.push_back(sql::Literal{r[i], insert->table.offset, sel_res.columns[i].type == ColumnType::BLOB});
+                }
                 materialized.rows.push_back(std::move(lrow));
             }
             ins_ptr = &materialized;
