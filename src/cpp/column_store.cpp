@@ -354,6 +354,23 @@ Status ColumnStore::write_delta_row(framework::MvccTransaction &tx,
     return store_.put(tx, delta_prefix(table.table_id) + std::string(row_id), data);
 }
 
+namespace {
+
+// Ends at the first slash, so a text must not contain one.
+std::string index_value(const Value &value) {
+    const auto *text = std::get_if<std::string>(&value);
+    if (!text) return key_suffix(value);
+    std::string out;
+    for (const char c : *text) {
+        if (c == '/') out += std::string_view("\0s", 2U);
+        else if (c == '\0') out += std::string_view("\0z", 2U);
+        else out.push_back(c);
+    }
+    return out;
+}
+
+} // namespace
+
 Status ColumnStore::put_index_entry(framework::MvccTransaction &tx,
                                     std::uint64_t table_id,
                                     const framework::IndexDef &,
@@ -361,8 +378,7 @@ Status ColumnStore::put_index_entry(framework::MvccTransaction &tx,
                                     const sql::Value &cell_value,
                                     std::string_view row_id) {
     if (std::holds_alternative<std::monostate>(cell_value)) return Status::Ok();
-    const std::string key = col_idx_prefix(table_id, physical_name) + key_suffix(cell_value) + "/" + std::string(row_id);
-    return store_.put(tx, key, {});
+    return store_.put(tx, col_idx_prefix(table_id, physical_name) + index_value(cell_value) + "/" + std::string(row_id), {});
 }
 
 Status ColumnStore::erase_index_entry(framework::MvccTransaction &tx,
@@ -372,24 +388,58 @@ Status ColumnStore::erase_index_entry(framework::MvccTransaction &tx,
                                       const sql::Value &cell_value,
                                       std::string_view row_id) {
     if (std::holds_alternative<std::monostate>(cell_value)) return Status::Ok();
-    const std::string key = col_idx_prefix(table_id, physical_name) + key_suffix(cell_value) + "/" + std::string(row_id);
+    const auto prefix = col_idx_prefix(table_id, physical_name);
+    const auto value = index_value(cell_value);
+    auto key = prefix + value + "/" + std::string(row_id);
+    if (const auto old_value = key_suffix(cell_value); old_value != value) {
+        bool found = false;
+        Bytes ignored;
+        auto status = store_.get(tx, key, &found, &ignored);
+        if (!status.ok()) return status;
+        if (!found) key = prefix + old_value + "/" + std::string(row_id); // As 1.0.0 stored it
+    }
     return store_.del(tx, key);
 }
 
-Status ColumnStore::scan_index(const framework::MvccTransaction &tx,
-                               std::uint64_t table_id,
-                               const framework::IndexDef &,
-                               std::string_view physical_name,
-                               const sql::Value &cell_value,
-                               std::vector<std::string> &row_ids) const {
-    if (std::holds_alternative<std::monostate>(cell_value)) return Status::Ok();
-    const std::string prefix = col_idx_prefix(table_id, physical_name) + key_suffix(cell_value) + "/";
-    std::vector<MvccRow> entries;
-    auto status = store_.scan_prefix(tx, prefix, &entries);
+Status ColumnStore::claim_unique_value(framework::MvccTransaction &tx,
+                                       const framework::TableSchema &table,
+                                       const framework::IndexDef &index,
+                                       std::string_view physical_name,
+                                       const sql::Value &cell_value,
+                                       std::string_view own_row_id) {
+    if (!index.unique || std::holds_alternative<std::monostate>(cell_value)) return Status::Ok();
+    const auto prefix = col_idx_prefix(table.table_id, physical_name);
+    const auto value = index_value(cell_value);
+    // The entries of two rows have different keys, so this key makes the writers
+    // conflict. It never holds a value.
+    auto status = store_.del(tx, "__colclaim/" + prefix + value);
     if (!status.ok()) return status;
-    for (const auto &entry : entries) {
-        const std::string row_id = entry.key.substr(prefix.size());
-        row_ids.push_back(std::move(row_id));
+
+    const auto old_value = key_suffix(cell_value);
+    for (const auto &stored : {value, old_value}) {
+        const auto entry_prefix = prefix + stored + "/";
+        std::vector<MvccRow> entries;
+        status = store_.scan_prefix(tx, entry_prefix, &entries);
+        if (!status.ok()) return status;
+        for (const auto &entry : entries) {
+            const auto row_id = entry.key.substr(entry_prefix.size());
+            if (row_id == own_row_id || !row_visible(tx, table.table_id, row_id)) continue;
+            if (stored != value) {
+                // An entry of 1.0.0 with a slash does not tell where the text
+                // ends, so the row decides.
+                std::map<std::string, std::vector<Value>> rows;
+                status = read_visible_rows(tx, table, rows);
+                if (!status.ok()) return status;
+                const auto column = std::find_if(table.columns.begin(), table.columns.end(), [&](const auto &item) {
+                    return item.name == index.column_names.front();
+                });
+                const auto row = rows.find(row_id);
+                if (column == table.columns.end() || row == rows.end() ||
+                    row->second[static_cast<std::size_t>(column - table.columns.begin())] != cell_value) continue;
+            }
+            return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate value for unique index " + index.name);
+        }
+        if (old_value == value) break;
     }
     return Status::Ok();
 }
@@ -559,14 +609,8 @@ Status ColumnStore::insert(framework::MvccTransaction &tx,
         if (!status.ok()) return status;
 
         for (const auto &idx_col : indexes) {
-            if (idx_col.index.unique && !std::holds_alternative<std::monostate>(row[idx_col.column])) {
-                std::vector<std::string> existing;
-                status = scan_index(tx, table.table_id, idx_col.index, idx_col.physical_name,
-                                    row[idx_col.column], existing);
-                if (!status.ok()) return status;
-                if (!existing.empty()) return error(UGARIT_ERR_ALREADY_EXISTS,
-                    "Duplicate value for unique index " + idx_col.index.name);
-            }
+            status = claim_unique_value(tx, table, idx_col.index, idx_col.physical_name, row[idx_col.column]);
+            if (!status.ok()) return status;
             status = put_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name, row[idx_col.column], row_id);
             if (!status.ok()) return status;
         }
@@ -645,16 +689,8 @@ Status ColumnStore::update(framework::MvccTransaction &tx,
 
         for (const auto &idx_col : indexes) {
             if (prior_cells[idx_col.column] == cells[idx_col.column] && new_row_id == row_id) continue;
-            if (idx_col.index.unique && !std::holds_alternative<std::monostate>(cells[idx_col.column])) {
-                std::vector<std::string> existing;
-                status = scan_index(tx, table.table_id, idx_col.index, idx_col.physical_name,
-                                    cells[idx_col.column], existing);
-                if (!status.ok()) return status;
-                if (std::any_of(existing.begin(), existing.end(), [&](const std::string &candidate) {
-                        return candidate != row_id;
-                    })) return error(UGARIT_ERR_ALREADY_EXISTS,
-                                      "Duplicate value for unique index " + idx_col.index.name);
-            }
+            status = claim_unique_value(tx, table, idx_col.index, idx_col.physical_name, cells[idx_col.column], row_id);
+            if (!status.ok()) return status;
             status = erase_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name, prior_cells[idx_col.column], row_id);
             if (!status.ok()) return status;
             status = put_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name, cells[idx_col.column], new_row_id);
@@ -837,15 +873,8 @@ Status ColumnStore::update_rows_by_id(
         for (const auto &idx_col : indexes) {
             const auto &value = change.next[idx_col.column];
             if (!moves && change.prior[idx_col.column] == value) continue;
-            if (idx_col.index.unique) {
-                std::vector<std::string> existing;
-                status = scan_index(tx, table.table_id, idx_col.index, idx_col.physical_name, value, existing);
-                if (!status.ok()) return status;
-                if (!existing.empty()) {
-                    return error(UGARIT_ERR_ALREADY_EXISTS,
-                                 "Duplicate value for unique index " + idx_col.index.name);
-                }
-            }
+            status = claim_unique_value(tx, table, idx_col.index, idx_col.physical_name, value);
+            if (!status.ok()) return status;
             status = put_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name,
                                      value, change.new_row_id);
             if (!status.ok()) return status;
@@ -961,15 +990,8 @@ Status ColumnStore::import_rows(framework::MvccTransaction &tx,
 
         for (const auto &idx_spec : indexes) {
             const auto &val = cells[idx_spec.column_index];
-            if (idx_spec.index.unique && !std::holds_alternative<std::monostate>(val)) {
-                std::vector<std::string> existing;
-                status = scan_index(tx, table.table_id, idx_spec.index, idx_spec.physical_name, val, existing);
-                if (!status.ok()) return status;
-                if (!existing.empty()) {
-                    return error(UGARIT_ERR_ALREADY_EXISTS,
-                                 "Duplicate value for unique index " + idx_spec.index.name);
-                }
-            }
+            status = claim_unique_value(tx, table, idx_spec.index, idx_spec.physical_name, val);
+            if (!status.ok()) return status;
             status = put_index_entry(tx, table.table_id, idx_spec.index, idx_spec.physical_name, val, row_id);
             if (!status.ok()) return status;
         }
@@ -999,12 +1021,8 @@ Status ColumnStore::create_index(framework::MvccTransaction &tx,
 
     for (const auto &[row_id, cells] : rows) {
         const auto &val = cells[ordinal];
-        if (index.unique && !std::holds_alternative<std::monostate>(val)) {
-            std::vector<std::string> existing;
-            status = scan_index(tx, table.table_id, index, physical_name, val, existing);
-            if (!status.ok()) return status;
-            if (!existing.empty()) return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate value for unique index " + index.name);
-        }
+        status = claim_unique_value(tx, table, index, physical_name, val);
+        if (!status.ok()) return status;
         status = put_index_entry(tx, table.table_id, index, physical_name, val, row_id);
         if (!status.ok()) return status;
     }

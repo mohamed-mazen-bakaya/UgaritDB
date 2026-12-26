@@ -109,7 +109,7 @@ def statement_limits(programs, root):
         for query, reason in (
                 ("SELECT count(*) FROM n a WHERE (SELECT count(*) FROM n b JOIN n c ON b.id < c.id WHERE b.id > a.id) > 5",
                  "time limit"),
-                ("SELECT count(DISTINCT concat(repeat('x', 1000), a.id, '-', b.id)) FROM n a CROSS JOIN n b", "more memory"),
+                ("SELECT count(DISTINCT concat(repeat('x', 8000), a.id, '-', b.id)) FROM n a CROSS JOIN n b", "more memory"),
                 ("SELECT lpad('x', 1000000000000)", "16 MiB")):
             result = server.run(query, check=False)
             assert result.returncode == 1 and reason in result.stderr, result.stderr

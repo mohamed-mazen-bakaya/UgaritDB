@@ -190,12 +190,14 @@ private:
                                                       std::string_view physical_name,
                                                       const sql::Value &cell_value,
                                                       std::string_view row_id);
-    [[nodiscard]] framework::Status scan_index(const framework::MvccTransaction &tx,
-                                               std::uint64_t table_id,
-                                               const framework::IndexDef &index,
-                                               std::string_view physical_name,
-                                               const sql::Value &cell_value,
-                                               std::vector<std::string> &row_ids) const;
+    // Fails if another row than own_row_id holds the value in a unique index.
+    // Transactions that check the same value conflict, whichever commits first.
+    [[nodiscard]] framework::Status claim_unique_value(framework::MvccTransaction &tx,
+                                                       const framework::TableSchema &table,
+                                                       const framework::IndexDef &index,
+                                                       std::string_view physical_name,
+                                                       const sql::Value &cell_value,
+                                                       std::string_view own_row_id = {});
 
     // Guard table metadata
     [[nodiscard]] framework::Status guard_table(framework::MvccTransaction &tx,

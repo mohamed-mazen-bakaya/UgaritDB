@@ -513,6 +513,61 @@ void schemas(Fixture &f) {
     f.refused("CREATE TABLE sales.orders (id BIGINT PRIMARY KEY)");
 }
 
+void unique_index(Fixture &f) {
+    SqlSession other;
+    CHECK(f.db.authenticate("operator", "OperatorPass-2026!", other).ok());
+    sql::QueryResult result;
+    int slashes = 0;
+    int shared = 0;
+    for (const std::string kind : {"ROW", "COLUMN"}) {
+        const auto t = "u_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + t + " (id VARCHAR PRIMARY KEY, e VARCHAR)");
+        f.ok("CREATE UNIQUE INDEX i ON " + t + " (e)");
+        // A slash in a value is only a character.
+        for (const std::string row : {"('1', 'a/b')", "('2', 'a')", "('b/1', 'c')", "('3', 'c/b')", "('4', '')", "('5', '/')"}) {
+            if (!f.db.execute_sql(f.admin, "INSERT INTO " + t + " VALUES " + row, result).ok()) ++slashes;
+        }
+        f.refused("INSERT INTO " + t + " VALUES ('9', 'a/b')");
+        f.ok("UPDATE " + t + " SET e = 'd/e' WHERE id = '1'");
+        f.ok("INSERT INTO " + t + " VALUES ('6', 'a/b')");
+        f.refused("INSERT INTO " + t + " VALUES ('9', 'd/e')");
+        f.ok("DELETE FROM " + t + " WHERE id = '6'");
+        f.ok("INSERT INTO " + t + " VALUES ('7', 'a/b')");
+
+        // Two sessions store the same value at the same time.
+        for (const std::string &change : {"INSERT INTO " + t + " VALUES ('NEW', 'same')", "UPDATE " + t + " SET e = 'same2' WHERE id = 'OLD'",
+                                         "UPDATE " + t + " SET e = 'sam' || 'e3' WHERE id = 'OLD'"}) {
+            const auto run = [&](SqlSession &session, const std::string &fresh, const std::string &old) {
+                auto statement = change;
+                for (const auto &[name, value] : {std::pair<std::string, std::string>{"NEW", fresh}, {"OLD", old}}) {
+                    if (const auto at = statement.find(name); at != std::string::npos) statement.replace(at, 3U, value);
+                }
+                return f.db.execute_sql(session, statement, result).ok();
+            };
+            f.ok("BEGIN");
+            CHECK(f.db.execute_sql(other, "BEGIN", result).ok());
+            const bool first = run(f.admin, "x1", "1");
+            const bool second = run(other, "x2", "2");
+            (void)f.db.execute_sql(f.admin, "COMMIT", result);
+            (void)f.db.execute_sql(other, "COMMIT", result);
+            CHECK(first || second);
+        }
+        // One session has finished when the other one, with an older view, writes.
+        CHECK(f.db.execute_sql(other, "BEGIN", result).ok());
+        CHECK(f.db.execute_sql(other, "SELECT * FROM " + t, result).ok());
+        f.ok("INSERT INTO " + t + " VALUES ('y1', 'late')");
+        (void)f.db.execute_sql(other, "INSERT INTO " + t + " VALUES ('y2', 'late')", result);
+        (void)f.db.execute_sql(other, "COMMIT", result);
+        for (const std::string value : {"same", "same2", "same3", "late"}) {
+            const auto rows = f.number("SELECT COUNT(*) FROM " + t + " WHERE e = '" + value + "'");
+            CHECK(rows >= 1 || value == "same2"); // The next statement replaced it
+            if (rows > 1) ++shared;
+        }
+    }
+    std::cout << slashes << " refused by mistake, " << shared << " values stored twice\n";
+    CHECK(slashes == 0 && shared == 0);
+}
+
 void json_text(Fixture &f) {
     CHECK(text(f, "SELECT json_extract('{\"a\":\"caf\\u00e9 \\\"x\\\"\"}', '$.a')") == "caf\xC3\xA9 \"x\"");
     CHECK(text(f, "SELECT json_extract('[\"\\ud83d\\ude00\\u20AC\"]', '$[0]')") == "\xF0\x9F\x98\x80\xE2\x82\xAC");
@@ -543,6 +598,7 @@ int main(int argc, char **argv) {
                                  {"lag_and_lead", lag_and_lead},
                                  {"index_reads", index_reads},
                                  {"schemas", schemas},
+                                 {"unique_index", unique_index},
                                  {"region_totals", region_totals},
                                  {"version", version}});
 }

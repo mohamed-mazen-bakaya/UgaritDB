@@ -11,8 +11,17 @@ namespace ugarit::dbms {
 // max_evaluation_depth: the expression frames one thread may hold, summed over
 // nested subqueries, views, routines, and triggers. An optimized frame takes
 // about 1 KiB and an unoptimized one about 6 KiB.
-#if defined(_WIN32) || defined(__APPLE__)
-// Threads have 1 MiB (Windows) or 512 KiB (macOS) of stack there.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define UGARIT_DBMS_LARGE_FRAMES 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define UGARIT_DBMS_LARGE_FRAMES 1
+#endif
+#if defined(_WIN32) || defined(__APPLE__) || defined(UGARIT_DBMS_LARGE_FRAMES)
+// Threads have 1 MiB (Windows) or 512 KiB (macOS) of stack there, and the
+// memory and thread checkers make a frame several times larger.
 inline constexpr std::size_t max_expression_height = 200U;
 inline constexpr std::size_t max_evaluation_depth = 250U;
 #else
