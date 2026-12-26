@@ -19,8 +19,11 @@
 #include <ctime>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -969,6 +972,42 @@ Status SqlAccess::visible_objects(Database &db, const MvccTransaction &tx, std::
     };
     status = granted(exec_grants_root, 1U, out.routines);
     return status.ok() ? granted(sequence_grants_root, 0U, out.sequences) : status;
+}
+
+// Decoding many values costs more than most queries, so the result is kept.
+struct StatisticsCache {
+    struct Entry {
+        Bytes stored;
+        std::shared_ptr<const sql_meta::StoredTableStats> decoded;
+    };
+    static constexpr std::size_t max_tables = 1024;
+    std::mutex mu;
+    std::unordered_map<std::string, Entry> tables;
+};
+
+std::shared_ptr<StatisticsCache> make_statistics_cache() { return std::make_shared<StatisticsCache>(); }
+
+Status SqlAccess::table_statistics(Database &db, const MvccTransaction &tx, const std::string &table,
+                                   std::shared_ptr<const sql_meta::StoredTableStats> &out) {
+    out.reset();
+    bool found = false;
+    Bytes stored;
+    auto status = db.store_->get(tx, sql_meta::stats_key(table), &found, &stored);
+    if (!status.ok() || !found) return status;
+    auto &cache = *db.statistics_;
+    const std::lock_guard lock(cache.mu);
+    // A transaction can see other statistics than the one before it.
+    if (const auto it = cache.tables.find(table); it != cache.tables.end() && it->second.stored == stored) {
+        out = it->second.decoded;
+        return Status::Ok();
+    }
+    auto decoded = std::make_shared<sql_meta::StoredTableStats>();
+    status = sql_meta::decode_table_stats(stored, *decoded);
+    if (!status.ok()) return status;
+    out = decoded;
+    if (cache.tables.size() >= StatisticsCache::max_tables) cache.tables.clear();
+    cache.tables[table] = {std::move(stored), std::move(decoded)};
+    return Status::Ok();
 }
 
 Status SqlAccess::sequence_value(Database &db, MvccTransaction &tx, const std::string &name, bool advance,

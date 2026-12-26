@@ -1,5 +1,6 @@
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/sql.hpp"
+#include "ugarit/dbms/sql_binder.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -203,24 +204,16 @@ void check_binding() {
     CHECK(store.commit(ddl).ok());
 
     const auto statement = parse_ok<sql::Select>(R"(SELECT "from", id FROM T WHERE "from" = 'NULL')");
-    sql::BoundSelect selected;
-    CHECK(sql::bind_select(statement, catalog, old_snapshot, selected).code == UGARIT_ERR_NOT_FOUND);
+    sql::BoundQuery selected;
+    CHECK(sql::bind_query(statement, store, catalog, old_snapshot, selected).code == UGARIT_ERR_NOT_FOUND);
 
     fw::MvccTransaction tx;
     CHECK(store.begin(&tx).ok());
-    CHECK(sql::bind_select(statement, catalog, tx, selected).ok());
-    CHECK((selected.projection == std::vector<std::size_t>{1, 0}));
-    CHECK(selected.where && selected.where->column_index == 1);
-    CHECK(std::get<std::string>(selected.where->operand.value) == "NULL");
-    CHECK(sql::bind_select(parse_ok<sql::Select>(R"(SELECT * FROM t WHERE "from" IS NULL)"),
-                           catalog, tx, selected).ok());
-    CHECK((selected.projection == std::vector<std::size_t>{0, 1, 2, 3}));
-    CHECK(selected.where && selected.where->op == sql::PredicateOp::IsNull);
-    CHECK(sql::bind_select(parse_ok<sql::Select>(R"(SELECT ID FROM t WHERE id = '1')"),
-                           catalog, tx, selected).code == UGARIT_ERR_INVALID_ARG);
-    CHECK(sql::bind_select(parse_ok<sql::Select>(R"(SELECT "ID" FROM t)"),
-                           catalog, tx, selected).code == UGARIT_ERR_NOT_FOUND);
-    CHECK(selected.projection.size() == 4);
+    CHECK(sql::bind_query(statement, store, catalog, tx, selected).ok());
+    CHECK(selected.output_columns.size() == 2 && selected.output_columns[0].name == "from" && selected.output_columns[1].name == "id");
+    CHECK(sql::bind_query(parse_ok<sql::Select>(R"(SELECT * FROM t WHERE "from" IS NULL)"), store, catalog, tx, selected).ok());
+    CHECK(selected.output_columns.size() == 4);
+    CHECK(sql::bind_query(parse_ok<sql::Select>(R"(SELECT "ID" FROM t)"), store, catalog, tx, selected).code == UGARIT_ERR_NOT_FOUND);
 
     sql::BoundInsert inserted;
     CHECK(sql::bind_insert(parse_ok<sql::Insert>(

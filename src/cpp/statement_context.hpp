@@ -15,6 +15,10 @@
 
 namespace ugarit::dbms {
 
+namespace sql_planner {
+struct Trace;
+}
+
 struct AuditEvent {
     std::string action;
     std::string target;
@@ -32,6 +36,8 @@ struct StatementContext {
     // Triggers are written by an administrator and run for everyone who may
     // write the table.
     unsigned trigger_depth = 0;
+    // Set by EXPLAIN, and filled by the first query that is planned.
+    sql_planner::Trace *trace = nullptr;
 };
 
 inline thread_local StatementContext statement_context;

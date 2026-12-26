@@ -95,9 +95,8 @@ inline Status load_write_indexes(const MvccStore &store, const MvccTransaction &
 
 template <typename Visitor>
 inline Status visit_prefix(const MvccStore &store, const MvccTransaction &tx,
-                           std::string_view prefix, bool &done, Visitor visit) {
+                           std::string_view prefix, bool &done, Visitor visit, std::string after = {}) {
     constexpr std::size_t page_size = 64;
-    std::string after;
     std::vector<MvccRow> page;
     while (!done) {
         auto status = store.scan_prefix_page(tx, prefix, after, page_size, &page);

@@ -101,6 +101,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_parser.cpp
     src/cpp/sql_binder.cpp
     src/cpp/sql_optimizer.cpp
+    src/cpp/sql_planner.cpp
     src/cpp/sql_executor.cpp
     src/cpp/sql_monitor.cpp
     src/cpp/sql_catalog.cpp
@@ -440,7 +441,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_log_cases checkpoint_by_size checkpoint_by_time log_limit idle_proof)
     set(audit_sql_cases distinct_order insert_calculations binary_values copy_to_client drop_cascade union_and_division search_path deep_cascades)
     set(audit_backup_cases online archive archive_away rights)
-    set(UGARIT_AUDIT_TESTS critical data access limits log sql backup)
+    set(audit_planner_cases estimates join_order many_joins statistics methods index_scans hidden logical)
+    set(UGARIT_AUDIT_TESTS critical data access limits log sql backup planner)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES
@@ -449,6 +451,7 @@ if(UGARIT_BUILD_TESTS)
             CXX_EXTENSIONS OFF
         )
         target_link_libraries(audit_${_test}_test PRIVATE ugarit::dbms)
+        target_include_directories(audit_${_test}_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
         target_compile_options(audit_${_test}_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
         foreach(_case IN LISTS audit_${_test}_cases)
             add_test(NAME audit_${_test}_${_case} COMMAND audit_${_test}_test ${_case})

@@ -1,6 +1,5 @@
 #include "ugarit/dbms/sql_optimizer.hpp"
 #include "checked_arithmetic.hpp"
-#include "sql_access_path.hpp"
 #include "sql_table_meta.hpp"
 #include "text_functions.hpp"
 
@@ -290,31 +289,14 @@ std::shared_ptr<Expr> fold_expr(const std::shared_ptr<Expr> &e, bool &folded) {
     return cur;
 }
 
-void load_stats(const MvccStore &store, const MvccTransaction &tx, const std::string &table_name, TableStats &out) {
-    out = {};
-    out.row_count = 100U;
-    bool found = false;
-    std::vector<std::uint8_t> raw;
-    if (store.get(tx, sql_meta::stats_key(table_name), &found, &raw).ok() && found) {
-        sql_meta::StoredTableStats st;
-        if (sql_meta::decode_table_stats(raw, st).ok()) {
-            out.row_count = st.row_count;
-            for (const auto &c : st.columns) {
-                out.columns[c.name] = ColumnStats{c.ndv, c.null_fraction};
-            }
-        }
-    }
-}
-
 } // namespace
 
 Status optimize_query(
     const BoundQuery &bound,
     const MvccStore &store,
     const MvccTransaction &tx,
-    const std::function<Status(std::string_view, TableStorageKind &)> &get_storage_kind,
-    PhysicalPlan &out) {
-    PhysicalPlan plan;
+    OptimizedQuery &out) {
+    OptimizedQuery plan;
     plan.bound = bound;
     if (bound.ast) {
         plan.optimized_select = clone_select(*bound.ast);
@@ -345,59 +327,9 @@ Status optimize_query(
         plan.ctes.emplace_back(bound.cte_names[i], i < bound.cte_recursive.size() ? bound.cte_recursive[i] : false);
     }
 
-    // 2. Build scan nodes + Access-Path Selection + CBO Cost Estimation
-    auto make_scan = [&](const BoundSource &src) -> Status {
-        ScanPlanNode node;
-        node.table_name = src.name;
-        node.alias = src.alias;
-        switch (src.kind) {
-        case BoundSource::Kind::DerivedSubquery: node.method = ScanMethod::DerivedScan; break;
-        case BoundSource::Kind::Cte: node.method = ScanMethod::CteScan; break;
-        case BoundSource::Kind::View: node.method = ScanMethod::ViewScan; break;
-        case BoundSource::Kind::VirtualSchema: node.method = ScanMethod::VirtualScan; break;
-        case BoundSource::Kind::BaseTable:
-        case BoundSource::Kind::MaterializedView: {
-            TableStorageKind sk = TableStorageKind::Row;
-            auto st = get_storage_kind(src.name, sk);
-            if (!st.ok()) return st;
-            node.method = (sk == TableStorageKind::Column) ? ScanMethod::ColumnScan : ScanMethod::RowScan;
-            break;
-        }
-        }
-        TableStats tstats;
-        if (src.kind == BoundSource::Kind::BaseTable || src.kind == BoundSource::Kind::MaterializedView) {
-            load_stats(store, tx, src.name, tstats);
-        } else {
-            tstats.row_count = 16U;
-        }
-        node.estimated_rows = static_cast<double>(std::max<std::uint64_t>(tstats.row_count, 1U));
-        node.estimated_cost = (node.method == ScanMethod::ColumnScan) ? node.estimated_rows * 0.6 : node.estimated_rows * 1.0;
-
-        // Projection pruning for this source
-        if (sel.all_columns && sel.items.empty()) {
-            node.required_columns.emplace_back("*");
-        } else {
-            for (const auto &ref : bound.resolved_columns) {
-                if (!ref.from_outer_scope && ref.source_alias == src.alias) {
-                    if (std::find(node.required_columns.begin(), node.required_columns.end(), ref.column_name) ==
-                        node.required_columns.end()) {
-                        node.required_columns.push_back(ref.column_name);
-                    }
-                }
-            }
-        }
-        plan.base_scan = std::move(node);
-        return Status::Ok();
-    };
-
     if (bound.from) {
-        auto st = make_scan(*bound.from);
-        if (!st.ok()) return st;
-        plan.applied_passes.emplace_back("ProjectionPruning");
-        plan.applied_passes.emplace_back("AccessPathSelection");
-
-        // Partition Pruning on base table
-        if (bound.from->kind == BoundSource::Kind::BaseTable && plan.base_scan) {
+        // 2. Partition Pruning on base table
+        if (bound.from->kind == BoundSource::Kind::BaseTable) {
             bool pfound = false;
             std::vector<std::uint8_t> praw;
             if (store.get(tx, sql_meta::partition_key(bound.from->name), &pfound, &praw).ok() && pfound) {
@@ -427,10 +359,10 @@ Status optimize_query(
                     }
                     if (pm.kind == PartitionKind::Hash && eq_val) {
                         const std::size_t h = std::hash<std::string>{}(value_to_key(*eq_val)) % pm.hash_buckets;
-                        plan.base_scan->partition_prune.pruned = true;
-                        plan.base_scan->partition_prune.strategy = PartitionKind::Hash;
-                        plan.base_scan->partition_prune.hash_bucket = h;
-                        plan.base_scan->partition_prune.detail =
+                        plan.partition_prune.pruned = true;
+                        plan.partition_prune.strategy = PartitionKind::Hash;
+                        plan.partition_prune.hash_bucket = h;
+                        plan.partition_prune.detail =
                             "HASH bucket=" + std::to_string(h) + " of " + std::to_string(pm.hash_buckets);
                         plan.applied_passes.emplace_back("PartitionPruning");
                     } else if (pm.kind == PartitionKind::Range && !pm.ranges.empty() && (eq_val || lo_val || hi_val)) {
@@ -445,210 +377,26 @@ Status optimize_query(
                                 if (hi_val && compare_const_values(*hi_val, rp.from_val.value) < 0) ok = false;
                             }
                             if (ok) {
-                                plan.base_scan->partition_prune.selected_partitions.push_back(rp.name);
+                                plan.partition_prune.selected_partitions.push_back(rp.name);
                                 if (!pruned.empty()) pruned += ", ";
                                 pruned += rp.name;
                             }
                         }
-                        plan.base_scan->partition_prune.pruned = true;
-                        plan.base_scan->partition_prune.strategy = PartitionKind::Range;
-                        plan.base_scan->partition_prune.detail = "RANGE pruned=[" + pruned + "]";
+                        plan.partition_prune.pruned = true;
+                        plan.partition_prune.strategy = PartitionKind::Range;
+                        plan.partition_prune.detail = "RANGE pruned=[" + pruned + "]";
                         plan.applied_passes.emplace_back("PartitionPruning");
                     }
                 }
             }
         }
-
-        // Fast equality filter / index selection + CBO selectivity
-        if (sel.where && sel.where->op == PredicateOp::Equal && plan.base_scan) {
-            plan.has_fast_eq_filter = true;
-            plan.fast_filter_column = sel.where->column.text;
-            if (plan.base_scan->method == ScanMethod::ColumnScan) {
-                plan.base_scan->method = ScanMethod::ColumnAvx2Eq;
-                plan.base_scan->estimated_cost *= 0.25;
-            }
-            TableStats tstats;
-            load_stats(store, tx, bound.from->name, tstats);
-            double sel_f = 0.1;
-            if (auto cit = tstats.columns.find(sel.where->column.text); cit != tstats.columns.end() && cit->second.ndv > 0) {
-                sel_f = 1.0 / static_cast<double>(cit->second.ndv);
-            }
-            plan.selectivity = sel_f;
-            plan.base_scan->estimated_rows = std::max(1.0, plan.base_scan->estimated_rows * sel_f);
-        } else if (sel.where_expr) {
-            plan.has_residual_filter = true;
-            plan.selectivity = 0.33;
-            if (plan.base_scan) {
-                plan.base_scan->estimated_rows = std::max(1.0, plan.base_scan->estimated_rows * 0.33);
-            }
-        }
-
-        // Joins
-        auto add_join = [&](const JoinClause &jc, const BoundJoin &bj) -> Status {
-            ScanPlanNode rscan;
-            rscan.table_name = bj.source.name;
-            rscan.alias = bj.source.alias;
-            if (bj.source.kind == BoundSource::Kind::BaseTable) {
-                TableStorageKind sk = TableStorageKind::Row;
-                auto st = get_storage_kind(bj.source.name, sk);
-                if (!st.ok()) return st;
-                rscan.method = (sk == TableStorageKind::Column) ? ScanMethod::ColumnScan : ScanMethod::RowScan;
-                TableStats rstats;
-                load_stats(store, tx, bj.source.name, rstats);
-                rscan.estimated_rows = static_cast<double>(std::max<std::uint64_t>(rstats.row_count, 1U));
-            } else {
-                rscan.method = ScanMethod::DerivedScan;
-                rscan.estimated_rows = 16.0;
-            }
-            rscan.estimated_cost = rscan.estimated_rows * 0.8;
-            const JoinAlgorithm algo = (jc.kind == JoinKind::Cross)
-                                           ? JoinAlgorithm::Cartesian
-                                           : (jc.left_column.text.empty() ? JoinAlgorithm::NestedLoop : JoinAlgorithm::Hash);
-            const double left_rows = plan.joins.empty() ? plan.base_scan->estimated_rows : plan.joins.back().estimated_rows;
-            const double j_rows = (algo == JoinAlgorithm::Cartesian)
-                                      ? (left_rows * rscan.estimated_rows)
-                                      : std::max(1.0, std::min(left_rows, rscan.estimated_rows));
-            const double j_cost = left_rows + rscan.estimated_cost + j_rows * 0.1;
-            plan.joins.push_back({jc.kind, algo, std::move(rscan), j_rows, j_cost});
-            return Status::Ok();
-        };
-
-        if (sel.join && !bound.joins.empty()) {
-            auto st = add_join(*sel.join, bound.joins[0]);
-            if (!st.ok()) return st;
-        }
-        const std::size_t off = sel.join ? 1U : 0U;
-        for (std::size_t i = 0; i < sel.joins.size() && (i + off) < bound.joins.size(); ++i) {
-            auto st = add_join(sel.joins[i], bound.joins[i + off]);
-            if (!st.ok()) return st;
-        }
-
-        // 3. RBO: Predicate Pushdown and index choice, as the execution makes them
-        const auto access = [&](const BoundSource &src, ScanPlanNode &node) -> Status {
-            if (src.kind != BoundSource::Kind::BaseTable || !src.table_schema) return Status::Ok();
-            sql_meta::TableExtendedMeta meta;
-            auto status = sql_meta::load_table_meta(store, tx, src.name, meta);
-            if (!status.ok()) return status;
-            const auto filters = sql_access_path::comparisons(sel, src.alias, *src.table_schema, meta.columns);
-            node.pushed_comparisons = filters.size();
-            TableStorageKind kind = TableStorageKind::Row;
-            status = get_storage_kind(src.name, kind);
-            if (!status.ok() || kind != TableStorageKind::Row) return status;
-            node.row_storage = true;
-            sql_access_path::Path path;
-            status = sql_access_path::choose(store, tx, *src.table_schema, meta, filters, path);
-            if (!status.ok() || path.name.empty()) return status;
-            node.index = path.name;
-            node.method = ScanMethod::IndexEq;
-            node.estimated_cost = 1.5;
-            return Status::Ok();
-        };
-        st = access(*bound.from, *plan.base_scan);
-        if (!st.ok()) return st;
-        bool pushed_any = plan.base_scan->pushed_comparisons > 0U;
-        for (std::size_t i = 0; i < plan.joins.size(); ++i) {
-            st = access(bound.joins[i].source, plan.joins[i].right_scan);
-            if (!st.ok()) return st;
-            pushed_any = pushed_any || plan.joins[i].right_scan.pushed_comparisons > 0U;
-        }
-        if (pushed_any) plan.applied_passes.emplace_back("PredicatePushdown");
-
-        plan.estimated_rows = plan.joins.empty() ? plan.base_scan->estimated_rows : plan.joins.back().estimated_rows;
-        plan.estimated_cost = plan.base_scan->estimated_cost;
-        for (const auto &jn : plan.joins) plan.estimated_cost += jn.estimated_cost;
     }
-
-    plan.has_aggregate = !sel.group_by_exprs.empty() || !sel.group_by.empty() || bound.has_aggregates;
-    plan.has_having = sel.having_expr != nullptr;
-    plan.has_distinct = sel.distinct;
-    for (const auto &u : sel.unions) plan.union_all_flags.push_back(u.all);
-    plan.sort_keys = sel.order_by.size();
-    plan.has_limit_or_offset = sel.limit.has_value() || sel.offset > 0U;
 
     out = std::move(plan);
     return Status::Ok();
 }
 
-void format_explain_plan(const PhysicalPlan &plan, QueryResult &out) {
-    QueryResult res;
-    res.columns = {
-        {"step", ColumnType::INT64, false, false},
-        {"operator", ColumnType::TEXT, false, false},
-        {"detail", ColumnType::TEXT, false, false}
-    };
-    std::int64_t step = 1;
-    auto emit = [&](std::string op, std::string detail) {
-        res.rows.push_back({step++, std::move(op), std::move(detail)});
-    };
-
-    for (const auto &[cname, rec] : plan.ctes) {
-        emit(rec ? "CTE_RECURSIVE" : "CTE", cname);
-    }
-    if (plan.short_circuit_empty) {
-        emit("EMPTY_RESULT", "Constant-folded predicate is always FALSE/NULL");
-    } else if (plan.base_scan) {
-        const auto &bs = *plan.base_scan;
-        const char *op = "SCAN_ROW";
-        switch (bs.method) {
-        case ScanMethod::DerivedScan: op = "SCAN_DERIVED"; break;
-        case ScanMethod::CteScan: op = "SCAN_CTE"; break;
-        case ScanMethod::ColumnScan:
-        case ScanMethod::ColumnAvx2Eq:
-        case ScanMethod::IndexEq:
-            op = bs.row_storage ? "SCAN_ROW" : "SCAN_COLUMN";
-            break;
-        case ScanMethod::RowScan: break;
-        case ScanMethod::ViewScan: op = "SCAN_VIEW"; break;
-        case ScanMethod::VirtualScan: op = "SCAN_VIRTUAL"; break;
-        case ScanMethod::ValuesRow: op = "VALUES_ROW"; break;
-        }
-        emit(op, bs.table_name);
-        if (bs.partition_prune.pruned) {
-            emit("PARTITION_PRUNE", bs.partition_prune.detail);
-        }
-        const auto emit_access = [&](const ScanPlanNode &scan) {
-            if (!scan.index.empty()) emit("INDEX_LOOKUP", scan.index);
-            if (scan.pushed_comparisons > 0U) {
-                emit("FILTER_PUSHED", std::to_string(scan.pushed_comparisons) + " predicate(s) pushed to " + scan.alias);
-            }
-        };
-        emit_access(bs);
-        for (const auto &jn : plan.joins) {
-            const char *jk = jn.kind == JoinKind::Inner ? "INNER" :
-                             jn.kind == JoinKind::Left ? "LEFT" :
-                             jn.kind == JoinKind::Right ? "RIGHT" :
-                             jn.kind == JoinKind::Full ? "FULL" : "CROSS";
-            const char *algo = jn.algorithm == JoinAlgorithm::Cartesian ? "CARTESIAN" :
-                               (jn.algorithm == JoinAlgorithm::NestedLoop ? "NESTED_LOOP" : "HASH");
-            emit(std::string("JOIN_") + jk, jn.right_scan.table_name + " [" + algo + "]");
-            emit_access(jn.right_scan);
-        }
-        if (plan.has_fast_eq_filter) {
-            emit("FILTER_FAST", plan.fast_filter_column + " = <literal>");
-        } else if (plan.has_residual_filter) {
-            emit("FILTER_EXPR", "General SQL predicate");
-        }
-    } else {
-        emit("VALUES_ROW", "Table-less projection");
-    }
-
-    if (plan.has_aggregate) emit("AGGREGATE", "GROUP BY hash aggregation");
-    if (plan.has_having) emit("HAVING", "Group filter");
-    emit("PROJECT", plan.optimized_select.all_columns ? "*"
-                                                      : std::to_string(plan.optimized_select.items.size()) + " item(s)");
-    if (plan.has_distinct) emit("DISTINCT", "Hash deduplication");
-    for (const bool is_all : plan.union_all_flags) {
-        emit(is_all ? "UNION_ALL" : "UNION", "Set union");
-    }
-    if (plan.sort_keys > 0U) emit("SORT", std::to_string(plan.sort_keys) + " key(s)");
-    if (plan.has_limit_or_offset) emit("LIMIT", "offset/limit");
-    emit("CBO_ESTIMATE", "rows=" + std::to_string(static_cast<std::int64_t>(std::llround(plan.estimated_rows))) +
-                         " cost=" + std::to_string(static_cast<std::int64_t>(std::llround(plan.estimated_cost))));
-
-    out = std::move(res);
-}
-
-bool SqlPlanCache::lookup(const std::string &sql_key, std::uint64_t schema_epoch, PhysicalPlan &out) {
+bool SqlPlanCache::lookup(const std::string &sql_key, std::uint64_t schema_epoch, OptimizedQuery &out) {
     if (sql_key.empty()) return false;
     std::lock_guard<std::mutex> lk(mu_);
     auto it = index_.find(sql_key);
@@ -663,7 +411,7 @@ bool SqlPlanCache::lookup(const std::string &sql_key, std::uint64_t schema_epoch
     return true;
 }
 
-void SqlPlanCache::insert(const std::string &sql_key, std::uint64_t schema_epoch, const PhysicalPlan &plan) {
+void SqlPlanCache::insert(const std::string &sql_key, std::uint64_t schema_epoch, const OptimizedQuery &plan) {
     if (sql_key.empty() || capacity_ == 0U) return;
     std::lock_guard<std::mutex> lk(mu_);
     if (auto it = index_.find(sql_key); it != index_.end()) {

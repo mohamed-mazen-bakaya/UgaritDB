@@ -142,56 +142,6 @@ bool decode_row(const Bytes &bytes, const framework::TableSchema &table, std::ve
     return pos == bytes.size();
 }
 
-Status select_rows(const MvccStore &store, const MvccTransaction &tx,
-                   const sql::BoundSelect &query, sql::QueryResult &out, std::size_t result_budget) {
-    sql::QueryResult result;
-    const auto too_large = [] { return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit"); };
-    const auto charge = [&](std::size_t bytes) {
-        if (bytes > result_budget) return false;
-        result_budget -= bytes;
-        return true;
-    };
-    if (!charge(16U)) return too_large();
-    for (const auto i : query.projection) {
-        const auto &column = query.table.columns[i];
-        if (!charge(6U) || !charge(column.name.size())) return too_large();
-        result.columns.push_back(column);
-    }
-    if (query.limit != 0U) {
-        auto remaining_offset = query.offset;
-        auto status = sql_storage::visit_candidates(store, tx, query.table, query.where,
-            [&](framework::MvccRow &&row, bool &done) {
-                std::vector<Value> cells;
-                if (!decode_row(row.value, query.table, cells)) {
-                    return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + query.table.name);
-                }
-                if (query.where && !sql_storage::matches(*query.where, cells[query.where->column_index])) return Status::Ok();
-                if (remaining_offset != 0) {
-                    --remaining_offset;
-                    return Status::Ok();
-                }
-                for (const auto i : query.projection) {
-                    const auto &value = cells[i];
-                    if (!charge(1U)) return too_large();
-                    if (const auto *text = std::get_if<std::string>(&value)) {
-                        if (!charge(4U) || !charge(text->size())) return too_large();
-                    } else if (std::holds_alternative<bool>(value)) {
-                        if (!charge(1U)) return too_large();
-                    } else if (!std::holds_alternative<std::monostate>(value) && !charge(8U)) {
-                        return too_large();
-                    }
-                }
-                auto &projected = result.rows.emplace_back();
-                for (const auto i : query.projection) projected.push_back(cells[i]);
-                done = query.limit == result.rows.size();
-                return Status::Ok();
-            });
-        if (!status.ok()) return status;
-    }
-    out = std::move(result);
-    return Status::Ok();
-}
-
 Status insert_rows(MvccStore &store, MvccTransaction &tx,
                    const sql::BoundInsert &query, sql::QueryResult &out,
                    std::vector<std::string> *out_row_ids = nullptr) {
@@ -1589,13 +1539,6 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
     }
     if (!status.ok()) discard_locked(tx);
     return status;
-}
-
-Status Database::execute_row_select_locked(const framework::MvccTransaction &tx,
-                                           const sql::BoundSelect &bound,
-                                           sql::QueryResult &out,
-                                           std::size_t result_budget) {
-    return select_rows(*store_, tx, bound, out, result_budget);
 }
 
 Status Database::stage_convert_table_storage(MvccTransaction &tx,

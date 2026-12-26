@@ -422,6 +422,7 @@ struct Delete {
 struct Explain {
     std::shared_ptr<Select> select;
     bool analyze = false;
+    bool logical = false; // What is calculated, not how
 };
 
 struct PrepareStmt {
@@ -563,14 +564,6 @@ struct BoundPredicate {
     Literal operand;
 };
 
-struct BoundSelect {
-    framework::TableSchema table;
-    std::vector<std::size_t> projection;
-    std::optional<BoundPredicate> where;
-    std::optional<std::size_t> limit = std::nullopt;
-    std::size_t offset = 0;
-};
-
 struct BoundInsert {
     framework::TableSchema table;
     // Each row follows these schema indexes. Omitted nullable columns imply NULL.
@@ -594,11 +587,6 @@ struct BoundMutation {
 };
 
 // Binds names and types against the caller's catalog transaction snapshot.
-[[nodiscard]] framework::Status bind_select(const Select &statement,
-                                            const framework::Catalog &catalog,
-                                            const framework::MvccTransaction &tx,
-                                            BoundSelect &out);
-
 [[nodiscard]] framework::Status bind_insert(const Insert &statement,
                                             const framework::Catalog &catalog,
                                             const framework::MvccTransaction &tx,

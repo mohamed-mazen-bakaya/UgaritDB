@@ -532,12 +532,12 @@ void index_reads(Fixture &f) {
         }
     };
     uses("SELECT * FROM o WHERE a = 1 AND b = 'x'", "SCAN_ROW:o;INDEX_LOOKUP:PRIMARY KEY (a, b);");
-    uses("SELECT * FROM o WHERE a = 1 AND e", "INDEX_LOOKUP:PRIMARY KEY (a);FILTER_PUSHED:1 ");
+    uses("SELECT * FROM o WHERE a = 1 AND e", "INDEX_LOOKUP:PRIMARY KEY (a);FILTER_PUSHED:2 ");
     uses("SELECT * FROM o WHERE d = 5 AND c = 3", "INDEX_LOOKUP:o_cd (c, d);");
     uses("SELECT * FROM p WHERE id = 5 AND c > 1", "INDEX_LOOKUP:PRIMARY KEY (id);FILTER_PUSHED:2 ");
     uses("SELECT * FROM o JOIN p ON p.c = o.c WHERE p.id = 5", "INDEX_LOOKUP:PRIMARY KEY (id);");
     CHECK(plan(f, "SELECT * FROM o WHERE d = 5 AND e").find("INDEX_LOOKUP") == std::string::npos);
-    CHECK(plan(f, "SELECT * FROM q WHERE id = 5 AND c > 1").find("SCAN_COLUMN:q;FILTER_PUSHED:2 ") != std::string::npos);
+    uses("SELECT * FROM q WHERE id = 5 AND c > 1", "SCAN_COLUMN:q;INDEX_LOOKUP:PRIMARY KEY (id);FILTER_PUSHED:2 ");
 }
 
 void schemas(Fixture &f) {

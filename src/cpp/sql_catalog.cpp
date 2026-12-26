@@ -2,6 +2,7 @@
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"
+#include "sql_statistics.hpp"
 #include "sql_table_meta.hpp"
 #include "sql_storage_helpers.hpp"
 #include "storage_reclamation.hpp"
@@ -1226,24 +1227,17 @@ Status Database::stage_analyze_table(framework::MvccTransaction &tx, const sql::
 
     sql_meta::StoredTableStats sts;
     sts.row_count = res.rows.size();
+    sql_meta::TableExtendedMeta meta;
+    st = sql_meta::load_table_meta(*store_, tx, tbl.name, meta);
+    if (!st.ok()) return st;
     for (std::size_t ci = 0; ci < tbl.columns.size(); ++ci) {
-        std::unordered_set<std::string> distinct_vals;
-        std::size_t nulls = 0;
-        for (const auto &r : res.rows) {
-            if (ci >= r.size() || std::holds_alternative<std::monostate>(r[ci])) {
-                ++nulls;
-            } else if (const auto *iv = std::get_if<std::int64_t>(&r[ci])) {
-                distinct_vals.insert("i:" + std::to_string(*iv));
-            } else if (const auto *dv = std::get_if<double>(&r[ci])) {
-                distinct_vals.insert("d:" + std::to_string(*dv));
-            } else if (const auto *bv = std::get_if<bool>(&r[ci])) {
-                distinct_vals.insert(*bv ? "b:1" : "b:0");
-            } else if (const auto *sv = std::get_if<std::string>(&r[ci])) {
-                distinct_vals.insert("s:" + *sv);
-            }
+        sql_statistics::Collector values(ci < meta.columns.size() ? meta.columns[ci] : sql::ColumnExtDef{});
+        for (const auto &row : res.rows) {
+            values.add(row[ci]);
+            st = statement_limits.check();
+            if (!st.ok()) return st;
         }
-        const double nf = res.rows.empty() ? 0.0 : static_cast<double>(nulls) / static_cast<double>(res.rows.size());
-        sts.columns.push_back({tbl.columns[ci].name, distinct_vals.size(), nf});
+        sts.columns.push_back(values.finish(tbl.columns[ci].name));
     }
     monitor_.record_analyze();
     return store_->put(tx, sql_meta::stats_key(tbl.name), sql_meta::encode_table_stats(sts));

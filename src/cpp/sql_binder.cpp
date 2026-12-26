@@ -87,34 +87,6 @@ Status bind_where(const framework::TableSchema &table, const ColumnIndexes &colu
 
 } // namespace
 
-Status bind_select(const Select &statement,
-                   const framework::Catalog &catalog,
-                   const framework::MvccTransaction &tx,
-                   BoundSelect &out) {
-    BoundSelect result;
-    auto status = catalog.get_table(tx, statement.table.text, &result.table);
-    if (!status.ok()) return status;
-    const auto columns = index_columns(result.table);
-
-    if (statement.all_columns) {
-        result.projection.resize(result.table.columns.size());
-        std::iota(result.projection.begin(), result.projection.end(), std::size_t{0});
-    } else {
-        for (const auto &name : statement.columns) {
-            std::size_t index = 0;
-            status = resolve(columns, name, index);
-            if (!status.ok()) return status;
-            result.projection.push_back(index);
-        }
-    }
-    status = bind_where(result.table, columns, statement.where, result.where);
-    if (!status.ok()) return status;
-    result.limit = statement.limit;
-    result.offset = statement.offset;
-    out = std::move(result);
-    return Status::Ok();
-}
-
 Status bind_insert(const Insert &statement,
                    const framework::Catalog &catalog,
                    const framework::MvccTransaction &tx,

@@ -166,11 +166,11 @@ in one transaction and queues its entries for reclamation. For earlier
 catalog-only definitions, reads scan and writes require dropping and
 recreating the index through SQL.
 
-A query on a row table reads its primary key, or an index on one or more columns,
-when `WHERE` compares those columns with values by `=` and `AND`. An index on
-several columns also serves its first columns alone if the others are `NOT NULL`.
-Every table drops the rows that fail a comparison before a join. `EXPLAIN` shows
-both as `INDEX_LOOKUP` and `FILTER_PUSHED`. Column tables are always scanned.
+A query can read the primary key or an index when `WHERE` compares its columns
+with values by `=`, or its next column by `<`, `>` or `BETWEEN`, and also for
+`ORDER BY ... LIMIT`. An index on several columns serves its first columns alone
+if the others are `NOT NULL`. The estimated cost decides between an index and
+reading the whole table, see [How a query runs](#how-a-query-runs).
 Indexes on several columns from 1.0.0 stay correct for uniqueness, but queries
 use them only after `DROP INDEX` and `CREATE INDEX`.
 
@@ -189,6 +189,31 @@ table in any `SELECT` and in `INSERT ... SELECT`.
 
 Run `d3_sql_row_test` to check row and index results, overlapping writes,
 schema conflicts, and power-loss recovery. D4 adds role-based authorization.
+
+### How a query runs
+
+`ANALYZE TABLE name` counts the rows of a table and keeps the frequent values of
+each column and the borders of equal groups of the others. With these numbers the
+engine estimates how many rows each step gives, and chooses the cheapest way:
+
+- the order of the joins. Up to 10 tables it compares all orders, beyond that it
+  adds the cheapest join each time. The order in the statement does not matter.
+- a hash table, sorted inputs, or an index for each join
+- an index or the whole table, for row and for column tables
+- a hash table or sorted rows for `GROUP BY`; an index, the first rows only or a
+  complete sort for `ORDER BY`
+
+Run `ANALYZE TABLE` again after large changes. Joins keep the order of the
+statement while one of their tables has no statistics.
+
+| Statement | Shows |
+|---|---|
+| `EXPLAIN SELECT ...` | the chosen steps with the estimated rows. Nothing runs |
+| `EXPLAIN ANALYZE SELECT ...` | also the real rows, and the rows read from each table |
+| `EXPLAIN LOGICAL SELECT ...` | what is calculated, before the engine chooses how |
+
+`INDEX_LOOKUP` names the index, and `FILTER_PUSHED` the conditions that a table
+checks before a join. Text ranges in column tables use only the primary key.
 
 ### Notes on SQL
 

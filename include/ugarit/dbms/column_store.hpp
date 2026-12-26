@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,13 +38,6 @@ public:
     ColumnStore &operator=(const ColumnStore &) = delete;
     ColumnStore(ColumnStore &&) = delete;
     ColumnStore &operator=(ColumnStore &&) = delete;
-
-    // SELECT with projection, WHERE (equality on PK or secondary index), LIMIT/OFFSET
-    [[nodiscard]] framework::Status select(const framework::TableSchema &table,
-                                           const framework::MvccTransaction &tx,
-                                           const sql::BoundSelect &query,
-                                           sql::QueryResult &out,
-                                           std::size_t result_budget) const;
 
     // INSERT multiple rows
     [[nodiscard]] framework::Status insert(framework::MvccTransaction &tx,
@@ -123,7 +117,8 @@ public:
     // Export all visible rows (for transactional Column -> Row conversion).
     [[nodiscard]] framework::Status export_rows(const framework::MvccTransaction &tx,
                                                 const framework::TableSchema &table,
-                                                std::map<std::string, std::vector<sql::Value>> &rows) const;
+                                                std::map<std::string, std::vector<sql::Value>> &rows,
+                                                const std::set<std::string> *only = nullptr) const;
 
     // Import rows and rebuild column indexes + immutable segment (Row -> Column).
     [[nodiscard]] framework::Status import_rows(framework::MvccTransaction &tx,
@@ -185,7 +180,8 @@ private:
                                                       sql::Value &out) const;
     [[nodiscard]] framework::Status read_visible_rows(const framework::MvccTransaction &tx,
                                                       const framework::TableSchema &table,
-                                                      std::map<std::string, std::vector<sql::Value>> &rows) const;
+                                                      std::map<std::string, std::vector<sql::Value>> &rows,
+                                                      const std::set<std::string> *only = nullptr) const;
     [[nodiscard]] framework::Status write_delta_row(framework::MvccTransaction &tx,
                                                     const framework::TableSchema &table,
                                                     std::string_view row_id,

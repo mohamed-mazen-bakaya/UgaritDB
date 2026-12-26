@@ -112,31 +112,24 @@ void test_optimizer_and_executor(Database &db, const SqlSession &admin) {
     fw::MvccTransaction tx;
     CHECK(db.begin_transaction(tx).ok());
 
-    auto optimize_sql = [&](std::string_view q) -> sql::PhysicalPlan {
+    auto optimize_sql = [&](std::string_view q) -> sql::OptimizedQuery {
         sql::Statement s;
         CHECK(sql::parse(q, s).ok());
         const auto &sel = std::get<sql::Select>(s);
         sql::BoundQuery bq;
         CHECK(sql::bind_query(sel, *db.store(), *db.catalog(), tx, bq).ok());
-        sql::PhysicalPlan plan;
-        CHECK(sql::optimize_query(
-            bq, *db.store(), tx,
-            [&](std::string_view tn, TableStorageKind &sk) { return db.get_table_storage_kind(tx, tn, sk); },
-            plan).ok());
+        sql::OptimizedQuery plan;
+        CHECK(sql::optimize_query(bq, *db.store(), tx, plan).ok());
         return plan;
     };
 
-    // Constant folding + predicate pushdown
+    // Constant folding
     {
         auto plan = optimize_sql(
             "SELECT e.name, 1 + 2 AS three, UPPER('eng') AS u "
             "FROM employees e INNER JOIN departments d ON e.dept_id = d.id "
             "WHERE e.salary > 5000 AND d.dname = 'eng'");
         CHECK(plan.constant_folded);
-        CHECK(plan.base_scan.has_value());
-        CHECK(plan.base_scan->pushed_comparisons == 1U);
-        CHECK(plan.joins.size() == 1U);
-        CHECK(plan.joins[0].right_scan.pushed_comparisons == 1U);
         CHECK(plan.optimized_select.items[1].expr->kind == sql::Expr::Kind::Literal);
         CHECK(std::get<std::int64_t>(plan.optimized_select.items[1].expr->literal.value) == 3);
         CHECK(plan.optimized_select.items[2].expr->kind == sql::Expr::Kind::Literal);

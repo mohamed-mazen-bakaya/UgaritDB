@@ -131,6 +131,9 @@ struct NativeFilterDiagnostics {
     std::string fallback_reason;
 };
 
+struct StatisticsCache;
+std::shared_ptr<StatisticsCache> make_statistics_cache();
+
 class Database {
 public:
     Database() = default;
@@ -283,14 +286,6 @@ private:
                                                       std::string_view caller_user = {},
                                                       bool caller_is_admin = true,
                                                       std::vector<sql::ColumnExtDef> *out_exts = nullptr);
-    framework::Status execute_row_select_locked(const framework::MvccTransaction &tx,
-                                                const sql::BoundSelect &bound,
-                                                sql::QueryResult &out,
-                                                std::size_t result_budget);
-    framework::Status execute_explain_locked(framework::MvccTransaction &tx,
-                                             const sql::Explain &explain,
-                                             sql::QueryResult &out,
-                                             std::size_t result_budget);
     framework::Status execute_expr_mutation_locked(framework::MvccTransaction &tx,
                                                    const sql::Statement &statement,
                                                    sql::QueryResult &out,
@@ -489,6 +484,7 @@ private:
     std::jthread maintenance_worker_;
     SqlMonitor monitor_;
     mutable sql::SqlPlanCache plan_cache_{256U};
+    std::shared_ptr<StatisticsCache> statistics_ = make_statistics_cache();
     std::atomic<std::uint64_t> schema_epoch_{1U};
     std::size_t max_query_rows_ = 0U;
     std::chrono::milliseconds statement_timeout_{0};

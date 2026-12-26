@@ -6,11 +6,16 @@
 #include "ugarit/dbms/database.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 
 namespace ugarit::dbms {
+
+namespace sql_meta {
+struct StoredTableStats;
+}
 
 struct SqlAccess {
     using NameSet = std::unordered_set<std::string>;
@@ -28,6 +33,10 @@ struct SqlAccess {
     // NEXTVAL when advance is set, otherwise CURRVAL.
     static framework::Status sequence_value(Database &db, framework::MvccTransaction &tx, const std::string &name,
                                             bool advance, std::string_view username, bool admin, std::int64_t &out);
+
+    // What ANALYZE found in a table. Empty when it did not run.
+    static framework::Status table_statistics(Database &db, const framework::MvccTransaction &tx, const std::string &table,
+                                              std::shared_ptr<const sql_meta::StoredTableStats> &out);
 
     static sql::QueryResult health(const Database &db) { return db.health_locked(); }
 };

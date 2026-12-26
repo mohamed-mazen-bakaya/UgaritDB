@@ -215,7 +215,7 @@ void test_group_having_windows_cte_subquery(Database &db, const SqlSession &admi
     auto rexp = exec_ok(db, admin,
         "EXPLAIN SELECT e.ename, o.name FROM emps e INNER JOIN depts d ON e.dept_id = d.id "
         "INNER JOIN orgs o ON d.org_id = o.id WHERE e.salary > 100 ORDER BY e.id");
-    CHECK(rexp.columns.size() == 3);
+    CHECK(rexp.columns.size() == 4);
     CHECK(rexp.rows.size() >= 4);
     CHECK(std::get<std::string>(rexp.rows[0][1]) == "SCAN_COLUMN");
 }

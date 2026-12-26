@@ -39,7 +39,7 @@ private:
         framework::MvccTransaction &tx,
         const Select &ast,
         std::string_view raw_sql_key,
-        PhysicalPlan &out_plan);
+        OptimizedQuery &out_plan);
 };
 
 } // namespace ugarit::dbms::sql

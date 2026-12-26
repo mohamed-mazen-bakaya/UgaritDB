@@ -241,8 +241,10 @@ Status ColumnStore::read_column_value(const framework::MvccTransaction &tx,
 
 Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
                                       const framework::TableSchema &table,
-                                      std::map<std::string, std::vector<Value>> &rows) const {
+                                      std::map<std::string, std::vector<Value>> &rows,
+                                      const std::set<std::string> *only) const {
     rows.clear();
+    const auto wanted = [&](const std::string &row_id) { return only == nullptr || only->contains(row_id); };
     const MemoryScope memory;
     const auto charge = [](const std::vector<Value> &cells) { return statement_limits.charge(row_bytes(cells)); };
     bool has_generation = false;
@@ -267,14 +269,17 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
         for (std::uint64_t n = 0; n < count; ++n) {
             Bytes rid;
             if (!take_bytes(segment, pos, rid) || rid.empty()) return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM row id");
+            const bool used = wanted(std::string(rid.begin(), rid.end()));
             std::vector<Value> cells(table.columns.size());
             for (std::size_t i = 0; i < cells.size(); ++i) {
                 Bytes encoded;
                 if (!take_bytes(segment, pos, encoded)) return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM column array");
+                if (!used) continue;
                 std::size_t vp = 0;
                 if (!decode_value(encoded, vp, table.columns[i], cells[i]) || vp != encoded.size())
                     return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM column value");
             }
+            if (!used) continue;
             status = charge(cells);
             if (!status.ok()) return status;
             if (!rows.emplace(std::string(rid.begin(), rid.end()), std::move(cells)).second)
@@ -293,6 +298,7 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
         if (!status.ok()) return status;
         for (const auto &key : keys) {
             const auto rid = key.key.substr(exist_prefix.size());
+            if (!wanted(rid)) continue;
             bool delta_found = false;
             Bytes delta_data;
             auto dstatus = store_.get(tx, delta_prefix(table.table_id) + rid, &delta_found, &delta_data);
@@ -313,6 +319,7 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
     if (!status.ok()) return status;
     for (const auto &entry : deltas) {
         const auto rid = entry.key.substr(delta_prefix(table.table_id).size());
+        if (!wanted(rid)) continue;
         const auto &data = entry.value;
         if (data.size() == 5 && std::equal(data.begin(), data.begin()+4, tombstone_magic.begin()) && data[4] == 1) {
             rows.erase(rid);
@@ -466,98 +473,6 @@ bool ColumnStore::row_visible(const framework::MvccTransaction &tx,
 }
 
 ColumnStore::ColumnStore(framework::MvccStore &store, framework::Catalog &) : store_(store) {}
-
-Status ColumnStore::select(const framework::TableSchema &table,
-                           const framework::MvccTransaction &tx,
-                           const sql::BoundSelect &query,
-                           sql::QueryResult &out,
-                           std::size_t result_budget) const {
-    sql::QueryResult result;
-    // const auto too_large = [] { return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit"); };
-    const auto charge = [&](std::size_t bytes) {
-        if (bytes > result_budget) return false;
-        result_budget -= bytes;
-        return true;
-    };
-
-    if (!charge(16U)) return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
-    for (const auto i : query.projection) {
-        const auto &column = query.table.columns[i];
-        if (!charge(6U) || !charge(column.name.size())) return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
-        result.columns.push_back(column);
-    }
-
-    if (query.limit != 0U) {
-        auto remaining_offset = query.offset;
-        std::map<std::string, std::vector<Value>> rows;
-        auto status = read_visible_rows(tx, table, rows);
-        if (!status.ok()) return status;
-
-        auto emit_row = [&](const std::vector<Value> &cells) -> Status {
-            if (remaining_offset != 0) {
-                --remaining_offset;
-                return Status::Ok();
-            }
-            for (const auto i : query.projection) {
-                const auto &value = cells[i];
-                if (!charge(1U)) return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
-                if (const auto *text = std::get_if<std::string>(&value)) {
-                    if (!charge(4U) || !charge(text->size())) return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
-                } else if (std::holds_alternative<bool>(value)) {
-                    if (!charge(1U)) return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
-                } else if (!std::holds_alternative<std::monostate>(value) && !charge(8U)) {
-                    return error(UGARIT_ERR_LIMIT_EXCEEDED, "SQL result exceeds the frame limit");
-                }
-            }
-            auto &projected = result.rows.emplace_back();
-            for (const auto i : query.projection) projected.push_back(cells[i]);
-            return Status::Ok();
-        };
-
-        if (query.where && query.where->op == sql::PredicateOp::Equal &&
-            table.columns[query.where->column_index].type == ColumnType::INT64 &&
-            std::holds_alternative<std::int64_t>(query.where->operand.value)) {
-            const auto target = std::get<std::int64_t>(query.where->operand.value);
-            const auto col_idx = query.where->column_index;
-            std::vector<std::int64_t> values;
-            std::vector<std::uint8_t> valid_mask;
-            std::vector<const std::vector<Value> *> row_ptrs;
-            values.reserve(rows.size());
-            valid_mask.reserve(rows.size());
-            row_ptrs.reserve(rows.size());
-            for (const auto &[row_id, cells] : rows) {
-                (void)row_id;
-                row_ptrs.push_back(&cells);
-                if (const auto *iv = std::get_if<std::int64_t>(&cells[col_idx])) {
-                    values.push_back(*iv);
-                    valid_mask.push_back(1U);
-                } else {
-                    values.push_back(0);
-                    valid_mask.push_back(0U);
-                }
-            }
-            std::vector<std::uint32_t> matched;
-            status = filter_eq_i64_with_nulls(values.data(), valid_mask.data(), values.size(),
-                                              target, false, matched);
-            if (!status.ok()) return status;
-            for (const auto idx : matched) {
-                status = emit_row(*row_ptrs[idx]);
-                if (!status.ok()) return status;
-                if (query.limit && *query.limit == result.rows.size()) break;
-            }
-        } else {
-            for (const auto &[row_id, cells] : rows) {
-                (void)row_id;
-                if (query.where && !matches(*query.where, cells[query.where->column_index])) continue;
-                status = emit_row(cells);
-                if (!status.ok()) return status;
-                if (query.limit && *query.limit == result.rows.size()) break;
-            }
-        }
-    }
-    out = std::move(result);
-    return Status::Ok();
-}
 
 Status ColumnStore::insert(framework::MvccTransaction &tx,
                            const framework::TableSchema &table,
@@ -1012,8 +927,9 @@ Status ColumnStore::merge_table(framework::MvccTransaction &tx,
 
 Status ColumnStore::export_rows(const framework::MvccTransaction &tx,
                                 const framework::TableSchema &table,
-                                std::map<std::string, std::vector<Value>> &rows) const {
-    return read_visible_rows(tx, table, rows);
+                                std::map<std::string, std::vector<Value>> &rows,
+                                const std::set<std::string> *only) const {
+    return read_visible_rows(tx, table, rows, only);
 }
 
 Status ColumnStore::import_rows(framework::MvccTransaction &tx,

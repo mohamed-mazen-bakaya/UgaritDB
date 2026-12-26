@@ -569,7 +569,8 @@ private:
         if (accept("copy")) return copy_table();
         if (accept("explain")) {
             const bool analyze = accept("analyze");
-            return Explain{std::make_shared<Select>(explain_target()), analyze};
+            const bool logical = !analyze && accept("logical");
+            return Explain{std::make_shared<Select>(explain_target()), analyze, logical};
         }
         if (accept("with")) return with_select();
         if (accept("select")) return select();

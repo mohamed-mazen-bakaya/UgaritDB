@@ -791,6 +791,8 @@ struct StoredColStats {
     std::string name;
     std::uint64_t ndv = 0;
     double null_fraction = 0.0;
+    std::vector<std::pair<sql::Value, double>> common; // Frequent values and their part of all rows
+    std::vector<sql::Value> bounds;                    // Borders of groups of equal size of the other values
 };
 
 struct StoredTableStats {
@@ -803,19 +805,26 @@ inline std::string stats_key(std::string_view table_name) {
 }
 
 inline Bytes encode_table_stats(const StoredTableStats &st) {
-    Bytes b{'U', 'G', 'S', 'T', 1};
+    Bytes b{'U', 'G', 'S', 'T', 2};
     write_u64(b, st.row_count);
     write_u32(b, static_cast<std::uint32_t>(st.columns.size()));
     for (const auto &c : st.columns) {
         write_str(b, c.name);
         write_u64(b, c.ndv);
         write_u64(b, std::bit_cast<std::uint64_t>(c.null_fraction));
+        write_u32(b, static_cast<std::uint32_t>(c.common.size()));
+        for (const auto &[value, fraction] : c.common) {
+            write_literal(b, sql::Literal{value, 0U});
+            write_u64(b, std::bit_cast<std::uint64_t>(fraction));
+        }
+        write_u32(b, static_cast<std::uint32_t>(c.bounds.size()));
+        for (const auto &value : c.bounds) write_literal(b, sql::Literal{value, 0U});
     }
     return b;
 }
 
 inline Status decode_table_stats(const Bytes &b, StoredTableStats &st) {
-    if (b.size() < 17U || b[0] != 'U' || b[1] != 'G' || b[2] != 'S' || b[3] != 'T' || b[4] != 1U) {
+    if (b.size() < 17U || b[0] != 'U' || b[1] != 'G' || b[2] != 'S' || b[3] != 'T' || b[4] < 1U || b[4] > 2U) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid table statistics");
     }
     std::size_t pos = 5U;
@@ -831,6 +840,22 @@ inline Status decode_table_stats(const Bytes &b, StoredTableStats &st) {
             return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGST column");
         }
         st.columns[i].null_fraction = std::bit_cast<double>(nf_bits);
+        if (b[4] == 1U) continue; // Written before there were lists of values
+        const auto list = [&](auto add, bool fractions) {
+            std::uint32_t count = 0;
+            if (!read_u32(b, pos, count) || count > b.size() - pos) return false;
+            for (std::uint32_t k = 0; k < count; ++k) {
+                std::optional<sql::Literal> value;
+                std::uint64_t fraction = 0;
+                if (!read_literal(b, pos, value) || !value || (fractions && !read_u64(b, pos, fraction))) return false;
+                add(std::move(value->value), std::bit_cast<double>(fraction));
+            }
+            return true;
+        };
+        if (!list([&](sql::Value &&value, double part) { st.columns[i].common.emplace_back(std::move(value), part); }, true) ||
+            !list([&](sql::Value &&value, double) { st.columns[i].bounds.push_back(std::move(value)); }, false)) {
+            return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGST values");
+        }
     }
     if (pos != b.size()) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Trailing UGST bytes");
     return Status::Ok();
