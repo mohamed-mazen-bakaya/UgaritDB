@@ -2,6 +2,8 @@
 #include "ugarit/dbms/tls_server.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 
+#include "keystore_options.hpp"
+
 #ifdef _WIN32
 #include <windows.h>
 #include <wincrypt.h>
@@ -14,6 +16,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -84,6 +87,10 @@ struct ServerOptions {
     std::uint32_t queue_cap = 16;
     std::uint32_t statement_timeout_s = 300;
     std::uint32_t statement_memory_mb = 1024;
+    std::uint32_t memory_mb = 0; // 0 = a quarter of the installed memory
+    std::uint32_t temp_mb = 0;   // 0 = a quarter of the free disk space
+    std::string temp_dir;
+    KeystoreOptions keystore;
     std::string backup_key_file;
     std::string backup_key_id = "backup";
     std::string archive_dir;
@@ -91,6 +98,32 @@ struct ServerOptions {
     fw::KeyStoreProtection ks_mode = fw::KeyStoreProtection::AUTO;
     ClientCertificateMode cert_mode = ClientCertificateMode::none;
 };
+
+// 0 when it is not known
+std::uint64_t installed_memory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    return GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys : 0U;
+#else
+    const auto pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    return pages > 0 && page > 0 ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page) : 0U;
+#endif
+}
+
+constexpr std::uint32_t least_memory_mb = 64;
+
+// One amount for the whole server: half for the rows of statements, three eighths for pages
+// of the database and one eighth for changes that a checkpoint has not written yet.
+void share_memory(const ServerOptions &opts, DatabaseConfig &cfg) {
+    constexpr std::uint64_t mib = 1024U * 1024U;
+    std::uint64_t bytes = opts.memory_mb * mib;
+    if (bytes == 0U) bytes = std::max<std::uint64_t>(installed_memory() / 4U, 512U * mib);
+    bytes = std::min<std::uint64_t>(bytes, SIZE_MAX / 2U);
+    cfg.statements_memory_bytes = static_cast<std::size_t>(bytes / 2U);
+    cfg.page_cache_bytes = static_cast<std::size_t>(bytes / 8U * 3U);
+    cfg.checkpoint_memory_bytes = static_cast<std::size_t>(bytes / 8U);
+}
 
 bool parse_u32(std::string_view s, std::uint32_t &out) {
     if (s.empty()) return false;
@@ -182,6 +215,9 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "admin_password_file") opts.pw_file = std::string(val);
         else if (key == "service_name") opts.service_name = std::string(val);
         else if (key == "backup_key_file") opts.backup_key_file = std::string(val);
+        else if (key == "keystore_key_file") opts.keystore.key_file = std::string(val);
+        else if (key == "keystore_pkcs11_uri") opts.keystore.pkcs11_uri = std::string(val);
+        else if (key == "keystore_pkcs11_module_sha256") opts.keystore.pkcs11_module_sha256 = std::string(val);
         else if (key == "backup_key_id") opts.backup_key_id = std::string(val);
         else if (key == "archive_dir") opts.archive_dir = std::string(val);
         else if (key == "archive_interval_seconds") {
@@ -215,6 +251,18 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
                 std::cerr << "ERROR: invalid statement_memory_mb in config line " << line_no << '\n';
                 return false;
             }
+        } else if (key == "memory_mb") {
+            if (!parse_u32(val, opts.memory_mb) || (opts.memory_mb != 0U && opts.memory_mb < least_memory_mb)) {
+                std::cerr << "ERROR: invalid memory_mb in config line " << line_no << " (0, or at least " << least_memory_mb << ")\n";
+                return false;
+            }
+        } else if (key == "temp_mb") {
+            if (!parse_u32(val, opts.temp_mb)) {
+                std::cerr << "ERROR: invalid temp_mb in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "temp_dir") {
+            opts.temp_dir = std::string(val);
         } else if (key == "keystore_mode") {
             if (!parse_protection(val, opts.ks_mode)) {
                 std::cerr << "ERROR: invalid keystore_mode in config line " << line_no << '\n';
@@ -363,9 +411,15 @@ int usage() {
         << "  --queue <n>                     Most clients that log in or wait for a session (default: 16)\n"
         << "  --statement-timeout-seconds <n> Longest run of one statement (default: 300, 0 = no limit)\n"
         << "  --statement-memory-mb <n>       Most memory for the rows of one statement (default: 1024, 0 = no limit)\n"
+        << "  --memory-mb <n>                 Memory for data, changes and statements together (default: a quarter of the installed memory)\n"
+        << "  --temp-dir <dir>                Encrypted temporary files of large statements (default: temp in the data folder)\n"
+        << "  --temp-mb <n>                   Most space for them (default: a quarter of the free disk space)\n"
         << "  --backup-key-file <path>        Key for BACKUP DATABASE, from ugarit-admin backup create-key\n"
         << "  --archive-dir <dir>             Copy the log here, for restores to a point in time (needs a backup key)\n"
         << "  --keystore-mode auto|dpapi|file0600\n"
+        << "  --keystore-key-file <path>      Encrypts the key store of the database with a key on another disk\n"
+        << "  --keystore-pkcs11-uri <uri>     The same with a key in a PKCS#11 device: pkcs11:token=..;object=..?module-path=..&pin-source=file:..\n"
+        << "  --keystore-pkcs11-module-sha256 <hex>  The SHA-256 of that module\n"
         << "  --admin-password-file <path>    Read mode-0600 owner-only admin password file (POSIX/systemd)\n"
         << "  --admin-password-dpapi-file <p> Read DPAPI-encrypted admin password file (Windows)\n"
         << "  --windows-service               Run as a Windows Service (requires DPAPI password file)\n"
@@ -413,6 +467,11 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     db_cfg.keystore_protection = opts.ks_mode;
     db_cfg.statement_timeout = std::chrono::seconds(opts.statement_timeout_s);
     db_cfg.max_statement_memory_bytes = static_cast<std::size_t>(opts.statement_memory_mb) * 1024U * 1024U;
+    share_memory(opts, db_cfg);
+    if (!opts.keystore.provider(opts.data_dir, db_cfg.keystore_protector)) return 2;
+    db_cfg.keystore_protector_id = KeystoreOptions::key_id;
+    db_cfg.temp_dir = opts.temp_dir;
+    db_cfg.max_temp_bytes = static_cast<std::uint64_t>(opts.temp_mb) * 1024U * 1024U;
     if (!opts.backup_key_file.empty()) {
         auto keys = std::make_shared<fw::KekFileKeyProvider>(opts.backup_key_file, opts.data_dir);
         // A key that cannot be read is noticed now and not when the backup is needed.
@@ -612,6 +671,20 @@ int main(int argc, char **argv) {
         } else if (arg == "--statement-memory-mb") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, opts.statement_memory_mb)) return usage();
+        } else if (arg == "--memory-mb") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.memory_mb) || (opts.memory_mb != 0U && opts.memory_mb < least_memory_mb)) return usage();
+        } else if (arg == "--temp-mb") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.temp_mb)) return usage();
+        } else if (arg == "--temp-dir") {
+            if (!need_val(opts.temp_dir)) return usage();
+        } else if (arg == "--keystore-key-file") {
+            if (!need_val(opts.keystore.key_file)) return usage();
+        } else if (arg == "--keystore-pkcs11-uri") {
+            if (!need_val(opts.keystore.pkcs11_uri)) return usage();
+        } else if (arg == "--keystore-pkcs11-module-sha256") {
+            if (!need_val(opts.keystore.pkcs11_module_sha256)) return usage();
         } else if (arg == "--backup-key-file") {
             if (!need_val(opts.backup_key_file)) return usage();
         } else if (arg == "--archive-dir") {

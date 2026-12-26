@@ -6,11 +6,14 @@
 #include "ugarit/framework/status.hpp"
 #include "ugarit/libugarit.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
-#include <variant>
 #include <unordered_map>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace ugarit::dbms {
@@ -72,6 +75,27 @@ public:
 
 inline constexpr auto cancelled_detail = static_cast<framework::StatusDetail>(UGARIT_DETAIL_CANCELLED);
 
+class SpillSpace;
+
+// The memory that all statements of a database may use together
+class MemoryBudget {
+public:
+    explicit MemoryBudget(std::size_t total) : total_(total) {}
+
+    [[nodiscard]] std::size_t total() const { return total_; }
+    [[nodiscard]] std::size_t used() const { return used_; }
+    [[nodiscard]] bool take(std::size_t bytes) {
+        if (used_.fetch_add(bytes) + bytes <= total_) return true;
+        used_ -= bytes;
+        return false;
+    }
+    void give_back(std::size_t bytes) { used_ -= bytes; }
+
+private:
+    std::size_t total_;
+    std::atomic<std::size_t> used_ = 0;
+};
+
 // Time and memory that the statement of this thread may still use. Work without
 // a statement, such as maintenance, has no limits.
 struct StatementLimits {
@@ -81,6 +105,9 @@ struct StatementLimits {
     std::size_t max_memory = 0U; // 0 = unlimited
     std::size_t memory = 0U;     // Estimated size of the rows and texts it holds
     std::uint32_t checks = 0U;
+    MemoryBudget *budget = nullptr;
+    std::size_t reserved = 0U;   // Of the budget
+    SpillSpace *spill = nullptr; // Null: everything must fit in memory
 
     [[nodiscard]] bool out_of_time() const {
         return deadline != Clock::time_point::max() && Clock::now() >= deadline;
@@ -104,7 +131,17 @@ struct StatementLimits {
     }
 
     [[nodiscard]] framework::Status charge(std::size_t bytes) {
+        constexpr std::size_t step = 1024U * 1024U;
         memory += bytes;
+        if (budget != nullptr && memory > reserved) {
+            const auto more = (memory - reserved + step - 1U) / step * step;
+            if (!budget->take(more)) {
+                return framework::Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, framework::StatusDetail::NONE,
+                                                "The statements that run now need more memory than their common limit of " +
+                                                    std::to_string(budget->total()) + " bytes. Try again later");
+            }
+            reserved += more;
+        }
         if (max_memory != 0U && memory > max_memory) {
             return framework::Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, framework::StatusDetail::NONE,
                                             "Statement needs more memory than its limit of " +
@@ -112,14 +149,69 @@ struct StatementLimits {
         }
         return check();
     }
+
+    void give_back(std::size_t bytes) {
+        constexpr std::size_t spare = 4U * 1024U * 1024U;
+        memory -= std::min(memory, bytes);
+        if (reserved > memory + spare) return_reserved(reserved - memory - spare / 2U);
+    }
+    void return_reserved(std::size_t bytes) {
+        reserved -= bytes;
+        if (bytes != 0U) budget->give_back(bytes);
+    }
+
+    // What one part of a large join or sort may take
+    [[nodiscard]] std::size_t room() const {
+        std::size_t most = 256U * 1024U * 1024U;
+        if (max_memory != 0U) most = std::min(most, max_memory / 2U);
+        if (budget != nullptr) most = std::min(most, budget->total() / 4U);
+        return std::max<std::size_t>(most, 64U * 1024U);
+    }
+
+    // Whether rows should go to disk before the statement takes that much more
+    [[nodiscard]] bool tight(std::size_t bytes) const {
+        if (spill == nullptr) return false;
+        const auto wanted = memory + bytes;
+        if (max_memory != 0U && wanted > max_memory / 2U) return true;
+        if (budget == nullptr) return false;
+        const auto quarter = budget->total() / 4U;
+        return wanted > quarter || (wanted > quarter / 8U && budget->used() + bytes > 3U * quarter);
+    }
 };
 
 inline thread_local StatementLimits statement_limits;
 
+// Memory that is given back with this object
+class MemoryHold {
+public:
+    MemoryHold() = default;
+    ~MemoryHold() { release(); }
+    MemoryHold(const MemoryHold &) = delete;
+    MemoryHold &operator=(const MemoryHold &) = delete;
+
+    [[nodiscard]] framework::Status add(std::size_t bytes) {
+        bytes_ += bytes;
+        return statement_limits.charge(bytes);
+    }
+    void give_back(std::size_t bytes) {
+        bytes_ -= bytes;
+        statement_limits.give_back(bytes);
+    }
+    void release() { give_back(bytes_); }
+    void swap(MemoryHold &other) noexcept { std::swap(bytes_, other.bytes_); }
+    [[nodiscard]] std::size_t bytes() const { return bytes_; }
+
+private:
+    std::size_t bytes_ = 0U;
+};
+
 class StatementLimitsScope {
 public:
     explicit StatementLimitsScope(StatementLimits next) : previous_(statement_limits) { statement_limits = next; }
-    ~StatementLimitsScope() { statement_limits = previous_; }
+    ~StatementLimitsScope() {
+        statement_limits.return_reserved(statement_limits.reserved);
+        statement_limits = previous_;
+    }
     StatementLimitsScope(const StatementLimitsScope &) = delete;
     StatementLimitsScope &operator=(const StatementLimitsScope &) = delete;
 
@@ -131,7 +223,11 @@ private:
 class MemoryScope {
 public:
     MemoryScope() : before_(statement_limits.memory) {}
-    ~MemoryScope() { statement_limits.memory = before_ + kept_; }
+    ~MemoryScope() {
+        const auto after = before_ + kept_;
+        if (statement_limits.memory > after) statement_limits.give_back(statement_limits.memory - after);
+        else statement_limits.memory = after;
+    }
     MemoryScope(const MemoryScope &) = delete;
     MemoryScope &operator=(const MemoryScope &) = delete;
 

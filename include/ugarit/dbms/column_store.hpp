@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -15,13 +16,20 @@
 
 namespace ugarit::dbms {
 
-// Columnar storage engine for TableStorageKind::Column tables.
-// Uses MvccStore as backend with column-oriented layout:
-// - Main storage: __col/<table_id>/<col_idx>/<row_id> -> value (per-column, per-row)
-// - Delta storage: __coldelta/<table_id>/<col_idx>/<tx_id>/<row_id> -> value (MVCC versions)
-// - Row existence: __colexist/<table_id>/<row_id> -> version (for DELETE/UPDATE visibility)
-// - Primary key index: __colpk/<table_id>/<pk_value> -> row_id
-// - Secondary indexes: __colidx/<table_id>/<index_name>/<col_value>/<row_id> -> empty
+namespace sql_planner {
+struct Filter;
+}
+
+// Tables that are stored by columns, in the MvccStore:
+// - __colmeta/<table>/active -> the number and the version of the merged part
+// - __colmain/<table>/<number> -> a list of its blocks, with the bounds of every column (version 2),
+//   or all rows (version 1, in databases without pages)
+// - __colmain/<table>/b<block>/<column> -> the values of one column in some thousand rows, compressed
+// - __coldelta/<table>/<row_id> -> a new or changed row, or a mark that it was deleted
+// - __colexist/<table>/<row_id>, __colpk/<table>/<row_id> -> for locks and unique keys
+// - A row ID in a table with partitions starts with the number of its partition, see sql_partitions.hpp
+// - __colidx/<table>/<index>/<value>/<row_id> -> empty
+// - __col/<table>/<column>/<row_id> -> a value, as versions before 1.0.0 stored it
 
 struct ColumnIndexSpec {
     framework::IndexDef index;
@@ -29,8 +37,29 @@ struct ColumnIndexSpec {
     std::string physical_name;
 };
 
+// Which rows to read, and what that took
+struct ColumnScan {
+    const std::vector<sql_planner::Filter> *filters = nullptr; // Blocks that cannot match are not read.
+    const std::set<std::string> *only = nullptr;               // Row IDs
+    const std::string *partition = nullptr;                    // What the row IDs start with
+    std::uint64_t rows_read = 0;
+    std::uint64_t blocks = 0;
+    std::uint64_t blocks_skipped = 0;
+};
+
+// How the merged part of a column is stored
+struct ColumnUse {
+    std::uint64_t blocks = 0;
+    std::uint64_t rows = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t raw_bytes = 0; // As a row table stores them
+    std::string methods;
+};
+
 class ColumnStore {
 public:
+    using Visitor = std::function<framework::Status(const std::string &row_id, std::vector<sql::Value> &&cells, bool &done)>;
+
     explicit ColumnStore(framework::MvccStore &store, framework::Catalog &catalog);
     ~ColumnStore() = default;
 
@@ -93,6 +122,10 @@ public:
         const std::vector<std::pair<std::string, std::vector<sql::Value>>> &updates,
         std::size_t &out_affected);
 
+    // Removes the rows whose IDs start with partition. Blocks of others stay as they are.
+    [[nodiscard]] framework::Status drop_partition(framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                                   const std::string &partition, const Visitor &visit);
+
     // Create secondary index (backfill)
     [[nodiscard]] framework::Status create_index(framework::MvccTransaction &tx,
                                                  const framework::TableSchema &table,
@@ -109,10 +142,26 @@ public:
     [[nodiscard]] framework::Status reclaim_table(framework::MvccTransaction &tx,
                                                   std::uint64_t table_id);
 
-    // Atomically publish an immutable segment for all rows visible to tx and
-    // retire its writable delta generation.
+    // Whether merge_table has something to do
+    [[nodiscard]] framework::Status has_changes(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                                bool &out_changed) const;
+
+    // Counts changes up to limit, and the rows in blocks.
+    [[nodiscard]] framework::Status count_changes(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                                  std::size_t limit, std::size_t &out_changes, std::uint64_t &out_rows) const;
+
+    // Moves the changes of all rows visible to tx into the merged part. Only the
+    // blocks that they belong to are written again.
     [[nodiscard]] framework::Status merge_table(framework::MvccTransaction &tx,
                                                 const framework::TableSchema &table);
+
+    // Calls visit for the visible rows that pass the filters, in the order of their IDs.
+    [[nodiscard]] framework::Status scan(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                         ColumnScan &scan, const Visitor &visit) const;
+
+    // For each column of the table
+    [[nodiscard]] framework::Status describe(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                             std::vector<ColumnUse> &out) const;
 
     // Export all visible rows (for transactional Column -> Row conversion).
     [[nodiscard]] framework::Status export_rows(const framework::MvccTransaction &tx,
@@ -163,25 +212,22 @@ private:
                              const framework::ColumnDef &col,
                              sql::Value &out);
 
-    // Scan helpers
-    template <typename Visitor>
-    [[nodiscard]] framework::Status scan_column(const framework::MvccTransaction &tx,
-                                                std::uint64_t table_id,
-                                                std::size_t col_idx,
-                                                std::string_view start_after,
-                                                bool &done,
-                                                Visitor visit) const;
+    [[nodiscard]] framework::Status find_matches(
+        const framework::MvccTransaction &tx, const framework::TableSchema &table, const sql::BoundMutation &query,
+        const std::function<framework::Status(const std::string &, std::vector<sql::Value> &&)> &visit) const;
+    static bool decode_delta(const std::vector<std::uint8_t> &data, const framework::TableSchema &table,
+                             std::vector<sql::Value> &cells, bool &deleted);
 
+    // Reads what has no blocks: a table of version 1, or of a version before 1.0.0
     [[nodiscard]] framework::Status read_column_value(const framework::MvccTransaction &tx,
                                                       std::uint64_t table_id,
                                                       std::size_t col_idx,
                                                       std::string_view row_id,
                                                       const framework::ColumnDef &col,
                                                       sql::Value &out) const;
-    [[nodiscard]] framework::Status read_visible_rows(const framework::MvccTransaction &tx,
+    [[nodiscard]] framework::Status read_old_rows(const framework::MvccTransaction &tx,
                                                       const framework::TableSchema &table,
-                                                      std::map<std::string, std::vector<sql::Value>> &rows,
-                                                      const std::set<std::string> *only = nullptr) const;
+                                                      std::map<std::string, std::vector<sql::Value>> &rows) const;
     [[nodiscard]] framework::Status write_delta_row(framework::MvccTransaction &tx,
                                                     const framework::TableSchema &table,
                                                     std::string_view row_id,

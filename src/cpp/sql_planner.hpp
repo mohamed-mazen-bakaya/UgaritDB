@@ -10,6 +10,7 @@
 #include "ugarit/framework/catalog.hpp"
 #include "ugarit/framework/mvcc.hpp"
 
+#include <compare>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -63,6 +64,20 @@ std::string to_text(const Expr &expr);
 
 // ---- Access to one table ----
 
+// Whether two values in this order pass a comparison
+template <typename Order>
+bool compares(Order order, BinaryOp op) {
+    switch (op) {
+    case BinaryOp::Eq: return order == 0;
+    case BinaryOp::Ne: return order != 0;
+    case BinaryOp::Lt: return order < 0;
+    case BinaryOp::Le: return order <= 0;
+    case BinaryOp::Gt: return order > 0;
+    case BinaryOp::Ge: return order >= 0;
+    default: return true;
+    }
+}
+
 // column <op> value, with the column as its number in the table. No NULL passes it.
 struct Filter {
     std::size_t column = 0;
@@ -79,6 +94,7 @@ struct Index {
     std::vector<std::size_t> columns;
     bool unique = true;
     std::string root; // What all its entries start with
+    bool with_part = false; // The value of an entry is the number of the partition, and the row ID starts with it.
 };
 
 // The rows of a table that an index gives: those with the first columns equal to
@@ -124,6 +140,7 @@ struct Scan {
     std::vector<std::shared_ptr<Expr>> conditions; // Others that need only this table
     std::optional<IndexScan> index;
     std::optional<std::size_t> stop_after; // Rows, for LIMIT
+    std::string partitions;                // Those that are read, when others are not
     double table_rows = 0.0;
     double read_rows = 0.0; // From storage
     double rows = 0.0;

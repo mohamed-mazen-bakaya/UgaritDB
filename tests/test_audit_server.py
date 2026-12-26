@@ -2,6 +2,7 @@
 """Regression tests for the server findings of the 1.0.0 audit (H8, H10, H17, H18), over TLS with the shipped programs."""
 
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -119,6 +120,21 @@ def statement_limits(programs, root):
             assert "300" in server.run("SELECT count(*) FROM n").stdout
 
 
+def memory(programs, root):
+    """N4: one amount of memory for the server. Statements that need more use temporary files."""
+    temp = root / "elsewhere"
+    with Server(programs, root, "memory", "memory_mb = 64", "temp_mb = 500", f"temp_dir = {temp}") as server:
+        rows = ", ".join(f"({i}, repeat('{i} ', 400))" for i in range(1000))
+        server.run("CREATE TABLE n (id BIGINT PRIMARY KEY, t TEXT)", f"INSERT INTO n VALUES {rows}")
+        query = "SELECT count(*), max(q.id) FROM (SELECT a.id, a.t FROM n a CROSS JOIN n b WHERE b.id < 30 ORDER BY a.t, b.id LIMIT 100000 OFFSET 1) q"
+        assert "29999" in server.run(query).stdout
+        health = server.run("SHOW HEALTH").stdout
+        found = dict(part.split("=") for part in re.search(r"statement_bytes=.*?temp_bytes_written=\d+", health).group().split())
+        assert int(found["statement_limit"]) == 32 << 20 and int(found["temp_limit"]) == 500 << 20, health
+        assert int(found["temp_bytes_written"]) > 1 << 20 and int(found["temp_bytes"]) == 0, health
+        assert temp.is_dir() and not list(temp.iterdir())
+
+
 def create_users(programs, root):
     """H8: users could only be created by a program that embeds the database."""
     app, chief = "application password 1", "chief's \\ password \u00fc"
@@ -167,7 +183,7 @@ def cancel(programs, root):
         assert time.monotonic() - start < 10
 
 
-CASES = {case.__name__: case for case in (cancel, quick_replies, idle_connections, statement_limits, create_users)}
+CASES = {case.__name__: case for case in (cancel, quick_replies, idle_connections, statement_limits, memory, create_users)}
 
 
 def edition_limit(limit):

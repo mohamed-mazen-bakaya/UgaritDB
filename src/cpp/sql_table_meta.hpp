@@ -600,8 +600,9 @@ struct StoredAuditEntry {
 
 struct RangePartitionDef {
     std::string name;
-    sql::Literal from_val{};
+    sql::Literal from_val{}; // NULL: no limit
     sql::Literal to_val{};
+    std::uint32_t id = 0;
 };
 
 struct PartitionMeta {
@@ -609,6 +610,8 @@ struct PartitionMeta {
     std::string column;
     std::uint32_t hash_buckets = 4;
     std::vector<RangePartitionDef> ranges;
+    bool split = false; // Each partition has its own storage; not in tables of version 1.0.0
+    std::uint32_t next_id = 1;
 };
 
 inline constexpr std::string_view col_grants_root = "__sys/gov/colgrants/";
@@ -748,7 +751,7 @@ inline Status decode_audit_entry(const Bytes &b, StoredAuditEntry &out) {
 }
 
 inline Bytes encode_partition_meta(const PartitionMeta &pm) {
-    Bytes b{'U', 'G', 'P', 'T', 1};
+    Bytes b{'U', 'G', 'P', 'T', pm.split ? std::uint8_t{2} : std::uint8_t{1}};
     b.push_back(static_cast<std::uint8_t>(pm.kind));
     write_str(b, pm.column);
     write_u32(b, pm.hash_buckets);
@@ -757,32 +760,38 @@ inline Bytes encode_partition_meta(const PartitionMeta &pm) {
         write_str(b, r.name);
         write_literal(b, r.from_val);
         write_literal(b, r.to_val);
+        if (pm.split) write_u32(b, r.id);
     }
+    if (pm.split) write_u32(b, pm.next_id);
     return b;
 }
 
 inline Status decode_partition_meta(const Bytes &b, PartitionMeta &pm) {
-    if (b.size() < 14U || b[0] != 'U' || b[1] != 'G' || b[2] != 'P' || b[3] != 'T' || b[4] != 1U) {
+    if (b.size() < 14U || b[0] != 'U' || b[1] != 'G' || b[2] != 'P' || b[3] != 'T' || b[4] == 0U || b[4] > 2U) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid partition metadata");
     }
     std::size_t pos = 5U;
     pm = {};
+    pm.split = b[4] == 2U;
     pm.kind = static_cast<sql::PartitionKind>(b[pos++]);
     std::uint32_t cnt = 0;
-    if (!read_str(b, pos, pm.column) || !read_u32(b, pos, pm.hash_buckets) || !read_u32(b, pos, cnt)) {
+    if (!read_str(b, pos, pm.column) || !read_u32(b, pos, pm.hash_buckets) || !read_u32(b, pos, cnt) || cnt > b.size() ||
+        pm.hash_buckets == 0U) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGPT header");
     }
     pm.ranges.resize(cnt);
     for (std::uint32_t i = 0; i < cnt; ++i) {
         std::optional<sql::Literal> fv, tv;
         if (!read_str(b, pos, pm.ranges[i].name) || !read_literal(b, pos, fv) || !fv ||
-            !read_literal(b, pos, tv) || !tv) {
+            !read_literal(b, pos, tv) || !tv || (pm.split && !read_u32(b, pos, pm.ranges[i].id))) {
             return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGPT range");
         }
         pm.ranges[i].from_val = *fv;
         pm.ranges[i].to_val = *tv;
     }
-    if (pos != b.size()) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Trailing UGPT bytes");
+    if ((pm.split && !read_u32(b, pos, pm.next_id)) || pos != b.size()) {
+        return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid end of UGPT");
+    }
     return Status::Ok();
 }
 

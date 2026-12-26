@@ -4,12 +4,12 @@
 
 # UgaritDB
 
-UgaritDB is a durable in-memory relational engine for transactions and analytics built over **Ugarit-Framwork** (`C23` OS/crypto/framing + `C++20` WAL, MVCC, catalog, checkpoint, backup, and SCRAM/TLS).
+UgaritDB is a durable relational engine for transactions and analytics. Its data is on encrypted, compressed pages, and an amount of memory that you set keeps what is in use. It is built over **Ugarit-Framwork** (`C23` OS/crypto/framing + `C++20` WAL, MVCC, catalog, checkpoint, backup, and SCRAM/TLS).
 
 ## Release v1 Roadmap
 - **D1 — Database Lifecycle:** Open, recover, checkpoint, orphan sweep, and online backup/restore over `Ugarit-Framwork`.
 - **D2 — Real SQL Front-End:** Quote-aware lexer, recursive-descent AST parser, binder (`NULL` vs `'NULL'`), UgaritScript `U0` hooks.
-- **D3 — Row Engine & MVCC:** Memory-resident rows/indexes, Snapshot Isolation (`First-Updater-Wins`).
+- **D3 — Row Engine & MVCC:** Rows and indexes in a tree of pages, Snapshot Isolation (`First-Updater-Wins`).
 - **D4 — RBAC & Security:** Account and role lifecycle, `GRANT`/`REVOKE`, `127.0.0.1` default bind, mandatory bootstrap credentials.
 - **D5 — TLS 1.3 Server & Pool:** Wire Protocol v1, SCRAM-SHA-256 (`600,000` default / `100,000` floor), `PLUS` no-downgrade, bounded queues.
 - **D6 — C17-Safe Client SDK & CLIs:** `include/ugarit/libugarit.h` (`-std=c17` + `cffi`, TLS 1.3 + SCRAM-SHA-256-PLUS), `ugarit-cli`, `ugarit-admin`, and `ugarit-server`.
@@ -23,45 +23,64 @@ the database open. Commit or abort those transactions before retrying close.
 Keep the Database alive while using it. Coordinate direct access through the
 borrowed store, catalog, and WAL pointers with database shutdown.
 
-Each write transaction must fit in one WAL batch, including record overhead.
-The default limit is 20 MiB. Split bulk inserts into smaller transactions.
-Repeat DELETE FROM table LIMIT n in separate transactions to empty a large
-table. Choose n based on the row keys, indexes, and configured WAL budget.
-A commit rejected for its size leaves the database contents intact.
-
-While a database is open on host storage, it writes a checkpoint when the log has
-grown by 256 MiB, and every 5 minutes when there is something new. It waits up to a
-second for running statements and tries again later if they take longer. A checkpoint
-deletes the log files that it covers. `DatabaseConfig::automatic_checkpoints`,
-`checkpoint_log_bytes` and `checkpoint_interval` change this. If the log still
-reaches `max_log_bytes` (by default 32 GiB, or a quarter of a smaller disk),
-statements that write fail until a checkpoint succeeds. `SHOW HEALTH` has the size of
-the log and the state of the checkpoints.
-
-DROP TABLE and DROP INDEX retire the catalog object and record a durable
-cleanup marker in the same transaction. Old snapshots retain their view.
-A replacement table receives a fresh ID. A same-name index created while its
-old physical range is queued receives a distinct range. The authenticated
-SQL drops and checkpoints each attempt one cleanup batch. The database also
-runs one bounded batch every 250 ms on host storage, including after a reopen.
-Set `DatabaseConfig::automatic_reclamation` to override the default. Custom
-filesystems must opt in and support concurrent callbacks. Operators can check
-`Database::stats().reclamation_status`. For manual maintenance, call
-`Database::reclaim_dropped_tables(max_batches, &completed)` until no batches
-complete. Both modes process retired tables and indexes.
-
-Normal maintenance batches record their range and resume key in the same WAL
-transaction as their deletions. Restart continues after the last committed
-key. D4-r3 reads existing D4 retirement markers. A custom WAL limit that
-fits a single deletion without room for a cursor update can still reclaim
-that key, then retry from the prior cursor. Use D4-r3 or later to reopen a
-database that has written the updated markers or reused an index name while
-its old range was queued.
+A write transaction can be larger than one batch of the log (20 MiB). Its changes stay
+in memory until the commit, so load very large amounts of data in several transactions.
+After a power loss a transaction is there as a whole or not at all.
 
 Row statements hold a shared database lifecycle lock. Administrative SQL,
 schema changes, and lifecycle operations take an exclusive lock. WAL commits
 still have a defined durable order. Use a separate transaction for each
 concurrent caller.
+
+## Storage, memory and encryption
+
+A new database keeps tables, indexes and its catalog in one file of pages. Each block of pages
+is compressed, encrypted with AES-256-GCM and checked when it is read. A damaged block is
+named in the error, and its content is never used as data. The log and temporary files are encrypted too.
+Column tables store their rows in blocks of values that are packed by dictionaries, run lengths and bits.
+`information_schema.column_storage` shows the methods and sizes of each column.
+
+**Memory.** `memory_mb` in the configuration of the server is one amount for everything: half for
+the rows that statements hold, three eighths for pages of the database, and one eighth for changes
+that a checkpoint has not written yet. Without a value it is a quarter of the installed memory. A database can
+be much larger than this. Sorts, joins, groups, `DISTINCT` and windows that need more continue in
+encrypted temporary files, in `temp_dir` and with `temp_mb` at most. One group, one part of a window and the result that
+goes to the client have to fit in memory. `statement_memory_mb` limits a single statement. `SHOW HEALTH`
+has the lines `memory` and `vacuum`. Embedding applications use `DatabaseConfig::page_cache_bytes`,
+`checkpoint_memory_bytes`, `statements_memory_bytes`, `temp_dir` and `max_temp_bytes`.
+
+**Free space.** Space of deleted rows is used again. `VACUUM` gives it back to the disk, for the whole database
+or with `VACUUM name` also merges the changes of one table, while other sessions go on. The server
+does this by itself when a column table has many changes, or when at least half of the file and 64 MiB are free.
+
+**A database of an older version** opens and works as before, with all its data in memory. This
+command makes a backup and then moves the database to pages. The server must be stopped:
+
+```bash
+ugarit-admin convert --data-dir <folder>
+```
+
+The backup and its key are next to the folder, with `-before-convert` in their names. Older versions of UgaritDB
+cannot open a database after the conversion.
+
+**Keys.** The key store of the database, `keystore.dat`, has the keys. Windows protects it for the user of the
+server, and on Linux only that user can read it. It can be encrypted with one more key that is not
+in the folder of the database: a file on another disk, or a key in a device with a PKCS#11 module.
+
+```
+keystore_key_file = <file from ugarit-admin backup create-key>
+# or
+keystore_pkcs11_uri = pkcs11:token=<token>;object=<key>?module-path=<module>&pin-source=file:<file with the PIN>
+keystore_pkcs11_module_sha256 = <SHA-256 of the module>
+```
+
+The key store gets this protection with the next start. `ugarit-admin unprotect-keystore` removes it. The
+database cannot be opened without that key, so keep a copy or a backup.
+
+`ALTER DATABASE CHANGE KEY` writes all data again with a new key, while the other sessions go on, and deletes the
+old keys. It needs an administrator and, for a while, free space for a second copy of the data. `old_keys_deleted` is false when the
+log archive is behind; run it again when `SHOW HEALTH` shows the archive as `OK`. Backups and the archive have their own copy of
+the keys, wrapped by the backup key.
 
 ## Backups and restore to a point in time
 
@@ -110,7 +129,7 @@ The SQL parser has an optional Linux Clang sanitizer fuzz target. Configure with
 UGARIT_DBMS_BUILD_FUZZER=ON and run fuzz_sql_parser.
 Queries may join up to 73 tables per statement (1 FROM table + 72 JOIN clauses,
 enforced by `kMaxJoinedTables = 73` in `src/cpp/sql_parser.cpp`). Intermediate join
-execution enforces a memory-safety cell budget (`UGARIT_ERR_LIMIT_EXCEEDED`).
+a statement that needs more memory or temporary space than its limits fails with `UGARIT_ERR_LIMIT_EXCEEDED`.
 
 The binder resolves SELECT and INSERT columns against a supplied catalog
 transaction and checks literal types and required INSERT values.
@@ -179,8 +198,13 @@ use them only after `DROP INDEX` and `CREATE INDEX`.
 statement. Names without a schema belong to `public`. `DROP SCHEMA` refuses a
 schema that still has tables or views. Sequences and routines have no schema.
 
-Range and hash partitions check and label rows. The rows of all partitions are
-stored together, so `PARTITION_PRUNE` in `EXPLAIN` saves no reading. Labels from
+Each range or hash partition has its own storage. Queries read only the partitions that can
+match, which `EXPLAIN` shows as `PARTITION_PRUNE`. `ALTER TABLE table ADD PARTITION name VALUES FROM (...) TO (...)` adds a range,
+`ALTER TABLE table DROP PARTITION name` frees its space without touching the others, and
+`ALTER TABLE table DETACH PARTITION name` makes it a table of its own. Partitions from before this
+storage are divided by the next `VACUUM`.
+
+Labels from
 `LABEL ON COLUMN` are a note in the catalog and restrict nothing; use masking
 policies, row policies and column grants for that.
 
@@ -437,14 +461,14 @@ command-line tool, and a test-only C++ client.
 ## Framework Consumption
 - **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
-- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v11`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
+- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v12`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
 - **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
 - **CMake integration:** `CMakeLists.txt` builds the Framework with `add_subdirectory(... EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
 - **Installed SDK scope:** Prebuilt installed `find_package()` SDK distribution is deferred to the C17-stable `libugarit.h` package in Release v4.
 
 ## Quick Build
 ```bash
-git clone --branch v11 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
+git clone --branch v12 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
 git clone https://git.intelligent-business-solutions.com/ibs/ugaritdb.git
 cd ugaritdb
 cmake --preset windows-clang-debug

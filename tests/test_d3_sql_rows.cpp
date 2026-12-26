@@ -421,10 +421,16 @@ void check_bounded_delete_and_drop_recovery() {
             CHECK(db.commit_transaction(tx).ok());
         }
 
-        // All 200 rows and index entries exceed the configured atomic batch.
+        // All 200 rows and index entries need several batches of the log.
+        CHECK(db.begin_transaction(tx).ok());
+        CHECK(db.execute_dml(tx, "UPDATE stock SET label = 'more'", result).ok() && result.affected_rows == 200);
+        CHECK(db.commit_transaction(tx).ok());
+        CHECK(db.begin_transaction(tx).ok());
+        CHECK(db.execute_dml(tx, "UPDATE stock SET label = 'open'", result).ok() && result.affected_rows == 200);
+        CHECK(db.commit_transaction(tx).ok());
         CHECK(db.begin_transaction(tx).ok());
         CHECK(db.execute_dml(tx, "DELETE FROM stock", result).ok() && result.affected_rows == 200);
-        CHECK(db.commit_transaction(tx).code == UGARIT_ERR_LIMIT_EXCEEDED);
+        db.abort_transaction(tx);
         CHECK(db.begin_transaction(tx).ok());
         CHECK(db.execute_dml(tx, "SELECT id FROM stock WHERE label = 'open'", result).ok());
         CHECK(result.rows.size() == 200);

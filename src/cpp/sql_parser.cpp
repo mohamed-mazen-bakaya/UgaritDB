@@ -536,7 +536,11 @@ private:
             lock.wait_ms = lock_wait();
             return lock;
         }
-        if (accept("vacuum")) return VacuumStmt{};
+        if (accept("vacuum")) {
+            VacuumStmt vacuum;
+            if (current_.kind != Kind::End && current_.kind != Kind::Semicolon) vacuum.table = object_name();
+            return vacuum;
+        }
         if (accept("backup")) {
             expect("database");
             expect("to");
@@ -754,6 +758,10 @@ private:
             if (accept("table")) {
                 auto table = object_name();
                 if (accept("add")) {
+                    if (accept("partition")) {
+                        auto partition = object_name(true);
+                        return partition_values(std::move(partition), std::move(table));
+                    }
                     (void)accept("column");
                     auto col = declared_name();
                     ColumnExtDef ext;
@@ -764,7 +772,12 @@ private:
                     parse_column_modifiers(def, ext, fk, table.text);
                     return AlterTableAddColumn{std::move(table), std::move(def), std::move(ext), std::move(fk)};
                 }
+                if (accept("detach")) {
+                    expect("partition");
+                    return AlterPartition{std::move(table), object_name(), true};
+                }
                 if (accept("drop")) {
+                    if (accept("partition")) return AlterPartition{std::move(table), object_name(), false};
                     (void)accept("column");
                     return AlterTableDropColumn{std::move(table), name()};
                 }
@@ -772,7 +785,12 @@ private:
                 expect("to");
                 if (accept("row")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Row};
                 if (accept("column")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Column};
-                expected("ROW, COLUMN, ADD, or DROP");
+                expected("ROW, COLUMN, ADD, DROP, or DETACH");
+            }
+            if (accept("database")) {
+                expect("change");
+                expect("key");
+                return ChangeKey{};
             }
             expect("user");
             auto user = name();
@@ -890,22 +908,30 @@ private:
         }
     }
 
+    // FOR VALUES FROM (value or MINVALUE) TO (value or MAXVALUE)
+    CreatePartition partition_values(Name partition, Name table) {
+        (void)accept("for");
+        expect("values");
+        const auto bound = [&](const char *word, const char *open) {
+            expect(word);
+            expect(Kind::Left, "'('");
+            const auto offset = current_.offset;
+            if (accept("null")) throw ParseError{offset, "A partition has no NULL bounds"};
+            auto value = accept(open) ? Literal{std::monostate{}, offset} : literal();
+            expect(Kind::Right, "')'");
+            return value;
+        };
+        auto from = bound("from", "minvalue");
+        auto to = bound("to", "maxvalue");
+        return CreatePartition{std::move(partition), std::move(table), std::move(from), std::move(to)};
+    }
+
     Statement create_table_or_partition(ugarit::dbms::TableStorageKind storage_kind) {
         auto tname = object_name(true);
         if (accept("partition")) {
             expect("of");
             auto parent = object_name();
-            expect("for");
-            expect("values");
-            expect("from");
-            expect(Kind::Left, "'('");
-            auto from_v = literal();
-            expect(Kind::Right, "')'");
-            expect("to");
-            expect(Kind::Left, "'('");
-            auto to_v = literal();
-            expect(Kind::Right, "')'");
-            return CreatePartition{std::move(tname), std::move(parent), std::move(from_v), std::move(to_v)};
+            return partition_values(std::move(tname), std::move(parent));
         }
         CreateTable result{std::move(tname), {}, storage_kind};
         expect(Kind::Left, "'('");

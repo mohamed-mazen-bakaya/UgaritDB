@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from test_audit_server import ADMIN, Server
-from test_d6_sdk_cli_e2e import run_cmd
+from test_d6_sdk_cli_e2e import restrict_owner_only, run_cmd
 
 SCRIPT = Path(__file__).resolve().parent.parent / "packaging" / "dbtest" / "dbtest.sql"
 READER = "reader password 1"
@@ -103,10 +103,72 @@ def restore(programs, root):
         assert server.run("SELECT COUNT(*) FROM sales.order_items", check=False).returncode == 1
 
 
+def files_with(folder, text):
+    return [str(path) for path in folder.rglob("*") if path.is_file() and text in path.read_bytes()]
+
+
+def convert(programs, root, old):
+    """A database of an older version opens as it is. ugarit-admin convert makes a backup and moves it to pages."""
+    admin = programs[0]
+    for name in ("old", "own"):
+        run_cmd([old, str(root / name)], stdin_text=ADMIN + "\n")
+    assert files_with(root / "old", b"Anna Haddad")
+    with Server(programs, root, "old", fresh=False) as server:
+        assert server.run("SELECT COUNT(*) FROM hr.employees").stdout.split()[-1] == "60"
+        refused = server.run("ALTER DATABASE CHANGE KEY", check=False)
+        assert refused.returncode == 1 and "convert" in refused.stderr, refused.stderr
+    command = [admin, "convert", "--keystore-mode", "file0600", "--data-dir"]
+    result = run_cmd([*command, str(root / "old")]).stdout
+    assert "BACKUP OK" in result and "CONVERT OK" in result, result
+    assert "already=true" in run_cmd([*command, str(root / "old")]).stdout
+    assert not files_with(root / "old", b"Anna Haddad")
+    # The backup has the database in the old format.
+    run_cmd([admin, "backup", "restore", "--backup-dir", str(root / "old-before-convert"), "--kek-file",
+             str(root / "old-before-convert.key"), "--data-dir", str(root / "before"), "--keystore-mode", "file0600"])
+    assert files_with(root / "before", b"Anna Haddad")
+    key = root / "backup.key"
+    run_cmd([admin, "backup", "create-key", "--out", str(key)])
+    assert run_cmd([*command, str(root / "own"), "--kek-file", str(key)], check=False).returncode != 0
+    assert "CONVERT OK" in run_cmd([*command, str(root / "own"), "--kek-file", str(key), "--kek-id", "mine", "--backup-dir",
+                                    str(root / "own backup")]).stdout
+    assert "VERIFY OK" in run_cmd([admin, "backup", "verify", "--backup-dir", str(root / "own backup"), "--kek-file", str(key)]).stdout
+    for name in ("old", "own", "before"):
+        with Server(programs, root, name, fresh=False) as server:
+            check(server)
+
+
+def keys(programs, root):
+    """The data gets a new key, and a key in a file outside of the database protects the key store."""
+    admin = programs[0]
+    data, key = root / "dbtest", root / "keystore.key"
+    run_cmd([admin, "backup", "create-key", "--out", str(key)])
+    run_cmd([admin, "create-dbtest", "--data-dir", str(data), "--admin-user", "operator", "--admin-password-stdin",
+             "--keystore-mode", "file0600"], stdin_text=ADMIN + "\n")
+    old = (data / "keystore.dat").read_bytes()
+    protection = ("--keystore-key-file", str(key))
+    command = [admin, "change-key", "--data-dir", str(data), "--keystore-mode", "file0600"]
+    assert "active_key_id=2 old_keys_deleted=true" in run_cmd([*command, *protection]).stdout
+    now = (data / "keystore.dat").read_bytes()
+    assert old[:8] != now[:8]
+    # The database does not open without the key, nor with the old key store.
+    assert run_cmd(command, check=False).returncode != 0
+    (data / "keystore.dat").write_bytes(old)
+    restrict_owner_only(data / "keystore.dat")
+    assert run_cmd(command, check=False).returncode != 0
+    (data / "keystore.dat").write_bytes(now)
+    with Server(programs, root, "dbtest", f"keystore_key_file = {key}", fresh=False) as server:
+        assert server.run("ALTER DATABASE CHANGE KEY").stdout.split()[-2] == "3"
+        check(server)
+    assert "UNPROTECT_KEYSTORE OK" in run_cmd([admin, "unprotect-keystore", "--data-dir", str(data), "--keystore-mode", "file0600",
+                                               *protection]).stdout
+    with Server(programs, root, "dbtest", fresh=False) as server:
+        assert server.run("SELECT COUNT(*) FROM hr.employees").stdout.split()[-1] == "60"
+
+
 REVENUE = "1232754.00"
 
 if __name__ == "__main__":
-    case = {"create": create, "load": load, "restore": restore}[sys.argv[1]]
+    case = {"create": create, "load": load, "restore": restore, "convert": convert, "keys": keys}[sys.argv[1]]
     with tempfile.TemporaryDirectory() as folder:
-        case(sys.argv[2:5], Path(folder))
+        case(sys.argv[2:5], Path(folder), *(sys.argv[5:6] if case is convert else ()))
     print(f"dbtest {sys.argv[1]} PASSED")

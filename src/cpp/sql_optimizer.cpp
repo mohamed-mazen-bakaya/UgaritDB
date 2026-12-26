@@ -293,8 +293,6 @@ std::shared_ptr<Expr> fold_expr(const std::shared_ptr<Expr> &e, bool &folded) {
 
 Status optimize_query(
     const BoundQuery &bound,
-    const MvccStore &store,
-    const MvccTransaction &tx,
     OptimizedQuery &out) {
     OptimizedQuery plan;
     plan.bound = bound;
@@ -325,71 +323,6 @@ Status optimize_query(
 
     for (std::size_t i = 0; i < bound.cte_names.size(); ++i) {
         plan.ctes.emplace_back(bound.cte_names[i], i < bound.cte_recursive.size() ? bound.cte_recursive[i] : false);
-    }
-
-    if (bound.from) {
-        // 2. Partition Pruning on base table
-        if (bound.from->kind == BoundSource::Kind::BaseTable) {
-            bool pfound = false;
-            std::vector<std::uint8_t> praw;
-            if (store.get(tx, sql_meta::partition_key(bound.from->name), &pfound, &praw).ok() && pfound) {
-                sql_meta::PartitionMeta pm;
-                if (sql_meta::decode_partition_meta(praw, pm).ok()) {
-                    std::optional<Value> eq_val, lo_val, hi_val;
-                    auto check_p = [&](const Expr *e) {
-                        if (!e) return;
-                        if (e->kind == Expr::Kind::Binary && e->lhs && e->rhs &&
-                            e->lhs->kind == Expr::Kind::ColumnRef && e->lhs->column.text == pm.column &&
-                            e->rhs->kind == Expr::Kind::Literal) {
-                            if (e->binary_op == BinaryOp::Eq) eq_val = e->rhs->literal.value;
-                            else if (e->binary_op == BinaryOp::Ge || e->binary_op == BinaryOp::Gt) lo_val = e->rhs->literal.value;
-                            else if (e->binary_op == BinaryOp::Le || e->binary_op == BinaryOp::Lt) hi_val = e->rhs->literal.value;
-                        } else if (e->kind == Expr::Kind::Between && !e->negated &&
-                                   e->lhs && e->rhs && e->third &&
-                                   e->lhs->kind == Expr::Kind::ColumnRef && e->lhs->column.text == pm.column &&
-                                   e->rhs->kind == Expr::Kind::Literal && e->third->kind == Expr::Kind::Literal) {
-                            lo_val = e->rhs->literal.value;
-                            hi_val = e->third->literal.value;
-                        }
-                    };
-                    if (sel.where && sel.where->op == PredicateOp::Equal && sel.where->column.text == pm.column) {
-                        eq_val = sel.where->operand.value;
-                    } else {
-                        check_p(sel.where_expr.get());
-                    }
-                    if (pm.kind == PartitionKind::Hash && eq_val) {
-                        const std::size_t h = std::hash<std::string>{}(value_to_key(*eq_val)) % pm.hash_buckets;
-                        plan.partition_prune.pruned = true;
-                        plan.partition_prune.strategy = PartitionKind::Hash;
-                        plan.partition_prune.hash_bucket = h;
-                        plan.partition_prune.detail =
-                            "HASH bucket=" + std::to_string(h) + " of " + std::to_string(pm.hash_buckets);
-                        plan.applied_passes.emplace_back("PartitionPruning");
-                    } else if (pm.kind == PartitionKind::Range && !pm.ranges.empty() && (eq_val || lo_val || hi_val)) {
-                        std::string pruned;
-                        for (const auto &rp : pm.ranges) {
-                            bool ok = true;
-                            if (eq_val) {
-                                ok = (compare_const_values(*eq_val, rp.from_val.value) >= 0 &&
-                                      compare_const_values(*eq_val, rp.to_val.value) < 0);
-                            } else {
-                                if (lo_val && compare_const_values(*lo_val, rp.to_val.value) >= 0) ok = false;
-                                if (hi_val && compare_const_values(*hi_val, rp.from_val.value) < 0) ok = false;
-                            }
-                            if (ok) {
-                                plan.partition_prune.selected_partitions.push_back(rp.name);
-                                if (!pruned.empty()) pruned += ", ";
-                                pruned += rp.name;
-                            }
-                        }
-                        plan.partition_prune.pruned = true;
-                        plan.partition_prune.strategy = PartitionKind::Range;
-                        plan.partition_prune.detail = "RANGE pruned=[" + pruned + "]";
-                        plan.applied_passes.emplace_back("PartitionPruning");
-                    }
-                }
-            }
-        }
     }
 
     out = std::move(plan);

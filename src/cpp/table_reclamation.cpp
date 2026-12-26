@@ -15,7 +15,7 @@ using framework::MvccTransaction;
 using framework::Status;
 using Bytes = std::vector<std::uint8_t>;
 
-constexpr std::size_t cleanup_page_rows = 64U;
+constexpr std::size_t cleanup_page_rows = 1024U;
 // WalEngine::append_batch includes the batch header and BEGIN/COMMIT framing.
 // MVCC stores a length-prefixed key and, for PUT, a length-prefixed value.
 constexpr std::size_t transaction_framing = 120U;
@@ -38,7 +38,7 @@ Status read_ranges(std::string_view marker, std::vector<std::string> &ranges) {
         ranges = {"__sys/auth/grants/" + suffix, "__idx/" + suffix, "__midx/" + suffix, "__row/" + suffix,
                   "__col/" + suffix, "__coldelta/" + suffix, "__colexist/" + suffix,
                   "__colpk/" + suffix, "__colidx/" + suffix,
-                  "__colmain/" + suffix, "__colmeta/" + suffix};
+                  "__colmain/" + suffix, "__colmeta/" + suffix, "__partkey/" + suffix};
         return Status::Ok();
     }
     if (!marker.starts_with(storage::retired_indexes)) return corruption();
@@ -208,6 +208,7 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
 }
 
 Status Database::reclaim_dropped_tables(std::size_t max_batches, std::size_t *out_batches) {
+    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
     std::lock_guard lock(lifecycle_mu_);
     return reclaim_dropped_tables_locked(max_batches, out_batches);
 }

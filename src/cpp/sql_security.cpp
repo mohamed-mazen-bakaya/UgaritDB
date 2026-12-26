@@ -1,3 +1,4 @@
+#include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"
 #include "ugarit/framework/auth.hpp"
@@ -5,6 +6,7 @@
 #include "recursion_guard.hpp"
 #include "text_functions.hpp"
 #include "sql_access.hpp"
+#include "sql_partitions.hpp"
 #include "sql_table_meta.hpp"
 #include "scram_verifier.hpp"
 #include "statement_context.hpp"
@@ -851,8 +853,11 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::AlterTableStorage> || std::is_same_v<S, sql::AlterTableAddColumn> ||
                            std::is_same_v<S, sql::AlterTableDropColumn>) return on("ALTER_TABLE", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreatePartition>) return on("CREATE_PARTITION", s.parent_table.text);
+        else if constexpr (std::is_same_v<S, sql::AlterPartition>) return on(s.detach ? "DETACH_PARTITION" : "DROP_PARTITION", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CopyTable>) return on(s.from_file ? "COPY_FROM" : "COPY_TO", s.table.text);
         else if constexpr (std::is_same_v<S, sql::BackupDatabase>) return on("BACKUP_DATABASE", s.path);
+        else if constexpr (std::is_same_v<S, sql::ChangeKey>) return on("CHANGE_KEY", std::string());
+        else if constexpr (std::is_same_v<S, sql::VacuumStmt>) return on("VACUUM", s.table ? s.table->text : std::string());
         else if constexpr (std::is_same_v<S, sql::AnalyzeTable>) return on("ANALYZE", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreateIndex>) return on("CREATE_INDEX", s.table.text);
         else if constexpr (std::is_same_v<S, sql::DropIndex>) return on("DROP_INDEX", s.table.text);
@@ -1364,18 +1369,79 @@ Status Database::apply_search_path_locked(const MvccTransaction &tx, const std::
     return sql::parse(rewritten, statement);
 }
 
-Status Database::backup_statement(const SqlSession &session, const sql::BackupDatabase &backup, sql::QueryResult &out) {
+Status Database::vacuum_statement(const SqlSession &session, const sql::VacuumStmt &vacuum, sql::QueryResult &out) {
+    std::vector<std::string> merges; // Column tables with changes beside their segments
+    std::vector<std::string> splits; // Tables whose partitions have no storage of their own yet
+    std::uint64_t before = 0;
+    const auto locked = [&](const std::function<Status(MvccTransaction &)> &work) -> Status {
+        { const std::lock_guard gate(gate_); }
+        const std::shared_lock lock(lifecycle_mu_);
+        if (!open_ || session.database_scope_.lock() != session_scope_) {
+            return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
+        }
+        MvccTransaction tx;
+        auto status = store_->begin(&tx);
+        if (status.ok()) status = work(tx);
+        if (tx.is_active()) store_->abort(tx);
+        return status;
+    };
+    auto status = locked([&](MvccTransaction &tx) -> Status {
+        UserRecord user;
+        auto st = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
+        if (!st.ok()) return st;
+        if (!user.admin) return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+        std::vector<framework::TableSchema> tables(1U);
+        st = vacuum.table ? catalog_->get_table(tx, vacuum.table->text, &tables[0]) : catalog_->list_tables(tx, &tables);
+        for (std::size_t i = 0; i < tables.size() && st.ok(); ++i) {
+            TableStorageKind kind = TableStorageKind::Row;
+            st = get_table_storage_kind_locked(tx, tables[i].name, kind);
+            bool changed = false;
+            if (st.ok() && kind == TableStorageKind::Column) st = ColumnStore(*store_, *catalog_).has_changes(tx, tables[i], changed);
+            if (changed) merges.push_back(tables[i].name);
+            sql_partitions::Partitioning partitions;
+            if (st.ok() && store_->pages()) st = sql_partitions::load(*store_, tx, tables[i], partitions);
+            if (partitions.meta && !partitions.split()) splits.push_back(tables[i].name);
+        }
+        if (const auto pages = store_->pages()) before = pages->stats().file_pages * framework::PAGE_BYTES;
+        return st;
+    });
+    for (std::size_t i = 0; i < splits.size() + merges.size() && status.ok(); ++i) {
+        status = i < splits.size() ? split_partitions(splits[i]) : merge_column_table(merges[i - splits.size()]);
+        // Without a name a table that is in use or gone waits for the next time.
+        if (!vacuum.table && (status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT ||
+                              status.code == UGARIT_ERR_NOT_FOUND)) {
+            status = Status::Ok();
+        }
+    }
+    for (std::size_t done = 1U; done != 0U && status.ok();) status = reclaim_dropped_tables(16U, &done);
+    if (status.ok()) status = shrink_storage();
+    const auto logged = locked([&](MvccTransaction &tx) -> Status {
+        if (const auto pages = store_->pages()) {
+            for (const char *name : {"file_bytes_before", "file_bytes_after"}) out.columns.push_back({name, framework::ColumnType::INT64, false, false});
+            out.rows.push_back({static_cast<std::int64_t>(before),
+                                static_cast<std::int64_t>(pages->stats().file_pages * framework::PAGE_BYTES)});
+        }
+        std::vector<framework::MvccRow> policy;
+        const auto st = store_->scan_prefix_page(tx, "__sys/gov/audit_policies/", {}, 1U, &policy);
+        store_->abort(tx);
+        if (!st.ok() || policy.empty()) return st;
+        return commit_audit_events_locked(session.username_, {AuditEvent{"VACUUM", vacuum.table ? vacuum.table->text : std::string()}},
+                                          status.ok() ? "ALLOW" : "DENY");
+    });
+    if (status.ok()) status = logged;
+    if (status.ok()) monitor_.record_vacuum();
+    else out = {};
+    return status;
+}
+
+Status Database::run_as_admin(const SqlSession &session, const std::string &action, const std::string &object, const std::function<Status()> &work) {
     bool audited = false;
-    std::shared_ptr<framework::KeyProvider> keys;
-    std::string key_id;
     const auto check = [&]() -> Status {
         { const std::lock_guard gate(gate_); }
         const std::shared_lock lock(lifecycle_mu_);
         if (!open_ || session.database_scope_.lock() != session_scope_) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
         }
-        keys = backup_keys_;
-        key_id = backup_key_id_;
         MvccTransaction tx;
         auto status = store_->begin(&tx);
         std::vector<framework::MvccRow> policy;
@@ -1388,25 +1454,48 @@ Status Database::backup_statement(const SqlSession &session, const sql::BackupDa
         return status;
     };
     auto status = check();
-    if (status.ok() && !keys) {
-        status = error(UGARIT_ERR_INVALID_ARG, "The server has no backup key. Create one with ugarit-admin backup create-key and "
-                                               "set backup_key_file in the configuration of the server");
-    }
-    if (status.ok() && !std::filesystem::path(backup.path).is_absolute() && !backup.path.starts_with('/')) {
-        status = error(UGARIT_ERR_INVALID_ARG, "Give the whole path of a folder on the server");
-    }
-    // Without a lock on the database, so that the other sessions go on.
-    framework::BackupManifest manifest{};
-    if (status.ok()) status = create_backup(backup.path, keys.get(), key_id, {}, &manifest);
+    if (status.ok()) status = work();
     if (audited) {
         { const std::lock_guard gate(gate_); }
         const std::shared_lock lock(lifecycle_mu_);
         if (open_ && session.database_scope_.lock() == session_scope_) {
-            const std::vector<AuditEvent> events{AuditEvent{"BACKUP_DATABASE", backup.path}};
-            const auto logged = commit_audit_events_locked(session.username_, events, status.ok() ? "ALLOW" : "DENY");
+            const auto logged = commit_audit_events_locked(session.username_, {AuditEvent{action, object}}, status.ok() ? "ALLOW" : "DENY");
             if (status.ok()) status = logged;
         }
     }
+    return status;
+}
+
+Status Database::change_key_statement(const SqlSession &session, sql::QueryResult &out) {
+    std::uint32_t id = 0;
+    bool deleted = false;
+    const auto status = run_as_admin(session, "CHANGE_KEY", {}, [&] { return change_key(&id, &deleted); });
+    if (!status.ok()) return status;
+    out.columns.push_back({"key_id", framework::ColumnType::INT64, false, false});
+    out.columns.push_back({"old_keys_deleted", framework::ColumnType::BOOL, false, false});
+    out.rows.push_back({static_cast<std::int64_t>(id), deleted});
+    return status;
+}
+
+Status Database::backup_statement(const SqlSession &session, const sql::BackupDatabase &backup, sql::QueryResult &out) {
+    framework::BackupManifest manifest{};
+    const auto status = run_as_admin(session, "BACKUP_DATABASE", backup.path, [&]() -> Status {
+        std::shared_ptr<framework::KeyProvider> keys;
+        std::string key_id;
+        {
+            const std::shared_lock lock(lifecycle_mu_);
+            keys = backup_keys_;
+            key_id = backup_key_id_;
+        }
+        if (!keys) {
+            return error(UGARIT_ERR_INVALID_ARG, "The server has no backup key. Create one with ugarit-admin backup create-key and "
+                                                 "set backup_key_file in the configuration of the server");
+        }
+        if (!std::filesystem::path(backup.path).is_absolute() && !backup.path.starts_with('/')) {
+            return error(UGARIT_ERR_INVALID_ARG, "Give the whole path of a folder on the server");
+        }
+        return create_backup(backup.path, keys.get(), key_id, {}, &manifest);
+    });
     if (!status.ok()) return status;
     std::uint64_t bytes = manifest.checkpoint_bytes;
     for (const auto &segment : manifest.segments) bytes += segment.bytes;
@@ -1426,6 +1515,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     const auto q_start = std::chrono::steady_clock::now();
     StatementLimits limits;
     limits.max_memory = max_statement_memory_bytes_;
+    limits.budget = memory_budget_.get();
+    limits.spill = spill_.get();
     if (statement_timeout_.count() > 0) limits.deadline = q_start + statement_timeout_;
     const StatementLimitsScope limits_scope(limits);
     auto record_and_return = [&](Status st) -> Status {
@@ -1582,13 +1673,20 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         return execute_sql_bounded(session, expanded, out, new_user_password, result_budget);
     }
 
-    if (const auto *backup = std::get_if<sql::BackupDatabase>(&statement)) {
+    const auto *backup = std::get_if<sql::BackupDatabase>(&statement);
+    const auto *vacuum = std::get_if<sql::VacuumStmt>(&statement);
+    const bool changes_key = std::holds_alternative<sql::ChangeKey>(statement);
+    if (backup != nullptr || vacuum != nullptr || changes_key) {
         if (SessionTxState *txs = session.tx_state_.get()) {
             const std::lock_guard<std::mutex> lk(txs->mu);
-            if (txs->active) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "BACKUP DATABASE cannot run inside a transaction"));
+            if (txs->active) {
+                return record_and_return(error(UGARIT_ERR_INVALID_ARG, std::string(backup != nullptr ? "BACKUP DATABASE" : changes_key ? "ALTER DATABASE" : "VACUUM") +
+                                                                           " cannot run inside a transaction"));
+            }
         }
         out = {};
-        return record_and_return(backup_statement(session, *backup, out));
+        if (changes_key) return record_and_return(change_key_statement(session, out));
+        return record_and_return(backup != nullptr ? backup_statement(session, *backup, out) : vacuum_statement(session, *vacuum, out));
     }
 
     std::vector<std::string> search_path;
@@ -1752,11 +1850,6 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         } else if (const auto *rmv = std::get_if<sql::RefreshMaterializedView>(&stmt)) {
             st = stage_refresh_materialized_view(tx, *rmv, session.username_, user.admin, result_budget);
             if (!st.ok()) discard_locked(tx);
-        } else if (std::holds_alternative<sql::VacuumStmt>(stmt)) {
-            store_->abort(tx);
-            st = reclaim_dropped_tables_locked(16U, nullptr);
-            if (st.ok()) monitor_.record_vacuum();
-            return st;
         } else if (auto *routine_sig = const_cast<sql::RoutineSignature *>(std::get_if<sql::RoutineSignature>(&stmt))) {
             routine_sig->definer = session.username_;
             st = execute_ddl_locked(tx, stmt);
@@ -1926,9 +2019,6 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         if (tx_state->failed) {
             return error(UGARIT_ERR_INVALID_ARG, "Current transaction is aborted; ROLLBACK or ROLLBACK TO SAVEPOINT required");
         }
-        if (std::holds_alternative<sql::VacuumStmt>(statement)) {
-            return record_and_return(error(UGARIT_ERR_INVALID_ARG, "VACUUM cannot run inside a transaction"));
-        }
         sql::QueryResult result;
         status = run(tx_state->tx, result, false, std::exchange(tx_state->fresh, false));
         if (closed) return record_and_return(status);
@@ -1944,17 +2034,6 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         }
         out = std::move(result);
         return record_and_return(Status::Ok());
-    }
-
-    if (std::holds_alternative<sql::VacuumStmt>(statement)) {
-        sql::QueryResult ignored;
-        MvccTransaction vtx;
-        status = store_->begin(&vtx);
-        if (!status.ok()) return record_and_return(status);
-        status = run_statement_in_tx(vtx, statement, ignored, true);
-        if (vtx.is_active()) store_->abort(vtx);
-        if (status.ok()) out = {};
-        return record_and_return(status);
     }
 
     MvccTransaction tx;

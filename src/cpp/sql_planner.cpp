@@ -1,5 +1,6 @@
 #include "sql_planner.hpp"
 
+#include "sql_partitions.hpp"
 #include "sql_statistics.hpp"
 #include "sql_storage_helpers.hpp"
 #include "statement_context.hpp"
@@ -520,6 +521,23 @@ private:
         }
         if (!columnar && std::count_if(table.schema->columns.begin(), table.schema->columns.end(),
                                        [](const auto &c) { return c.primary_key; }) != 1) sorted_by_[s].reset();
+        sql_partitions::Partitioning partitions;
+        auto status = sql_partitions::load(store_, tx_, *table.schema, partitions);
+        if (!status.ok()) return status;
+        if (partitions.split()) {
+            sorted_by_[s].reset(); // Only within each partition
+            const auto chosen = partitions.matching(scan.filters);
+            if (chosen.size() < partitions.count()) {
+                const bool hash = partitions.meta->kind == sql::PartitionKind::Hash;
+                scan.partitions = std::string(hash ? "HASH " : "RANGE ") + std::to_string(chosen.size()) + " of " +
+                                  std::to_string(partitions.count()) + " partitions";
+                for (std::size_t i = 0; i < chosen.size(); ++i) {
+                    scan.partitions += (i == 0U ? ": " : ", ") + (hash ? std::to_string(chosen[i]) : partitions.meta->ranges[chosen[i]].name);
+                }
+                scan.read_rows *= static_cast<double>(chosen.size()) / static_cast<double>(partitions.count());
+                scan.cost = scan.read_rows * (columnar ? column_row_cost : 1.0);
+            }
+        }
 
         bool descending = false;
         const auto order = sources_.size() == 1U ? order_column(descending) : std::nullopt;
@@ -535,10 +553,11 @@ private:
             if (!columnar) scan.cost = scan.read_rows;
         }
         double best = scan.cost + sort_cost;
+        const auto table_order = sorted_by_[s];
         if (scan.filters.empty() && !order) return Status::Ok();
 
         std::vector<Index> indexes;
-        auto status = usable_indexes(store_, tx_, table, indexes);
+        status = usable_indexes(store_, tx_, table, indexes);
         if (!status.ok()) return status;
         const double skipped = columnar ? scan.table_rows * column_skip_cost : 0.0;
         for (const auto &index : indexes) {
@@ -597,10 +616,8 @@ private:
                 scan.index->ordered = ordered;
                 scan.index->descending = ordered && descending;
                 if (use.one_row()) scan.rows = std::min(scan.rows, 1.0);
-                if (ordered) {
-                    sorted_by_[s] = descending ? std::nullopt : order;
-                    plan_.sort = SortMethod::Index;
-                }
+                sorted_by_[s] = !ordered ? table_order : descending ? std::nullopt : order;
+                plan_.sort = ordered ? SortMethod::Index : SortMethod::None;
             };
             if (!covered.empty()) consider(false);
             if (in_order) consider(true);
@@ -1111,8 +1128,12 @@ Status usable_indexes(const MvccStore &store, const MvccTransaction &tx, const T
     };
     if (std::count_if(schema.columns.begin(), schema.columns.end(), [](const auto &c) { return c.primary_key; }) == 1) {
         const auto key = std::find_if(schema.columns.begin(), schema.columns.end(), [](const auto &c) { return c.primary_key; });
+        sql_partitions::Partitioning partitions;
+        const auto status = sql_partitions::load(store, tx, schema, partitions);
+        if (!status.ok()) return status;
         out.push_back({Index::Kind::PrimaryKey, "PRIMARY KEY", {static_cast<std::size_t>(key - schema.columns.begin())}, true,
-                       (columnar ? "__colpk/" + id : "__row/" + id + "r/")});
+                       partitions.keyed() ? sql_partitions::keys_root(schema.table_id) : (columnar ? "__colpk/" + id : "__row/" + id + "r/"),
+                       partitions.keyed()});
     }
     const auto composite = [&](const std::string &name, const std::string &shown, const std::vector<std::string> &columns, bool unique,
                                const std::string &marker, std::uint8_t complete) -> Status {
@@ -1170,8 +1191,9 @@ Status visit_index(const MvccStore &store, const MvccTransaction &tx, const Tabl
         if (!scan.equal.empty()) {
             auto id = sql_storage::key_suffix(scan.equal.front());
             bool found = false;
-            sql_storage::Bytes ignored;
-            const auto status = store.get(tx, index.root + id, &found, &ignored);
+            sql_storage::Bytes number;
+            const auto status = store.get(tx, index.root + id, &found, &number);
+            if (index.with_part) id.insert(id.begin(), number.begin(), number.end());
             return status.ok() && found ? visit(std::move(id), done) : status;
         }
         if (scan.low) {
@@ -1219,6 +1241,7 @@ Status visit_index(const MvccStore &store, const MvccTransaction &tx, const Tabl
         value.clear();
         if (index.kind == Index::Kind::PrimaryKey) {
             id = entry.key.substr(index.root.size());
+            if (index.with_part) id.insert(id.begin(), entry.value.begin(), entry.value.end());
         } else if (index.kind == Index::Kind::OneColumn && columnar) {
             // A BIGINT can contain the byte of the slash.
             const bool whole = table.schema->columns[index.columns.front()].type == framework::ColumnType::INT64;

@@ -79,7 +79,7 @@ void describe_plan(const OptimizedQuery &query, const sql_planner::Trace &trace,
     const auto access = [&](std::size_t number, const std::optional<sql_planner::Index> &by_key) {
         const auto &source = trace.sources[number];
         const auto &scan = plan.scans[number];
-        if (number == 0U && query.partition_prune.pruned) add("PARTITION_PRUNE", query.partition_prune.detail);
+        if (!scan.partitions.empty() && !scan.index && !by_key) add("PARTITION_PRUNE", scan.partitions);
         const auto columns = [&](const sql_planner::Index &index, std::size_t used) {
             std::string names;
             for (std::size_t i = 0; i < used; ++i) names += (i == 0U ? "" : ", ") + trace.columns[source.first_column + index.columns[i]].def.name;
@@ -151,7 +151,7 @@ Status SqlExecutor::build_or_fetch_plan(Database &db,
     auto st = bind_query(ast, *db.store(), *db.catalog(), tx, bound);
     if (!st.ok()) return st;
 
-    st = optimize_query(bound, *db.store(), tx, out_plan);
+    st = optimize_query(bound, out_plan);
     if (!st.ok()) return st;
 
     if (!raw_sql_key.empty()) {

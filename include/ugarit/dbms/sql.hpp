@@ -88,8 +88,15 @@ struct CreateTable {
 struct CreatePartition {
     Name name;
     Name parent_table;
-    Literal from_value;
+    Literal from_value; // NULL: MINVALUE, or MAXVALUE below
     Literal to_value;
+};
+
+// Removes a partition with its rows, or makes a table of its own of it
+struct AlterPartition {
+    Name table;
+    Name partition;
+    bool detach = false;
 };
 
 struct DropTable {
@@ -464,9 +471,15 @@ struct AnalyzeTable {
     Name table;
 };
 
-struct VacuumStmt {};
+// Without a table: the whole database
+struct VacuumStmt {
+    std::optional<Name> table = std::nullopt;
+};
 
 struct ShowHealth {};
+
+// ALTER DATABASE CHANGE KEY
+struct ChangeKey {};
 
 struct BackupDatabase {
     std::string path; // On the server
@@ -562,11 +575,11 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                Explain, AlterTableAddColumn, AlterTableDropColumn, CreateView, DropView,
                                CreateTrigger, DropTrigger, CopyTable, ShowTables,
                                TxControl, CreatePolicy, DropPolicy, CreateMaskingPolicy, DropMaskingPolicy,
-                               LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition,
+                               LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition, AlterPartition,
                                PrepareStmt, ExecuteStmt, DeallocateStmt, AnalyzeTable, VacuumStmt, ShowHealth,
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
-                               ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase,
+                               ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase, ChangeKey,
                                SetLockTimeout, ShowLockTimeout, LockTable>;
 
 // A table or view that a statement names without a schema.

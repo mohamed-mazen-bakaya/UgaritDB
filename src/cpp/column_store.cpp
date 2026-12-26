@@ -1,7 +1,9 @@
 #include "ugarit/dbms/column_store.hpp"
+#include "column_blocks.hpp"
 #include "statement_context.hpp"
 #include "ugarit/framework/cpu_features.h"
 #include "ugarit/framework/crypto_openssl.h"
+#include "sql_partitions.hpp"
 #include "sql_storage_helpers.hpp"
 
 #include <algorithm>
@@ -27,9 +29,8 @@ using sql_storage::IndexedColumn;
 using sql_storage::load_write_indexes;
 using sql_storage::read_index_storage;
 using sql_storage::guard_table;
-using sql_storage::matches;
-using sql_storage::visit_candidates;
 using sql_storage::key_suffix;
+using sql_partitions::Partitioning;
 using Bytes = std::vector<std::uint8_t>;
 
 constexpr std::array<std::uint8_t, 4> col_format{'U', 'G', 'C', 1};
@@ -198,31 +199,6 @@ bool ColumnStore::decode_value(const std::vector<std::uint8_t> &bytes,
     return false;
 }
 
-template <typename Visitor>
-Status ColumnStore::scan_column(const framework::MvccTransaction &tx,
-                                std::uint64_t table_id,
-                                std::size_t col_idx,
-                                std::string_view start_after,
-                                bool &done,
-                                Visitor visit) const {
-    constexpr std::size_t page_size = 64;
-    std::string after(start_after);
-    std::vector<MvccRow> page;
-    const std::string prefix = col_main_prefix(table_id, col_idx);
-
-    while (!done) {
-        auto status = store_.scan_prefix_page(tx, prefix, after, page_size, &page);
-        if (!status.ok() || page.empty()) return status;
-        after = page.back().key;
-        for (auto &row : page) {
-            status = visit(std::move(row), done);
-            if (!status.ok() || done) return status;
-        }
-        if (page.size() < page_size) break;
-    }
-    return Status::Ok();
-}
-
 Status ColumnStore::read_column_value(const framework::MvccTransaction &tx,
                                       std::uint64_t table_id,
                                       std::size_t col_idx,
@@ -239,12 +215,28 @@ Status ColumnStore::read_column_value(const framework::MvccTransaction &tx,
     return decode_value(data, pos, col, out) ? Status::Ok() : error(UGARIT_ERR_CORRUPTION, "Invalid column value");
 }
 
-Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
-                                      const framework::TableSchema &table,
-                                      std::map<std::string, std::vector<Value>> &rows,
-                                      const std::set<std::string> *only) const {
+// A changed row, or the mark of a deleted one
+bool ColumnStore::decode_delta(const std::vector<std::uint8_t> &data, const framework::TableSchema &table,
+                               std::vector<Value> &cells, bool &deleted) {
+    deleted = data.size() == 5U && std::equal(tombstone_magic.begin(), tombstone_magic.end(), data.begin()) && data[4] == 1U;
+    if (deleted) return true;
+    if (data.size() < 13U || !std::equal(delta_magic.begin(), delta_magic.end(), data.begin()) || data[4] != 1U) return false;
+    std::size_t pos = 5;
+    std::uint64_t columns = 0;
+    if (!read_u64(data, pos, columns) || columns != table.columns.size()) return false;
+    cells.assign(table.columns.size(), {});
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        Bytes encoded;
+        std::size_t used = 0;
+        if (!take_bytes(data, pos, encoded) || !decode_value(encoded, used, table.columns[i], cells[i]) || used != encoded.size()) return false;
+    }
+    return pos == data.size();
+}
+
+Status ColumnStore::read_old_rows(const framework::MvccTransaction &tx,
+                                  const framework::TableSchema &table,
+                                  std::map<std::string, std::vector<Value>> &rows) const {
     rows.clear();
-    const auto wanted = [&](const std::string &row_id) { return only == nullptr || only->contains(row_id); };
     const MemoryScope memory;
     const auto charge = [](const std::vector<Value> &cells) { return statement_limits.charge(row_bytes(cells)); };
     bool has_generation = false;
@@ -269,17 +261,14 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
         for (std::uint64_t n = 0; n < count; ++n) {
             Bytes rid;
             if (!take_bytes(segment, pos, rid) || rid.empty()) return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM row id");
-            const bool used = wanted(std::string(rid.begin(), rid.end()));
             std::vector<Value> cells(table.columns.size());
             for (std::size_t i = 0; i < cells.size(); ++i) {
                 Bytes encoded;
                 if (!take_bytes(segment, pos, encoded)) return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM column array");
-                if (!used) continue;
                 std::size_t vp = 0;
                 if (!decode_value(encoded, vp, table.columns[i], cells[i]) || vp != encoded.size())
                     return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM column value");
             }
-            if (!used) continue;
             status = charge(cells);
             if (!status.ok()) return status;
             if (!rows.emplace(std::string(rid.begin(), rid.end()), std::move(cells)).second)
@@ -298,7 +287,6 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
         if (!status.ok()) return status;
         for (const auto &key : keys) {
             const auto rid = key.key.substr(exist_prefix.size());
-            if (!wanted(rid)) continue;
             bool delta_found = false;
             Bytes delta_data;
             auto dstatus = store_.get(tx, delta_prefix(table.table_id) + rid, &delta_found, &delta_data);
@@ -319,30 +307,399 @@ Status ColumnStore::read_visible_rows(const framework::MvccTransaction &tx,
     if (!status.ok()) return status;
     for (const auto &entry : deltas) {
         const auto rid = entry.key.substr(delta_prefix(table.table_id).size());
-        if (!wanted(rid)) continue;
-        const auto &data = entry.value;
-        if (data.size() == 5 && std::equal(data.begin(), data.begin()+4, tombstone_magic.begin()) && data[4] == 1) {
+        std::vector<Value> cells;
+        bool deleted = false;
+        if (!decode_delta(entry.value, table, cells, deleted)) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta row");
+        if (deleted) {
             rows.erase(rid);
             continue;
         }
-        if (data.size() < 13 || !std::equal(data.begin(), data.begin()+4, delta_magic.begin()) || data[4] != 1)
-            return error(UGARIT_ERR_CORRUPTION, "Invalid column delta row");
-        std::size_t pos = 5; std::uint64_t ncols = 0;
-        if (!read_u64(data, pos, ncols) || ncols != table.columns.size()) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta row");
-        std::vector<Value> cells(table.columns.size());
-        for (std::size_t i = 0; i < cells.size(); ++i) {
-            Bytes encoded;
-            if (!take_bytes(data, pos, encoded)) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta value");
-            std::size_t vp = 0;
-            if (!decode_value(encoded, vp, table.columns[i], cells[i]) || vp != encoded.size())
-                return error(UGARIT_ERR_CORRUPTION, "Invalid column delta value");
-        }
-        if (pos != data.size()) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta trailing bytes");
         status = charge(cells);
         if (!status.ok()) return status;
         rows[rid] = std::move(cells);
     }
     return Status::Ok();
+}
+
+namespace {
+
+using column_blocks::Chunk;
+using column_blocks::ChunkInfo;
+using column_blocks::Reader;
+
+constexpr std::size_t block_rows = 4096;
+constexpr std::size_t few_rows = 1024; // A smaller block joins the next one when it is written.
+constexpr std::size_t block_bytes = std::size_t{1} << 20U;
+
+struct Block {
+    std::uint64_t number = 0;
+    std::uint32_t rows = 0;
+    bool whole_ids = false; // The IDs are the keys of whole numbers, after the number of the partition if there is one.
+    std::string first, last;
+    std::uint32_t id_bytes = 0;
+    std::vector<ChunkInfo> columns;
+};
+
+struct Directory {
+    std::uint64_t generation = 0; // 0 when nothing was merged yet
+    bool has_blocks = true;       // Else the rows are where older versions stored them
+    std::uint64_t next_block = 1;
+    std::vector<Block> blocks;
+};
+
+// The row IDs of a block follow its columns.
+std::string chunk_key(std::uint64_t table_id, std::uint64_t block, std::size_t column) {
+    return segment_root(table_id) + "b" + std::to_string(block) + "/" + std::to_string(column);
+}
+
+Bytes encode_directory(const Directory &directory, std::size_t columns) {
+    Bytes out(segment_magic.begin(), segment_magic.end());
+    out.push_back(2);
+    append_u64(out, directory.next_block);
+    append_u64(out, columns);
+    append_u64(out, directory.blocks.size());
+    for (const auto &block : directory.blocks) {
+        append_u64(out, block.number);
+        column_blocks::append_u32(out, block.rows);
+        out.push_back(block.whole_ids ? 1 : 0);
+        for (const auto *id : {&block.first, &block.last}) {
+            append_u64(out, id->size());
+            out.insert(out.end(), id->begin(), id->end());
+        }
+        column_blocks::append_u32(out, block.id_bytes);
+        for (const auto &column : block.columns) column.append(out);
+    }
+    append_u64(out, checksum(out, out.size()));
+    return out;
+}
+
+bool decode_directory(const Bytes &data, const framework::TableSchema &table, Directory &out) {
+    if (data.size() < 13U || !std::equal(segment_magic.begin(), segment_magic.end(), data.begin()) || data[4] != 2U) return false;
+    std::size_t end = data.size() - 8U;
+    std::uint64_t stored = 0, columns = 0, blocks = 0;
+    if (!read_u64(data, end, stored) || stored != checksum(data, data.size() - 8U)) return false;
+    Reader in(data.data() + 5U, data.size() - 13U);
+    if (!in.u64(out.next_block) || !in.u64(columns) || columns != table.columns.size() || !in.u64(blocks) || blocks > in.left()) return false;
+    out.blocks.resize(static_cast<std::size_t>(blocks));
+    const std::string *before = nullptr;
+    for (auto &block : out.blocks) {
+        std::uint8_t whole = 0;
+        if (!in.u64(block.number) || !in.u32(block.rows) || block.rows == 0U || !in.u8(whole) || !in.text(block.first) || !in.text(block.last) ||
+            !in.u32(block.id_bytes) || block.first > block.last || (before != nullptr && *before >= block.first)) return false;
+        before = &block.last;
+        block.whole_ids = whole != 0U;
+        if (block.whole_ids && (block.first.size() < 8U || block.first.size() != block.last.size())) return false;
+        block.columns.resize(table.columns.size());
+        for (std::size_t c = 0; c < block.columns.size(); ++c) {
+            if (!block.columns[c].read(in, table.columns[c].type)) return false;
+        }
+    }
+    return in.left() == 0U;
+}
+
+Status load_directory(const MvccStore &store, const MvccTransaction &tx, const framework::TableSchema &table, Directory &out) {
+    out = {};
+    bool found = false;
+    Bytes data;
+    auto status = store.get(tx, generation_key(table.table_id), &found, &data);
+    if (!status.ok()) return status;
+    if (!found) {
+        std::vector<MvccRow> old;
+        status = store.scan_prefix_page(tx, "__col/" + std::to_string(table.table_id) + "/", {}, 1U, &old);
+        out.has_blocks = old.empty();
+        return status;
+    }
+    const std::array<std::uint8_t, 4> magic{'U', 'G', 'C', 'G'};
+    std::size_t pos = 5;
+    if (data.size() != 13U || !std::equal(magic.begin(), magic.end(), data.begin()) || data[4] == 0U || data[4] > 2U ||
+        !read_u64(data, pos, out.generation) || out.generation == 0U) {
+        return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM generation metadata");
+    }
+    out.has_blocks = data[4] == 2U;
+    if (!out.has_blocks) return Status::Ok();
+    status = store.get(tx, segment_root(table.table_id) + std::to_string(out.generation), &found, &data);
+    if (!status.ok()) return status;
+    return found && decode_directory(data, table, out) ? Status::Ok()
+                                                       : error(UGARIT_ERR_CORRUPTION, "The list of blocks of table " + table.name + " is damaged");
+}
+
+// The bytes of an ID that is the key of a whole number, in the order of the keys
+std::int64_t id_number(std::string_view id) {
+    std::uint64_t number = 0;
+    for (const char c : id) number = number << 8U | static_cast<std::uint8_t>(c);
+    return std::bit_cast<std::int64_t>(number ^ 1ULL << 63U);
+}
+
+// Reads the columns of a block when they are needed.
+class BlockReader {
+public:
+    BlockReader(const MvccStore &store, const MvccTransaction &tx, const framework::TableSchema &table, const Block &block)
+        : store_(store), tx_(tx), table_(table), block_(block), columns_(table.columns.size() + 1U) {}
+
+    Status load(std::size_t column) {
+        auto &chunk = columns_[column];
+        if (chunk) return Status::Ok();
+        const bool ids = column == table_.columns.size();
+        bool found = false;
+        Bytes data;
+        auto status = store_.get(tx_, chunk_key(table_.table_id, block_.number, column), &found, &data);
+        if (status.ok()) status = held_.add(data.size());
+        if (!status.ok()) return status;
+        const auto type = !ids ? table_.columns[column].type : block_.whole_ids ? ColumnType::INT64 : ColumnType::BLOB;
+        if (found && chunk.emplace().open(std::move(data), type, block_.rows)) return Status::Ok();
+        return error(UGARIT_ERR_CORRUPTION, "Block " + std::to_string(block_.number) + " of table " + table_.name + " is damaged");
+    }
+    Status load_ids() { return load(table_.columns.size()); }
+    Status load_all() {
+        auto status = Status::Ok();
+        for (std::size_t c = 0; c < columns_.size() && status.ok(); ++c) status = load(c);
+        return status;
+    }
+    [[nodiscard]] const Chunk &column(std::size_t column) const { return *columns_[column]; }
+    [[nodiscard]] std::string id(std::size_t row) const {
+        const auto value = columns_.back()->at(row);
+        if (!block_.whole_ids) return std::get<std::string>(value);
+        return block_.first.substr(0U, block_.first.size() - 8U) + framework::Catalog::encode_int64_ordered(std::get<std::int64_t>(value));
+    }
+    [[nodiscard]] std::optional<std::size_t> find(const std::string &wanted) const {
+        std::size_t low = 0, high = block_.rows;
+        while (low < high) {
+            const auto middle = (low + high) / 2U;
+            if (id(middle) < wanted) low = middle + 1U;
+            else high = middle;
+        }
+        return low < block_.rows && id(low) == wanted ? std::optional(low) : std::nullopt;
+    }
+    [[nodiscard]] std::vector<Value> row(std::size_t row) const {
+        std::vector<Value> cells;
+        cells.reserve(table_.columns.size());
+        for (std::size_t c = 0; c < table_.columns.size(); ++c) cells.push_back(columns_[c]->at(row));
+        return cells;
+    }
+
+private:
+    const MvccStore &store_;
+    const MvccTransaction &tx_;
+    const framework::TableSchema &table_;
+    const Block &block_;
+    std::vector<std::optional<Chunk>> columns_;
+    MemoryHold held_;
+};
+
+// The changed rows of a table, in the order of their IDs
+class Deltas {
+public:
+    // parts: what the wanted IDs start with, in order
+    Deltas(const MvccStore &store, const MvccTransaction &tx, std::uint64_t table_id, const std::set<std::string> *only,
+           std::vector<std::string> parts)
+        : store_(store), tx_(tx), prefix_(delta_prefix(table_id)), only_(only), parts_(std::move(parts)) {
+        end_ = only == nullptr && parts_.empty();
+        if (only != nullptr) next_ = only->begin();
+    }
+
+    // Null at the end. The ID is what follows the prefix in the key.
+    Status peek(const MvccRow *&out) {
+        out = nullptr;
+        while (at_ == part_.size() && !end_) {
+            at_ = 0;
+            if (only_ == nullptr) {
+                const std::string after = part_.empty() || new_part_ ? std::string{} : prefix_ + part_.back().key;
+                const auto status = store_.scan_prefix_page(tx_, prefix_ + parts_[next_part_], after, part_rows, &part_);
+                if (!status.ok()) return status;
+                const bool last = part_.size() < part_rows;
+                new_part_ = last;
+                if (last) end_ = ++next_part_ == parts_.size();
+                for (auto &row : part_) row.key.erase(0U, prefix_.size());
+                continue;
+            }
+            part_.clear();
+            if (next_ == only_->end()) {
+                end_ = true;
+                break;
+            }
+            bool found = false;
+            Bytes data;
+            const auto status = store_.get(tx_, prefix_ + *next_, &found, &data);
+            if (!status.ok()) return status;
+            if (found) part_.push_back({*next_, std::move(data)});
+            ++next_;
+        }
+        if (at_ < part_.size()) out = &part_[at_];
+        return Status::Ok();
+    }
+    void pop() { ++at_; }
+
+private:
+    static constexpr std::size_t part_rows = 256;
+    const MvccStore &store_;
+    const MvccTransaction &tx_;
+    std::string prefix_;
+    const std::set<std::string> *only_;
+    std::set<std::string>::const_iterator next_{};
+    std::vector<std::string> parts_;
+    std::size_t next_part_ = 0;
+    bool new_part_ = false;
+    std::vector<MvccRow> part_;
+    std::size_t at_ = 0;
+    bool end_ = false;
+};
+
+} // namespace
+
+Status ColumnStore::scan(const framework::MvccTransaction &tx, const framework::TableSchema &table, ColumnScan &scan,
+                         const Visitor &visit) const {
+    Directory directory;
+    auto status = load_directory(store_, tx, table, directory);
+    if (!status.ok()) return status;
+    bool done = false;
+    const auto passes = [&](const std::vector<Value> &cells) {
+        return scan.filters == nullptr ||
+               std::all_of(scan.filters->begin(), scan.filters->end(), [&](const auto &filter) { return filter(cells[filter.column]); });
+    };
+    if (!directory.has_blocks) {
+        std::map<std::string, std::vector<Value>> rows;
+        status = read_old_rows(tx, table, rows);
+        for (auto it = rows.begin(); it != rows.end() && status.ok() && !done; ++it) {
+            if (scan.only != nullptr && !scan.only->contains(it->first)) continue;
+            ++scan.rows_read;
+            if (passes(it->second)) status = visit(it->first, std::move(it->second), done);
+        }
+        return status;
+    }
+
+    std::optional<std::vector<std::string>> parts; // Else all rows
+    if (scan.partition != nullptr) {
+        parts.emplace().push_back(*scan.partition);
+    } else if (scan.filters != nullptr && !scan.filters->empty()) {
+        Partitioning partitions;
+        status = sql_partitions::load(store_, tx, table, partitions);
+        if (!status.ok()) return status;
+        parts = partitions.prefixes(*scan.filters);
+    }
+    Deltas deltas(store_, tx, table.table_id, scan.only, parts ? *parts : std::vector<std::string>{std::string{}});
+    const auto show_delta = [&](const MvccRow &row) -> Status {
+        std::vector<Value> cells;
+        bool deleted = false;
+        if (!decode_delta(row.value, table, cells, deleted)) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta row");
+        ++scan.rows_read;
+        return deleted || !passes(cells) ? statement_limits.check() : visit(row.key, std::move(cells), done);
+    };
+    // The changes before an ID, or all of them
+    const auto show_deltas = [&](const std::string *until) -> Status {
+        const MvccRow *delta = nullptr;
+        while (!done) {
+            auto st = deltas.peek(delta);
+            if (!st.ok() || delta == nullptr || (until != nullptr && delta->key >= *until)) return st;
+            st = show_delta(*delta);
+            if (!st.ok()) return st;
+            deltas.pop();
+        }
+        return Status::Ok();
+    };
+
+    for (const auto &block : directory.blocks) {
+        if (parts && std::none_of(parts->begin(), parts->end(), [&](const auto &part) { return block.first.starts_with(part); })) {
+            ++scan.blocks;
+            ++scan.blocks_skipped;
+            continue;
+        }
+        MemoryHold held; // Not a MemoryScope, because visit may keep rows.
+        status = show_deltas(&block.first);
+        if (!status.ok() || done) return status;
+        status = statement_limits.check_now();
+        if (!status.ok()) return status;
+        std::vector<MvccRow> changed;
+        for (const MvccRow *delta = nullptr;; deltas.pop()) {
+            status = deltas.peek(delta);
+            if (!status.ok()) return status;
+            if (delta == nullptr || delta->key > block.last) break;
+            status = held.add(delta->value.size());
+            if (!status.ok()) return status;
+            changed.push_back(*delta);
+        }
+
+        BlockReader reader(store_, tx, table, block);
+        std::vector<std::uint8_t> keep;
+        ++scan.blocks;
+        bool read = scan.filters == nullptr || std::all_of(scan.filters->begin(), scan.filters->end(), [&](const auto &filter) {
+            return block.columns[filter.column].may_pass(filter);
+        });
+        if (read && scan.only != nullptr) {
+            const auto from = scan.only->lower_bound(block.first);
+            read = from != scan.only->end() && *from <= block.last;
+            if (read) {
+                status = reader.load_ids();
+                if (!status.ok()) return status;
+                keep.assign(block.rows, 0U);
+                for (auto it = from; it != scan.only->end() && *it <= block.last; ++it) {
+                    if (const auto row = reader.find(*it)) {
+                        keep[*row] = 1U;
+                        ++scan.rows_read;
+                    }
+                }
+            }
+        } else if (read) {
+            keep.assign(block.rows, 1U);
+            scan.rows_read += block.rows;
+        }
+        if (!read) ++scan.blocks_skipped;
+        const auto any = [&] { return std::find(keep.begin(), keep.end(), 1U) != keep.end(); };
+        if (read && scan.filters != nullptr) {
+            for (const auto &filter : *scan.filters) {
+                if (!any()) break;
+                status = reader.load(filter.column);
+                if (!status.ok()) return status;
+                reader.column(filter.column).filter(filter, keep);
+            }
+        }
+        if (read && any()) {
+            status = reader.load_all();
+            if (!status.ok()) return status;
+            for (const auto &row : changed) {
+                if (const auto at = reader.find(row.key)) keep[*at] = 0U;
+            }
+        } else {
+            keep.clear();
+        }
+        auto next = changed.begin();
+        for (std::size_t row = 0; row < keep.size() && !done; ++row) {
+            if (keep[row] == 0U) continue;
+            const auto id = reader.id(row);
+            for (; next != changed.end() && next->key < id && !done; ++next) {
+                status = show_delta(*next);
+                if (!status.ok()) return status;
+            }
+            if (done) break;
+            status = visit(id, reader.row(row), done);
+            if (!status.ok()) return status;
+        }
+        for (; next != changed.end() && !done; ++next) {
+            status = show_delta(*next);
+            if (!status.ok()) return status;
+        }
+        if (done) return Status::Ok();
+    }
+    return show_deltas(nullptr);
+}
+
+Status ColumnStore::describe(const framework::MvccTransaction &tx, const framework::TableSchema &table, std::vector<ColumnUse> &out) const {
+    out.assign(table.columns.size(), {});
+    Directory directory;
+    const auto status = load_directory(store_, tx, table, directory);
+    if (!status.ok()) return status;
+    for (std::size_t c = 0; c < out.size(); ++c) {
+        std::set<column_blocks::Encoding> methods;
+        for (const auto &block : directory.blocks) {
+            const auto &info = block.columns[c];
+            ++out[c].blocks;
+            out[c].rows += block.rows;
+            out[c].bytes += info.bytes;
+            out[c].raw_bytes += info.raw_bytes;
+            methods.insert(info.encoding);
+        }
+        for (const auto method : methods) out[c].methods += (out[c].methods.empty() ? "" : ", ") + std::string(column_blocks::name_of(method));
+    }
+    return status;
 }
 
 Status ColumnStore::write_delta_row(framework::MvccTransaction &tx,
@@ -434,7 +791,8 @@ Status ColumnStore::claim_unique_value(framework::MvccTransaction &tx,
                 // An entry of 1.0.0 with a slash does not tell where the text
                 // ends, so the row decides.
                 std::map<std::string, std::vector<Value>> rows;
-                status = read_visible_rows(tx, table, rows);
+                const std::set<std::string> only{row_id};
+                status = export_rows(tx, table, rows, &only);
                 if (!status.ok()) return status;
                 const auto column = std::find_if(table.columns.begin(), table.columns.end(), [&](const auto &item) {
                     return item.name == index.column_names.front();
@@ -486,19 +844,23 @@ Status ColumnStore::insert(framework::MvccTransaction &tx,
     const auto prefix = col_exist_prefix(table.table_id);
     std::vector<std::string> row_ids;
     row_ids.reserve(query.rows.size());
+    Partitioning partitions;
+    auto part_status = sql_partitions::load(store_, tx, table, partitions);
+    if (!part_status.ok()) return part_status;
 
     for (const auto &values : query.rows) {
         std::vector<Value> row(columns.size());
         for (std::size_t i = 0; i < query.columns.size(); ++i) row[query.columns[i]] = values[i].value;
 
         std::string row_id;
-        if (pk_col) {
-            row_id = pk_value_to_row_id(row[*pk_col]);
-        } else {
-            row_id = encode_row_id_random();
-        }
+        part_status = partitions.place(row, row_id);
+        if (!part_status.ok()) return part_status;
+        row_id += pk_col ? pk_value_to_row_id(row[*pk_col]) : encode_row_id_random();
 
-        if (pk_col) {
+        if (partitions.keyed()) {
+            part_status = partitions.add_key(store_, tx, row_id);
+            if (!part_status.ok()) return part_status;
+        } else if (pk_col) {
             const std::string pk_key = col_pk_prefix(table.table_id) + row_id;
             bool found = false;
             Bytes dummy;
@@ -513,7 +875,7 @@ Status ColumnStore::insert(framework::MvccTransaction &tx,
         status = store_.put(tx, prefix + row_id, Bytes(col_magic.begin(), col_magic.end()));
         if (!status.ok()) return status;
 
-        if (pk_col) {
+        if (pk_col && !partitions.keyed()) {
             status = store_.put(tx, col_pk_prefix(table.table_id) + row_id, {});
             if (!status.ok()) return status;
         }
@@ -560,9 +922,16 @@ Status ColumnStore::find_row(const framework::MvccTransaction &tx, const framewo
           (type == ColumnType::BOOL && std::holds_alternative<bool>(value)))) return Status::Ok();
     if (find_pk_column(table) == column) {
         auto id = pk_value_to_row_id(value);
+        Partitioning partitions;
+        auto status = sql_partitions::load(store_, tx, table, partitions);
+        if (!status.ok()) return status;
+        if (partitions.keyed()) {
+            known = true;
+            return partitions.find_key(store_, tx, id, row_id);
+        }
         bool found = false;
         Bytes ignored;
-        const auto status = store_.get(tx, col_pk_prefix(table.table_id) + id, &found, &ignored);
+        status = store_.get(tx, col_pk_prefix(table.table_id) + id, &found, &ignored);
         if (!status.ok()) return status;
         known = true;
         if (found) row_id = std::move(id);
@@ -610,79 +979,15 @@ Status ColumnStore::update(framework::MvccTransaction &tx,
                            const framework::TableSchema &table,
                            const sql::BoundMutation &query,
                            sql::QueryResult &out) {
-    if (query.limit == 0U) {
-        out = {};
-        return Status::Ok();
-    }
-
-    std::vector<IndexedColumn> indexes;
-    auto status = load_write_indexes(store_, tx, table, indexes);
-    if (!status.ok()) return status;
-
-    const auto pk_col = find_pk_column(table);
-    std::size_t affected = 0;
-    std::map<std::string, std::vector<Value>> visible_rows;
-    status = read_visible_rows(tx, table, visible_rows);
-    if (!status.ok()) return status;
-
-    const auto apply = [&](MvccRow &&row, bool &done) -> Status {
-        const std::string prefix = col_exist_prefix(table.table_id);
-        std::string row_id = row.key.substr(prefix.size());
-        const auto row_it = visible_rows.find(row_id);
-        if (row_it == visible_rows.end()) return Status::Ok();
-        std::vector<Value> cells = row_it->second;
-        if (query.where && !matches(*query.where, cells[query.where->column_index])) return Status::Ok();
-        if (affected == 0) {
-            status = guard_table(tx, table);
-            if (!status.ok()) return status;
-        }
-
-        const auto prior_cells = cells;
+    std::vector<std::pair<std::string, std::vector<Value>>> updates;
+    auto status = find_matches(tx, table, query, [&](const std::string &row_id, std::vector<Value> &&cells) {
         for (const auto &assignment : query.assignments) cells[assignment.column_index] = assignment.value;
-
-        std::string new_row_id = row_id;
-        if (pk_col && cells[*pk_col] != prior_cells[*pk_col]) {
-            new_row_id = pk_value_to_row_id(cells[*pk_col]);
-            bool exists = false;
-            Bytes ignored;
-            status = store_.get(tx, col_pk_prefix(table.table_id) + new_row_id, &exists, &ignored);
-            if (!status.ok()) return status;
-            if (exists) return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate primary key in " + table.name);
-        }
-
-        status = write_delta_row(tx, table, new_row_id, &cells);
-        if (!status.ok()) return status;
-        if (new_row_id != row_id) {
-            status = store_.put(tx, col_exist_prefix(table.table_id) + new_row_id, Bytes(col_magic.begin(), col_magic.end()));
-            if (!status.ok()) return status;
-            status = store_.put(tx, col_pk_prefix(table.table_id) + new_row_id, {});
-            if (!status.ok()) return status;
-        }
-
-        for (const auto &idx_col : indexes) {
-            if (prior_cells[idx_col.column] == cells[idx_col.column] && new_row_id == row_id) continue;
-            status = claim_unique_value(tx, table, idx_col.index, idx_col.physical_name, cells[idx_col.column], row_id);
-            if (!status.ok()) return status;
-            status = erase_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name, prior_cells[idx_col.column], row_id);
-            if (!status.ok()) return status;
-            status = put_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name, cells[idx_col.column], new_row_id);
-            if (!status.ok()) return status;
-        }
-        if (new_row_id != row_id) {
-            status = write_delta_row(tx, table, row_id, nullptr);
-            if (!status.ok()) return status;
-            status = store_.del(tx, col_pk_prefix(table.table_id) + row_id);
-            if (!status.ok()) return status;
-        }
-
-        ++affected;
-        done = query.limit == affected;
-        return Status::Ok();
-    };
-
-    bool done = false;
-    const auto prefix = col_exist_prefix(table.table_id);
-    status = sql_storage::visit_prefix(store_, tx, prefix, done, apply);
+        const auto bytes = row_bytes(cells);
+        updates.emplace_back(row_id, std::move(cells));
+        return statement_limits.charge(bytes);
+    });
+    std::size_t affected = 0;
+    if (status.ok()) status = update_rows_by_id(tx, table, updates, affected);
     if (status.ok()) out = sql::QueryResult{{}, {}, affected};
     return status;
 }
@@ -691,57 +996,33 @@ Status ColumnStore::delete_rows(framework::MvccTransaction &tx,
                                 const framework::TableSchema &table,
                                 const sql::BoundMutation &query,
                                 sql::QueryResult &out) {
-    if (query.limit == 0U) {
-        out = {};
-        return Status::Ok();
-    }
-
-    std::vector<IndexedColumn> indexes;
-    auto status = load_write_indexes(store_, tx, table, indexes);
-    if (!status.ok()) return status;
-
-    const auto pk_col = find_pk_column(table);
+    std::vector<std::string> row_ids;
+    auto status = find_matches(tx, table, query, [&](const std::string &row_id, std::vector<Value> &&) {
+        row_ids.push_back(row_id);
+        return statement_limits.charge(sizeof(std::string) + row_id.size());
+    });
     std::size_t affected = 0;
-    std::map<std::string, std::vector<Value>> visible_rows;
-    status = read_visible_rows(tx, table, visible_rows);
-    if (!status.ok()) return status;
-
-    const auto apply = [&](MvccRow &&row, bool &done) -> Status {
-        if (affected == 0) {
-            status = guard_table(tx, table);
-            if (!status.ok()) return status;
-        }
-
-        const std::string prefix = col_exist_prefix(table.table_id);
-        std::string row_id = row.key.substr(prefix.size());
-        const auto row_it = visible_rows.find(row_id);
-        if (row_it == visible_rows.end()) return Status::Ok();
-        const auto &cells = row_it->second;
-        if (query.where && !matches(*query.where, cells[query.where->column_index])) return Status::Ok();
-
-        for (const auto &idx_col : indexes) {
-            status = erase_index_entry(tx, table.table_id, idx_col.index, idx_col.physical_name, cells[idx_col.column], row_id);
-            if (!status.ok()) return status;
-        }
-
-        if (pk_col) {
-            status = store_.del(tx, col_pk_prefix(table.table_id) + row_id);
-            if (!status.ok()) return status;
-        }
-
-        status = write_delta_row(tx, table, row_id, nullptr);
-        if (!status.ok()) return status;
-
-        ++affected;
-        done = query.limit == affected;
-        return Status::Ok();
-    };
-
-    const auto prefix = col_exist_prefix(table.table_id);
-    bool done = false;
-    status = sql_storage::visit_prefix(store_, tx, prefix, done, apply);
+    if (status.ok()) status = delete_row_ids(tx, table, row_ids, affected);
     if (status.ok()) out = sql::QueryResult{{}, {}, affected};
     return status;
+}
+
+// The rows that a simple UPDATE or DELETE changes
+Status ColumnStore::find_matches(const framework::MvccTransaction &tx, const framework::TableSchema &table, const sql::BoundMutation &query,
+                                 const std::function<Status(const std::string &, std::vector<Value> &&)> &visit) const {
+    if (query.limit == 0U) return Status::Ok();
+    std::vector<sql_planner::Filter> filters;
+    if (query.where && query.where->op == sql::PredicateOp::Equal) {
+        filters.push_back({query.where->column_index, sql::BinaryOp::Eq, query.where->operand.value});
+    }
+    ColumnScan scan;
+    scan.filters = &filters;
+    std::size_t found = 0;
+    return this->scan(tx, table, scan, [&](const std::string &row_id, std::vector<Value> &&cells, bool &done) {
+        if (query.where && !sql_storage::matches(*query.where, cells[query.where->column_index])) return Status::Ok();
+        done = query.limit == ++found;
+        return visit(row_id, std::move(cells));
+    });
 }
 
 Status ColumnStore::delete_row_ids(framework::MvccTransaction &tx,
@@ -756,9 +1037,13 @@ Status ColumnStore::delete_row_ids(framework::MvccTransaction &tx,
     status = load_write_indexes(store_, tx, table, indexes);
     if (!status.ok()) return status;
     std::map<std::string, std::vector<Value>> visible_rows;
-    status = read_visible_rows(tx, table, visible_rows);
+    const std::set<std::string> only(row_ids.begin(), row_ids.end());
+    status = export_rows(tx, table, visible_rows, &only);
     if (!status.ok()) return status;
     const auto pk_col = find_pk_column(table);
+    Partitioning partitions;
+    status = sql_partitions::load(store_, tx, table, partitions);
+    if (!status.ok()) return status;
     for (const auto &row_id : row_ids) {
         const auto it = visible_rows.find(row_id);
         if (it == visible_rows.end()) continue;
@@ -769,7 +1054,7 @@ Status ColumnStore::delete_row_ids(framework::MvccTransaction &tx,
             if (!status.ok()) return status;
         }
         if (pk_col) {
-            status = store_.del(tx, col_pk_prefix(table.table_id) + row_id);
+            status = partitions.keyed() ? partitions.erase_key(store_, tx, row_id) : store_.del(tx, col_pk_prefix(table.table_id) + row_id);
             if (!status.ok()) return status;
         }
         status = write_delta_row(tx, table, row_id, nullptr);
@@ -792,9 +1077,14 @@ Status ColumnStore::update_rows_by_id(
     status = load_write_indexes(store_, tx, table, indexes);
     if (!status.ok()) return status;
     std::map<std::string, std::vector<Value>> visible_rows;
-    status = read_visible_rows(tx, table, visible_rows);
+    std::set<std::string> only;
+    for (const auto &update : updates) only.insert(update.first);
+    status = export_rows(tx, table, visible_rows, &only);
     if (!status.ok()) return status;
     const auto pk_col = find_pk_column(table);
+    Partitioning partitions;
+    status = sql_partitions::load(store_, tx, table, partitions);
+    if (!status.ok()) return status;
     struct Change {
         const std::string &row_id;
         const std::vector<Value> &prior;
@@ -806,8 +1096,12 @@ Status ColumnStore::update_rows_by_id(
     for (const auto &[row_id, next] : updates) {
         const auto it = visible_rows.find(row_id);
         if (it == visible_rows.end()) continue;
-        const bool moves = pk_col && next[*pk_col] != it->second[*pk_col];
-        changes.push_back({row_id, it->second, next, moves ? pk_value_to_row_id(next[*pk_col]) : row_id});
+        std::string next_id;
+        status = partitions.place(it->second, next, row_id, next_id);
+        if (!status.ok()) return status;
+        const bool new_key = pk_col && next[*pk_col] != it->second[*pk_col];
+        next_id += new_key ? pk_value_to_row_id(next[*pk_col]) : row_id.substr(next_id.size());
+        changes.push_back({row_id, it->second, next, std::move(next_id)});
     }
     // Every old key goes before any new key is stored, so a row can take a key
     // that another row of the same statement gives up.
@@ -822,19 +1116,24 @@ Status ColumnStore::update_rows_by_id(
         if (!moves) continue;
         status = write_delta_row(tx, table, change.row_id, nullptr);
         if (!status.ok()) return status;
-        status = store_.del(tx, col_pk_prefix(table.table_id) + change.row_id);
+        status = partitions.keyed() ? partitions.erase_key(store_, tx, change.row_id)
+                                    : store_.del(tx, col_pk_prefix(table.table_id) + change.row_id);
         if (!status.ok()) return status;
     }
     for (const auto &change : changes) {
         const bool moves = change.new_row_id != change.row_id;
         if (moves) {
-            const std::string pk_key = col_pk_prefix(table.table_id) + change.new_row_id;
-            bool exists = false;
-            Bytes ignored;
-            status = store_.get(tx, pk_key, &exists, &ignored);
-            if (!status.ok()) return status;
-            if (exists) return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate primary key in " + table.name);
-            status = store_.put(tx, pk_key, {});
+            if (partitions.keyed()) {
+                status = partitions.add_key(store_, tx, change.new_row_id);
+            } else {
+                const std::string pk_key = col_pk_prefix(table.table_id) + change.new_row_id;
+                bool exists = false;
+                Bytes ignored;
+                status = store_.get(tx, pk_key, &exists, &ignored);
+                if (!status.ok()) return status;
+                if (exists) return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate primary key in " + table.name);
+                status = store_.put(tx, pk_key, {});
+            }
             if (!status.ok()) return status;
             status = store_.put(tx, col_exist_prefix(table.table_id) + change.new_row_id,
                                 Bytes(col_magic.begin(), col_magic.end()));
@@ -856,70 +1155,312 @@ Status ColumnStore::update_rows_by_id(
     return Status::Ok();
 }
 
+Status ColumnStore::has_changes(const framework::MvccTransaction &tx, const framework::TableSchema &table, bool &out_changed) const {
+    out_changed = true;
+    Directory directory;
+    auto status = load_directory(store_, tx, table, directory);
+    if (!status.ok() || (!directory.has_blocks && store_.pages())) return status;
+    std::vector<MvccRow> first;
+    status = store_.scan_prefix_page(tx, delta_prefix(table.table_id), {}, 1U, &first);
+    out_changed = !first.empty();
+    return status;
+}
+
+Status ColumnStore::count_changes(const framework::MvccTransaction &tx, const framework::TableSchema &table, std::size_t limit,
+                                  std::size_t &out_changes, std::uint64_t &out_rows) const {
+    out_changes = 0;
+    out_rows = 0;
+    Directory directory;
+    auto status = load_directory(store_, tx, table, directory);
+    if (!status.ok()) return status;
+    for (const auto &block : directory.blocks) out_rows += block.rows;
+    limit = std::max<std::size_t>(limit, static_cast<std::size_t>(out_rows / 10U));
+    const auto prefix = delta_prefix(table.table_id);
+    std::string after;
+    while (out_changes < limit) {
+        std::vector<MvccRow> page;
+        status = store_.scan_prefix_page(tx, prefix, after, 256U, &page);
+        if (!status.ok() || page.empty()) return status;
+        out_changes += page.size();
+        after = std::move(page.back().key);
+    }
+    return status;
+}
+
+namespace {
+
+// Writes rows that come in order into new blocks.
+class BlockWriter {
+public:
+    // Each block holds rows of one partition. number_bytes: the length of its number in the IDs
+    BlockWriter(MvccStore &store, MvccTransaction &tx, const framework::TableSchema &table, Directory &directory, std::size_t number_bytes)
+        : store_(store), tx_(tx), table_(table), directory_(directory), number_bytes_(number_bytes) {}
+
+    Status add(std::string id, std::vector<Value> cells) {
+        if (!rows_.empty() && id.compare(0U, number_bytes_, rows_.back().first, 0U, number_bytes_) != 0) {
+            const auto status = close();
+            if (!status.ok()) return status;
+        }
+        bytes_ += id.size() + row_bytes(cells);
+        rows_.emplace_back(std::move(id), std::move(cells));
+        // The last block takes some more, so that no small one follows it.
+        return rows_.size() < 2U * block_rows + few_rows && bytes_ < 2U * block_bytes ? Status::Ok() : write(block_rows);
+    }
+    [[nodiscard]] bool empty() const { return rows_.empty(); }
+    [[nodiscard]] bool small() const { return rows_.size() < few_rows && bytes_ < block_bytes / 4U; }
+    Status close() {
+        while (!rows_.empty()) {
+            const auto status = write(rows_.size() <= block_rows + few_rows ? rows_.size() : std::min(block_rows, (rows_.size() + 1U) / 2U));
+            if (!status.ok()) return status;
+        }
+        return Status::Ok();
+    }
+
+private:
+    Status write(std::size_t wanted) {
+        std::size_t count = 0, bytes = 0;
+        bool whole_ids = true;
+        while (count < wanted && (count == 0U || bytes < block_bytes)) {
+            const auto &[id, cells] = rows_[count++];
+            bytes += id.size() + row_bytes(cells);
+            whole_ids = whole_ids && id.size() == number_bytes_ + 8U;
+        }
+        Block block;
+        block.number = directory_.next_block++;
+        block.rows = static_cast<std::uint32_t>(count);
+        block.whole_ids = whole_ids;
+        block.first = rows_.front().first;
+        block.last = rows_[count - 1U].first;
+        block.columns.resize(table_.columns.size());
+        std::vector<Value> values(count);
+        for (std::size_t c = 0; c <= table_.columns.size(); ++c) {
+            const bool ids = c == table_.columns.size();
+            for (std::size_t i = 0; i < count; ++i) {
+                auto &[id, cells] = rows_[i];
+                if (!ids) values[i] = std::move(cells[c]);
+                else if (whole_ids) values[i] = id_number(std::string_view(id).substr(number_bytes_));
+                else values[i] = id;
+            }
+            ChunkInfo info;
+            const auto type = !ids ? table_.columns[c].type : whole_ids ? ColumnType::INT64 : ColumnType::BLOB;
+            const auto status = store_.put(tx_, chunk_key(table_.table_id, block.number, c), column_blocks::encode(values, type, info));
+            if (!status.ok()) return status;
+            if (ids) block.id_bytes = info.bytes;
+            else block.columns[c] = std::move(info);
+        }
+        rows_.erase(rows_.begin(), rows_.begin() + static_cast<std::ptrdiff_t>(count));
+        bytes_ -= std::min(bytes_, bytes);
+        directory_.blocks.push_back(std::move(block));
+        return Status::Ok();
+    }
+
+    MvccStore &store_;
+    MvccTransaction &tx_;
+    const framework::TableSchema &table_;
+    Directory &directory_;
+    std::size_t number_bytes_;
+    std::vector<std::pair<std::string, std::vector<Value>>> rows_;
+    std::size_t bytes_ = 0;
+};
+
+} // namespace
+
+namespace {
+
+// Makes next the merged part of the table. data is what it is stored as.
+Status publish(MvccStore &store, MvccTransaction &tx, const framework::TableSchema &table, std::uint64_t old_generation,
+               const Directory &next, const Bytes &data) {
+    if (old_generation != 0U) {
+        const auto status = store.del(tx, segment_root(table.table_id) + std::to_string(old_generation));
+        if (!status.ok()) return status;
+    }
+    const auto status = store.put(tx, segment_root(table.table_id) + std::to_string(next.generation), data);
+    if (!status.ok()) return status;
+    Bytes active{'U', 'G', 'C', 'G', next.has_blocks ? std::uint8_t{2} : std::uint8_t{1}};
+    append_u64(active, next.generation);
+    return store.put(tx, generation_key(table.table_id), active);
+}
+
+} // namespace
+
 Status ColumnStore::merge_table(framework::MvccTransaction &tx,
                                 const framework::TableSchema &table) {
     auto status = guard_table(tx, table);
     if (!status.ok()) return status;
-    std::map<std::string, std::vector<Value>> rows;
-    status = read_visible_rows(tx, table, rows);
+    Directory old;
+    status = load_directory(store_, tx, table, old);
+    if (!status.ok()) return status;
+    if (old.generation == std::numeric_limits<std::uint64_t>::max()) return error(UGARIT_ERR_LIMIT_EXCEEDED, "UGCM generation exhausted");
+    std::vector<MvccRow> deltas;
+    status = store_.scan_prefix(tx, delta_prefix(table.table_id), &deltas);
     if (!status.ok()) return status;
 
-    bool has_generation = false;
-    Bytes metadata;
-    status = store_.get(tx, generation_key(table.table_id), &has_generation, &metadata);
+    Partitioning partitions;
+    status = sql_partitions::load(store_, tx, table, partitions);
     if (!status.ok()) return status;
-    std::uint64_t old_generation = 0;
-    if (has_generation) {
-        if (metadata.size() != 13 || metadata[0] != 'U' || metadata[1] != 'G' || metadata[2] != 'C' ||
-            metadata[3] != 'G' || metadata[4] != 1) return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM generation metadata");
-        std::size_t p = 5;
-        if (!read_u64(metadata, p, old_generation) || old_generation == 0)
-            return error(UGARIT_ERR_CORRUPTION, "Invalid UGCM generation metadata");
-    }
-    if (old_generation == std::numeric_limits<std::uint64_t>::max())
-        return error(UGARIT_ERR_LIMIT_EXCEEDED, "UGCM generation exhausted");
-    const auto generation = old_generation + 1;
+    const std::size_t number_bytes = partitions.split() ? sql_partitions::number_bytes : 0U;
 
-    Bytes segment(segment_magic.begin(), segment_magic.end());
-    segment.push_back(1);
-    append_u64(segment, rows.size());
-    for (const auto &[row_id, cells] : rows) {
-        append_bytes(segment, Bytes(row_id.begin(), row_id.end()));
-        for (std::size_t i = 0; i < cells.size(); ++i) append_bytes(segment, encode_value(cells[i], table.columns[i]));
-    }
-    append_u64(segment, checksum(segment, segment.size()));
-    status = store_.put(tx, segment_root(table.table_id) + std::to_string(generation), segment);
-    if (!status.ok()) return status;
-    Bytes next{'U','G','C','G',1};
-    append_u64(next, generation);
-    status = store_.put(tx, generation_key(table.table_id), next);
-    if (!status.ok()) return status;
-
-    std::vector<MvccRow> entries;
-    status = store_.scan_prefix(tx, delta_prefix(table.table_id), &entries);
-    if (!status.ok()) return status;
-    for (const auto &entry : entries) {
-        status = store_.del(tx, entry.key);
+    Directory next;
+    next.generation = old.generation + 1U;
+    next.next_block = old.next_block;
+    // An older version can still open a database without pages, so its tables keep the old form.
+    next.has_blocks = store_.pages() != nullptr;
+    Bytes merged;
+    if (old.has_blocks && next.has_blocks) {
+        BlockWriter writer(store_, tx, table, next, number_bytes);
+        auto delta = deltas.begin();
+        const auto add_delta = [&]() -> Status {
+            const auto row_id = delta->key.substr(delta_prefix(table.table_id).size());
+            std::vector<Value> cells;
+            bool deleted = false;
+            if (!decode_delta(delta->value, table, cells, deleted)) return error(UGARIT_ERR_CORRUPTION, "Invalid column delta row");
+            ++delta;
+            return deleted ? store_.del(tx, col_exist_prefix(table.table_id) + row_id) : writer.add(row_id, std::move(cells));
+        };
+        const auto prefix = delta_prefix(table.table_id);
+        for (std::size_t b = 0; b < old.blocks.size(); ++b) {
+            const auto &block = old.blocks[b];
+            const auto before = [&](std::string_view id) { return delta != deltas.end() && std::string_view(delta->key).substr(prefix.size()) < id; };
+            const auto number = std::string_view(block.first).substr(0U, number_bytes);
+            if (number_bytes > 0U && (b == 0U || !old.blocks[b - 1U].first.starts_with(number))) { // The first block of a partition
+                while (before(number)) {
+                    status = add_delta();
+                    if (!status.ok()) return status;
+                }
+                status = writer.close();
+                if (!status.ok()) return status;
+            }
+            const bool last = b + 1U == old.blocks.size() || !old.blocks[b + 1U].first.starts_with(number);
+            // Whether the next change belongs to this block
+            const auto here = [&] {
+                if (!last) return before(old.blocks[b + 1U].first);
+                return delta != deltas.end() && std::string_view(delta->key).substr(prefix.size()).starts_with(number);
+            };
+            if (writer.empty() && !here()) {
+                next.blocks.push_back(block);
+                continue;
+            }
+            BlockReader reader(store_, tx, table, block);
+            status = reader.load_all();
+            if (!status.ok()) return status;
+            for (std::size_t row = 0; row < block.rows; ++row) {
+                auto id = reader.id(row);
+                while (before(id)) {
+                    status = add_delta();
+                    if (!status.ok()) return status;
+                }
+                const bool replaced = delta != deltas.end() && std::string_view(delta->key).substr(prefix.size()) == id;
+                status = replaced ? add_delta() : writer.add(std::move(id), reader.row(row));
+                if (!status.ok()) return status;
+            }
+            while (here()) {
+                status = add_delta();
+                if (!status.ok()) return status;
+            }
+            for (std::size_t c = 0; c <= table.columns.size(); ++c) {
+                status = store_.del(tx, chunk_key(table.table_id, block.number, c));
+                if (!status.ok()) return status;
+            }
+            if (!writer.small()) {
+                status = writer.close();
+                if (!status.ok()) return status;
+            }
+        }
+        while (delta != deltas.end()) {
+            status = add_delta();
+            if (!status.ok()) return status;
+        }
+        status = writer.close();
         if (!status.ok()) return status;
-    }
-    const std::string exist_prefix = col_exist_prefix(table.table_id);
-    status = store_.scan_prefix(tx, exist_prefix, &entries);
-    if (!status.ok()) return status;
-    for (const auto &entry : entries) {
-        const auto rid = entry.key.substr(exist_prefix.size());
-        if (rows.find(rid) == rows.end()) {
+        merged = encode_directory(next, table.columns.size());
+    } else {
+        std::map<std::string, std::vector<Value>> rows;
+        status = export_rows(tx, table, rows);
+        if (!status.ok()) return status;
+        const auto exist_prefix = col_exist_prefix(table.table_id);
+        std::vector<MvccRow> entries;
+        status = store_.scan_prefix(tx, exist_prefix, &entries);
+        if (!status.ok()) return status;
+        for (const auto &entry : entries) {
+            if (rows.contains(entry.key.substr(exist_prefix.size()))) continue;
+            status = store_.del(tx, entry.key);
+            if (!status.ok()) return status;
+        }
+        if (next.has_blocks) {
+            BlockWriter writer(store_, tx, table, next, number_bytes);
+            for (auto &[row_id, cells] : rows) {
+                status = writer.add(row_id, std::move(cells));
+                if (!status.ok()) return status;
+            }
+            status = writer.close();
+            if (!status.ok()) return status;
+            merged = encode_directory(next, table.columns.size());
+        } else {
+            merged.assign(segment_magic.begin(), segment_magic.end());
+            merged.push_back(1);
+            append_u64(merged, rows.size());
+            for (const auto &[row_id, cells] : rows) {
+                append_bytes(merged, Bytes(row_id.begin(), row_id.end()));
+                for (std::size_t i = 0; i < cells.size(); ++i) append_bytes(merged, encode_value(cells[i], table.columns[i]));
+            }
+            append_u64(merged, checksum(merged, merged.size()));
+        }
+        status = store_.scan_prefix(tx, "__col/" + std::to_string(table.table_id) + "/", &entries);
+        if (!status.ok()) return status;
+        for (const auto &entry : entries) {
             status = store_.del(tx, entry.key);
             if (!status.ok()) return status;
         }
     }
-    status = store_.scan_prefix(tx, "__col/" + std::to_string(table.table_id) + "/", &entries);
-    if (!status.ok()) return status;
-    for (const auto &entry : entries) {
-        status = store_.del(tx, entry.key);
+    for (const auto &delta : deltas) {
+        status = store_.del(tx, delta.key);
         if (!status.ok()) return status;
     }
-    if (old_generation != 0) {
-        status = store_.del(tx, segment_root(table.table_id) + std::to_string(old_generation));
+    return publish(store_, tx, table, old.generation, next, merged);
+}
+
+Status ColumnStore::drop_partition(framework::MvccTransaction &tx, const framework::TableSchema &table, const std::string &partition,
+                                   const Visitor &visit) {
+    auto status = guard_table(tx, table);
+    if (!status.ok()) return status;
+    std::vector<IndexedColumn> indexes;
+    status = load_write_indexes(store_, tx, table, indexes);
+    if (!status.ok()) return status;
+    Partitioning partitions;
+    status = sql_partitions::load(store_, tx, table, partitions);
+    if (!status.ok()) return status;
+    ColumnScan rows;
+    rows.partition = &partition;
+    status = scan(tx, table, rows, [&](const std::string &row_id, std::vector<Value> &&cells, bool &done) {
+        for (const auto &index : indexes) {
+            const auto st = erase_index_entry(tx, table.table_id, index.index, index.physical_name, cells[index.column], row_id);
+            if (!st.ok()) return st;
+        }
+        const auto st = partitions.keyed() ? partitions.erase_key(store_, tx, row_id) : Status::Ok();
+        return st.ok() ? visit(row_id, std::move(cells), done) : st;
+    });
+    if (!status.ok()) return status;
+
+    Directory old;
+    status = load_directory(store_, tx, table, old);
+    if (!status.ok()) return status;
+    Directory next = old;
+    std::erase_if(next.blocks, [&](const Block &block) { return block.first.starts_with(partition); });
+    if (next.blocks.size() != old.blocks.size()) {
+        for (const auto &block : old.blocks) {
+            if (!block.first.starts_with(partition)) continue;
+            for (std::size_t c = 0; c <= table.columns.size(); ++c) {
+                status = store_.del(tx, chunk_key(table.table_id, block.number, c));
+                if (!status.ok()) return status;
+            }
+        }
+        next.generation = old.generation + 1U;
+        status = publish(store_, tx, table, old.generation, next, encode_directory(next, table.columns.size()));
+        if (!status.ok()) return status;
+    }
+    for (const auto &root : {delta_prefix(table.table_id), col_exist_prefix(table.table_id)}) {
+        bool done = false;
+        status = sql_storage::visit_prefix(store_, tx, root + partition, done, [&](MvccRow &&entry, bool &) { return store_.del(tx, entry.key); });
         if (!status.ok()) return status;
     }
     return Status::Ok();
@@ -929,7 +1470,15 @@ Status ColumnStore::export_rows(const framework::MvccTransaction &tx,
                                 const framework::TableSchema &table,
                                 std::map<std::string, std::vector<Value>> &rows,
                                 const std::set<std::string> *only) const {
-    return read_visible_rows(tx, table, rows, only);
+    rows.clear();
+    ColumnScan scan;
+    scan.only = only;
+    MemoryHold held; // The caller charges what it keeps.
+    return this->scan(tx, table, scan, [&](const std::string &row_id, std::vector<Value> &&cells, bool &) {
+        const auto bytes = row_bytes(cells);
+        rows.emplace_hint(rows.end(), row_id, std::move(cells));
+        return held.add(bytes);
+    });
 }
 
 Status ColumnStore::import_rows(framework::MvccTransaction &tx,
@@ -941,12 +1490,18 @@ Status ColumnStore::import_rows(framework::MvccTransaction &tx,
 
     const auto pk_col = find_pk_column(table);
     const auto exist_prefix = col_exist_prefix(table.table_id);
+    Partitioning partitions;
+    status = sql_partitions::load(store_, tx, table, partitions);
+    if (!status.ok()) return status;
 
     for (const auto &[row_id, cells] : rows) {
         if (cells.size() != table.columns.size()) {
             return error(UGARIT_ERR_CORRUPTION, "Converted row width mismatch");
         }
-        if (pk_col) {
+        if (partitions.keyed()) {
+            status = partitions.add_key(store_, tx, row_id);
+            if (!status.ok()) return status;
+        } else if (pk_col) {
             const std::string pk_key = col_pk_prefix(table.table_id) + row_id;
             bool found = false;
             Bytes dummy;
@@ -988,17 +1543,13 @@ Status ColumnStore::create_index(framework::MvccTransaction &tx,
     if (column == table.columns.end()) return error(UGARIT_ERR_CORRUPTION, "Missing index column");
     const auto ordinal = static_cast<std::size_t>(column - table.columns.begin());
 
-    std::map<std::string, std::vector<Value>> rows;
-    auto status = read_visible_rows(tx, table, rows);
+    ColumnScan all;
+    const auto status = scan(tx, table, all, [&](const std::string &row_id, std::vector<Value> &&cells, bool &) {
+        auto st = claim_unique_value(tx, table, index, physical_name, cells[ordinal]);
+        if (st.ok()) st = put_index_entry(tx, table.table_id, index, physical_name, cells[ordinal], row_id);
+        return st;
+    });
     if (!status.ok()) return status;
-
-    for (const auto &[row_id, cells] : rows) {
-        const auto &val = cells[ordinal];
-        status = claim_unique_value(tx, table, index, physical_name, val);
-        if (!status.ok()) return status;
-        status = put_index_entry(tx, table.table_id, index, physical_name, val, row_id);
-        if (!status.ok()) return status;
-    }
 
     Bytes marker{col_version, 1};
     return store_.put(tx, col_idx_prefix(table.table_id, index.name), marker);

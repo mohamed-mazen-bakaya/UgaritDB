@@ -36,9 +36,15 @@ namespace ugarit::dbms::sql { class SqlExecutor; }
 
 namespace ugarit::dbms {
 
+namespace sql_meta {
+struct TableExtendedMeta;
+}
+
 struct AuditEvent;
 struct SessionTxState;
 struct SqlAccess;
+class MemoryBudget;
+class SpillSpace;
 
 class SqlSession {
 public:
@@ -57,15 +63,32 @@ struct DatabaseConfig {
     std::string data_dir;
     framework::WalConfig wal_config{};
     framework::KeyStoreProtection keystore_protection = framework::KeyStoreProtection::AUTO;
+    // Encrypts the key store too, for example with a PKCS#11 device. A key store without this
+    // protection gets it when the database is opened.
+    std::shared_ptr<framework::KeyProvider> keystore_protector;
+    std::string keystore_protector_id = "keystore";
     framework::FileSystem *filesystem = nullptr; // optional non-owning override; uses HostFileSystem when null
     bool sweep_orphans_on_open = true;
     std::size_t mvcc_auto_prune_threshold = 1024U;
+    // Of a new database. 2: data on encrypted and compressed pages that are read when they
+    // are needed. 1: as in older versions, all data in memory. An existing database keeps
+    // its format until convert_storage.
+    std::uint32_t storage_format = 2U;
+    std::size_t page_cache_bytes = 256ULL * 1024ULL * 1024ULL;
+    // With format 2: a checkpoint also starts when changes since the last one need this much memory.
+    std::size_t checkpoint_memory_bytes = 128ULL * 1024ULL * 1024ULL;
     // Default on for host storage. Custom filesystems must opt in to concurrent callbacks.
     std::optional<bool> automatic_reclamation;
     // Checkpoints by log size and by time. On or off like automatic_reclamation.
     std::optional<bool> automatic_checkpoints;
     std::uint64_t checkpoint_log_bytes = 256ULL * 1024ULL * 1024ULL;
     std::chrono::milliseconds checkpoint_interval{std::chrono::minutes{5}}; // When there is something new
+    // What VACUUM does, by itself: changes of column tables move into their blocks, and the
+    // file gets smaller when half of it and at least vacuum_free_bytes are free. On or off like
+    // automatic_reclamation.
+    std::optional<bool> automatic_vacuum;
+    std::chrono::milliseconds vacuum_interval{std::chrono::minutes{1}};
+    std::uint64_t vacuum_free_bytes = 64ULL * 1024ULL * 1024ULL;
     // Statements that write fail while the log is larger. 0 = the smaller of 32 GiB
     // and a quarter of the disk. Used unless wal_config sets a limit of its own.
     std::uint64_t max_log_bytes = 0U;
@@ -81,7 +104,13 @@ struct DatabaseConfig {
     std::uint64_t slow_query_threshold_ms = 100U;
     std::size_t max_query_rows = 0U; // 0 = unlimited (Resource Governor)
     std::chrono::milliseconds statement_timeout{0}; // 0 = unlimited
-    std::size_t max_statement_memory_bytes = 0U;    // 0 = unlimited; an estimate of the rows held
+    // Estimates of the rows held, for one statement and for all together. 0 = unlimited.
+    // Before a limit is reached, large sorts, joins and groups go to temporary files.
+    std::size_t max_statement_memory_bytes = 0U;
+    std::size_t statements_memory_bytes = 1024ULL * 1024ULL * 1024ULL;
+    // For encrypted temporary files. Empty = the folder "temp" in data_dir, or none with a filesystem of your own.
+    std::string temp_dir;
+    std::uint64_t max_temp_bytes = 0U; // Of all statements. 0 = a quarter of the free disk space at the start
 };
 
 struct DatabaseOpenInfo {
@@ -116,11 +145,20 @@ struct DatabaseStats {
     ugarit_status_t reclamation_status = UGARIT_OK;
     ugarit_status_t checkpoint_status = UGARIT_OK; // Of the last automatic checkpoint
     std::uint64_t automatic_checkpoints = 0;
+    ugarit_status_t vacuum_status = UGARIT_OK; // Of the last automatic one
+    std::uint64_t automatic_merges = 0;        // Of the changes of one table
+    std::uint64_t automatic_shrinks = 0;
     bool archives_log = false;
     ugarit_status_t archive_status = UGARIT_OK; // Of the last copy to the archive
     std::uint64_t archived_lsn = 0;             // All log up to here is in the archive
     std::uint64_t log_bytes = 0;     // Size of the finished log files that are still needed
     std::uint64_t max_log_bytes = 0; // 0 = left to wal_config
+    std::uint32_t storage_format = 0;
+    std::uint64_t statement_memory = 0;   // Of the statements that run now
+    std::uint64_t temp_bytes = 0;         // In temporary files now
+    std::uint64_t temp_bytes_written = 0; // Since the start
+    std::size_t version_bytes = 0;       // Memory for changes that are not on pages yet
+    framework::PageStoreStats pages{};   // With format 2
 };
 
 struct NativeFilterDiagnostics {
@@ -167,6 +205,14 @@ public:
         std::uint64_t now_epoch_s = 0,
         bool sweep_after = true);
 
+    // Moves a database with format 1 to format 2. It needs a moment without transactions.
+    // Older versions cannot open it afterwards, so make a backup first.
+    [[nodiscard]] framework::Status convert_storage();
+
+    // Moves data to free places in the page file, and gives the rest back to the disk.
+    // Statements go on meanwhile. Does nothing with format 1.
+    [[nodiscard]] framework::Status shrink_storage();
+
     [[nodiscard]] framework::Status sweep_orphans(
         std::uint64_t now_epoch_s,
         framework::OrphanSweepResult *out_result);
@@ -180,6 +226,11 @@ public:
         framework::BackupManifest *out_manifest);
 
     [[nodiscard]] framework::Status rotate_wal_key(std::uint32_t *out_new_key_id = nullptr);
+    // Writes all data again with a new key, while other sessions go on, and deletes the old
+    // keys. They stay when the archive does not have the old log yet; call it again then.
+    [[nodiscard]] framework::Status change_key(std::uint32_t *out_new_key_id = nullptr, bool *out_old_deleted = nullptr);
+    // Replaces what protects the key store. Null removes it.
+    [[nodiscard]] framework::Status protect_keystore(std::shared_ptr<framework::KeyProvider> protector, const std::string &key_id);
 
     // Returns WRITE_BUSY while transactions are active. Finish them and retry.
     [[nodiscard]] framework::Status close();
@@ -391,6 +442,19 @@ private:
     framework::Status stage_create_audit_policy(framework::MvccTransaction &tx, const sql::CreateAuditPolicy &pol);
     framework::Status stage_drop_audit_policy(framework::MvccTransaction &tx, const sql::DropAuditPolicy &pol);
     framework::Status stage_create_partition(framework::MvccTransaction &tx, const sql::CreatePartition &part);
+    framework::Status stage_alter_partition(framework::MvccTransaction &tx, const sql::AlterPartition &change);
+    // The rows of a table by row ID, and storing them in a table without rows
+    framework::Status read_rows_locked(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                       std::map<std::string, std::vector<sql::Value>> &rows) const;
+    framework::Status store_rows_locked(framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                        const std::map<std::string, std::vector<sql::Value>> &rows);
+    // Gives a table other columns or other places for its rows. rows have the new
+    // columns; split_before says whether their IDs start with a partition.
+    framework::Status rebuild_table_locked(framework::MvccTransaction &tx, const framework::TableSchema &old_table,
+                                           std::vector<framework::ColumnDef> columns, sql_meta::TableExtendedMeta meta,
+                                           std::map<std::string, std::vector<sql::Value>> rows, bool split_before);
+    // Gives the partitions of a table from before format 2 their own storage.
+    framework::Status split_partitions(std::string_view table_name);
     framework::Status stage_analyze_table(framework::MvccTransaction &tx, const sql::AnalyzeTable &analyze);
     static framework::Status require_schema(framework::MvccStore &store, framework::MvccTransaction &tx, std::string_view name);
     framework::Status apply_search_path_locked(const framework::MvccTransaction &tx, const std::vector<std::string> &path,
@@ -427,11 +491,26 @@ private:
     framework::Status reclaim_dropped_tables_locked(std::size_t max_batches, std::size_t *out_batches);
     [[nodiscard]] framework::Status checkpoint_locked(CheckpointResult *out_result, std::uint64_t now_epoch_s,
                                                       bool sweep_after);
+    // For a database with pages. Needs backup_mu_, which keeps the database open, and not
+    // lifecycle_mu_, so statements go on.
+    [[nodiscard]] framework::Status checkpoint_pages(CheckpointResult *out_result, std::uint64_t now_epoch_s,
+                                                     bool sweep_after,
+                                                     framework::PageRewrite rewrite = framework::PageRewrite::None);
+    [[nodiscard]] framework::Status attach_pages(const framework::Manifest &manifest,
+                                                 const framework::PageCheckpoint *checkpoint);
+    [[nodiscard]] framework::Status data_key(std::uint32_t id, std::string_view purpose, framework::PageKey *out);
     // Deletes the parts of the log that the last checkpoint covers.
     [[nodiscard]] framework::Status remove_old_log_locked();
     std::uint64_t measure_log(); // Returns the part that a checkpoint would make superfluous
     void archive_log_locked(bool now); // Needs backup_mu_
     [[nodiscard]] framework::Status backup_statement(const SqlSession &session, const sql::BackupDatabase &backup,
+                                                     sql::QueryResult &out);
+    [[nodiscard]] framework::Status change_key_statement(const SqlSession &session, sql::QueryResult &out);
+    // Work of an administrator that takes long. It runs without a lock on the database.
+    [[nodiscard]] framework::Status run_as_admin(const SqlSession &session, const std::string &action, const std::string &object,
+                                                 const std::function<framework::Status()> &work);
+    // Runs without a lock on the database, except for moments.
+    [[nodiscard]] framework::Status vacuum_statement(const SqlSession &session, const sql::VacuumStmt &vacuum,
                                                      sql::QueryResult &out);
     [[nodiscard]] DatabaseStats stats_locked() const;
     [[nodiscard]] sql::QueryResult health_locked() const; // SHOW HEALTH and information_schema.health
@@ -439,6 +518,9 @@ private:
     struct Maintenance;
     void run_maintenance(std::stop_token stop);
     void maintain_log(Maintenance &state, std::stop_token stop);
+    void vacuum_by_itself(Maintenance &state, std::stop_token stop);
+    [[nodiscard]] framework::Status merge_column_table_locked(std::string_view table_name);
+    [[nodiscard]] framework::Status shrink_storage_locked(); // Needs backup_mu_
 
     // Held while files of the log and of checkpoints are copied, and to remove
     // them, to rotate keys and to close. Locked before lifecycle_mu_.
@@ -464,6 +546,11 @@ private:
     ugarit_status_t reclamation_status_ = UGARIT_OK;
     std::atomic<ugarit_status_t> checkpoint_status_{UGARIT_OK};
     std::atomic<std::uint64_t> automatic_checkpoints_{0};
+    bool vacuums_ = false;
+    std::chrono::milliseconds vacuum_interval_{};
+    std::uint64_t vacuum_free_bytes_ = 0;
+    std::atomic<ugarit_status_t> vacuum_status_{UGARIT_OK};
+    std::atomic<std::uint64_t> automatic_merges_{0}, automatic_shrinks_{0};
     std::atomic<std::uint64_t> log_bytes_{0}; // Kept current by the worker and by checkpoints
     std::mutex log_sizes_mu_;
     std::map<std::uint64_t, std::uint64_t> log_sizes_; // By segment number
@@ -476,6 +563,12 @@ private:
     std::atomic<std::uint64_t> archived_lsn_{0};
     std::atomic<ugarit_status_t> archive_status_{UGARIT_OK};
     std::uint64_t checkpoint_log_bytes_ = 0;
+    std::size_t checkpoint_memory_bytes_ = 0;
+    std::size_t page_cache_bytes_ = 0;
+    ugarit_uuid_t db_uuid_{};
+    std::atomic<std::uint32_t> active_key_{0};
+    std::mutex data_keys_mu_;
+    std::map<std::pair<std::uint32_t, std::string>, framework::PageKey, std::less<>> data_keys_;
     std::chrono::milliseconds checkpoint_interval_{0};
     std::uint64_t max_log_bytes_ = 0;
     bool reclaims_ = false;
@@ -489,6 +582,8 @@ private:
     std::size_t max_query_rows_ = 0U;
     std::chrono::milliseconds statement_timeout_{0};
     std::size_t max_statement_memory_bytes_ = 0U;
+    std::shared_ptr<MemoryBudget> memory_budget_; // Null: without a limit
+    std::shared_ptr<SpillSpace> spill_;           // Null: no temporary files
 
     std::mutex audit_mu_;
     std::uint64_t last_audit_seq_ = 0; // Zero until the log has been read

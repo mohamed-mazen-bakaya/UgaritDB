@@ -177,7 +177,7 @@ void test_partitioning(Database &db, const SqlSession &admin) {
     bool saw_hprune = false;
     for (const auto &r : rexp_h.rows) {
         if (std::get<std::string>(r[1]) == "PARTITION_PRUNE" &&
-            std::get<std::string>(r[2]).find("HASH bucket=") != std::string::npos) {
+            std::get<std::string>(r[2]).find("HASH 1 of 8 partitions") != std::string::npos) {
             saw_hprune = true;
         }
     }

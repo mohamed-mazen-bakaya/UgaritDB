@@ -2,6 +2,7 @@
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"
+#include "sql_partitions.hpp"
 #include "sql_statistics.hpp"
 #include "sql_table_meta.hpp"
 #include "sql_storage_helpers.hpp"
@@ -394,6 +395,7 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
             pm.kind = create->partition_by->kind;
             pm.column = create->partition_by->column;
             pm.hash_buckets = create->partition_by->hash_buckets;
+            pm.split = store.pages() != nullptr; // An older version can still open a database without pages.
             return store.put(tx, sql_meta::partition_key(create->table.text),
                              sql_meta::encode_partition_meta(pm));
         }
@@ -403,6 +405,17 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
         return create_routine(store, tx, *create);
     }
     return drop_routine(store, tx, std::get<sql::DropRoutine>(statement));
+}
+
+// Writers of the table and this change then exclude each other.
+Status lock_table_definition(framework::MvccStore &store, framework::MvccTransaction &tx, const std::string &name) {
+    const auto key = "__sys/tables/" + name;
+    bool found = false;
+    std::vector<std::uint8_t> data;
+    const auto status = store.get(tx, key, &found, &data);
+    if (!status.ok()) return status;
+    return found ? store.put(tx, key, data)
+                 : Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Missing catalog entry for " + name);
 }
 
 constexpr std::array<std::uint8_t, 4> alter_row_format{'U', 'G', 'R', 1};
@@ -538,6 +551,7 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::CreateAuditPolicy>(statement) &&
         !std::holds_alternative<sql::DropAuditPolicy>(statement) &&
         !std::holds_alternative<sql::CreatePartition>(statement) &&
+        !std::holds_alternative<sql::AlterPartition>(statement) &&
         !std::holds_alternative<sql::AnalyzeTable>(statement) &&
         !std::holds_alternative<sql::CreateSchema>(statement) &&
         !std::holds_alternative<sql::DropSchema>(statement) &&
@@ -594,6 +608,8 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_drop_audit_policy(tx, *dapol);
     } else if (const auto *cpart = std::get_if<sql::CreatePartition>(&statement)) {
         status = stage_create_partition(tx, *cpart);
+    } else if (const auto *apart = std::get_if<sql::AlterPartition>(&statement)) {
+        status = stage_alter_partition(tx, *apart);
     } else if (const auto *an = std::get_if<sql::AnalyzeTable>(&statement)) {
         status = stage_analyze_table(tx, *an);
     } else if (const auto *csch = std::get_if<sql::CreateSchema>(&statement)) {
@@ -701,9 +717,14 @@ Status Database::convert_table_storage(std::string_view table_name, TableStorage
 }
 
 Status Database::merge_column_table(std::string_view table_name) {
+    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
     std::unique_lock lock(lifecycle_mu_);
     if (!open_ || !store_ || !catalog_)
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Database is not open");
+    return merge_column_table_locked(table_name);
+}
+
+Status Database::merge_column_table_locked(std::string_view table_name) {
     framework::MvccTransaction tx;
     auto status = store_->begin(&tx);
     if (!status.ok()) return status;
@@ -814,6 +835,116 @@ Status Database::stage_drop_trigger(framework::MvccTransaction &tx, const sql::D
     return store_->del(tx, found_key);
 }
 
+Status Database::read_rows_locked(const framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                  std::map<std::string, std::vector<sql::Value>> &rows) const {
+    rows.clear();
+    TableStorageKind kind = TableStorageKind::Row;
+    auto st = get_table_storage_kind_locked(tx, table.name, kind);
+    if (!st.ok()) return st;
+    if (kind == TableStorageKind::Column) return ColumnStore(*store_, *catalog_).export_rows(tx, table, rows);
+    const std::string prefix = "__row/" + std::to_string(table.table_id) + "/r/";
+    bool done = false;
+    return sql_storage::visit_prefix(*store_, tx, prefix, done, [&](framework::MvccRow &&row, bool &) -> Status {
+        std::vector<sql::Value> cells;
+        if (!decode_alter_row(row.value, table, cells)) {
+            return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid row in " + table.name);
+        }
+        const auto bytes = row_bytes(cells);
+        rows.emplace_hint(rows.end(), row.key.substr(prefix.size()), std::move(cells));
+        return statement_limits.charge(bytes);
+    });
+}
+
+Status Database::store_rows_locked(framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                   const std::map<std::string, std::vector<sql::Value>> &rows) {
+    TableStorageKind kind = TableStorageKind::Row;
+    auto st = get_table_storage_kind_locked(tx, table.name, kind);
+    if (!st.ok()) return st;
+    if (kind == TableStorageKind::Column) return ColumnStore(*store_, *catalog_).import_rows(tx, table, rows, {});
+    sql_partitions::Partitioning partitions;
+    st = sql_partitions::load(*store_, tx, table, partitions);
+    const std::string prefix = "__row/" + std::to_string(table.table_id) + "/r/";
+    for (auto row = rows.begin(); row != rows.end() && st.ok(); ++row) {
+        if (partitions.keyed()) st = partitions.add_key(*store_, tx, row->first);
+        if (st.ok()) st = store_->put(tx, prefix + row->first, encode_alter_row(row->second));
+    }
+    return st;
+}
+
+Status Database::rebuild_table_locked(framework::MvccTransaction &tx, const framework::TableSchema &old_table,
+                                      std::vector<framework::ColumnDef> columns, sql_meta::TableExtendedMeta meta,
+                                      std::map<std::string, std::vector<sql::Value>> rows, bool split_before) {
+    TableStorageKind kind = TableStorageKind::Row;
+    auto st = get_table_storage_kind_locked(tx, old_table.name, kind);
+    if (!st.ok()) return st;
+    std::vector<framework::MvccRow> grants;
+    const std::string grants_prefix = "__sys/auth/grants/" + std::to_string(old_table.table_id) + "/";
+    st = store_->scan_prefix(tx, grants_prefix, &grants);
+    if (!st.ok()) return st;
+
+    framework::TableSchema table;
+    st = catalog_->detach_table(tx, old_table.name, table);
+    if (!st.ok()) return st;
+    st = store_->put(tx, std::string(storage::retired_tables) + std::to_string(old_table.table_id), {1});
+    if (!st.ok()) return st;
+    st = catalog_->create_table(tx, old_table.name, columns, &table);
+    if (!st.ok()) return st;
+    st = write_table_storage_kind_locked(tx, table.name, kind);
+    if (!st.ok()) return st;
+    for (const auto &grant : grants) {
+        st = store_->put(tx, "__sys/auth/grants/" + std::to_string(table.table_id) + "/" + grant.key.substr(grants_prefix.size()), grant.value);
+        if (!st.ok()) return st;
+    }
+    st = copy_column_grants(*store_, tx, old_table.table_id, table);
+    if (!st.ok()) return st;
+
+    const auto composite_indexes = std::move(meta.composite_indexes);
+    meta.composite_indexes.clear();
+    st = sql_meta::save_table_meta(*store_, tx, table.name, meta);
+    if (!st.ok()) return st;
+
+    sql_partitions::Partitioning partitions;
+    st = sql_partitions::load(*store_, tx, table, partitions);
+    if (!st.ok()) return st;
+    if (partitions.split() || split_before) {
+        std::map<std::string, std::vector<sql::Value>> placed;
+        while (!rows.empty()) {
+            auto row = rows.extract(rows.begin());
+            const auto id = split_before ? row.key().substr(sql_partitions::number_bytes) : row.key();
+            st = partitions.place(row.mapped(), row.key());
+            // It was stored before the first partition.
+            if (st.code == UGARIT_ERR_INVALID_ARG && partitions.split()) row.key() = sql_partitions::prefix_of(sql_partitions::no_partition);
+            else if (!st.ok()) return st;
+            row.key() += id;
+            placed.insert(std::move(row));
+        }
+        rows = std::move(placed);
+    }
+    st = store_rows_locked(tx, table, rows);
+    if (!st.ok()) return st;
+    st = ensure_composite_pk_index_locked(tx, table);
+    if (!st.ok()) return st;
+
+    const auto create_index = [&](const std::string &name, const std::vector<std::string> &names, bool unique) {
+        sql::CreateIndex index{{name}, {table.name}, {names.front()}, unique, {}};
+        for (const auto &column : names) index.columns.push_back({column});
+        return stage_create_index(tx, index);
+    };
+    for (const auto &index : old_table.indexes) {
+        const auto exists = [&](const std::string &name) {
+            return std::any_of(columns.begin(), columns.end(), [&](const auto &column) { return column.name == name; });
+        };
+        if (index.column_names.size() != 1U || !exists(index.column_names.front())) continue;
+        st = create_index(index.name, index.column_names, index.unique);
+        if (!st.ok()) return st;
+    }
+    for (const auto &index : composite_indexes) {
+        st = create_index(index.name, index.columns, index.unique);
+        if (!st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
 Status Database::stage_alter_add_column(framework::MvccTransaction &tx, const sql::AlterTableAddColumn &alter) {
     framework::TableSchema old_schema;
     auto st = catalog_->get_table(tx, alter.table.text, &old_schema);
@@ -829,33 +960,16 @@ Status Database::stage_alter_add_column(framework::MvccTransaction &tx, const sq
                              "Cannot ADD PRIMARY KEY column via ALTER TABLE");
     }
 
-    TableStorageKind kind = TableStorageKind::Row;
-    st = get_table_storage_kind_locked(tx, old_schema.name, kind);
-    if (!st.ok()) return st;
-
     sql_meta::TableExtendedMeta meta;
     st = sql_meta::load_table_meta(*store_, tx, old_schema.name, meta);
     if (!st.ok()) return st;
 
-    // Export existing rows
     std::map<std::string, std::vector<sql::Value>> rows;
-    if (kind == TableStorageKind::Column) {
-        ColumnStore col_store(*store_, *catalog_);
-        st = col_store.export_rows(tx, old_schema, rows);
-        if (!st.ok()) return st;
-    } else {
-        const std::string pfx = "__row/" + std::to_string(old_schema.table_id) + "/r/";
-        std::vector<framework::MvccRow> raw_rows;
-        st = store_->scan_prefix(tx, pfx, &raw_rows);
-        if (!st.ok()) return st;
-        for (const auto &r : raw_rows) {
-            std::vector<sql::Value> cells;
-            if (!decode_alter_row(r.value, old_schema, cells)) {
-                return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid row in " + old_schema.name);
-            }
-            rows.emplace(r.key.substr(pfx.size()), std::move(cells));
-        }
-    }
+    st = read_rows_locked(tx, old_schema, rows);
+    if (!st.ok()) return st;
+    sql_partitions::Partitioning partitions;
+    st = sql_partitions::load(*store_, tx, old_schema, partitions);
+    if (!st.ok()) return st;
 
     sql::Value def_val = std::monostate{};
     if (alter.column_ext.default_value) {
@@ -892,69 +1006,8 @@ Status Database::stage_alter_add_column(framework::MvccTransaction &tx, const sq
         meta.foreign_keys.push_back(std::move(fk));
     }
 
-    // Preserve grants
-    std::vector<framework::MvccRow> old_grants;
-    const std::string old_grant_pfx = "__sys/auth/grants/" + std::to_string(old_schema.table_id) + "/";
-    st = store_->scan_prefix(tx, old_grant_pfx, &old_grants);
-    if (!st.ok()) return st;
-
-    framework::TableSchema detached;
-    st = catalog_->detach_table(tx, old_schema.name, detached);
-    if (!st.ok()) return st;
-    st = store_->put(tx, std::string(storage::retired_tables) + std::to_string(old_schema.table_id), {1});
-    if (!st.ok()) return st;
-
-    framework::TableSchema new_schema;
-    st = catalog_->create_table(tx, old_schema.name, new_cols, &new_schema);
-    if (!st.ok()) return st;
-    st = write_table_storage_kind_locked(tx, old_schema.name, kind);
-    if (!st.ok()) return st;
-
-    for (const auto &g : old_grants) {
-        const auto role = g.key.substr(old_grant_pfx.size());
-        st = store_->put(tx, "__sys/auth/grants/" + std::to_string(new_schema.table_id) + "/" + role, g.value);
-        if (!st.ok()) return st;
-    }
-    st = copy_column_grants(*store_, tx, old_schema.table_id, new_schema);
-    if (!st.ok()) return st;
-
-    for (auto &[rid, cells] : rows) {
-        cells.push_back(def_val);
-    }
-
-    if (kind == TableStorageKind::Column) {
-        ColumnStore col_store(*store_, *catalog_);
-        st = col_store.import_rows(tx, new_schema, rows, {});
-        if (!st.ok()) return st;
-    } else {
-        const std::string new_pfx = "__row/" + std::to_string(new_schema.table_id) + "/r/";
-        for (const auto &[rid, cells] : rows) {
-            st = store_->put(tx, new_pfx + rid, encode_alter_row(cells));
-            if (!st.ok()) return st;
-        }
-    }
-
-    for (const auto &idx : old_schema.indexes) {
-        if (idx.column_names.size() == 1U) {
-            sql::CreateIndex ci{{idx.name}, {old_schema.name}, {idx.column_names.front()}, idx.unique, {{idx.column_names.front()}}};
-            st = stage_create_index(tx, ci);
-            if (!st.ok()) return st;
-        }
-    }
-
-    auto comp_indexes = std::move(meta.composite_indexes);
-    meta.composite_indexes.clear();
-    st = sql_meta::save_table_meta(*store_, tx, old_schema.name, meta);
-    if (!st.ok()) return st;
-    st = ensure_composite_pk_index_locked(tx, new_schema);
-    if (!st.ok()) return st;
-    for (const auto &cidx : comp_indexes) {
-        sql::CreateIndex ci{{cidx.name}, {old_schema.name}, {cidx.columns.front()}, cidx.unique, {}};
-        for (const auto &cn : cidx.columns) ci.columns.push_back({cn});
-        st = stage_create_index(tx, ci);
-        if (!st.ok()) return st;
-    }
-    return Status::Ok();
+    for (auto &[rid, cells] : rows) cells.push_back(def_val);
+    return rebuild_table_locked(tx, old_schema, std::move(new_cols), std::move(meta), std::move(rows), partitions.split());
 }
 
 Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const sql::AlterTableDropColumn &alter) {
@@ -976,6 +1029,12 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
     }
     if (old_schema.columns[*drop_idx].primary_key) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Cannot drop PRIMARY KEY column");
+    }
+    sql_partitions::Partitioning partitions;
+    st = sql_partitions::load(*store_, tx, old_schema, partitions);
+    if (!st.ok()) return st;
+    if (partitions.meta && partitions.column == *drop_idx) {
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Cannot drop the column that the table is partitioned by");
     }
 
     sql_meta::TableExtendedMeta meta;
@@ -1002,28 +1061,9 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
         }
     }
 
-    TableStorageKind kind = TableStorageKind::Row;
-    st = get_table_storage_kind_locked(tx, old_schema.name, kind);
-    if (!st.ok()) return st;
-
     std::map<std::string, std::vector<sql::Value>> rows;
-    if (kind == TableStorageKind::Column) {
-        ColumnStore col_store(*store_, *catalog_);
-        st = col_store.export_rows(tx, old_schema, rows);
-        if (!st.ok()) return st;
-    } else {
-        const std::string pfx = "__row/" + std::to_string(old_schema.table_id) + "/r/";
-        std::vector<framework::MvccRow> raw_rows;
-        st = store_->scan_prefix(tx, pfx, &raw_rows);
-        if (!st.ok()) return st;
-        for (const auto &r : raw_rows) {
-            std::vector<sql::Value> cells;
-            if (!decode_alter_row(r.value, old_schema, cells)) {
-                return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid row in " + old_schema.name);
-            }
-            rows.emplace(r.key.substr(pfx.size()), std::move(cells));
-        }
-    }
+    st = read_rows_locked(tx, old_schema, rows);
+    if (!st.ok()) return st;
 
     std::vector<framework::ColumnDef> new_cols = old_schema.columns;
     new_cols.erase(new_cols.begin() + static_cast<std::ptrdiff_t>(*drop_idx));
@@ -1034,69 +1074,12 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
         return std::find(fk.columns.begin(), fk.columns.end(), alter.column.text) != fk.columns.end();
     });
 
-    std::vector<framework::MvccRow> old_grants;
-    const std::string old_grant_pfx = "__sys/auth/grants/" + std::to_string(old_schema.table_id) + "/";
-    st = store_->scan_prefix(tx, old_grant_pfx, &old_grants);
-    if (!st.ok()) return st;
-
-    framework::TableSchema detached;
-    st = catalog_->detach_table(tx, old_schema.name, detached);
-    if (!st.ok()) return st;
-    st = store_->put(tx, std::string(storage::retired_tables) + std::to_string(old_schema.table_id), {1});
-    if (!st.ok()) return st;
-
-    framework::TableSchema new_schema;
-    st = catalog_->create_table(tx, old_schema.name, new_cols, &new_schema);
-    if (!st.ok()) return st;
-    st = write_table_storage_kind_locked(tx, old_schema.name, kind);
-    if (!st.ok()) return st;
-
-    for (const auto &g : old_grants) {
-        const auto role = g.key.substr(old_grant_pfx.size());
-        st = store_->put(tx, "__sys/auth/grants/" + std::to_string(new_schema.table_id) + "/" + role, g.value);
-        if (!st.ok()) return st;
-    }
-    st = copy_column_grants(*store_, tx, old_schema.table_id, new_schema);
-    if (!st.ok()) return st;
-
-    for (auto &[rid, cells] : rows) {
-        cells.erase(cells.begin() + static_cast<std::ptrdiff_t>(*drop_idx));
-    }
-
-    if (kind == TableStorageKind::Column) {
-        ColumnStore col_store(*store_, *catalog_);
-        st = col_store.import_rows(tx, new_schema, rows, {});
-        if (!st.ok()) return st;
-    } else {
-        const std::string new_pfx = "__row/" + std::to_string(new_schema.table_id) + "/r/";
-        for (const auto &[rid, cells] : rows) {
-            st = store_->put(tx, new_pfx + rid, encode_alter_row(cells));
-            if (!st.ok()) return st;
-        }
-    }
-
-    for (const auto &idx : old_schema.indexes) {
-        if (idx.column_names.size() == 1U && idx.column_names.front() != alter.column.text) {
-            sql::CreateIndex ci{{idx.name}, {old_schema.name}, {idx.column_names.front()}, idx.unique, {{idx.column_names.front()}}};
-            st = stage_create_index(tx, ci);
-            if (!st.ok()) return st;
-        }
-    }
-
-    auto comp_indexes = std::move(meta.composite_indexes);
-    meta.composite_indexes.clear();
-    st = sql_meta::save_table_meta(*store_, tx, old_schema.name, meta);
-    if (!st.ok()) return st;
-    st = ensure_composite_pk_index_locked(tx, new_schema);
-    if (!st.ok()) return st;
-    for (const auto &cidx : comp_indexes) {
-        if (std::find(cidx.columns.begin(), cidx.columns.end(), alter.column.text) != cidx.columns.end()) continue;
-        sql::CreateIndex ci{{cidx.name}, {old_schema.name}, {cidx.columns.front()}, cidx.unique, {}};
-        for (const auto &cn : cidx.columns) ci.columns.push_back({cn});
-        st = stage_create_index(tx, ci);
-        if (!st.ok()) return st;
-    }
-    return Status::Ok();
+    // Indexes of the column go with it.
+    std::erase_if(meta.composite_indexes, [&](const auto &index) {
+        return std::find(index.columns.begin(), index.columns.end(), alter.column.text) != index.columns.end();
+    });
+    for (auto &[rid, cells] : rows) cells.erase(cells.begin() + static_cast<std::ptrdiff_t>(*drop_idx));
+    return rebuild_table_locked(tx, old_schema, std::move(new_cols), std::move(meta), std::move(rows), partitions.split());
 }
 
 Status Database::stage_create_policy(framework::MvccTransaction &tx, const sql::CreatePolicy &pol) {
@@ -1197,19 +1180,223 @@ Status Database::stage_create_partition(framework::MvccTransaction &tx, const sq
         return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE,
                              "Table is not partitioned: " + part.parent_table.text);
     }
-    sql_meta::PartitionMeta pm;
-    st = sql_meta::decode_partition_meta(raw, pm);
+    framework::TableSchema table;
+    st = catalog_->get_table(tx, part.parent_table.text, &table);
     if (!st.ok()) return st;
-    if (pm.kind != sql::PartitionKind::Range) {
-        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Explicit partitions require PARTITION BY RANGE");
-    }
-    for (const auto &r : pm.ranges) {
-        if (r.name == part.name.text) {
-            return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Partition already exists: " + part.name.text);
+    sql_partitions::Partitioning partitions;
+    st = sql_partitions::load(*store_, tx, table, partitions);
+    if (!st.ok()) return st;
+    auto &pm = *partitions.meta;
+    const auto refuse = [](std::string message) { return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, std::move(message)); };
+    if (pm.kind != sql::PartitionKind::Range) return refuse("Explicit partitions require PARTITION BY RANGE");
+
+    sql_meta::TableExtendedMeta meta;
+    st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    if (!st.ok()) return st;
+    sql_meta::RangePartitionDef added{part.name.text, part.from_value, part.to_value, pm.next_id++};
+    for (auto *bound : {&added.from_val, &added.to_val}) {
+        if (partitions.open(bound->value)) continue;
+        if (partitions.column < meta.columns.size()) {
+            sql::Value value;
+            st = sql_meta::normalize_logical_value(meta.columns[partitions.column], bound->value, value);
+            if (!st.ok()) return st;
+            bound->value = std::move(value);
         }
+        const auto type = table.columns[partitions.column].type;
+        if (type == ColumnType::DOUBLE && std::holds_alternative<std::int64_t>(bound->value)) {
+            bound->value = static_cast<double>(std::get<std::int64_t>(bound->value));
+        }
+        const bool fits = type == ColumnType::INT64    ? std::holds_alternative<std::int64_t>(bound->value)
+                          : type == ColumnType::DOUBLE ? std::holds_alternative<double>(bound->value)
+                          : type == ColumnType::BOOL   ? std::holds_alternative<bool>(bound->value)
+                                                       : std::holds_alternative<std::string>(bound->value);
+        if (!fits) return refuse("The bounds of a partition need the type of column " + pm.column);
     }
-    pm.ranges.push_back({part.name.text, part.from_value, part.to_value});
-    return store_->put(tx, key, sql_meta::encode_partition_meta(pm));
+    const auto &from = added.from_val.value, &to = added.to_val.value;
+    const auto below = [&](const sql::Value &low, const sql::Value &high) { // Whether something is between them
+        return partitions.open(low) || partitions.open(high) || partitions.compare(low, high) < 0;
+    };
+    if (!below(from, to)) return refuse("A partition must start below its end");
+    for (const auto &range : pm.ranges) {
+        if (range.name == added.name) {
+            return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Partition already exists: " + added.name);
+        }
+        if (below(from, range.to_val.value) && below(range.from_val.value, to)) return refuse("The partition overlaps with " + range.name);
+    }
+
+    // Rows can be older than the first partition. Those that belong to this one move into it.
+    std::map<std::string, std::vector<sql::Value>> rows;
+    bool moves = false;
+    if (pm.split) {
+        TableStorageKind kind = TableStorageKind::Row;
+        st = get_table_storage_kind_locked(tx, table.name, kind);
+        if (!st.ok()) return st;
+        const auto unplaced = sql_partitions::prefix_of(sql_partitions::no_partition);
+        const auto check = [&](const std::vector<sql::Value> &cells) {
+            moves = moves || (!partitions.open(cells[partitions.column]) && partitions.inside(added, cells[partitions.column]));
+        };
+        if (kind == TableStorageKind::Column) {
+            ColumnScan scan;
+            scan.partition = &unplaced;
+            st = ColumnStore(*store_, *catalog_).scan(tx, table, scan, [&](const std::string &, std::vector<sql::Value> &&cells, bool &done) {
+                check(cells);
+                done = moves;
+                return Status::Ok();
+            });
+        } else {
+            st = sql_storage::visit_prefix(*store_, tx, "__row/" + std::to_string(table.table_id) + "/r/" + unplaced, moves,
+                                           [&](framework::MvccRow &&row, bool &) -> Status {
+                std::vector<sql::Value> cells;
+                if (!decode_alter_row(row.value, table, cells)) {
+                    return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid row in " + table.name);
+                }
+                check(cells);
+                return Status::Ok();
+            });
+        }
+        if (st.ok() && moves) st = read_rows_locked(tx, table, rows);
+        if (!st.ok()) return st;
+    }
+    pm.ranges.push_back(std::move(added));
+    st = store_->put(tx, key, sql_meta::encode_partition_meta(pm));
+    if (st.ok()) st = lock_table_definition(*store_, tx, table.name);
+    if (!st.ok() || !moves) return st;
+    return rebuild_table_locked(tx, table, table.columns, std::move(meta), std::move(rows), true);
+}
+
+Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql::AlterPartition &change) {
+    framework::TableSchema table;
+    auto st = catalog_->get_table(tx, change.table.text, &table);
+    if (!st.ok()) return st;
+    sql_partitions::Partitioning partitions;
+    st = sql_partitions::load(*store_, tx, table, partitions);
+    if (!st.ok()) return st;
+    const auto refuse = [](std::string message) { return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, std::move(message)); };
+    if (!partitions.meta) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Table is not partitioned: " + table.name);
+    auto &pm = *partitions.meta;
+    if (pm.kind != sql::PartitionKind::Range) return refuse("Only partitions of PARTITION BY RANGE can be removed");
+    const auto found = std::find_if(pm.ranges.begin(), pm.ranges.end(), [&](const auto &range) { return range.name == change.partition.text; });
+    if (found == pm.ranges.end()) {
+        return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Partition does not exist: " + change.partition.text);
+    }
+    if (!pm.split) return refuse("The partitions of " + table.name + " have no storage of their own yet. Run VACUUM " + table.name + " first");
+    st = lock_table_definition(*store_, tx, table.name);
+    if (!st.ok()) return st;
+    const auto part = sql_partitions::prefix_of(found->id);
+
+    TableStorageKind kind = TableStorageKind::Row;
+    st = get_table_storage_kind_locked(tx, table.name, kind);
+    if (!st.ok()) return st;
+    sql_meta::TableExtendedMeta meta;
+    st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    if (!st.ok()) return st;
+    std::unordered_set<std::string> referenced;
+    st = fk_referenced_columns_locked(tx, table.name, referenced);
+    if (!st.ok()) return st;
+    std::map<std::string, std::vector<sql::Value>> rows; // Of the new table
+    const std::vector<sql::Value> none(table.columns.size());
+    const auto leaves = [&](const std::string &id, std::vector<sql::Value> &&cells) -> Status {
+        if (!referenced.empty()) { // Fails when a row of another table needs it
+            const auto status = enforce_parent_fk_locked(tx, table, id, cells, &none, {}, true, 0U);
+            if (!status.ok()) return status;
+        }
+        if (!meta.composite_pk.empty() || !meta.composite_indexes.empty()) {
+            const auto status = update_composite_indexes_locked(tx, table, id, &cells, nullptr);
+            if (!status.ok()) return status;
+        }
+        if (!change.detach) return Status::Ok();
+        const auto bytes = row_bytes(cells);
+        rows.emplace_hint(rows.end(), id.substr(part.size()), std::move(cells));
+        return statement_limits.charge(bytes);
+    };
+    if (kind == TableStorageKind::Column) {
+        st = ColumnStore(*store_, *catalog_).drop_partition(tx, table, part, [&](const std::string &id, std::vector<sql::Value> &&cells, bool &) {
+            return leaves(id, std::move(cells));
+        });
+    } else {
+        std::vector<sql_storage::IndexedColumn> indexes;
+        st = sql_storage::load_write_indexes(*store_, tx, table, indexes);
+        if (!st.ok()) return st;
+        const std::string prefix = "__row/" + std::to_string(table.table_id) + "/r/";
+        bool done = false;
+        st = sql_storage::visit_prefix(*store_, tx, prefix + part, done, [&](framework::MvccRow &&row, bool &) -> Status {
+            std::vector<sql::Value> cells;
+            if (!decode_alter_row(row.value, table, cells)) {
+                return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid row in " + table.name);
+            }
+            const auto id = row.key.substr(prefix.size());
+            for (const auto &index : indexes) {
+                const auto &value = cells[index.column];
+                if (std::holds_alternative<std::monostate>(value)) continue;
+                const auto status = store_->del(tx, framework::Catalog::encode_index_key(
+                    table.table_id, index.physical_name, sql_storage::key_suffix(value), index.index.unique ? std::string_view{} : std::string_view(row.key)));
+                if (!status.ok()) return status;
+            }
+            auto status = partitions.keyed() ? partitions.erase_key(*store_, tx, id) : Status::Ok();
+            if (status.ok()) status = store_->del(tx, row.key);
+            return status.ok() ? leaves(id, std::move(cells)) : status;
+        });
+    }
+    if (!st.ok()) return st;
+    pm.ranges.erase(found);
+    st = store_->put(tx, sql_meta::partition_key(table.name), sql_meta::encode_partition_meta(pm));
+    if (!st.ok() || !change.detach) return st;
+
+    // The new table has the same columns, rules and indexes, but nobody has rights on it yet.
+    sql::CreateTable create;
+    create.table = change.partition;
+    create.columns = table.columns;
+    create.storage_kind = kind;
+    create.column_ext = meta.columns;
+    create.composite_pk = meta.composite_pk;
+    create.foreign_keys = meta.foreign_keys;
+    create.table_checks = meta.table_checks;
+    st = require_schema(*store_, tx, create.table.text);
+    if (st.ok()) st = stage_ddl(*catalog_, *store_, tx, create);
+    framework::TableSchema created;
+    if (st.ok()) st = catalog_->get_table(tx, create.table.text, &created);
+    if (st.ok() && !create.composite_pk.empty()) st = store_->del(tx, sql_meta::composite_pk_marker(created.table_id));
+    if (st.ok()) st = store_rows_locked(tx, created, rows);
+    if (st.ok()) st = ensure_composite_pk_index_locked(tx, created);
+    const auto create_index = [&](const std::string &name, const std::vector<std::string> &names, bool unique) {
+        sql::CreateIndex index{{name}, {created.name}, {names.front()}, unique, {}};
+        for (const auto &column : names) index.columns.push_back({column});
+        return stage_create_index(tx, index);
+    };
+    for (std::size_t i = 0; i < table.indexes.size() && st.ok(); ++i) {
+        st = create_index(table.indexes[i].name, table.indexes[i].column_names, table.indexes[i].unique);
+    }
+    for (std::size_t i = 0; i < meta.composite_indexes.size() && st.ok(); ++i) {
+        st = create_index(meta.composite_indexes[i].name, meta.composite_indexes[i].columns, meta.composite_indexes[i].unique);
+    }
+    return st;
+}
+
+Status Database::split_partitions(std::string_view table_name) {
+    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
+    std::unique_lock lock(lifecycle_mu_);
+    if (!open_ || !store_ || !catalog_) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Database is not open");
+    framework::MvccTransaction tx;
+    auto status = store_->begin(&tx);
+    if (!status.ok()) return status;
+    framework::TableSchema table;
+    status = catalog_->get_table(tx, std::string(table_name), &table);
+    sql_partitions::Partitioning partitions;
+    if (status.ok()) status = sql_partitions::load(*store_, tx, table, partitions);
+    sql_meta::TableExtendedMeta meta;
+    if (status.ok()) status = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    std::map<std::string, std::vector<sql::Value>> rows;
+    if (status.ok() && partitions.meta && !partitions.split() && store_->pages()) {
+        auto &pm = *partitions.meta;
+        pm.split = true;
+        for (auto &range : pm.ranges) range.id = pm.next_id++;
+        status = read_rows_locked(tx, table, rows);
+        if (status.ok()) status = store_->put(tx, sql_meta::partition_key(table.name), sql_meta::encode_partition_meta(pm));
+        if (status.ok()) status = rebuild_table_locked(tx, table, table.columns, std::move(meta), std::move(rows), false);
+        if (status.ok()) return store_->commit(tx);
+    }
+    if (tx.is_active()) store_->abort(tx);
+    return status;
 }
 
 Status Database::stage_analyze_table(framework::MvccTransaction &tx, const sql::AnalyzeTable &analyze) {

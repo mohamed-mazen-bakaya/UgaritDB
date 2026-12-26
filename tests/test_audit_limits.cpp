@@ -95,9 +95,11 @@ void statement_memory(Fixture &) {
         for (int i = 1; i < 300; ++i) rows += ", (" + std::to_string(i) + ", 'x')";
         f.ok(rows);
         f.ok("SELECT * FROM " + table);
-        limited(f, "SELECT count(*) FROM " + table + " a CROSS JOIN " + table + " b CROSS JOIN " + table + " c");
-        limited(f, "SELECT count(*) FROM " + table + " a JOIN " + table + " b ON a.id <> b.id JOIN " + table +
-                       " c ON a.note = c.note");
+        // A join gives its rows on, and a result has to be held.
+        CHECK(f.number("SELECT count(*) FROM " + table + " a CROSS JOIN " + table + " b CROSS JOIN " + table + " c WHERE c.id < 3") == 270000);
+        limited(f, "SELECT a.id, b.note, c.id FROM " + table + " a CROSS JOIN " + table + " b CROSS JOIN " + table + " c WHERE a.id < 9");
+        limited(f, "SELECT count(*) FROM (SELECT a.id FROM " + table + " a JOIN " + table + " b ON a.id <> b.id JOIN " + table +
+                       " c ON a.note = c.note WHERE b.id < 9) q");
         limited(f, "SELECT length(max(note)) FROM (SELECT id, repeat('y', 100000) || id AS note FROM " + table + " a UNION "
                    "SELECT id + 1000, repeat('y', 100000) || id FROM " + table + ") s");
         limited(f, "SELECT count(DISTINCT repeat('yy', 100000) || id) FROM " + table + " a CROSS JOIN (SELECT 1 AS k) b");

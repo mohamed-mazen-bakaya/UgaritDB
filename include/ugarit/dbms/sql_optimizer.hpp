@@ -18,19 +18,10 @@ namespace ugarit::dbms::sql {
 // Rewrites a query by rules before it runs. How it runs, such as the order of
 // its joins and the indexes, is planned later with the statistics of ANALYZE.
 
-struct PartitionPruneInfo {
-    bool pruned = false;
-    PartitionKind strategy = PartitionKind::None;
-    std::string detail;
-    std::vector<std::string> selected_partitions;
-    std::optional<std::size_t> hash_bucket;
-};
-
 struct OptimizedQuery {
     Select optimized_select;
     BoundQuery bound;
     std::vector<std::pair<std::string, bool>> ctes;
-    PartitionPruneInfo partition_prune; // Of the first table
     bool constant_folded = false;
     bool short_circuit_empty = false;
     std::vector<std::string> applied_passes;
@@ -38,8 +29,6 @@ struct OptimizedQuery {
 
 [[nodiscard]] framework::Status optimize_query(
     const BoundQuery &bound,
-    const framework::MvccStore &store,
-    const framework::MvccTransaction &tx,
     OptimizedQuery &out);
 
 // Thread-safe bounded LRU Plan Cache keyed by (normalized_sql, schema_epoch).

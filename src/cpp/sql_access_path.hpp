@@ -3,6 +3,7 @@
 // What a query can already decide while it reads one of its tables: which rows
 // fail a comparison of its WHERE clause, and which index finds the others.
 
+#include "sql_partitions.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_table_meta.hpp"
 
@@ -185,11 +186,73 @@ inline Status choose(const MvccStore &store, const MvccTransaction &tx, const fr
     return Status::Ok();
 }
 
+// Visits the stored rows that can pass one comparison.
+template <typename Visitor>
+inline Status visit_candidates(const MvccStore &store, const MvccTransaction &tx,
+                               const framework::TableSchema &table,
+                               const std::optional<sql::BoundPredicate> &where, Visitor visit) {
+    const auto prefix = "__row/" + std::to_string(table.table_id) + "/r/";
+    bool done = false;
+    if (!where || where->op != sql::PredicateOp::Equal) {
+        return sql_storage::visit_prefix(store, tx, prefix, done, visit);
+    }
+    const auto &value = where->operand.value;
+    if (std::holds_alternative<std::monostate>(value)) return Status::Ok();
+
+    const auto lookup = [&](std::string key, bool from_index, bool &stop) {
+        bool found = false;
+        sql_storage::Bytes data;
+        auto status = store.get(tx, key, &found, &data);
+        if (!status.ok()) return status;
+        if (found) return visit({std::move(key), std::move(data)}, stop);
+        return from_index ? Status::Error(UGARIT_ERR_CORRUPTION, framework::StatusDetail::NONE,
+                                          "SQL index points to a missing row") : Status::Ok();
+    };
+    if (table.columns[where->column_index].primary_key &&
+        std::count_if(table.columns.begin(), table.columns.end(),
+                      [](const auto &column) { return column.primary_key; }) == 1) {
+        sql_partitions::Partitioning parts;
+        auto status = sql_partitions::load(store, tx, table, parts);
+        if (!status.ok() || !parts.keyed()) return status.ok() ? lookup(prefix + sql_storage::key_suffix(value), false, done) : status;
+        std::optional<std::string> id;
+        status = parts.find_key(store, tx, sql_storage::key_suffix(value), id);
+        return status.ok() && id ? lookup(prefix + *id, true, done) : status;
+    }
+
+    for (const auto &index : table.indexes) {
+        if (index.column_names.size() != 1 ||
+            index.column_names.front() != table.columns[where->column_index].name) continue;
+        bool ready = false;
+        std::string physical_name;
+        auto status = sql_storage::read_index_storage(store, tx, table, index.name, ready, physical_name);
+        if (!status.ok()) return status;
+        if (!ready) continue;
+        auto key = framework::Catalog::encode_index_key(table.table_id, physical_name, sql_storage::key_suffix(value),
+                                                        index.unique ? std::string_view{} : "");
+        const auto follow_index = [&](framework::MvccRow &&entry, bool &stop) {
+            std::string row_key(entry.value.begin(), entry.value.end());
+            if (!row_key.starts_with(prefix)) return Status::Error(UGARIT_ERR_CORRUPTION, framework::StatusDetail::NONE,
+                                                                    "Invalid SQL index row key");
+            return lookup(std::move(row_key), true, stop);
+        };
+        if (index.unique) {
+            bool found = false;
+            sql_storage::Bytes data;
+            status = store.get(tx, key, &found, &data);
+            if (!status.ok() || !found) return status;
+            return follow_index({std::move(key), std::move(data)}, done);
+        }
+        key.resize(key.size() - 2);
+        return sql_storage::visit_prefix(store, tx, key, done, follow_index);
+    }
+    return sql_storage::visit_prefix(store, tx, prefix, done, visit);
+}
+
 // Visits the stored rows on this path, in the order of the table.
 template <typename Visitor>
 Status visit(const MvccStore &store, const MvccTransaction &tx, const framework::TableSchema &table, const Path &path,
              Visitor visitor) {
-    if (path.prefix.empty()) return sql_storage::visit_candidates(store, tx, table, path.lookup, visitor);
+    if (path.prefix.empty()) return visit_candidates(store, tx, table, path.lookup, visitor);
     std::vector<std::string> row_ids;
     sql_storage::Bytes data;
     bool found = false;

@@ -6,12 +6,12 @@
 #include "ugarit/framework/keystore.hpp"
 
 #include "dbtest_sql.hpp"
+#include "keystore_options.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
 #include <wincrypt.h>
 #include <aclapi.h>
-#include <filesystem>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -171,7 +172,13 @@ int usage() {
         << "  change-password --data-dir <dir> --admin-user <u> --admin-password-stdin --user <name> [--keystore-mode ...]\n"
         << "    (the server must be stopped; the new password is the second line of stdin)\n"
         << "  checkpoint --data-dir <dir> [--no-sweep] [--keystore-mode ...]\n"
+        << "  convert --data-dir <dir> [--backup-dir <new dir>] [--kek-file <path> --kek-id <id>] [--keystore-mode ...]\n"
+        << "    (moves a database of an older version to the storage format with pages, after a backup;\n"
+        << "     without options the backup and its key get the name of the data folder with '-before-convert')\n"
         << "  rotate-wal-key --data-dir <dir> [--keystore-mode ...]\n"
+        << "  change-key --data-dir <dir> [--keystore-mode ...]\n"
+        << "    (writes all data again with a new key and deletes the old ones; SQL on a running server: ALTER DATABASE CHANGE KEY)\n"
+        << "  unprotect-keystore --data-dir <dir> <what protects the key store now> [--keystore-mode ...]\n"
         << "  backup create --data-dir <dir> --backup-dir <dir> --kek-file <path> --kek-id <id> [--keystore-mode ...]\n"
         << "  backup create-key --out <new file>   (the key that protects backups; keep a copy in a safe place)\n"
         << "  backup verify --backup-dir <dir> --kek-file <path>\n"
@@ -184,6 +191,8 @@ int usage() {
         << "  quarantine segment --data-dir <dir> --segment <name> [--grace-seconds N]\n"
         << "  quarantine purge --data-dir <dir> [--now-epoch N]\n"
         << "  recover --without-mac-key --i-understand-mac-bypass --data-dir <dir> [--grace-seconds N] [--keystore-mode ...]\n"
+        << "  Commands with --keystore-mode also take what protects the key store, like the server:\n"
+        << "    --keystore-key-file <path> | --keystore-pkcs11-uri <uri> --keystore-pkcs11-module-sha256 <hex>\n"
         << "  protect-secret --out <path>   (Windows DPAPI: read secret line from stdin, write owner-only blob)\n";
     return 2;
 }
@@ -322,6 +331,8 @@ int main(int argc, char **argv) {
     }
 
     std::string data_dir;
+    KeystoreOptions keystore;
+    std::shared_ptr<fw::KeyProvider> protector;
     std::string backup_dir;
     std::string archive_dir;
     std::string to_time;
@@ -355,6 +366,9 @@ int main(int argc, char **argv) {
             return true;
         };
         if (arg == "--data-dir") { if (!need_val(data_dir)) return usage(); }
+        else if (arg == "--keystore-key-file") { if (!need_val(keystore.key_file)) return usage(); }
+        else if (arg == "--keystore-pkcs11-uri") { if (!need_val(keystore.pkcs11_uri)) return usage(); }
+        else if (arg == "--keystore-pkcs11-module-sha256") { if (!need_val(keystore.pkcs11_module_sha256)) return usage(); }
         else if (arg == "--backup-dir") { if (!need_val(backup_dir)) return usage(); }
         else if (arg == "--archive-dir") { if (!need_val(archive_dir)) return usage(); }
         else if (arg == "--to-time") { if (!need_val(to_time)) return usage(); }
@@ -392,6 +406,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!keystore.provider(data_dir, protector)) return 2;
     const std::uint64_t epoch = has_now_epoch ? now_epoch : now_epoch_s();
 
     if (cmd == "init" || cmd == "create-dbtest") {
@@ -412,6 +427,7 @@ int main(int argc, char **argv) {
         DatabaseConfig cfg;
         cfg.data_dir = data_dir;
         cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
         ugarit_uuid_t uuid{};
         auto st = Database::init_fresh(cfg, &uuid);
         if (!st.ok()) return fail_status(st);
@@ -448,6 +464,7 @@ int main(int argc, char **argv) {
         DatabaseConfig cfg;
         cfg.data_dir = data_dir;
         cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
         Database db;
         auto st = db.open(cfg, nullptr, epoch);
         if (!st.ok()) return fail_status(st);
@@ -474,6 +491,7 @@ int main(int argc, char **argv) {
         DatabaseConfig cfg;
         cfg.data_dir = data_dir;
         cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
         Database db;
         auto st = db.open(cfg, nullptr, epoch);
         if (!st.ok()) return fail_status(st);
@@ -490,11 +508,54 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (cmd == "convert") {
+        if (data_dir.empty() || kek_file.empty() != kek_id.empty()) return usage();
+        while (data_dir.size() > 1U && (data_dir.back() == '/' || data_dir.back() == '\\')) data_dir.pop_back();
+        DatabaseConfig cfg;
+        cfg.data_dir = data_dir;
+        cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
+        Database db;
+        auto st = db.open(cfg, nullptr, epoch);
+        if (!st.ok()) return fail_status(st);
+        if (db.stats().storage_format == 2U) {
+            st = db.close();
+            if (!st.ok()) return fail_status(st);
+            std::cout << "CONVERT OK already=true\n";
+            return 0;
+        }
+        if (backup_dir.empty()) backup_dir = data_dir + "-before-convert";
+        if (kek_file.empty()) {
+            kek_file = data_dir + "-before-convert.key";
+            kek_id = "convert";
+            std::error_code failed;
+            // The key of a conversion that was stopped is used again.
+            if (!std::filesystem::exists(kek_file, failed) && !write_key_file(kek_file)) {
+                (void)db.close();
+                std::cerr << "ERROR: cannot create the key file " << kek_file << '\n';
+                return 1;
+            }
+        }
+        fw::KekFileKeyProvider kek(kek_file, data_dir);
+        fw::BackupManifest manifest{};
+        st = db.create_backup(backup_dir, &kek, kek_id, fw::BackupOptions{epoch}, &manifest);
+        if (st.ok()) {
+            std::cout << "BACKUP OK dir=" << backup_dir << " key=" << kek_file << '\n';
+            st = db.convert_storage();
+        }
+        const auto closed = db.close();
+        if (!st.ok()) return fail_status(st);
+        if (!closed.ok()) return fail_status(closed);
+        std::cout << "CONVERT OK\n";
+        return 0;
+    }
+
     if (cmd == "rotate-wal-key") {
         if (data_dir.empty()) return usage();
         DatabaseConfig cfg;
         cfg.data_dir = data_dir;
         cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
         Database db;
         auto st = db.open(cfg, nullptr, epoch);
         if (!st.ok()) return fail_status(st);
@@ -510,11 +571,33 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (cmd == "change-key" || cmd == "unprotect-keystore") {
+        const bool change = cmd == "change-key";
+        if (data_dir.empty() || (!change && !protector)) return usage();
+        DatabaseConfig cfg;
+        cfg.data_dir = data_dir;
+        cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
+        Database db;
+        auto st = db.open(cfg, nullptr, epoch);
+        if (!st.ok()) return fail_status(st);
+        std::uint32_t new_id = 0;
+        bool deleted = false;
+        st = change ? db.change_key(&new_id, &deleted) : db.protect_keystore(nullptr, {});
+        const auto closed = db.close();
+        if (!st.ok()) return fail_status(st);
+        if (!closed.ok()) return fail_status(closed);
+        if (change) std::cout << "CHANGE_KEY OK active_key_id=" << new_id << " old_keys_deleted=" << (deleted ? "true" : "false") << '\n';
+        else std::cout << "UNPROTECT_KEYSTORE OK\n";
+        return 0;
+    }
+
     if (cmd == "backup create") {
         if (data_dir.empty() || backup_dir.empty() || kek_file.empty() || kek_id.empty()) return usage();
         DatabaseConfig cfg;
         cfg.data_dir = data_dir;
         cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
         Database db;
         auto st = db.open(cfg, nullptr, epoch);
         if (!st.ok()) return fail_status(st);
@@ -683,6 +766,7 @@ int main(int argc, char **argv) {
         auto st = fs.acquire_data_dir_lock(data_dir, &dir_lock);
         if (!st.ok()) return fail_status(st);
         fw::LocalKeyStore ks(&fs, data_dir, ks_mode);
+        ks.set_protector(protector, KeystoreOptions::key_id);
         fw::EmergencyRecoveryResult er{};
         st = fw::BackupStore::recover_without_mac_key(fs, data_dir, &ks, epoch, grace_seconds, &er);
         if (!st.ok()) return fail_status(st);

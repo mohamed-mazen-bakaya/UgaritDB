@@ -7,6 +7,8 @@
 #include "storage_reclamation.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_access_path.hpp"
+#include "sql_partitions.hpp"
+#include "sql_planner.hpp"
 #include "sql_access.hpp"
 #include "sql_table_meta.hpp"
 #include "text_functions.hpp"
@@ -154,10 +156,16 @@ Status insert_rows(MvccStore &store, MvccTransaction &tx,
 
     const auto primary = std::find_if(columns.begin(), columns.end(), [](const auto &col) { return col.primary_key; });
     const auto prefix = table_prefix(query.table) + "r/";
+    sql_partitions::Partitioning partitions;
+    status = sql_partitions::load(store, tx, query.table, partitions);
+    if (!status.ok()) return status;
     for (const auto &values : query.rows) {
         std::vector<Value> row(columns.size());
         for (std::size_t i = 0; i < query.columns.size(); ++i) row[query.columns[i]] = values[i].value;
-        auto key = prefix;
+        std::string part;
+        status = partitions.place(row, part);
+        if (!status.ok()) return status;
+        auto key = prefix + part;
         if (primary == columns.end()) {
             std::array<std::uint8_t, 16> id{};
             if (ugarit_crypto_random_bytes(id.data(), id.size()) != UGARIT_OK) {
@@ -167,7 +175,8 @@ Status insert_rows(MvccStore &store, MvccTransaction &tx,
         } else {
             key += sql_storage::key_suffix(row[static_cast<std::size_t>(primary - columns.begin())]);
         }
-        status = put_new_row(store, tx, query.table, key, row);
+        if (partitions.keyed()) status = partitions.add_key(store, tx, std::string_view(key).substr(prefix.size()));
+        if (status.ok()) status = put_new_row(store, tx, query.table, key, row);
         if (!status.ok()) return status;
         for (const auto &[index, column, physical_name] : indexes) {
             status = put_index_entry(store, tx, query.table, index, physical_name, row[column], key);
@@ -223,6 +232,9 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
     const auto primary_assignment = std::find_if(
         query.assignments.begin(), query.assignments.end(),
         [&](const auto &assignment) { return query.table.columns[assignment.column_index].primary_key; });
+    sql_partitions::Partitioning partitions; // A change of its column or of the primary key does not come here.
+    status = sql_partitions::load(store, tx, query.table, partitions);
+    if (!status.ok()) return status;
     std::size_t affected = 0;
     const auto apply = [&](framework::MvccRow &&row, bool &done) -> Status {
         std::vector<Value> cells;
@@ -237,6 +249,10 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
         if (query.kind == sql::MutationKind::Delete) {
             for (const auto &[index, column, physical_name] : indexes) {
                 status = erase_index_entry(store, tx, query.table, index, physical_name, cells[column], row.key);
+                if (!status.ok()) return status;
+            }
+            if (partitions.keyed()) {
+                status = partitions.erase_key(store, tx, std::string_view(row.key).substr(table_prefix(query.table).size() + 2U));
                 if (!status.ok()) return status;
             }
             status = store.del(tx, row.key);
@@ -267,11 +283,11 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
         return Status::Ok();
     };
     if (query.kind == sql::MutationKind::Delete) {
-        status = sql_storage::visit_candidates(store, tx, query.table, query.where, apply);
+        status = sql_access_path::visit_candidates(store, tx, query.table, query.where, apply);
         if (!status.ok()) return status;
     } else {
         std::vector<framework::MvccRow> candidates;
-        status = sql_storage::visit_candidates(store, tx, query.table, query.where,
+        status = sql_access_path::visit_candidates(store, tx, query.table, query.where,
             [&](framework::MvccRow &&row, bool &) {
                 candidates.push_back(std::move(row));
                 return statement_limits.charge(sizeof(framework::MvccRow) + candidates.back().value.size());
@@ -285,6 +301,12 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
     }
     out = sql::QueryResult{{}, {}, affected};
     return Status::Ok();
+}
+
+std::vector<sql_planner::Filter> equal_to(const std::vector<std::size_t> &columns, const std::vector<Value> &values) {
+    std::vector<sql_planner::Filter> out;
+    for (std::size_t k = 0; k < columns.size(); ++k) out.push_back({columns[k], sql::BinaryOp::Eq, values[k]});
+    return out;
 }
 
 } // namespace
@@ -542,46 +564,6 @@ Status Database::check_write_constraints_locked(MvccTransaction &tx,
     auto st = sql_meta::load_table_meta(*store_, tx, table.name, meta, &meta_found);
     if (!st.ok()) return st;
 
-    // 0. Declarative RANGE partition bound check
-    bool pfound = false;
-    Bytes praw;
-    st = store_->get(tx, sql_meta::partition_key(table.name), &pfound, &praw);
-    if (!st.ok()) return st;
-    if (pfound) {
-        sql_meta::PartitionMeta pm;
-        st = sql_meta::decode_partition_meta(praw, pm);
-        if (!st.ok()) return st;
-        if (pm.kind == sql::PartitionKind::Range && !pm.ranges.empty()) {
-            const auto pit = std::find_if(table.columns.begin(), table.columns.end(),
-                                          [&](const auto &c) { return c.name == pm.column; });
-            if (pit != table.columns.end()) {
-                const auto &pv = row[static_cast<std::size_t>(pit - table.columns.begin())];
-                auto cmp_lit = [](const Value &a, const Value &b) -> int {
-                    if (std::holds_alternative<std::int64_t>(a) && std::holds_alternative<std::int64_t>(b)) {
-                        const auto ia = std::get<std::int64_t>(a), ib = std::get<std::int64_t>(b);
-                        return ia < ib ? -1 : (ia > ib ? 1 : 0);
-                    }
-                    if (std::holds_alternative<std::string>(a) && std::holds_alternative<std::string>(b)) {
-                        const auto &sa = std::get<std::string>(a), &sb = std::get<std::string>(b);
-                        return sa < sb ? -1 : (sa > sb ? 1 : 0);
-                    }
-                    return 0;
-                };
-                bool in_any = false;
-                for (const auto &r : pm.ranges) {
-                    if (cmp_lit(pv, r.from_val.value) >= 0 && cmp_lit(pv, r.to_val.value) < 0) {
-                        in_any = true;
-                        break;
-                    }
-                }
-                if (!in_any) {
-                    return error(UGARIT_ERR_INVALID_ARG,
-                                 "Partition key value does not match any RANGE partition on " + table.name);
-                }
-            }
-        }
-    }
-
     if (!meta_found) return Status::Ok();
 
     // 1. Normalize logical types (DECIMAL, DATE, TIMESTAMP)
@@ -755,20 +737,17 @@ Status Database::check_foreign_keys_locked(MvccTransaction &tx, const framework:
                     continue;
                 }
             }
-            std::map<std::string, std::vector<Value>> ref_rows;
-            st = col_store.export_rows(tx, ref_schema, ref_rows);
+            const auto filters = equal_to(ref_ords, fk_vals);
+            ColumnScan scan;
+            scan.filters = &filters;
+            std::string parent;
+            st = col_store.scan(tx, ref_schema, scan, [&](const std::string &rrid, std::vector<Value> &&, bool &done) {
+                parent = rrid;
+                done = matched = true;
+                return Status::Ok();
+            });
+            if (st.ok() && matched) st = col_store.guard_row(tx, ref_schema, parent);
             if (!st.ok()) return st;
-            for (const auto &[rrid, rcells] : ref_rows) {
-                bool eq = true;
-                for (std::size_t k = 0; k < fk_vals.size(); ++k) {
-                    if (rcells[ref_ords[k]] != fk_vals[k]) { eq = false; break; }
-                }
-                if (!eq) continue;
-                st = col_store.guard_row(tx, ref_schema, rrid);
-                if (!st.ok()) return st;
-                matched = true;
-                break;
-            }
         } else {
             std::string parent_key;
             st = sql_access_path::visit(*store_, tx, ref_schema, path, [&](framework::MvccRow &&rr, bool &done) -> Status {
@@ -887,13 +866,13 @@ Status Database::find_rows_locked(const MvccTransaction &tx, const framework::Ta
         return true;
     };
     if (columnar) {
-        std::map<std::string, std::vector<Value>> rows;
-        const auto st = ColumnStore(*store_, *catalog_).export_rows(tx, table, rows);
-        if (!st.ok()) return st;
-        for (auto &[rid, cells] : rows) {
-            if (matches(cells)) out.emplace_back(rid, std::move(cells));
-        }
-        return Status::Ok();
+        const auto filters = equal_to(columns, values);
+        ColumnScan scan;
+        scan.filters = &filters;
+        return ColumnStore(*store_, *catalog_).scan(tx, table, scan, [&](const std::string &rid, std::vector<Value> &&cells, bool &) {
+            out.emplace_back(rid, std::move(cells));
+            return Status::Ok();
+        });
     }
     sql_access_path::Path path;
     // DOUBLE is left out, because 0.0 and -0.0 are equal but have two keys.
@@ -1051,7 +1030,10 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
                     st = erase_index_entry(*store_, tx, level.table, index, physical_name, level.cells[column], key);
                     if (!st.ok()) return st;
                 }
-                st = store_->del(tx, key);
+                sql_partitions::Partitioning partitions;
+                st = sql_partitions::load(*store_, tx, level.table, partitions);
+                if (st.ok() && partitions.keyed()) st = partitions.erase_key(*store_, tx, level.rid);
+                if (st.ok()) st = store_->del(tx, key);
                 if (!st.ok()) return st;
             }
             st = update_composite_indexes_locked(tx, level.table, level.rid, &level.cells, nullptr);
@@ -1377,11 +1359,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         std::vector<framework::MvccRow> trig_probe;
         status = store_->scan_prefix_page(tx, sql_meta::trigger_prefix(tbl_schema.name), {}, 1U, &trig_probe);
         if (!status.ok()) return status;
-        bool pfound = false;
-        Bytes pdummy;
-        status = store_->get(tx, sql_meta::partition_key(tbl_schema.name), &pfound, &pdummy);
-        if (!status.ok()) return status;
-        const bool has_triggers = !trig_probe.empty() || pfound;
+        const bool has_triggers = !trig_probe.empty();
 
         // Apply DEFAULT values for omitted columns when meta_found
         if (meta_found && !ins_ptr->columns.empty() && meta.columns.size() == tbl_schema.columns.size()) {
@@ -1497,16 +1475,14 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             return std::any_of(update->assignments.begin(), update->assignments.end(),
                                [&](const sql::Assignment &a) { return a.column.text == column; });
         };
-        bool partitioned = false;
-        Bytes partition_data;
-        status = store_->get(tx, sql_meta::partition_key(update->table.text), &partitioned, &partition_data);
+        framework::TableSchema schema;
+        status = catalog_->get_table(tx, update->table.text, &schema);
         if (!status.ok()) return status;
-        if (partitioned) {
-            sql_meta::PartitionMeta partition;
-            status = sql_meta::decode_partition_meta(partition_data, partition);
-            if (!status.ok()) return status;
-            partitioned = assigns(partition.column);
-        }
+        sql_partitions::Partitioning partitions;
+        status = sql_partitions::load(*store_, tx, schema, partitions);
+        if (!status.ok()) return status;
+        const bool partitioned = partitions.meta && (assigns(partitions.meta->column) ||
+                                                     (partitions.keyed() && assigns(schema.columns[*partitions.primary].name)));
         std::unordered_set<std::string> referenced;
         status = fk_referenced_columns_locked(tx, update->table.text, referenced);
         if (!status.ok()) return status;
@@ -1591,6 +1567,16 @@ Status Database::stage_convert_table_storage(MvccTransaction &tx,
         }
     }
 
+    sql_partitions::Partitioning partitions;
+    status = sql_partitions::load(*store_, tx, table, partitions);
+    if (!status.ok()) return status;
+    if (partitions.keyed()) { // They come back with the rows.
+        bool done = false;
+        status = sql_storage::visit_prefix(*store_, tx, sql_partitions::keys_root(table.table_id), done,
+                                           [&](framework::MvccRow &&entry, bool &) { return store_->del(tx, entry.key); });
+        if (!status.ok()) return status;
+    }
+
     ColumnStore col_store(*store_, *catalog_);
     if (target_kind == TableStorageKind::Column) {
         const std::string row_prefix = table_prefix(table) + "r/";
@@ -1604,7 +1590,7 @@ Status Database::stage_convert_table_storage(MvccTransaction &tx,
             if (!decode_row(entry.value, table, cells)) {
                 return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
             }
-            const std::string rid = pk_col ? sql_storage::key_suffix(cells[*pk_col]) : entry.key.substr(row_prefix.size());
+            const std::string rid = pk_col && !partitions.split() ? sql_storage::key_suffix(cells[*pk_col]) : entry.key.substr(row_prefix.size());
             if (!converted.emplace(rid, std::move(cells)).second) {
                 return error(UGARIT_ERR_ALREADY_EXISTS, "Duplicate primary key in " + table.name);
             }
@@ -1643,8 +1629,9 @@ Status Database::stage_convert_table_storage(MvccTransaction &tx,
 
     const std::string row_prefix = table_prefix(table) + "r/";
     for (const auto &[rid, cells] : exported) {
-        const std::string row_key = row_prefix + (pk_col ? sql_storage::key_suffix(cells[*pk_col]) : rid);
-        status = put_new_row(*store_, tx, table, row_key, cells);
+        const std::string row_key = row_prefix + (pk_col && !partitions.split() ? sql_storage::key_suffix(cells[*pk_col]) : rid);
+        if (partitions.keyed()) status = partitions.add_key(*store_, tx, rid);
+        if (status.ok()) status = put_new_row(*store_, tx, table, row_key, cells);
         if (!status.ok()) return status;
         for (const auto &idx : indexes) {
             status = put_index_entry(*store_, tx, table, idx.index, idx.physical_name, cells[idx.column], row_key);

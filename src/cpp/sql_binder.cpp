@@ -260,6 +260,16 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"bound_detail", ColumnType::TEXT, false, false}};
         return true;
     }
+    if (t == "information_schema.column_storage") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"column_name", ColumnType::TEXT, false, false},
+                {"methods", ColumnType::TEXT, false, false},
+                {"block_count", ColumnType::INT64, false, false},
+                {"row_count", ColumnType::INT64, false, false},
+                {"stored_bytes", ColumnType::INT64, false, false},
+                {"raw_bytes", ColumnType::INT64, false, false}};
+        return true;
+    }
     if (t == "information_schema.table_statistics") {
         cols = {{"table_name", ColumnType::TEXT, false, false},
                 {"row_count", ColumnType::INT64, false, false},

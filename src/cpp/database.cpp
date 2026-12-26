@@ -1,4 +1,6 @@
 #include "ugarit/dbms/database.hpp"
+#include "row_set.hpp"
+#include "ugarit/dbms/column_store.hpp"
 
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/auth.hpp"
@@ -85,6 +87,37 @@ void Database::reset_components_locked() noexcept {
     owned_fs_.reset();
     data_dir_.clear();
     open_ = false;
+    const std::lock_guard keys(data_keys_mu_);
+    for (auto &[_, key] : data_keys_) ugarit_crypto_cleanse(key.bytes.data(), key.bytes.size());
+    data_keys_.clear();
+}
+
+framework::Status Database::data_key(std::uint32_t id, std::string_view purpose, framework::PageKey *out) {
+    out->id = id == 0U ? active_key_.load() : id;
+    const std::lock_guard lock(data_keys_mu_);
+    auto &known = data_keys_[{out->id, std::string(purpose)}];
+    if (known.id == 0U) {
+        std::array<std::uint8_t, 32> master{};
+        auto st = ks_->get_master_key(out->id, &master);
+        if (st.ok()) st = framework::LocalKeyStore::derive_data_key(master, db_uuid_, purpose, &known.bytes);
+        ugarit_crypto_cleanse(master.data(), master.size());
+        if (!st.ok()) return st;
+        known.id = out->id;
+    }
+    *out = known;
+    return framework::Status::Ok();
+}
+
+framework::Status Database::attach_pages(const framework::Manifest &manifest, const framework::PageCheckpoint *checkpoint) {
+    framework::PageStoreOptions options;
+    options.cache_bytes = page_cache_bytes_;
+    options.key = [this](std::uint32_t id, framework::PageKey *key) { return data_key(id, "UGARIT-PAGES", key); };
+    std::unique_ptr<framework::PageStore> pages;
+    auto st = framework::PageStore::open(*fs_, data_dir_ + "/" + framework::CheckpointStore::format_pages_filename(manifest.generation_id),
+                                         manifest.db_uuid, options, checkpoint != nullptr ? &checkpoint->root : nullptr, &pages);
+    if (st.ok()) st = store_->attach_pages(std::move(pages), checkpoint);
+    if (st.ok()) store_->set_log_key([this](std::uint32_t id, framework::PageKey *key) { return data_key(id, "UGARIT-LOG-DATA", key); });
+    return st;
 }
 
 framework::Status Database::init_fresh(
@@ -117,7 +150,13 @@ framework::Status Database::init_fresh(
     }
 
     framework::LocalKeyStore ks(fs, cfg.data_dir, cfg.keystore_protection);
-    st = framework::WalEngine::init_fresh(fs, &ks, cfg.data_dir, db_uuid, cfg.wal_config);
+    ks.set_protector(cfg.keystore_protector, cfg.keystore_protector_id);
+    if (cfg.storage_format != 1U && cfg.storage_format != 2U) {
+        return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, "Unknown storage format");
+    }
+    auto wal_config = cfg.wal_config;
+    wal_config.new_format_version = cfg.storage_format;
+    st = framework::WalEngine::init_fresh(fs, &ks, cfg.data_dir, db_uuid, wal_config);
     if (!st.ok()) {
         return st;
     }
@@ -182,11 +221,13 @@ framework::Status Database::open(
     max_query_rows_ = cfg.max_query_rows;
     statement_timeout_ = cfg.statement_timeout;
     max_statement_memory_bytes_ = cfg.max_statement_memory_bytes;
+    memory_budget_ = cfg.statements_memory_bytes == 0U ? nullptr : std::make_shared<MemoryBudget>(cfg.statements_memory_bytes);
     plan_cache_.clear();
 
     // Construct LocalKeyStore unloaded and let wal_->open() promote any staged .new
     // restore files and load/verify keys under the exclusive data_dir/.ugarit.lock.
     ks_ = std::make_unique<framework::LocalKeyStore>(fs_, data_dir_, cfg.keystore_protection);
+    ks_->set_protector(cfg.keystore_protector, cfg.keystore_protector_id);
     wal_ = std::make_unique<framework::WalEngine>();
     framework::WalRecoveryResult wrec{};
     // The engine counts every byte written since it was opened. The limit here
@@ -203,6 +244,12 @@ framework::Status Database::open(
     store_ = std::make_unique<framework::MvccStore>();
     store_->set_auto_prune_threshold(cfg.mvcc_auto_prune_threshold);
 
+    db_uuid_ = wrec.manifest.db_uuid;
+    active_key_ = wrec.manifest.active_key_id;
+    page_cache_bytes_ = cfg.page_cache_bytes;
+    checkpoint_memory_bytes_ = cfg.checkpoint_memory_bytes;
+    const bool on_pages = wrec.manifest.format_version == 2U;
+    framework::PageCheckpoint page_checkpoint;
     if (wrec.manifest.checkpoint_lsn > 0U) {
         framework::CheckpointMeta ck_meta{};
         std::vector<std::uint8_t> ck_payload;
@@ -219,14 +266,15 @@ framework::Status Database::open(
                 framework::StatusDetail::NONE,
                 "Loaded checkpoint metadata does not match manifest");
         }
-        st = store_->load_snapshot(ck_payload);
+        st = on_pages ? framework::PageCheckpoint::decode(ck_payload, &page_checkpoint) : store_->load_snapshot(ck_payload);
         if (!st.ok()) {
             reset_components_locked();
             return st;
         }
     }
 
-    st = store_->replay_wal_records(wrec.records);
+    if (on_pages) st = attach_pages(wrec.manifest, wrec.manifest.checkpoint_lsn > 0U ? &page_checkpoint : nullptr);
+    if (st.ok()) st = store_->replay_wal_records(wrec.records);
     if (!st.ok()) {
         reset_components_locked();
         return st;
@@ -260,6 +308,11 @@ framework::Status Database::open(
         return framework::Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, "Could not start provisioning worker");
     }
     session_scope_ = std::make_shared<const int>(0);
+    spill_.reset();
+    if (cfg.filesystem == nullptr || !cfg.temp_dir.empty()) {
+        const auto folder = cfg.temp_dir.empty() ? data_dir_ + "/temp" : cfg.temp_dir;
+        spill_ = std::make_shared<SpillSpace>(*fs_, folder, cfg.max_temp_bytes);
+    }
     open_ = true;
     max_log_bytes_ = cfg.max_log_bytes;
     if (cfg.wal_config.max_total_wal_bytes != wal_config_.max_total_wal_bytes && max_log_bytes_ == 0U) {
@@ -273,6 +326,11 @@ framework::Status Database::open(
     }
     reclaims_ = cfg.automatic_reclamation.value_or(cfg.filesystem == nullptr);
     checkpoints_ = cfg.automatic_checkpoints.value_or(cfg.filesystem == nullptr);
+    vacuums_ = cfg.automatic_vacuum.value_or(cfg.filesystem == nullptr);
+    vacuum_interval_ = cfg.vacuum_interval;
+    vacuum_free_bytes_ = cfg.vacuum_free_bytes;
+    vacuum_status_ = UGARIT_OK;
+    automatic_merges_ = automatic_shrinks_ = 0;
     checkpoint_log_bytes_ = cfg.checkpoint_log_bytes;
     checkpoint_interval_ = cfg.checkpoint_interval;
     reclamation_status_ = UGARIT_OK;
@@ -291,7 +349,7 @@ framework::Status Database::open(
         log_sizes_.clear();
     }
     (void)measure_log();
-    if (reclaims_ || checkpoints_ || !archive_dir_.empty()) {
+    if (reclaims_ || checkpoints_ || vacuums_ || !archive_dir_.empty()) {
         try {
             maintenance_worker_ = std::jthread([this](std::stop_token stop) { run_maintenance(stop); });
         } catch (const std::system_error &) {
@@ -325,6 +383,9 @@ struct Database::Maintenance {
     std::uint64_t seen_lsn = 0;
     Clock::time_point seen_at = Clock::now();
     bool attested = true;
+    std::size_t left_bytes = 0; // The least memory for versions since the last checkpoint
+    Clock::time_point next_vacuum = Clock::now();
+    std::uint64_t vacuumed_lsn = 0;
 };
 
 void Database::run_maintenance(std::stop_token stop) {
@@ -359,7 +420,68 @@ void Database::run_maintenance(std::stop_token stop) {
             }
         }
         maintain_log(state, stop);
+        if (vacuums_ && Maintenance::Clock::now() >= state.next_vacuum) vacuum_by_itself(state, stop);
     }
+}
+
+void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
+    // Close can hold lifecycle_mu_ while it waits for this worker, so that lock is only tried.
+    using Clock = Maintenance::Clock;
+    constexpr std::size_t least_changes = 4096U;
+    state.next_vacuum = Clock::now() + vacuum_interval_;
+    const auto last_lsn = wal_->last_lsn();
+    if (wal_->is_poisoned() || last_lsn == state.vacuumed_lsn) return;
+    std::vector<std::string> merges;
+    auto status = framework::Status::Ok();
+    {
+        const std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        framework::MvccTransaction tx;
+        std::vector<framework::TableSchema> tables;
+        status = store_->begin(&tx);
+        if (status.ok()) status = catalog_->list_tables(tx, &tables);
+        for (std::size_t i = 0; i < tables.size() && status.ok() && !stop.stop_requested(); ++i) {
+            TableStorageKind kind = TableStorageKind::Row;
+            status = get_table_storage_kind_locked(tx, tables[i].name, kind);
+            if (!status.ok() || kind != TableStorageKind::Column) continue;
+            std::size_t changes = 0;
+            std::uint64_t rows = 0;
+            status = ColumnStore(*store_, *catalog_).count_changes(tx, tables[i], least_changes, changes, rows);
+            if (changes >= least_changes && changes >= rows / 10U) merges.push_back(tables[i].name);
+        }
+        if (tx.is_active()) store_->abort(tx);
+    }
+    bool finished = true;
+    for (const auto &table : merges) {
+        if (!status.ok()) break;
+        const std::unique_lock gate(gate_, std::try_to_lock);
+        std::unique_lock lock(lifecycle_mu_, std::defer_lock);
+        const auto until = Clock::now() + std::chrono::seconds(1);
+        while (gate.owns_lock() && !stop.stop_requested() && !lock.try_lock() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (stop.stop_requested()) return;
+        // An open transaction that changed the same rows would fail.
+        if (!lock.owns_lock() || store_->active_snapshot_count() != 0U) {
+            finished = false;
+            break;
+        }
+        status = merge_column_table_locked(table);
+        if (status.ok()) ++automatic_merges_;
+        else if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT) status = framework::Status::Ok();
+    }
+    const auto pages = store_->pages();
+    if (status.ok() && pages && !stop.stop_requested()) {
+        const auto use = pages->stats();
+        if (use.free_pages * 2U >= use.file_pages && use.free_pages * framework::PAGE_BYTES >= vacuum_free_bytes_) {
+            const std::unique_lock backup(backup_mu_, std::try_to_lock);
+            finished = finished && backup.owns_lock();
+            if (backup.owns_lock()) status = shrink_storage_locked();
+            if (backup.owns_lock() && status.ok()) ++automatic_shrinks_;
+            // Statements that read old pages can keep the file as it is.
+            state.next_vacuum = Clock::now() + 10 * vacuum_interval_;
+        }
+    }
+    vacuum_status_ = status.code;
+    if (finished && status.ok()) state.vacuumed_lsn = last_lsn;
 }
 
 void Database::maintain_log(Maintenance &state, std::stop_token stop) {
@@ -379,7 +501,11 @@ void Database::maintain_log(Maintenance &state, std::stop_token stop) {
     }
     if (!checkpoints_ || last_lsn <= state.checkpoint_lsn || now < state.not_before) return;
 
-    const bool large = log_bytes >= checkpoint_log_bytes_;
+    const bool on_pages = store_->pages() != nullptr;
+    state.left_bytes = std::min(state.left_bytes, store_->version_bytes());
+    // What was left in memory last time belongs to old transactions, and stays.
+    const bool much_memory = on_pages && store_->version_bytes() >= checkpoint_memory_bytes_ + state.left_bytes;
+    const bool large = log_bytes >= checkpoint_log_bytes_ || much_memory;
     // Checkpoints by time use at most a twentieth of the time.
     const auto interval = std::max<Maintenance::Clock::duration>(checkpoint_interval_, 20 * state.last_duration);
     if (!large && now - state.last_checkpoint < interval) return;
@@ -387,6 +513,25 @@ void Database::maintain_log(Maintenance &state, std::stop_token stop) {
     // A checkpoint removes files that a backup may be copying.
     const std::unique_lock backup(backup_mu_, std::try_to_lock);
     if (!backup.owns_lock()) return;
+    const auto finish = [&](Maintenance::Clock::time_point start, const framework::Status &status) {
+        checkpoint_status_ = status.code;
+        const auto end = Maintenance::Clock::now();
+        if (!status.ok()) {
+            state.not_before = end + std::chrono::seconds(10);
+            return;
+        }
+        ++automatic_checkpoints_;
+        state.last_checkpoint = end;
+        state.last_duration = end - start;
+        state.checkpoint_lsn = wal_->last_lsn();
+        state.left_bytes = store_->version_bytes();
+    };
+    if (on_pages) {
+        const auto before = wal_->last_lsn();
+        finish(now, checkpoint_pages(nullptr, 0U, true));
+        state.checkpoint_lsn = std::min(state.checkpoint_lsn, before); // Statements went on.
+        return;
+    }
     // Wait for the running statements, longer when the log is much too large.
     const std::lock_guard gate(gate_);
     std::unique_lock lock(lifecycle_mu_, std::defer_lock);
@@ -400,17 +545,7 @@ void Database::maintain_log(Maintenance &state, std::stop_token stop) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto start = Maintenance::Clock::now();
-    const auto status = checkpoint_locked(nullptr, 0U, true);
-    checkpoint_status_ = status.code;
-    const auto end = Maintenance::Clock::now();
-    if (!status.ok()) {
-        state.not_before = end + std::chrono::seconds(10);
-        return;
-    }
-    ++automatic_checkpoints_;
-    state.last_checkpoint = end;
-    state.last_duration = end - start;
-    state.checkpoint_lsn = wal_->last_lsn();
+    finish(start, checkpoint_locked(nullptr, 0U, true));
 }
 
 std::uint64_t Database::measure_log() {
@@ -515,8 +650,104 @@ framework::Status Database::checkpoint(
     std::uint64_t now_epoch_s,
     bool sweep_after) {
     const std::lock_guard backup(backup_mu_);
+    {
+        const std::lock_guard gate(gate_); // Or new readers could keep it waiting
+        const std::lock_guard lock(lifecycle_mu_);
+        if (!open_ || !store_ || !store_->pages()) return checkpoint_locked(out_result, now_epoch_s, sweep_after);
+        if (!wal_->is_poisoned()) {
+            const auto cleanup = reclaim_dropped_tables_locked(1U, nullptr);
+            if (!cleanup.ok() && cleanup.code != UGARIT_ERR_LIMIT_EXCEEDED) return cleanup;
+        }
+    }
+    return checkpoint_pages(out_result, now_epoch_s, sweep_after);
+}
+
+framework::Status Database::checkpoint_pages(
+    CheckpointResult *out_result,
+    std::uint64_t now_epoch_s,
+    bool sweep_after,
+    framework::PageRewrite rewrite) {
+    if (wal_->is_poisoned()) {
+        return framework::Status::Error(UGARIT_ERR_POISONED, framework::StatusDetail::NONE,
+                                        "WAL engine is poisoned; reopen required");
+    }
+    const std::uint64_t before = wal_->manifest().checkpoint_lsn;
+    framework::PageCheckpoint next;
+    next.snapshot_ts = store_->committed_ts();
+    next.wal_lsn = before;
+    framework::CheckpointMeta meta{};
+    const bool noop = store_->applied_wal_lsn() == before;
+    auto st = noop ? framework::Status::Ok() : store_->write_pages(&next, rewrite);
+    if (st.ok()) {
+        st = framework::CheckpointStore::create_checkpoint(*fs_, data_dir_, next.wal_lsn, noop ? std::vector<std::uint8_t>{} : next.encode(),
+                                                           &meta, wal_.get());
+    }
+    if (!st.ok()) return st;
+    if (!noop) store_->publish_pages(next);
+    (void)measure_log();
+    framework::OrphanSweepResult swept{};
+    if (sweep_after) {
+        st = framework::CheckpointStore::sweep_orphans(*fs_, data_dir_, leases_, resolve_epoch_s(now_epoch_s), &swept, wal_.get());
+        if (st.ok()) st = remove_old_log_locked();
+        if (!st.ok()) return st;
+    }
+    if (out_result != nullptr) {
+        out_result->meta = std::move(meta);
+        out_result->snapshot_ts = next.snapshot_ts;
+        out_result->was_noop = noop;
+        out_result->sweep = std::move(swept);
+    }
+    return st;
+}
+
+framework::Status Database::convert_storage() {
+    const std::lock_guard backup(backup_mu_);
     const std::lock_guard lock(lifecycle_mu_);
-    return checkpoint_locked(out_result, now_epoch_s, sweep_after);
+    if (!open_) return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, "Database is not open");
+    if (store_->pages()) return framework::Status::Ok();
+    if (store_->active_snapshot_count() != 0U) {
+        return framework::Status::Error(UGARIT_ERR_WRITE_BUSY, framework::StatusDetail::NONE, "Finish active transactions before the conversion");
+    }
+    // The file of a conversion that was stopped holds nothing that is needed.
+    auto st = attach_pages(wal_->manifest(), nullptr);
+    // The newest closed file of the log always stays. After this it is one without data,
+    // and the ones before it, which are not encrypted, go away with the checkpoint.
+    for (int i = 0; i < 2 && st.ok(); ++i) {
+        st = store_->advance_log();
+        if (st.ok()) st = wal_->seal_active_segment();
+    }
+    if (st.ok()) st = store_->advance_log();
+    return st.ok() ? checkpoint_pages(nullptr, 0U, true) : st;
+}
+
+framework::Status Database::shrink_storage() {
+    const std::lock_guard backup(backup_mu_);
+    {
+        const std::shared_lock lock(lifecycle_mu_);
+        if (!open_) return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, "Database is not open");
+    }
+    return shrink_storage_locked();
+}
+
+framework::Status Database::shrink_storage_locked() {
+    const auto pages = store_->pages();
+    if (!pages) return framework::Status::Ok();
+    // Statements that run now still read the pages that a checkpoint left.
+    const auto settle = [&] {
+        for (int i = 0; i < 200 && pages->waits_for_readers(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    };
+    // The first pass frees the places at the start, the next ones move the rest there.
+    for (int i = 0; i < 3; ++i) {
+        settle();
+        const auto before = pages->stats().file_pages;
+        auto st = store_->advance_log();
+        if (st.ok()) st = checkpoint_pages(nullptr, 0U, true, framework::PageRewrite::Compact);
+        settle();
+        if (st.ok()) st = pages->shrink();
+        if (!st.ok()) return st;
+        if (i > 0 && pages->stats().file_pages >= before) break;
+    }
+    return framework::Status::Ok();
 }
 
 framework::Status Database::checkpoint_locked(
@@ -639,6 +870,13 @@ framework::Status Database::create_backup(
                                         "The backup needs a folder outside of the data folder");
     }
     lk.unlock(); // Closing needs backup_mu_ too.
+    if (const auto pages = store_->pages()) {
+        // A damaged file must not replace a good backup.
+        framework::PageCheck found;
+        const auto st = pages->check(pages->root(), &found);
+        if (!st.ok()) return st;
+        if (!found.damaged.empty()) return framework::Status::Error(UGARIT_ERR_CORRUPTION, framework::StatusDetail::NONE, found.damaged.front());
+    }
     framework::BackupOptions options = opts;
     options.now_epoch_s = resolve_epoch_s(opts.now_epoch_s);
 
@@ -691,7 +929,59 @@ framework::Status Database::rotate_wal_key(std::uint32_t *out_new_key_id) {
             framework::StatusDetail::NONE,
             "WAL engine is poisoned; reopen required");
     }
-    return wal_->rotate_active_key(out_new_key_id);
+    const auto st = wal_->rotate_active_key(out_new_key_id);
+    active_key_ = wal_->manifest().active_key_id;
+    return st;
+}
+
+framework::Status Database::change_key(std::uint32_t *out_new_key_id, bool *out_old_deleted) {
+    if (out_old_deleted != nullptr) *out_old_deleted = false;
+    const std::lock_guard backup(backup_mu_);
+    auto status = framework::Status::Ok();
+    {
+        const std::lock_guard gate(gate_);
+        const std::lock_guard lock(lifecycle_mu_);
+        if (!open_) return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, "Database is not open");
+        if (!store_->pages()) {
+            return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE,
+                                            "This database has the format of an older version. Run ugarit-admin convert first");
+        }
+        // Transactions that began before still read pages with the older keys, so memory keeps them.
+        for (const auto &entry : wal_->manifest().wal_key_ring) {
+            framework::PageKey known;
+            status = data_key(entry.key_id, "UGARIT-PAGES", &known);
+            ugarit_crypto_cleanse(known.bytes.data(), known.bytes.size());
+            if (!status.ok()) return status;
+        }
+        status = wal_->rotate_active_key(out_new_key_id);
+        active_key_ = wal_->manifest().active_key_id;
+        if (!status.ok()) return status;
+    }
+    // Two files of the log end here. The newest one that is closed always stays, so it must have
+    // the new key only.
+    std::uint64_t last_old = 0;
+    for (int i = 0; i < 2 && status.ok(); ++i) {
+        status = store_->advance_log();
+        if (status.ok()) status = wal_->seal_active_segment();
+        if (i == 0 && status.ok()) last_old = wal_->manifest().sealed_segments.back().seg_num;
+    }
+    if (status.ok()) status = store_->advance_log();
+    if (!status.ok()) return status;
+    archive_log_locked(true);
+    status = checkpoint_pages(nullptr, 0U, true, framework::PageRewrite::Everything);
+    if (!status.ok()) return status;
+    const auto left = wal_->manifest().sealed_segments;
+    if (std::any_of(left.begin(), left.end(), [&](const auto &segment) { return segment.seg_num <= last_old; })) return status;
+    status = wal_->retire_old_keys();
+    if (status.ok() && out_old_deleted != nullptr) *out_old_deleted = true;
+    return status;
+}
+
+framework::Status Database::protect_keystore(std::shared_ptr<framework::KeyProvider> protector, const std::string &key_id) {
+    const std::lock_guard backup(backup_mu_);
+    const std::lock_guard lock(lifecycle_mu_);
+    if (!open_) return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, "Database is not open");
+    return ks_->protect_with(std::move(protector), key_id);
 }
 
 framework::Status Database::begin_transaction(framework::MvccTransaction &tx) {
@@ -773,10 +1063,25 @@ sql::QueryResult Database::health_locked() const {
         out.rows.push_back({std::string(component), std::string(status), std::move(detail)});
     };
     add("storage", state.is_poisoned ? "DEGRADED" : "OK", "checkpoint_lsn=" + std::to_string(state.checkpoint_lsn));
+    if (state.storage_format == 2U) {
+        const auto &p = state.pages;
+        const auto reads = p.cache_hits + p.cache_misses;
+        add("pages", "OK", "file_bytes=" + std::to_string(p.file_pages * framework::PAGE_BYTES) +
+                               " free_bytes=" + std::to_string(p.free_pages * framework::PAGE_BYTES) +
+                               " cache_bytes=" + std::to_string(p.cache_bytes) + " cache_limit=" + std::to_string(p.cache_limit) +
+                               " cache_hit_percent=" + std::to_string(reads == 0U ? 100U : p.cache_hits * 100U / reads) +
+                               " changed_bytes=" + std::to_string(state.version_bytes));
+    }
     add("wal", state.is_poisoned ? "POISONED" : "OK",
         "last_lsn=" + std::to_string(state.last_lsn) + " log_bytes=" + std::to_string(state.log_bytes));
     add("checkpoints", state.checkpoint_status == UGARIT_OK ? "OK" : "FAILED",
         "automatic=" + std::to_string(state.automatic_checkpoints));
+    add("vacuum", state.vacuum_status == UGARIT_OK ? "OK" : "FAILED",
+        "merges=" + std::to_string(state.automatic_merges) + " shrinks=" + std::to_string(state.automatic_shrinks));
+    add("memory", "OK", "statement_bytes=" + std::to_string(state.statement_memory) + " statement_limit=" +
+                            std::to_string(memory_budget_ ? memory_budget_->total() : 0U) + " temp_bytes=" + std::to_string(state.temp_bytes) +
+                            " temp_limit=" + std::to_string(spill_ ? spill_->max_bytes() : 0U) +
+                            " temp_bytes_written=" + std::to_string(state.temp_bytes_written));
     if (state.archives_log) {
         add("log_archive", state.archive_status == UGARIT_OK ? "OK" : "FAILED",
             "archived_lsn=" + std::to_string(state.archived_lsn));
@@ -798,6 +1103,14 @@ DatabaseStats Database::stats_locked() const {
     out.generation_id = m.generation_id;
     out.checkpoint_lsn = m.checkpoint_lsn;
     out.last_lsn = wal_->last_lsn();
+    out.storage_format = m.format_version;
+    if (memory_budget_) out.statement_memory = memory_budget_->used();
+    if (spill_) {
+        out.temp_bytes = spill_->used();
+        out.temp_bytes_written = spill_->written();
+    }
+    out.version_bytes = store_->version_bytes();
+    if (const auto pages = store_->pages()) out.pages = pages->stats();
     out.applied_wal_lsn = store_->applied_wal_lsn();
     out.active_key_id = m.active_key_id;
     out.committed_ts = store_->committed_ts();
@@ -806,6 +1119,9 @@ DatabaseStats Database::stats_locked() const {
     out.reclamation_status = reclamation_status_;
     out.checkpoint_status = checkpoint_status_;
     out.automatic_checkpoints = automatic_checkpoints_;
+    out.vacuum_status = vacuum_status_;
+    out.automatic_merges = automatic_merges_;
+    out.automatic_shrinks = automatic_shrinks_;
     out.archives_log = !archive_dir_.empty();
     out.archive_status = archive_status_;
     out.archived_lsn = archived_lsn_;

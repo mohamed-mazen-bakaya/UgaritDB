@@ -119,7 +119,7 @@ void test_optimizer_and_executor(Database &db, const SqlSession &admin) {
         sql::BoundQuery bq;
         CHECK(sql::bind_query(sel, *db.store(), *db.catalog(), tx, bq).ok());
         sql::OptimizedQuery plan;
-        CHECK(sql::optimize_query(bq, *db.store(), tx, plan).ok());
+        CHECK(sql::optimize_query(bq, plan).ok());
         return plan;
     };
 

@@ -86,7 +86,7 @@ void check_row_to_column_to_row_roundtrip() {
     CHECK(db.begin_transaction(tx).ok());
     std::vector<fw::MvccRow> entries;
     CHECK(db.store()->scan_prefix(tx, "__row/" + tid_s + "/", &entries).ok() && entries.empty());
-    CHECK(db.store()->scan_prefix(tx, "__colmain/" + tid_s + "/", &entries).ok() && entries.size() == 1);
+    CHECK(db.store()->scan_prefix(tx, "__colmain/" + tid_s + "/", &entries).ok() && entries.size() == 7); // The list, five columns, the row IDs
     CHECK(db.execute_dml(tx, "SELECT id, email, region, balance, active FROM accounts", res).ok() && res.rows.size() == 3);
     CHECK(std::get<std::int64_t>(res.rows[0][0]) == 1 && std::get<std::string>(res.rows[0][1]) == "a@x");
     CHECK(std::holds_alternative<std::monostate>(res.rows[1][1]) && std::get<std::string>(res.rows[1][2]).empty());
