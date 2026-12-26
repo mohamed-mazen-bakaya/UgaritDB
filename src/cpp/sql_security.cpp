@@ -685,9 +685,14 @@ private:
 
     void column(const std::optional<sql::Name> &qualifier, const std::string &name) {
         for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+            // An alias of a query around this one comes before the name of a table with another alias.
+            const bool alias_outside = qualifier && std::any_of(std::next(scope), scopes_.rend(), [&](const auto &outer) {
+                return std::ranges::any_of(outer, [&](const auto &item) { return item.alias == qualifier->text; });
+            });
             bool found = false;
             for (const auto &item : *scope) {
                 if (qualifier && !names(*scope, qualifier->text, item)) continue;
+                if (alias_outside && item.alias != qualifier->text) continue;
                 if (!item.access || std::ranges::find(item.columns, name) == item.columns.end()) continue;
                 out_[*item.access].columns.push_back(name);
                 found = true;

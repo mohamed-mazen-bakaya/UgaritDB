@@ -330,6 +330,10 @@ Status resolve_source_column(const std::vector<BoundSource> &local_sources,
     auto search_in = [&](const std::vector<BoundSource> &srcs, bool is_outer) -> int {
         int matches = 0;
         const auto source = source_naming(srcs, qualifier);
+        // In a subquery an alias of the query around it comes before the name of
+        // a table that has another alias.
+        if (!is_outer && outer_sources != nullptr && qualifier && source == &BoundSource::name &&
+            source_naming(*outer_sources, qualifier) == &BoundSource::alias) return 0;
         for (const auto &s : srcs) {
             if (qualifier && s.*source != qualifier->text) continue;
             for (const auto &c : s.columns) {
@@ -350,13 +354,9 @@ Status resolve_source_column(const std::vector<BoundSource> &local_sources,
         return Status::Ok();
     }
     if (outer_sources != nullptr) {
-        const int outer_matches = search_in(*outer_sources, true);
-        if (outer_matches > 1) {
-            return at(col_name.offset, "Ambiguous correlated column " + col_name.text, UGARIT_ERR_INVALID_ARG);
-        }
-        if (outer_matches == 1) {
-            return Status::Ok();
-        }
+        // They hold every query around this one, the nearest last, and the nearest
+        // wins. The executor reports two matches in the same query.
+        if (search_in(*outer_sources, true) > 0) return Status::Ok();
     }
     return at(col_name.offset,
               qualifier ? ("Unknown column " + qualifier->text + "." + col_name.text)

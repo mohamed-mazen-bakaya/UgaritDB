@@ -513,6 +513,50 @@ void schemas(Fixture &f) {
     f.refused("CREATE TABLE sales.orders (id BIGINT PRIMARY KEY)");
 }
 
+void correlated_aliases(Fixture &f) {
+    for (const std::string kind : {"ROW", "COLUMN"}) {
+        const auto n = "n_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + n + " (id BIGINT PRIMARY KEY, v BIGINT)");
+        f.ok("INSERT INTO " + n + " VALUES (1, 10), (2, 20), (3, 30)");
+        const auto with = [&](std::string text) {
+            for (auto at = text.find('$'); at != std::string::npos; at = text.find('$')) text.replace(at, 1U, n);
+            return text;
+        };
+        // The alias of the outer table comes before the hidden name of the inner one.
+        CHECK(f.number(with("SELECT COUNT(*) FROM $ WHERE (SELECT COUNT(*) FROM $ b WHERE b.id > $.id) > 1")) == 1);
+        CHECK(f.number(with("SELECT SUM(id) FROM $ WHERE EXISTS (SELECT 1 FROM $ b WHERE b.id = $.id + 1)")) == 3);
+        CHECK(f.number(with("SELECT SUM(id) FROM $ WHERE (SELECT COUNT(*) FROM $ b JOIN $ c ON b.id < c.id WHERE b.id > $.id) = 1")) == 1);
+        CHECK(f.number(with("SELECT SUM(id) FROM $ WHERE id IN (SELECT b.id FROM $ b WHERE EXISTS (SELECT 1 FROM $ c WHERE c.id = b.id AND c.id < $.id + 1 AND $.id > 1))")) == 5);
+        CHECK(f.number(with("SELECT SUM((SELECT MAX(b.v) FROM $ b WHERE b.id < $.id)) FROM $")) == 30);
+        // The name of a table with an alias still works where nothing else has it.
+        CHECK(f.number(with("SELECT SUM($.id) FROM $ b WHERE $.id > 1")) == 5);
+        // An inner column comes before an outer one of the same name.
+        CHECK(f.number(with("SELECT COUNT(*) FROM $ a WHERE EXISTS (SELECT 1 FROM $ b WHERE b.id = 2 AND EXISTS (SELECT id FROM (SELECT 2 AS x) d WHERE x = id))")) == 3);
+        f.ok(with("UPDATE $ SET v = v + 1 WHERE (SELECT COUNT(*) FROM $ b WHERE b.id > $.id) > 1"));
+        CHECK(f.number(with("SELECT SUM(v) FROM $")) == 61);
+        f.ok(with("UPDATE $ SET id = id + 10 WHERE (SELECT COUNT(*) FROM $ b JOIN $ c ON b.id < c.id WHERE b.id > $.id) = 1"));
+        CHECK(f.number(with("SELECT SUM(id) FROM $")) == 16);
+        f.ok(with("DELETE FROM $ WHERE EXISTS (SELECT 1 FROM $ b WHERE b.id > $.id + 5)"));
+        CHECK(f.number(with("SELECT SUM(id) FROM $")) == 11);
+    }
+    // Reading a column through an outer alias needs the right to that column.
+    f.ok("CREATE TABLE pay (id BIGINT PRIMARY KEY, salary BIGINT)");
+    f.ok("INSERT INTO pay VALUES (1, 500)");
+    f.ok("CREATE TABLE open_table (id BIGINT PRIMARY KEY, salary BIGINT)");
+    f.ok("INSERT INTO open_table VALUES (1, 1)");
+    sql::QueryResult result;
+    CHECK(f.db.execute_sql(f.admin, "CREATE USER reader", result, "ReaderPass-2026!").ok());
+    f.ok("CREATE ROLE r");
+    f.ok("GRANT r TO reader");
+    f.ok("GRANT SELECT (id) ON pay TO r");
+    f.ok("GRANT SELECT ON open_table TO r");
+    SqlSession reader;
+    CHECK(f.db.authenticate("reader", "ReaderPass-2026!", reader).ok());
+    CHECK(f.db.execute_sql(reader, "SELECT id FROM pay open_table", result).ok());
+    CHECK(!f.db.execute_sql(reader, "SELECT (SELECT open_table.salary FROM open_table b) FROM pay open_table", result).ok());
+    CHECK(f.db.execute_sql(reader, "SELECT (SELECT b.salary FROM open_table b) FROM pay open_table", result).ok());
+}
+
 void unique_index(Fixture &f) {
     SqlSession other;
     CHECK(f.db.authenticate("operator", "OperatorPass-2026!", other).ok());
@@ -599,6 +643,7 @@ int main(int argc, char **argv) {
                                  {"index_reads", index_reads},
                                  {"schemas", schemas},
                                  {"unique_index", unique_index},
+                                 {"correlated_aliases", correlated_aliases},
                                  {"region_totals", region_totals},
                                  {"version", version}});
 }

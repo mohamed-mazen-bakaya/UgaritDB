@@ -2268,12 +2268,19 @@ Status execute_select_single(QueryContext &qctx,
         joined_rows.emplace_back();
     } else {
         const auto before_from = statement_limits.memory;
+        // An alias of a query around this one hides the name of a table with another alias.
+        const auto visible_name = [&](const TableSource &source) {
+            for (const auto *scope = outer; scope != nullptr && source.alias != source.table_name; scope = scope->outer) {
+                if (scope->cols && is_source_alias(*scope->cols, source.table_name)) return std::string{};
+            }
+            return source.table_name;
+        };
         TableSource left;
         status = load_table_source(local_ctx, select.table, select.table_alias, select.from_subquery, outer, depth, left, select);
         if (!status.ok()) return status;
         for (std::size_t ci = 0; ci < left.schema.columns.size(); ++ci) {
             sql::ColumnExtDef ext = ci < left.col_exts.size() ? left.col_exts[ci] : sql::ColumnExtDef{};
-            combined_cols.push_back({left.alias, left.table_name, left.schema.columns[ci], std::move(ext)});
+            combined_cols.push_back({left.alias, visible_name(left), left.schema.columns[ci], std::move(ext)});
         }
         joined_rows = std::move(left.rows);
 
@@ -2299,7 +2306,7 @@ Status execute_select_single(QueryContext &qctx,
             };
             for (std::size_t ci = 0; ci < right.schema.columns.size(); ++ci) {
                 sql::ColumnExtDef ext = ci < right.col_exts.size() ? right.col_exts[ci] : sql::ColumnExtDef{};
-                combined_cols.push_back({right.alias, right.table_name, right.schema.columns[ci], std::move(ext)});
+                combined_cols.push_back({right.alias, visible_name(right), right.schema.columns[ci], std::move(ext)});
             }
 
             std::vector<std::vector<Value>> next_rows;
