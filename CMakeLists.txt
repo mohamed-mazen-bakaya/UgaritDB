@@ -113,6 +113,8 @@ add_library(ugarit_dbms STATIC
     src/cpp/column_store.cpp
     src/cpp/column_blocks.cpp
     src/cpp/batch.cpp
+    src/cpp/json.cpp
+    src/cpp/rest.cpp
     src/cpp/row_set.cpp
     src/cpp/sql_security.cpp
     src/cpp/table_reclamation.cpp
@@ -316,6 +318,12 @@ if(UGARIT_BUILD_TESTS)
     if(UGARIT_EDITION STREQUAL "Lite")
         set_tests_properties(audit_server_pool PROPERTIES ENVIRONMENT "UGARIT_LITE=1")
     endif()
+    foreach(_case IN ITEMS requests sessions hostile)
+        add_test(NAME audit_rest_${_case}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_rest.py ${_case}
+                    $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
+        set_tests_properties(audit_rest_${_case} PROPERTIES TIMEOUT 300 RUN_SERIAL ON)
+    endforeach()
     foreach(_case IN ITEMS quick_replies idle_connections statement_limits memory create_users edition_limit_${UGARIT_EDITION})
         add_test(NAME audit_server_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
@@ -480,6 +488,11 @@ if(UGARIT_BUILD_TESTS)
         foreach(_case IN LISTS audit_${_test}_cases)
             add_test(NAME audit_${_test}_${_case} COMMAND audit_${_test}_test ${_case})
             set_tests_properties(audit_${_test}_${_case} PROPERTIES TIMEOUT 300)
+            if(_test STREQUAL "access")
+                # The same rules for the REST interface
+                add_test(NAME audit_rest_access_${_case} COMMAND audit_access_test ${_case})
+                set_tests_properties(audit_rest_access_${_case} PROPERTIES TIMEOUT 300 ENVIRONMENT "UGARIT_TEST_REST=1")
+            endif()
         endforeach()
     endforeach()
 endif()

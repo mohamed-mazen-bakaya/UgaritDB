@@ -6,6 +6,7 @@
 #include "recursion_guard.hpp"
 #include "batch.hpp"
 #include "exact_sum.hpp"
+#include "json.hpp"
 #include "parallel.hpp"
 #include "row_set.hpp"
 #include "sql_access.hpp"
@@ -267,44 +268,6 @@ std::string to_sql_string(const Value &v) {
     }
     if (const auto *b = std::get_if<bool>(&v)) return *b ? "true" : "false";
     return "";
-}
-
-void append_utf8(std::string &out, std::uint32_t code) {
-    const auto tail = [&](std::uint32_t shift) { out.push_back(static_cast<char>(0x80U | ((code >> shift) & 0x3FU))); };
-    if (code < 0x80U) {
-        out.push_back(static_cast<char>(code));
-    } else if (code < 0x800U) {
-        out.push_back(static_cast<char>(0xC0U | (code >> 6U)));
-        tail(0U);
-    } else if (code < 0x10000U) {
-        out.push_back(static_cast<char>(0xE0U | (code >> 12U)));
-        tail(6U);
-        tail(0U);
-    } else {
-        out.push_back(static_cast<char>(0xF0U | (code >> 18U)));
-        tail(12U);
-        tail(6U);
-        tail(0U);
-    }
-}
-
-std::string json_quote(std::string_view text) {
-    constexpr std::string_view digits = "0123456789abcdef";
-    std::string out = "\"";
-    for (const char c : text) {
-        const auto byte = static_cast<unsigned char>(c);
-        if (c == '"' || c == '\\') {
-            out += '\\';
-            out += c;
-        } else if (byte < 0x20U) {
-            out += "\\u00";
-            out += digits[byte >> 4U];
-            out += digits[byte & 15U];
-        } else {
-            out += c;
-        }
-    }
-    return out + '"';
 }
 
 Status to_double(const Value &v, double &out) {
@@ -1026,175 +989,35 @@ Status eval_builtin_scalar(QueryContext &qctx,
         if (args.empty()) return error(UGARIT_ERR_INVALID_ARG, fn + " requires at least 1 argument");
         if (is_null_val(args[0])) { out = (fn == "json_valid") ? Value(false) : Value(std::monostate{}); return Status::Ok(); }
         const std::string jstr = to_sql_string(args[0]);
-        struct JsonNode {
-            enum Kind { Null, Bool, Int, Double, String, Array, Object } kind = Null;
-            bool bval = false;
-            std::int64_t ival = 0;
-            double dval = 0.0;
-            std::string sval;
-            std::vector<JsonNode> arr;
-            std::vector<std::pair<std::string, std::shared_ptr<JsonNode>>> obj;
-        };
-        auto parse_json = [](std::string_view src, JsonNode &root) -> bool {
-            std::size_t pos = 0;
-            auto skip_ws = [&]() {
-                while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\n' || src[pos] == '\r')) ++pos;
-            };
-            auto parse_hex4 = [&](std::uint32_t &value) -> bool {
-                if (src.size() - pos < 4U) return false;
-                const auto rc = std::from_chars(src.data() + pos, src.data() + pos + 4, value, 16);
-                pos += 4;
-                return rc.ec == std::errc{} && rc.ptr == src.data() + pos;
-            };
-            auto parse_str = [&](std::string &out_s) -> bool {
-                if (pos >= src.size() || src[pos] != '"') return false;
-                ++pos;
-                out_s.clear();
-                while (pos < src.size()) {
-                    char c = src[pos++];
-                    if (c == '"') return true;
-                    if (c == '\\') {
-                        if (pos >= src.size()) return false;
-                        char esc = src[pos++];
-                        if (esc == '"' || esc == '\\' || esc == '/') out_s.push_back(esc);
-                        else if (esc == 'n') out_s.push_back('\n');
-                        else if (esc == 'r') out_s.push_back('\r');
-                        else if (esc == 't') out_s.push_back('\t');
-                        else if (esc == 'b') out_s.push_back('\b');
-                        else if (esc == 'f') out_s.push_back('\f');
-                        else if (esc == 'u') {
-                            std::uint32_t code = 0;
-                            if (!parse_hex4(code)) return false;
-                            if (code >= 0xD800U && code < 0xDC00U && src.substr(pos, 2) == "\\u") {
-                                const auto after_first = pos;
-                                pos += 2;
-                                std::uint32_t low = 0;
-                                if (!parse_hex4(low)) return false;
-                                if (low >= 0xDC00U && low < 0xE000U) code = 0x10000U + ((code - 0xD800U) << 10U) + (low - 0xDC00U);
-                                else pos = after_first;
-                            }
-                            // Half a pair stands for no character.
-                            if (code >= 0xD800U && code < 0xE000U) code = 0xFFFDU;
-                            append_utf8(out_s, code);
-                        } else return false;
-                    } else if (static_cast<unsigned char>(c) < 0x20U) {
-                        return false;
-                    } else {
-                        out_s.push_back(c);
-                    }
-                }
-                return false;
-            };
-            std::function<bool(JsonNode &, int)> parse_val = [&](JsonNode &node, int depth) -> bool {
-                if (depth > 64) return false;
-                skip_ws();
-                if (pos >= src.size()) return false;
-                char c = src[pos];
-                if (c == 'n' && src.substr(pos, 4) == "null") { pos += 4; node.kind = JsonNode::Null; return true; }
-                if (c == 't' && src.substr(pos, 4) == "true") { pos += 4; node.kind = JsonNode::Bool; node.bval = true; return true; }
-                if (c == 'f' && src.substr(pos, 5) == "false") { pos += 5; node.kind = JsonNode::Bool; node.bval = false; return true; }
-                if (c == '"') { node.kind = JsonNode::String; return parse_str(node.sval); }
-                if (c == '[') {
-                    ++pos;
-                    node.kind = JsonNode::Array;
-                    skip_ws();
-                    if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
-                    while (true) {
-                        JsonNode el;
-                        if (!parse_val(el, depth + 1)) return false;
-                        node.arr.push_back(std::move(el));
-                        skip_ws();
-                        if (pos >= src.size()) return false;
-                        if (src[pos] == ']') { ++pos; return true; }
-                        if (src[pos] != ',') return false;
-                        ++pos;
-                    }
-                }
-                if (c == '{') {
-                    ++pos;
-                    node.kind = JsonNode::Object;
-                    skip_ws();
-                    if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
-                    while (true) {
-                        skip_ws();
-                        std::string k;
-                        if (!parse_str(k)) return false;
-                        skip_ws();
-                        if (pos >= src.size() || src[pos] != ':') return false;
-                        ++pos;
-                        auto v = std::make_shared<JsonNode>();
-                        if (!parse_val(*v, depth + 1)) return false;
-                        node.obj.emplace_back(std::move(k), std::move(v));
-                        skip_ws();
-                        if (pos >= src.size()) return false;
-                        if (src[pos] == '}') { ++pos; return true; }
-                        if (src[pos] != ',') return false;
-                        ++pos;
-                    }
-                }
-                if (c == '-' || (c >= '0' && c <= '9')) {
-                    const std::size_t nstart = pos;
-                    if (src[pos] == '-') ++pos;
-                    if (pos >= src.size() || !std::isdigit(static_cast<unsigned char>(src[pos]))) return false;
-                    if (src[pos] == '0' && pos + 1U < src.size() && std::isdigit(static_cast<unsigned char>(src[pos + 1U]))) return false;
-                    while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
-                    bool is_float = false;
-                    if (pos < src.size() && src[pos] == '.') {
-                        is_float = true; ++pos;
-                        if (pos >= src.size() || !std::isdigit(static_cast<unsigned char>(src[pos]))) return false;
-                        while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
-                    }
-                    if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E')) {
-                        is_float = true; ++pos;
-                        if (pos < src.size() && (src[pos] == '+' || src[pos] == '-')) ++pos;
-                        if (pos >= src.size() || !std::isdigit(static_cast<unsigned char>(src[pos]))) return false;
-                        while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
-                    }
-                    std::string num_s(src.substr(nstart, pos - nstart));
-                    if (is_float) {
-                        node.kind = JsonNode::Double;
-                        auto rc = std::from_chars(num_s.data(), num_s.data() + num_s.size(), node.dval);
-                        return rc.ec == std::errc{};
-                    }
-                    node.kind = JsonNode::Int;
-                    if (std::from_chars(num_s.data(), num_s.data() + num_s.size(), node.ival).ec == std::errc{}) return true;
-                    // Valid JSON, but too large for BIGINT.
-                    node.kind = JsonNode::Double;
-                    return std::from_chars(num_s.data(), num_s.data() + num_s.size(), node.dval).ec == std::errc{};
-                }
-                return false;
-            };
-            if (!parse_val(root, 0)) return false;
-            skip_ws();
-            return pos == src.size();
-        };
+        using JsonNode = json::Node;
+        using Kind = JsonNode::Kind;
         JsonNode root;
-        const bool ok_json = parse_json(jstr, root);
+        const bool ok_json = json::parse(jstr, root);
         if (fn == "json_valid") { out = ok_json; return Status::Ok(); }
         if (!ok_json) return error(UGARIT_ERR_INVALID_ARG, "Invalid JSON document");
         if (fn == "json_type") {
             switch (root.kind) {
-            case JsonNode::Null: out = std::string("null"); break;
-            case JsonNode::Bool: out = std::string("boolean"); break;
-            case JsonNode::Int:
-            case JsonNode::Double: out = std::string("number"); break;
-            case JsonNode::String: out = std::string("string"); break;
-            case JsonNode::Array: out = std::string("array"); break;
-            case JsonNode::Object: out = std::string("object"); break;
+            case Kind::Null: out = std::string("null"); break;
+            case Kind::Bool: out = std::string("boolean"); break;
+            case Kind::Int:
+            case Kind::Double: out = std::string("number"); break;
+            case Kind::String: out = std::string("string"); break;
+            case Kind::Array: out = std::string("array"); break;
+            case Kind::Object: out = std::string("object"); break;
             }
             return Status::Ok();
         }
         if (fn == "json_array_length") {
-            if (root.kind != JsonNode::Array) { out = std::monostate{}; return Status::Ok(); }
+            if (root.kind != Kind::Array) { out = std::monostate{}; return Status::Ok(); }
             out = static_cast<std::int64_t>(root.arr.size());
             return Status::Ok();
         }
         if (fn == "json_keys") {
-            if (root.kind != JsonNode::Object) { out = std::monostate{}; return Status::Ok(); }
+            if (root.kind != Kind::Object) { out = std::monostate{}; return Status::Ok(); }
             std::string ks = "[";
             for (std::size_t i = 0; i < root.obj.size(); ++i) {
                 if (i > 0) ks += ",";
-                ks += json_quote(root.obj[i].first);
+                ks += json::quote(root.obj[i].first);
             }
             ks += "]";
             out = std::move(ks);
@@ -1212,7 +1035,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
                 const std::size_t ks = pp;
                 while (pp < path.size() && path[pp] != '.' && path[pp] != '[') ++pp;
                 std::string key = path.substr(ks, pp - ks);
-                if (cur->kind != JsonNode::Object) { cur = nullptr; break; }
+                if (cur->kind != Kind::Object) { cur = nullptr; break; }
                 const JsonNode *next_n = nullptr;
                 for (const auto &kv : cur->obj) {
                     if (kv.first == key) { next_n = kv.second.get(); break; }
@@ -1227,18 +1050,18 @@ Status eval_builtin_scalar(QueryContext &qctx,
                 auto rc = std::from_chars(path.data() + is, path.data() + pp, idx);
                 if (rc.ec != std::errc{}) return error(UGARIT_ERR_INVALID_ARG, "Invalid JSON array index");
                 ++pp;
-                if (cur->kind != JsonNode::Array || idx >= cur->arr.size()) { cur = nullptr; break; }
+                if (cur->kind != Kind::Array || idx >= cur->arr.size()) { cur = nullptr; break; }
                 cur = &cur->arr[idx];
             } else {
                 return error(UGARIT_ERR_INVALID_ARG, "Invalid JSON path syntax");
             }
         }
-        if (!cur || cur->kind == JsonNode::Null) out = std::monostate{};
-        else if (cur->kind == JsonNode::Bool) out = cur->bval;
-        else if (cur->kind == JsonNode::Int) out = cur->ival;
-        else if (cur->kind == JsonNode::Double) out = cur->dval;
-        else if (cur->kind == JsonNode::String) out = cur->sval;
-        else out = std::string(cur->kind == JsonNode::Array ? "[array]" : "{object}");
+        if (!cur || cur->kind == Kind::Null) out = std::monostate{};
+        else if (cur->kind == Kind::Bool) out = cur->bval;
+        else if (cur->kind == Kind::Int) out = cur->ival;
+        else if (cur->kind == Kind::Double) out = cur->dval;
+        else if (cur->kind == Kind::String) out = cur->sval;
+        else out = std::string(cur->kind == Kind::Array ? "[array]" : "{object}");
         return Status::Ok();
     }
     handled = false;

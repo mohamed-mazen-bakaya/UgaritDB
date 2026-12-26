@@ -1,6 +1,7 @@
 // Regression tests for the audit findings on access control, the audit log and
 // transactions.
 #include "audit_fixture.hpp"
+#include "rest_user.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -13,6 +14,8 @@ using Rows = std::vector<std::vector<sql::Value>>;
 struct User {
     Fixture &f;
     SqlSession session;
+    // With UGARIT_TEST_REST all statements of the user pass through the REST interface.
+    std::optional<rest_test::RestUser> rest;
 
     User(Fixture &fixture, const std::string &name) : f(fixture) {
         sql::QueryResult result;
@@ -22,10 +25,15 @@ struct User {
         login(name);
     }
 
-    void login(const std::string &name) { CHECK(f.db.authenticate(name, "UserPass-2026!", session).ok()); }
+    void login(const std::string &name) {
+        CHECK(f.db.authenticate(name, "UserPass-2026!", session).ok());
+        if (std::getenv("UGARIT_TEST_REST") == nullptr) return;
+        rest.emplace(f.db);
+        CHECK(rest->login(name, "UserPass-2026!"));
+    }
 
     fw::Status run(const std::string &statement, sql::QueryResult &result) {
-        return f.db.execute_sql(session, statement, result);
+        return rest ? rest->run(statement, result) : f.db.execute_sql(session, statement, result);
     }
     Rows ok(const std::string &statement) {
         sql::QueryResult result;

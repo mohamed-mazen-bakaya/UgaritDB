@@ -431,6 +431,27 @@ transaction, needs no thread, so 1,000 open clients work with eight workers. `ma
 clients. The Enterprise edition allows up to 1024 and Lite 16, which is also the default. Sixteen more can log in or wait (`queue`).
 With `shared_sessions = 8` all clients together have at most eight transactions open: a client keeps a session until its
 transaction ends, and the statements of the others wait for up to 30 seconds. Settings such as `SET lock_timeout` stay with their client.
+
+### REST interface
+
+`rest_port = 8443` in the configuration of the server, or `--rest-port 8443`, adds HTTPS with JSON for programs without a
+driver. It is off by default, listens at the same address with the same certificate, and has the same users, rights,
+row policies, masks and limits as the drivers. `GET /v1/openapi.json` describes it in OpenAPI 3.1.
+
+```sh
+curl --cacert ca.crt -u ann https://db.example:8443/v1/query \
+  -H 'Content-Type: application/json' \
+  -d '{"sql": "SELECT name FROM staff WHERE id = $1", "parameters": [7]}'
+```
+
+The answer is `{"columns": [...], "rows": [["Ann"]], "affected_rows": 0}`. BIGINT values are whole JSON numbers, which some
+languages round above 2^53. DECIMAL and dates are text, and a BLOB is base64. Values in `parameters` are never read as SQL.
+Each request with a password checks it again, which takes a moment on purpose. For more than a few statements, `POST /v1/session`
+with the password returns a token for `Authorization: Bearer`. A session keeps its transaction and settings between requests,
+runs one statement at a time and ends with `DELETE /v1/session`, or after 300 seconds without a request, which rolls back an open transaction.
+
+### Limits of the server
+
 Default deadlines are 10 seconds for the TLS
 handshake, 15 seconds for the whole authentication exchange, 30 seconds for a
 partial frame or write, and 300 seconds between queries. An operator can also

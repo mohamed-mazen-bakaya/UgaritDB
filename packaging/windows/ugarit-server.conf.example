@@ -28,6 +28,9 @@ queue = 16
 # transaction ends, and the statements of the others wait for up to 30 seconds.
 shared_sessions = 0
 
+# Port of the REST interface, HTTPS with JSON (0 = off). GET /v1/openapi.json describes it.
+rest_port = 0
+
 # Longest run (seconds) and most memory (MiB) of one statement, 0 = no limit
 statement_timeout_seconds = 300
 statement_memory_mb = 1024

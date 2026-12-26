@@ -84,6 +84,7 @@ struct ServerOptions {
     bool windows_service = false;
     std::uint32_t port = 0;
     std::uint32_t workers = 8;
+    std::uint32_t rest_port = 0;   // 0 = no REST interface
     std::uint32_t max_clients = 0; // 0 = as many as the edition allows
     std::uint32_t shared_sessions = 0;
     std::uint32_t queue_cap = 16;
@@ -237,6 +238,11 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         } else if (key == "workers") {
             if (!parse_u32(val, opts.workers)) {
                 std::cerr << "ERROR: invalid workers in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "rest_port") {
+            if (!parse_u32(val, opts.rest_port) || opts.rest_port > UINT16_MAX) {
+                std::cerr << "ERROR: invalid rest_port in config line " << line_no << '\n';
                 return false;
             }
         } else if (key == "max_clients") {
@@ -425,6 +431,7 @@ int usage() {
         << "  --port <n>                      TCP port (default: 0 = ephemeral)\n"
         << "  --client-ca <pem>               Optional CA for client certificates\n"
         << "  --client-cert-mode none|optional|required\n"
+        << "  --rest-port <port>              Port of the REST interface, HTTPS with JSON (default: 0, off)\n"
         << "  --workers <n>                   Threads that run statements (default: 8)\n"
         << "  --max-clients <n>               Most logged-in clients (default: as many as the edition allows)\n"
         << "  --shared-sessions <n>           Sessions that clients share for each transaction (default: 0, one for each client)\n"
@@ -544,6 +551,21 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
         return 1;
     }
 
+    TlsServer rest_server;
+    if (opts.rest_port != 0U) {
+        auto rest_cfg = srv_cfg;
+        rest_cfg.port = static_cast<std::uint16_t>(opts.rest_port);
+        rest_cfg.shared_sessions = 0U;
+        rest_cfg.rest = true;
+        st = rest_server.start(db, admin_session, rest_cfg, opts.listen_addr);
+        if (!st.ok()) {
+            std::cerr << "SERVER ERROR of the REST interface code=" << st.code << " message=" << st.message << '\n';
+            server.stop();
+            (void)db.close();
+            return 1;
+        }
+    }
+
     if (on_ready) {
         on_ready(server.port());
     }
@@ -593,6 +615,7 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
         }
     }
 
+    rest_server.stop();
     server.stop();
     st = db.close();
     if (!st.ok()) {
@@ -683,6 +706,9 @@ int main(int argc, char **argv) {
         else if (arg == "--port") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, opts.port) || opts.port > UINT16_MAX) return usage();
+        } else if (arg == "--rest-port") {
+            std::string tmp;
+            if (!need_val(tmp) || !parse_u32(tmp, opts.rest_port) || opts.rest_port > UINT16_MAX) return usage();
         } else if (arg == "--max-clients") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, opts.max_clients)) return usage();

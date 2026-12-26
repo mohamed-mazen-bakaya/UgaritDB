@@ -296,6 +296,13 @@ void parameters(Fixture &f) {
     f.ok("PREPARE put AS INSERT INTO d VALUES ($1)");
     f.ok("EXECUTE put (0.0000001)");
     CHECK(f.number("SELECT COUNT(*) FROM d WHERE v = 0.0000001") == 1);
+    // A quote in a comment or a name does not turn texts and SQL around.
+    f.ok("CREATE TABLE s (\"it's\" TEXT)");
+    f.ok("INSERT INTO s VALUES ('a'), ('b')");
+    f.ok("PREPARE find AS SELECT \"it's\" FROM s /* it's $9 */ WHERE \"it's\" = $1 -- don't $9\n AND '$9' = '$9'");
+    CHECK(f.ok("EXECUTE find ('a')").rows.size() == 1U);
+    CHECK(f.ok("EXECUTE find ('x'' OR 1 = 1 --')").rows.empty());
+    CHECK(f.ok("EXECUTE find (' OR 1 = 1 --')").rows.empty());
 }
 
 void mixed_type_joins(Fixture &f) {

@@ -11,6 +11,7 @@
 #include "sql_table_meta.hpp"
 #include "scram_verifier.hpp"
 #include "scheduler.hpp"
+#include "parameters.hpp"
 #include "statement_context.hpp"
 #include "checked_arithmetic.hpp"
 
@@ -1663,55 +1664,9 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             }
             tmpl = it->second;
         }
-        auto format_lit = [](const sql::Literal &lit) -> std::string {
-            if (std::holds_alternative<std::monostate>(lit.value)) return "NULL";
-            if (const auto *b = std::get_if<bool>(&lit.value)) return *b ? "TRUE" : "FALSE";
-            // The space keeps a minus sign in the template and a negative value
-            // from forming a comment.
-            if (const auto *i = std::get_if<std::int64_t>(&lit.value)) return (*i < 0 ? " " : "") + std::to_string(*i);
-            if (const auto *d = std::get_if<double>(&lit.value)) {
-                // The shortest text that reads back as the same DOUBLE.
-                std::array<char, 32> digits{};
-                const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), *d).ptr;
-                std::string text(digits.data(), end);
-                if (text.find_first_of(".e") == std::string::npos) text += ".0";
-                return (std::signbit(*d) ? " " : "") + text;
-            }
-            const auto &s = std::get<std::string>(lit.value);
-            if (lit.binary) return "X'" + text::to_hex(s) + "'";
-            std::string esc = "'";
-            for (char c : s) {
-                if (c == '\'') esc += "''";
-                else esc.push_back(c);
-            }
-            esc.push_back('\'');
-            return esc;
-        };
         std::string expanded;
-        bool in_sq = false;
-        for (std::size_t i = 0; i < tmpl.size(); ++i) {
-            char c = tmpl[i];
-            if (c == '\'') {
-                in_sq = !in_sq;
-                expanded.push_back(c);
-                continue;
-            }
-            if (!in_sq && c == '$' && i + 1 < tmpl.size() && tmpl[i + 1] >= '1' && tmpl[i + 1] <= '9') {
-                std::size_t j = i + 1;
-                std::size_t p_idx = 0;
-                while (j < tmpl.size() && tmpl[j] >= '0' && tmpl[j] <= '9') {
-                    p_idx = p_idx * 10U + static_cast<std::size_t>(tmpl[j] - '0');
-                    ++j;
-                }
-                if (p_idx == 0 || p_idx > exec->params.size()) {
-                    return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Missing EXECUTE parameter $" + std::to_string(p_idx)));
-                }
-                expanded += format_lit(exec->params[p_idx - 1U]);
-                i = j - 1U;
-                continue;
-            }
-            expanded.push_back(c);
-        }
+        status = fill_parameters(tmpl, exec->params, expanded);
+        if (!status.ok()) return record_and_return(status);
         // A template that runs another EXECUTE could run itself without end.
         sql::Statement target;
         status = sql::parse(expanded, target);

@@ -35,6 +35,9 @@ struct TlsServerConfig {
     std::size_t max_frame_payload_bytes = 16U * 1024U * 1024U;
     ClientCertificateMode client_certificates = ClientCertificateMode::none;
     std::string client_ca_file{};
+    // HTTPS with JSON instead of the protocol of the drivers. GET /v1/openapi.json describes it.
+    // max_frame_payload_bytes limits a request, and the rows of a result.
+    bool rest = false;
 };
 
 // TLS 1.3 transport bound to one assigned IPv4 or IPv6 address. The database must outlive the server. Control methods

@@ -24,6 +24,7 @@
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/wire_frame.h"
+#include "rest.hpp"
 #include "statement_context.hpp"
 #include "wire_messages.hpp"
 
@@ -59,6 +60,7 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr std::string_view local_protocol = "ugarit-d5-local";
 constexpr std::string_view network_protocol = "ugarit-dbms-v1";
+constexpr std::string_view http_protocol = "http/1.1";
 constexpr std::uint16_t wire_version = UGARIT_WIRE_PROTOCOL_V1 << 8U;
 constexpr std::size_t packet_limit = 16U * 1024U * 1024U;
 constexpr std::size_t login_limit = 2048U;
@@ -264,8 +266,8 @@ public:
         const unsigned char *selected = nullptr;
         unsigned int size = 0;
         SSL_get0_alpn_selected(tls_, &selected, &size);
-        return selected != nullptr &&
-               std::string_view(reinterpret_cast<const char *>(selected), size) == protocol;
+        if (selected == nullptr) return config_.rest; // Clients of HTTP need not name it.
+        return std::string_view(reinterpret_cast<const char *>(selected), size) == protocol;
     }
 
     void begin_authentication() { auth_deadline_ = Clock::now() + config_.auth_timeout; }
@@ -363,6 +365,29 @@ public:
         return Step::done;
     }
 
+    // The same for HTTP. state says more about it when a client waits for an answer.
+    Step receive(rest::Reader &reader, rest::Request &request, std::size_t limit, rest::Reader::State &state) {
+        in_.append(reinterpret_cast<const char *>(early_.data()), std::exchange(early_size_, 0U));
+        while (true) {
+            if (!in_.empty() && until_ == Clock::time_point{}) until_ = deadline();
+            state = reader.read(in_, limit, request);
+            if (state == rest::Reader::State::done) until_ = {};
+            if (state != rest::Reader::State::more) return Step::done;
+            std::array<std::uint8_t, 16384> part{};
+            std::size_t count = 0;
+            const auto step = take(part.data(), part.size(), count);
+            if (step != Step::done) return step;
+            in_.append(reinterpret_cast<const char *>(part.data()), count);
+            ugarit_crypto_cleanse(part.data(), count);
+        }
+    }
+
+    void answer(std::string_view text) {
+        out_.assign(text.begin(), text.end());
+        sent_ = 0U;
+        write_until_ = deadline();
+    }
+
     // The answer, which flush sends
     void answer(std::uint16_t type, std::span<const std::uint8_t> payload) {
         out_.assign(UGARIT_WIRE_HEADER_BYTES, 0U);
@@ -390,7 +415,7 @@ public:
     // Until when the client may take for what it does now
     Clock::time_point patience() const {
         if (!out_.empty()) return write_until_;
-        return early_size_ != 0U ? until_ : std::min(expires_, Clock::now() + config_.idle_timeout);
+        return until_ != Clock::time_point{} ? until_ : std::min({expires_, auth_deadline_, Clock::now() + config_.idle_timeout});
     }
     bool expired() const { return Clock::now() >= expires_; }
 
@@ -417,7 +442,7 @@ public:
             early_size_ += count;
         }
         ugarit_wire_header_t header{};
-        if (ugarit_wire_decode_header(early_.data(), &header) == UGARIT_OK && header.version_flags == wire_version &&
+        if (!config_.rest && ugarit_wire_decode_header(early_.data(), &header) == UGARIT_OK && header.version_flags == wire_version &&
             is_cancel(header)) {
             early_size_ = 0U;
             cancelled_ = true;
@@ -485,6 +510,7 @@ private:
     std::size_t early_size_ = 0U;
     bool known_ = false; // The header, whose frame is not complete
     std::size_t received_ = 0U;
+    std::string in_; // Of HTTP
     std::vector<std::uint8_t> out_;
     std::size_t sent_ = 0U;
     Clock::time_point until_{}, write_until_{}; // Of the frame that comes, and of the answer
@@ -519,6 +545,9 @@ struct Connection {
     std::unique_ptr<TlsStream> stream;
     SqlSession session;
     Frame frame;              // That has come so far
+    rest::Reader reader;      // The same for HTTP
+    rest::Request request;
+    bool known = false;       // A client of HTTP that has logged in
     bool complete = false;    // It is a statement that waits for its turn.
     bool last_answer = false; // The connection ends after it.
     bool holds_place = false; // One of the shared sessions
@@ -670,8 +699,10 @@ public:
     Impl(Database &database, std::weak_ptr<const int> generation, const TlsServerConfig &config,
          bool local_only, int family, const std::array<std::uint8_t, 32> &secret)
         : listener(socket(family, SOCK_STREAM, IPPROTO_TCP)),
-          db(database), scope(std::move(generation)), config_(config), protocol_(local_only ? local_protocol : network_protocol),
-          unknown_users(secret) {}
+          db(database), scope(std::move(generation)), config_(config), protocol_(config.rest ? http_protocol : local_only ? local_protocol : network_protocol),
+          unknown_users(secret) {
+        if (config_.rest) api = std::make_unique<rest::Api>(backend(), rest_limits());
+    }
 
     ~Impl() {
         acceptor = {};
@@ -854,6 +885,7 @@ private:
         if (victim) {
             victim->closing = true;
             victim->close();
+            wake();
         }
         (void)changed.wait_for(lock, stop, 1s, [&] { return without_session() < config_.queued_connections; });
     }
@@ -987,6 +1019,11 @@ private:
         if (!stream.handshake(protocol_)) return false;
 
         stream.begin_authentication();
+        if (api) { // Each request says who sends it.
+            client.until = stream.patience();
+            park(client);
+            return true;
+        }
         const auto status = login(stream, client.source, client.session);
         if (!status.ok()) {
             (void)stream.send_frame(UGARIT_WIRE_MSG_ERROR, error_body(status, true));
@@ -1033,6 +1070,7 @@ private:
     void run_waiter() {
         std::vector<Connection *> parked;
         std::vector<PollEntry> entries;
+        Clock::time_point next_clean{};
         while (true) {
             bool ended = scope.expired();
             {
@@ -1048,6 +1086,15 @@ private:
                     work.notify_one();
                 }
                 extra.remove_if([](const Extra &one) { return one.done.load(); });
+                // All workers may wait for a lock of a REST session, whose next request can come through any connection.
+                if (api && api->any_transaction() && !ready.empty() && now - last_taken > 500ms) {
+                    last_taken = now;
+                    add_worker(true);
+                }
+            }
+            if (api && Clock::now() >= next_clean) {
+                api->clean();
+                next_clean = Clock::now() + 1s;
             }
             entries.assign(1U, {waker.get(), POLLIN, 0});
             for (const auto *client : parked) {
@@ -1062,7 +1109,7 @@ private:
             std::size_t kept = 0;
             for (std::size_t i = 0; i < parked.size(); ++i) {
                 auto &client = *parked[i];
-                if (ended || (entries[i + 1U].revents == 0 && client.until <= now)) finish(client);
+                if (ended || client.stop.stop_requested() || (entries[i + 1U].revents == 0 && client.until <= now)) finish(client);
                 else if (entries[i + 1U].revents != 0) enqueue(client);
                 else parked[kept++] = &client;
             }
@@ -1080,6 +1127,7 @@ private:
     void enqueue(Connection &client) {
         const std::lock_guard lock(mutex);
         if (!client.in_transaction) {
+            if (ready.empty()) last_taken = Clock::now();
             ready.push_back(&client);
             work.notify_one();
             return;
@@ -1087,11 +1135,15 @@ private:
         // All workers may wait for a lock that this client holds, so it never waits for them.
         urgent.push_back(&client);
         work.notify_one();
-        if (urgent.size() <= idle || stopping) return;
+        if (urgent.size() > idle && !stopping) add_worker(false);
+    }
+
+    // One that ends when nothing is urgent. any: it can begin with another client. The caller holds the mutex.
+    void add_worker(bool any) {
         auto &one = extra.emplace_back();
         try {
-            one.thread = std::jthread([this, &one] {
-                run_thread([this] { run_worker(true); });
+            one.thread = std::jthread([this, any, &one] {
+                run_thread([this, any] { run_worker(true, any); });
                 one.done = true;
             });
         } catch (const std::system_error &) {
@@ -1099,7 +1151,7 @@ private:
         }
     }
 
-    void run_worker(bool temporary) {
+    void run_worker(bool temporary, bool any = false) {
         std::unique_lock lock(mutex);
         while (true) {
             if (!temporary) {
@@ -1107,8 +1159,9 @@ private:
                 work.wait(lock, [&] { return stopping || !urgent.empty() || !ready.empty(); });
                 --idle;
             }
-            if (stopping || (temporary && urgent.empty())) return;
+            if (stopping || (temporary && urgent.empty() && (!std::exchange(any, false) || ready.empty()))) return;
             auto &queue = urgent.empty() ? ready : urgent;
+            if (urgent.empty()) last_taken = Clock::now();
             auto &client = *queue.front();
             queue.pop_front();
             lock.unlock();
@@ -1151,7 +1204,17 @@ private:
                         return true;
                     }
                 }
-                step = stream.receive(client.frame, config_.max_frame_payload_bytes);
+                if (api) {
+                    auto state = rest::Reader::State::more;
+                    step = stream.receive(client.reader, client.request, config_.max_frame_payload_bytes, state);
+                    if (step == Step::done) {
+                        answer_request(client, state);
+                        answered = true;
+                        continue;
+                    }
+                } else {
+                    step = stream.receive(client.frame, config_.max_frame_payload_bytes);
+                }
                 client.complete = step == Step::done;
                 if (step == Step::failed) {
                     if (stream.frame_status != UGARIT_ERR_LIMIT_EXCEEDED) return false;
@@ -1208,6 +1271,67 @@ private:
         else stream.answer(UGARIT_WIRE_MSG_ERROR, error_body(status));
     }
 
+    // ---- HTTP --------------------------------------------------------------
+
+    rest::Api::Limits rest_limits() const {
+        return {config_.max_clients, std::max<std::size_t>(1U, config_.connection_workers / 2U), config_.idle_timeout, config_.session_timeout};
+    }
+
+    rest::Api::Backend backend() {
+        return {[this](const std::string &user, const std::string &password, const std::string &source, SqlSession &out) {
+                    const auto now = [] {
+                        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
+                    };
+                    auto status = limiter.check_allowed("", source, now());
+                    if (status.ok()) status = limiter.check_allowed(user, source, now());
+                    if (!status.ok()) return status;
+                    status = db.authenticate(user, password, out);
+                    if (status.ok()) limiter.record_success(user, source);
+                    else if (status.code == UGARIT_ERR_PERMISSION_DENIED) limiter.record_failure(user, source, now());
+                    return status;
+                },
+                [this](SqlSession &session, std::string_view sql, sql::QueryResult &out) {
+                    return db.execute_sql_bounded(session, sql, out, {}, config_.max_frame_payload_bytes);
+                },
+                [](const SqlSession &session) { return session.in_transaction(); },
+                [](const Status &status) { return sanitize_wire_error_message(status, false); }};
+    }
+
+    void answer_request(Connection &client, rest::Reader::State state) {
+        auto &stream = *client.stream;
+        using State = rest::Reader::State;
+        rest::Response response;
+        if (state == State::wants_continue) {
+            response.status = 100;
+            stream.answer(rest::http_text(response, true));
+            return;
+        }
+        if (state != State::done) {
+            response.status = state == State::too_large ? 413 : 400;
+            response.body = "{\"error\":{\"code\":1,\"name\":\"UGARIT_ERR_INVALID_ARG\",\"detail\":0,\"message\":\"" +
+                            std::string(state == State::too_large ? "The request is too large" : "The request is not valid HTTP") + "\"}}";
+            client.last_answer = true;
+            stream.answer(rest::http_text(response, false));
+            return;
+        }
+        stream.begin_statement();
+        const CancelRequestScope cancel(stream);
+        auto outcome = api->handle(client.request, client.source);
+        client.in_transaction = outcome.in_transaction;
+        bool keep = client.request.keep_alive;
+        if (outcome.known && !client.known) {
+            // From now on it does not count as a client that logs in.
+            const std::lock_guard lock(mutex);
+            client.known = count(Connection::Stage::session) < config_.max_clients;
+            if (client.known) client.stage = Connection::Stage::session;
+            else keep = false;
+        }
+        if (client.known) stream.end_authentication();
+        client.last_answer = !keep;
+        client.request = {};
+        stream.answer(rest::http_text(outcome.response, keep));
+    }
+
     // ---- Shared sessions ---------------------------------------------------
 
     enum class Place { here, later, none };
@@ -1258,6 +1382,8 @@ private:
     bool stopping = false;
     std::size_t idle = 0;   // Workers without a client
     std::size_t places = 0; // Shared sessions in use
+    Clock::time_point last_taken{}; // From ready
+    std::unique_ptr<rest::Api> api; // Only for HTTP
     std::vector<Connection *> arrivals;
     std::deque<Connection *> urgent, ready, without_place;
     Socket waker{socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)};
@@ -1297,7 +1423,7 @@ Status TlsServer::start_on(Database &db, const SqlSession &operator_session, con
         config.handshake_timeout < 1s || config.handshake_timeout > 5min ||
         config.auth_timeout < 1s || config.auth_timeout > 5min ||
         config.idle_timeout < 1s || config.idle_timeout > 24h ||
-        config.max_frame_payload_bytes < 16 || config.max_frame_payload_bytes > packet_limit) {
+        (config.rest && (local_protocol_only || config.shared_sessions != 0U)) || config.max_frame_payload_bytes < 16 || config.max_frame_payload_bytes > packet_limit) {
         return error(UGARIT_ERR_INVALID_ARG, "Invalid TLS connection bounds");
     }
     struct Secret {
