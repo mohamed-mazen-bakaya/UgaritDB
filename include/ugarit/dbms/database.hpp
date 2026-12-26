@@ -376,6 +376,7 @@ private:
     framework::Status stage_drop_audit_policy(framework::MvccTransaction &tx, const sql::DropAuditPolicy &pol);
     framework::Status stage_create_partition(framework::MvccTransaction &tx, const sql::CreatePartition &part);
     framework::Status stage_analyze_table(framework::MvccTransaction &tx, const sql::AnalyzeTable &analyze);
+    static framework::Status require_schema(framework::MvccStore &store, framework::MvccTransaction &tx, std::string_view name);
     framework::Status stage_create_schema(framework::MvccTransaction &tx, const sql::CreateSchema &schema, std::string_view owner);
     framework::Status stage_drop_schema(framework::MvccTransaction &tx, const sql::DropSchema &schema);
     framework::Status stage_create_sequence(framework::MvccTransaction &tx, const sql::CreateSequence &seq);

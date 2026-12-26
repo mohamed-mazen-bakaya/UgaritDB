@@ -280,6 +280,28 @@ private:
         return {std::move(token.text), token.offset};
     }
 
+    // A table or view: name, or schema.name. The schema public holds the names without one.
+    Name object_name(bool declared = false) {
+        auto first = declared ? declared_name() : name();
+        if (!accept(Kind::Dot)) return first;
+        return in_schema(std::move(first), declared ? declared_name() : name());
+    }
+
+    static Name in_schema(Name schema, Name object) {
+        if (schema.text == "public") return object;
+        schema.text += "." + object.text;
+        if (schema.text.size() > 128U) throw ParseError{schema.offset, "Schema and name exceed 128 bytes"};
+        return schema;
+    }
+
+    // Columns of schema.name are found under name.
+    std::optional<Name> source_alias(const Name &source) {
+        if (auto alias = optional_alias(true)) return alias;
+        const auto dot = source.text.find('.');
+        if (dot == std::string::npos || source.text.starts_with("information_schema.")) return std::nullopt;
+        return Name{source.text.substr(dot + 1U), source.offset};
+    }
+
     Name declared_name() {
         auto result = name();
         // Existing quoted names retain their stored bytes. Only declarations
@@ -434,6 +456,10 @@ private:
             auto tbl = name();
             expect(Kind::Dot, "'.'");
             auto col = name();
+            if (accept(Kind::Dot)) {
+                tbl = in_schema(std::move(tbl), std::move(col));
+                col = name();
+            }
             expect("is");
             if (current_.kind != Kind::String) expected("a label string");
             return LabelColumn{std::move(tbl), std::move(col), take().text};
@@ -449,7 +475,7 @@ private:
         if (accept("vacuum")) return VacuumStmt{};
         if (accept("analyze")) {
             (void)accept("table");
-            return AnalyzeTable{name()};
+            return AnalyzeTable{object_name()};
         }
         if (accept("prepare")) {
             auto pname = declared_name();
@@ -488,7 +514,7 @@ private:
         if (accept("refresh")) {
             expect("materialized");
             expect("view");
-            return RefreshMaterializedView{name()};
+            return RefreshMaterializedView{object_name()};
         }
         if (accept("copy")) return copy_table();
         if (accept("explain")) {
@@ -501,7 +527,7 @@ private:
         if (accept("update")) return update();
         if (accept("delete")) {
             expect("from");
-            auto table = name();
+            auto table = object_name();
             std::shared_ptr<Expr> where_ex;
             std::optional<Predicate> where_pred;
             if (accept("where")) {
@@ -515,10 +541,10 @@ private:
             if (accept("role")) return DropRole{name()};
             if (accept("procedure")) return DropRoutine{RoutineKind::Procedure, name()};
             if (accept("function")) return DropRoutine{RoutineKind::Function, name()};
-            if (accept("view")) return DropView{name()};
+            if (accept("view")) return DropView{object_name()};
             if (accept("materialized")) {
                 expect("view");
-                auto mvname = name();
+                auto mvname = object_name();
                 const bool drop_views = accept("cascade");
                 if (!drop_views) (void)accept("restrict");
                 return DropMaterializedView{std::move(mvname), drop_views};
@@ -528,13 +554,13 @@ private:
             if (accept("policy")) {
                 auto pname = name();
                 expect("on");
-                return DropPolicy{std::move(pname), name()};
+                return DropPolicy{std::move(pname), object_name()};
             }
             if (accept("masking")) {
                 expect("policy");
                 auto pname = name();
                 expect("on");
-                return DropMaskingPolicy{std::move(pname), name()};
+                return DropMaskingPolicy{std::move(pname), object_name()};
             }
             if (accept("audit")) {
                 expect("policy");
@@ -543,16 +569,16 @@ private:
             if (accept("trigger")) {
                 auto tname = name();
                 std::optional<Name> tbl;
-                if (accept("on")) tbl = name();
+                if (accept("on")) tbl = object_name();
                 return DropTrigger{std::move(tname), std::move(tbl)};
             }
             if (accept("index")) {
                 auto index = name();
                 expect("on");
-                return DropIndex{std::move(index), name()};
+                return DropIndex{std::move(index), object_name()};
             }
             expect("table");
-            auto tname = name();
+            auto tname = object_name();
             bool cascade = false;
             if (accept("cascade")) cascade = true;
             else (void)accept("restrict");
@@ -569,7 +595,7 @@ private:
             if (accept("view")) return create_view(replace);
             if (accept("materialized")) {
                 expect("view");
-                auto mvname = declared_name();
+                auto mvname = object_name(true);
                 expect("as");
                 if (current_.kind == Kind::End) expected("SELECT");
                 const std::size_t qoff = current_.offset;
@@ -619,7 +645,7 @@ private:
                 expect("policy");
                 auto pname = declared_name();
                 std::optional<Name> tbl;
-                if (accept("on")) tbl = name();
+                if (accept("on")) tbl = object_name();
                 return CreateAuditPolicy{std::move(pname), std::move(tbl)};
             }
             if (accept("user")) {
@@ -634,7 +660,7 @@ private:
                 if (unique) expect("index");
                 auto index = declared_name();
                 expect("on");
-                auto table = name();
+                auto table = object_name();
                 expect(Kind::Left, "'('");
                 std::vector<Name> cols;
                 do {
@@ -655,7 +681,7 @@ private:
         }
         if (accept("alter")) {
             if (accept("table")) {
-                auto table = name();
+                auto table = object_name();
                 if (accept("add")) {
                     (void)accept("column");
                     auto col = declared_name();
@@ -742,7 +768,7 @@ private:
         }
         expect("on");
         (void)accept("table");
-        auto table = name();
+        auto table = object_name();
         expect(revoke ? "from" : "to");
         return ChangeTablePrivileges{std::move(table), name(), privileges, revoke, std::move(grant_cols)};
     }
@@ -773,7 +799,7 @@ private:
             } else if (accept("references")) {
                 ForeignKeyDef fk;
                 fk.columns.push_back(def.name);
-                fk.ref_table = name().text;
+                fk.ref_table = object_name().text;
                 if (accept(Kind::Left)) {
                     fk.ref_columns.push_back(name().text);
                     expect(Kind::Right, "')'");
@@ -794,10 +820,10 @@ private:
     }
 
     Statement create_table_or_partition(ugarit::dbms::TableStorageKind storage_kind) {
-        auto tname = declared_name();
+        auto tname = object_name(true);
         if (accept("partition")) {
             expect("of");
-            auto parent = name();
+            auto parent = object_name();
             expect("for");
             expect("values");
             expect("from");
@@ -868,7 +894,7 @@ private:
                     } while (accept(Kind::Comma));
                     expect(Kind::Right, "')'");
                     expect("references");
-                    fk.ref_table = name().text;
+                    fk.ref_table = object_name().text;
                     if (accept(Kind::Left)) {
                         do {
                             fk.ref_columns.push_back(name().text);
@@ -946,7 +972,7 @@ private:
         pol.name = declared_name();
         pol.replace = replace;
         expect("on");
-        pol.table = name();
+        pol.table = object_name();
         if (accept("for")) expect("select");
         if (accept("to")) pol.role = name();
         expect("using");
@@ -966,7 +992,7 @@ private:
         pol.name = declared_name();
         pol.replace = replace;
         expect("on");
-        pol.table = name();
+        pol.table = object_name();
         expect(Kind::Left, "'('");
         pol.column = name();
         expect(Kind::Right, "')'");
@@ -982,7 +1008,7 @@ private:
     }
 
     CreateView create_view(bool replace) {
-        auto vname = declared_name();
+        auto vname = object_name(true);
         expect("as");
         const std::size_t sel_start = current_.offset;
         if (accept("with")) (void)with_select();
@@ -1012,7 +1038,7 @@ private:
             trig.event = TriggerEvent::Delete;
         }
         expect("on");
-        trig.table = name();
+        trig.table = object_name();
         if (accept("for")) {
             expect("each");
             expect("row");
@@ -1033,7 +1059,7 @@ private:
 
     CopyTable copy_table() {
         CopyTable cp;
-        cp.table = name();
+        cp.table = object_name();
         if (accept(Kind::Left)) {
             do {
                 cp.columns.push_back(name());
@@ -1067,7 +1093,8 @@ private:
         auto first = name();
         if (accept(Kind::Dot)) {
             auto second = name();
-            return {std::move(first), std::move(second)};
+            if (!accept(Kind::Dot)) return {std::move(first), std::move(second)};
+            return {in_schema(std::move(first), std::move(second)), name()};
         }
         return {std::nullopt, std::move(first)};
     }
@@ -1572,13 +1599,21 @@ private:
             // An expression can start with a reserved word, such as TRUE.
             const auto saved_pos = current_.offset;
             (void)take();
-            const bool star = accept(Kind::Dot) && accept(Kind::Star);
+            bool star = false;
+            bool schema = false;
+            while (!star && accept(Kind::Dot)) {
+                star = accept(Kind::Star);
+                if (star) break;
+                if (schema || (current_.kind != Kind::Word && current_.kind != Kind::Identifier)) break;
+                schema = true;
+                (void)take();
+            }
             lexer_.reset_at(saved_pos);
             current_ = lexer_.next();
             if (star) {
                 SelectItem item;
                 item.is_star = true;
-                item.qualifier = name();
+                item.qualifier = schema ? object_name() : name();
                 (void)take();
                 (void)take();
                 item.column = Name{"*", current_.offset};
@@ -1724,12 +1759,8 @@ private:
                 if (result.table_alias) result.table = *result.table_alias;
                 else result.table = Name{"__subquery", current_.offset};
             } else {
-                result.table = name();
-                if (accept(Kind::Dot)) {
-                    auto sub = name();
-                    result.table.text += "." + sub.text;
-                }
-                result.table_alias = optional_alias(true);
+                result.table = object_name();
+                result.table_alias = source_alias(result.table);
             }
 
             constexpr std::size_t kMaxJoinedTables = 73U;
@@ -1762,12 +1793,8 @@ private:
                     jc.alias = optional_alias(true);
                     jc.table = jc.alias ? *jc.alias : Name{"__subquery", current_.offset};
                 } else {
-                    jc.table = name();
-                    if (accept(Kind::Dot)) {
-                        auto sub = name();
-                        jc.table.text += "." + sub.text;
-                    }
-                    jc.alias = optional_alias(true);
+                    jc.table = object_name();
+                    jc.alias = source_alias(jc.table);
                 }
                 if (jc.kind != JoinKind::Cross) {
                     expect("on");
@@ -1835,7 +1862,7 @@ private:
     }
 
     Update update() {
-        Update result{name(), {}, {}, {}};
+        Update result{object_name(), {}, {}, {}};
         expect("set");
         do {
             auto column = name();
@@ -1854,7 +1881,7 @@ private:
 
     Insert insert() {
         expect("into");
-        Insert result{name(), {}, {}, {}};
+        Insert result{object_name(), {}, {}, {}};
         if (accept(Kind::Left)) {
             do {
                 result.columns.push_back(name());

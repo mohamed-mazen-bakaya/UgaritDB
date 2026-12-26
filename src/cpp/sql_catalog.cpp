@@ -546,6 +546,14 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
     }
 
     Status status;
+    const sql::Name *created = nullptr;
+    if (const auto *table = std::get_if<sql::CreateTable>(&statement)) created = &table->table;
+    else if (const auto *view = std::get_if<sql::CreateView>(&statement)) created = &view->name;
+    if (created) status = require_schema(*store_, tx, created->text);
+    if (!status.ok()) {
+        discard_locked(tx);
+        return status;
+    }
     if (const auto *drop_table = std::get_if<sql::DropTable>(&statement)) {
         status = stage_drop_table(tx, *drop_table);
     } else if (const auto *alter = std::get_if<sql::AlterTableStorage>(&statement)) {
@@ -1238,8 +1246,23 @@ Status Database::stage_analyze_table(framework::MvccTransaction &tx, const sql::
     return store_->put(tx, sql_meta::stats_key(tbl.name), sql_meta::encode_table_stats(sts));
 }
 
+// A name with a dot belongs to the schema before it. DROP SCHEMA and this conflict.
+Status Database::require_schema(framework::MvccStore &store, framework::MvccTransaction &tx, std::string_view name) {
+    const auto dot = name.find('.');
+    if (dot == std::string_view::npos) return Status::Ok();
+    const auto key = sql_meta::schema_key(name.substr(0, dot));
+    bool found = false;
+    std::vector<std::uint8_t> owner;
+    const auto status = store.get(tx, key, &found, &owner);
+    if (!status.ok()) return status;
+    if (!found) {
+        return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Schema not found: " + std::string(name.substr(0, dot)));
+    }
+    return store.guard_key(tx, key);
+}
+
 Status Database::stage_create_schema(framework::MvccTransaction &tx, const sql::CreateSchema &schema, std::string_view owner) {
-    if (!valid_catalog_name(schema.name.text) ||
+    if (!valid_catalog_name(schema.name.text) || schema.name.text.find('.') != std::string::npos ||
         schema.name.text == "public" || schema.name.text == "information_schema") {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid or reserved schema name");
     }
@@ -1259,6 +1282,17 @@ Status Database::stage_drop_schema(framework::MvccTransaction &tx, const sql::Dr
     auto st = store_->get(tx, key, &found, &dummy);
     if (!st.ok()) return st;
     if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Schema not found: " + schema.name.text);
+    const std::string prefix = schema.name.text + ".";
+    std::vector<framework::TableSchema> tables;
+    st = catalog_->list_tables(tx, &tables);
+    if (!st.ok()) return st;
+    std::vector<framework::MvccRow> views;
+    st = store_->scan_prefix_page(tx, sql_meta::view_key(prefix), {}, 1U, &views);
+    if (!st.ok()) return st;
+    if (!views.empty() || std::any_of(tables.begin(), tables.end(), [&](const auto &table) { return table.name.starts_with(prefix); })) {
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE,
+                             "Schema " + schema.name.text + " still has tables or views");
+    }
     return store_->del(tx, key);
 }
 
@@ -1298,10 +1332,12 @@ Status Database::stage_create_materialized_view(framework::MvccTransaction &tx,
                                                  std::string_view caller_user,
                                                  bool caller_is_admin,
                                                  std::size_t result_budget) {
+    auto st = require_schema(*store_, tx, mv.name.text);
+    if (!st.ok()) return st;
     const auto key = sql_meta::matview_key(mv.name.text);
     bool found = false;
     std::vector<std::uint8_t> dummy;
-    auto st = store_->get(tx, key, &found, &dummy);
+    st = store_->get(tx, key, &found, &dummy);
     if (!st.ok()) return st;
     if (found) {
         if (!mv.replace) {

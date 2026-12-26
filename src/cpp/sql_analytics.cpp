@@ -3447,7 +3447,7 @@ Status Database::eval_row_check_locked(MvccTransaction &tx,
     cols.reserve(table.columns.size());
     for (std::size_t i = 0; i < table.columns.size(); ++i) {
         sql::ColumnExtDef ext = i < meta.columns.size() ? meta.columns[i] : sql::ColumnExtDef{};
-        cols.push_back({table.name, table.name, table.columns[i], std::move(ext)});
+        cols.push_back({table.name.substr(table.name.find('.') + 1U), table.name, table.columns[i], std::move(ext)});
     }
     CteEnv empty_ctes;
     QueryContext qctx{
@@ -3498,7 +3498,7 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     cols.reserve(table.columns.size());
     for (std::size_t i = 0; i < table.columns.size(); ++i) {
         sql::ColumnExtDef ext = i < tmeta.columns.size() ? tmeta.columns[i] : sql::ColumnExtDef{};
-        cols.push_back({table.name, table.name, table.columns[i], std::move(ext)});
+        cols.push_back({table.name.substr(table.name.find('.') + 1U), table.name, table.columns[i], std::move(ext)});
     }
 
     CteEnv empty_ctes;

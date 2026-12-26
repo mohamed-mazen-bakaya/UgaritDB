@@ -455,6 +455,64 @@ void index_reads(Fixture &f) {
     CHECK(plan(f, "SELECT * FROM q WHERE id = 5 AND c > 1").find("SCAN_COLUMN:q;FILTER_PUSHED:2 ") != std::string::npos);
 }
 
+void schemas(Fixture &f) {
+    f.refused("CREATE TABLE sales.orders (id BIGINT PRIMARY KEY)");
+    f.ok("CREATE SCHEMA sales");
+    f.ok("CREATE SCHEMA hr");
+    f.refused("CREATE SCHEMA \"a.b\"");
+    f.ok("CREATE TABLE orders (id BIGINT PRIMARY KEY, note TEXT)");
+    f.ok("INSERT INTO public.orders VALUES (1, 'public')");
+    for (const std::string kind : {"ROW", "COLUMN"}) {
+        const auto t = "sales.o_" + kind;
+        const auto alias = "o_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + t + " (id BIGINT PRIMARY KEY, order_id BIGINT REFERENCES orders (id), n BIGINT)");
+        f.ok("INSERT INTO " + t + " (id, order_id, n) VALUES (1, 1, 10), (2, 1, 20)");
+        f.refused("INSERT INTO " + t + " VALUES (3, 9, 1)");
+        f.refused("SELECT * FROM " + alias);
+        f.ok("CREATE INDEX i ON " + t + " (n, id)");
+        f.ok("UPDATE " + t + " SET n = n + 1 WHERE " + alias + ".id = 1 AND " + t + ".n = 10");
+        CHECK(f.number("SELECT " + alias + ".n FROM " + t + " WHERE " + t + ".id = 1") == 11);
+        CHECK(f.number("SELECT COUNT(*) FROM " + t + " JOIN public.orders ON orders.id = " + alias + ".order_id") == 2);
+        CHECK(f.ok("SELECT " + t + ".*, x.* FROM " + t + " JOIN orders x ON x.id = " + alias + ".order_id").columns.size() == 5U);
+        f.ok("ALTER TABLE " + t + " ADD COLUMN extra BIGINT");
+        f.ok("ANALYZE TABLE " + t);
+        f.ok("LABEL ON COLUMN " + t + ".n IS 'internal'");
+        f.ok("DELETE FROM " + t + " WHERE id = 2");
+        f.ok("CREATE VIEW hr.v_" + kind + " AS SELECT id, n FROM " + t);
+        CHECK(f.number("SELECT n FROM hr.v_" + kind + " WHERE id = 1") == 11);
+        f.refused("DROP TABLE " + t); // The view needs it
+    }
+    f.ok("CREATE MATERIALIZED VIEW hr.m AS SELECT id, n FROM sales.o_row");
+    f.ok("REFRESH MATERIALIZED VIEW hr.m");
+    CHECK(f.number("SELECT n FROM hr.m") == 11);
+    f.refused("CREATE VIEW nowhere.v AS SELECT 1 AS a");
+    f.refused("CREATE MATERIALIZED VIEW nowhere.v AS SELECT 1 AS a");
+    CHECK(f.ok("SELECT * FROM orders").rows.size() == 1U);
+
+    sql::QueryResult result;
+    CHECK(f.db.execute_sql(f.admin, "CREATE USER alice", result, "AlicePass-2026!").ok());
+    f.ok("CREATE ROLE reader");
+    f.ok("GRANT reader TO alice");
+    f.ok("GRANT SELECT ON sales.o_row TO reader");
+    SqlSession alice;
+    CHECK(f.db.authenticate("alice", "AlicePass-2026!", alice).ok());
+    CHECK(f.db.execute_sql(alice, "SELECT n FROM sales.o_row", result).ok() && result.rows.size() == 1U);
+    CHECK(f.db.execute_sql(alice, "SELECT n FROM sales.o_column", result).code == UGARIT_ERR_PERMISSION_DENIED);
+    CHECK(f.db.execute_sql(alice, "SELECT note FROM orders", result).code == UGARIT_ERR_PERMISSION_DENIED);
+
+    f.refused("DROP SCHEMA sales");
+    f.refused("DROP SCHEMA hr");
+    f.ok("DROP VIEW hr.v_row");
+    f.ok("DROP VIEW hr.v_column");
+    f.refused("DROP SCHEMA hr");
+    f.ok("DROP MATERIALIZED VIEW hr.m");
+    f.ok("DROP SCHEMA hr");
+    f.ok("DROP TABLE sales.o_row");
+    f.ok("DROP TABLE sales.o_column");
+    f.ok("DROP SCHEMA sales");
+    f.refused("CREATE TABLE sales.orders (id BIGINT PRIMARY KEY)");
+}
+
 void json_text(Fixture &f) {
     CHECK(text(f, "SELECT json_extract('{\"a\":\"caf\\u00e9 \\\"x\\\"\"}', '$.a')") == "caf\xC3\xA9 \"x\"");
     CHECK(text(f, "SELECT json_extract('[\"\\ud83d\\ude00\\u20AC\"]', '$[0]')") == "\xF0\x9F\x98\x80\xE2\x82\xAC");
@@ -484,6 +542,7 @@ int main(int argc, char **argv) {
                                  {"json_text", json_text},
                                  {"lag_and_lead", lag_and_lead},
                                  {"index_reads", index_reads},
+                                 {"schemas", schemas},
                                  {"region_totals", region_totals},
                                  {"version", version}});
 }
