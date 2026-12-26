@@ -4,7 +4,7 @@
   "phase": "v1",
   "phase_status": "released",
   "framework": {
-    "repo": "https://git.intelligent-business-solutions.com/ugarit-admin/Ugarit-Framwork.git",
+    "repo": "https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git",
     "submodule_path": "../Ugarit-Framwork",
     "tag": "v9",
     "commit": "d38ad5a430f6e9022b26ee098c7fce85fcbe9784",

@@ -98,6 +98,17 @@ def resolve_tag_commit(repo_dir: str, tag: str) -> str:
     return run_git(repo_dir, "rev-list", "-1", f"refs/tags/{tag}", "--")
 
 
+def changed_since(repo_dir: str, commit: str) -> list[str]:
+    """Files of the folder that differ from the commit, and files that Git does not know."""
+    listed = run_git(repo_dir, "diff", "--name-only", commit, "--")
+    return (listed + "\n" + run_git(repo_dir, "ls-files", "--others", "--exclude-standard")).split("\n")
+
+
+def is_documentation(rel: str) -> bool:
+    # A packaged release still needs the exact commit, see package_release_zip.py.
+    return not rel or rel == "README.md" or rel.startswith(("assets/logo/", "ugarit-framework-logo/"))
+
+
 def main() -> int:
     root_default = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
@@ -133,6 +144,18 @@ def main() -> int:
     if tree_format not in {LEGACY_TREE_FORMAT, LF_TREE_FORMAT}:
         print(f"ERROR: Unknown Framework tree hash format {tree_format!r}", file=sys.stderr)
         return 1
+    has_git = os.path.exists(os.path.join(sub_dir, ".git"))
+    if has_git:
+        try:
+            if resolve_tag_commit(sub_dir, expected_tag) == expected_commit:
+                changed = changed_since(sub_dir, expected_commit)
+                if changed and all(is_documentation(rel) for rel in changed):
+                    print(f"[FRAMEWORK PIN OK] {sub_rel} has the code of {expected_tag} ({expected_commit[:12]}) "
+                          f"and {len(changed)} newer logo or README files")
+                    return 0
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     actual_tree_sha = compute_framework_tree_sha256(sub_dir, tree_format)
     if actual_tree_sha != expected_tree_sha:
         print(
@@ -141,7 +164,6 @@ def main() -> int:
         )
         return 1
 
-    has_git = os.path.exists(os.path.join(sub_dir, ".git"))
     if not has_git:
         pin_path = os.path.join(sub_dir, ".ugarit-release-pin.json")
         if not os.path.isfile(pin_path):
