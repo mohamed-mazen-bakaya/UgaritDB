@@ -4,6 +4,9 @@ For 64-bit programs that use ODBC, such as Excel, Power BI and `pyodbc`. It
 connects over TLS 1.3 and SCRAM-SHA-256-PLUS.
 
 ## Install
+The UgaritDB installers for Windows and Linux register the driver when you choose it there.
+The steps below are for the separate connectors package.
+
 On Windows, unpack the package where it should stay. Then run in PowerShell as administrator:
 ```powershell
 powershell -ExecutionPolicy Bypass -File odbc\install-odbc-driver.ps1
