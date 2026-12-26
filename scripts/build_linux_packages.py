@@ -144,6 +144,12 @@ def run_e2e_sql_check(bin_dir: pathlib.Path, label: str) -> None:
             input_text=pw + "\n",
         )
         assert "INIT OK" in init_res.stdout
+        sample = run(
+            [str(admin_exe), "create-dbtest", "--data-dir", str(tmp / "dbtest"), "--admin-user", "operator",
+             "--admin-password-stdin", "--keystore-mode", "file0600"],
+            input_text=pw + "\n",
+        )
+        assert "CREATE_DBTEST OK" in sample.stdout
 
         conf_file.write_text(
             f"data_dir = {data_dir}\nlisten = 127.0.0.1\nport = 0\n"
@@ -382,6 +388,7 @@ def build_deb(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
         run(["dpkg-deb", "--info", str(deb_path)])
         contents = run(["dpkg-deb", "--contents", str(deb_path)]).stdout
         assert "/usr/bin/ugarit-server" in contents
+        assert "/dbtest.sql" in contents
         assert "/lib/systemd/system/ugarit-dbms.service" in contents
         with tempfile.TemporaryDirectory() as td:
             run(["dpkg-deb", "--extract", str(deb_path), td])
@@ -452,6 +459,7 @@ def build_rpm(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.Path
         run(["rpm", "-qpi", str(rpm_path)])
         qpl = run(["rpm", "-qpl", str(rpm_path)]).stdout
         assert "/usr/bin/ugarit-server" in qpl
+        assert "/dbtest.sql" in qpl
         assert "/usr/lib/systemd/system/ugarit-dbms.service" in qpl
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td)
@@ -506,6 +514,7 @@ def build_tarball(root: pathlib.Path, stage_dir: pathlib.Path, out_dir: pathlib.
             bundle_root = extract_dir / bundle_name
             run(["bash", str(bundle_root / "install.sh"), "--prefix", str(prefix_dir)])
             assert (prefix_dir / "include" / "ugarit" / "libugarit.h").is_file()
+            assert (bundle_root / "share" / "doc" / "UgaritDBMS" / "dbtest.sql").is_file()
             run_e2e_sql_check(prefix_dir / "bin", ".tar.gz")
             run(["bash", str(bundle_root / "uninstall.sh"), "--prefix", str(prefix_dir)])
             assert not (prefix_dir / "bin" / "ugarit-server").exists(), "uninstall.sh left binary behind"

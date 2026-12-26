@@ -35,6 +35,7 @@ def verify_pkg(pkg_path: pathlib.Path) -> None:
         for exe in (admin_exe, server_exe, cli_exe):
             assert exe.is_file(), f"Missing binary in pkg payload: {exe}"
         assert (payload / "usr" / "local" / "include" / "ugarit" / "libugarit.h").is_file()
+        assert list((payload / "usr" / "local" / "share").rglob("dbtest.sql"))
         assert (payload / "Library" / "LaunchDaemons" / "com.ugarit.dbms.plist").is_file()
 
         tls_dir = tmp / "tls"
@@ -62,6 +63,12 @@ def verify_pkg(pkg_path: pathlib.Path) -> None:
             input_text=pw + "\n",
         )
         assert "INIT OK" in init_res.stdout
+        sample = run(
+            [str(admin_exe), "create-dbtest", "--data-dir", str(tmp / "dbtest"), "--admin-user", "operator",
+             "--admin-password-stdin", "--keystore-mode", "file0600"],
+            input_text=pw + "\n",
+        )
+        assert "CREATE_DBTEST OK" in sample.stdout
 
         conf_file.write_text(
             f"data_dir = {data_dir}\nlisten = 127.0.0.1\nport = 0\n"

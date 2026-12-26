@@ -138,6 +138,7 @@ def verify_installed_tree(installed_root: pathlib.Path, msys_env: dict[str, str]
     assert server_exe.is_file(), f"[{label}] Missing binary: {server_exe}"
     assert cli_exe.is_file(), f"[{label}] Missing binary: {cli_exe}"
     assert (installed_root / "include" / "ugarit" / "libugarit.h").is_file()
+    assert list(installed_root.rglob("dbtest.sql")), f"[{label}] Missing dbtest.sql"
     ps_script = installed_root / "scripts" / "Install-UgaritService.ps1"
     if not ps_script.is_file():
         ps_script = installed_root / "share" / "ugarit-dbms" / "windows" / "Install-UgaritService.ps1"
@@ -193,6 +194,13 @@ def verify_installed_tree(installed_root: pathlib.Path, msys_env: dict[str, str]
             input_text=pw + "\n",
         )
         assert "INIT OK" in init_res.stdout
+        sample = run(
+            [str(admin_exe), "create-dbtest", "--data-dir", str(tmp / "dbtest"), "--admin-user", "operator",
+             "--admin-password-stdin", "--keystore-mode", "dpapi"],
+            env=clean_env,
+            input_text=pw + "\n",
+        )
+        assert "CREATE_DBTEST OK" in sample.stdout
 
         prot_res = run(
             [str(admin_exe), "protect-secret", "--out", str(dpapi_file)],
