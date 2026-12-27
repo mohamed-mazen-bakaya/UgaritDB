@@ -271,7 +271,10 @@ void new_server(Fixture &) {
         until_even(s, "accounts", 2U, 3U);
         until_even(s, "done", 2U, 3U);
         load.more(50);
-        s.start(3);
+        {
+            const std::unique_lock lock(load.mu);
+            s.start(3);
+        }
         s.add(3);
         until_even(s, "accounts", 2U, 4U);
         until_even(s, "done", 2U, 4U);

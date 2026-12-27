@@ -381,10 +381,6 @@ if(UGARIT_BUILD_TESTS)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
         set_tests_properties(audit_server_${_case} PROPERTIES TIMEOUT 180 RUN_SERIAL ON) # They measure time
-        if(UGARIT_ENABLE_TSAN AND _case MATCHES "edition_limit_Enterprise")
-            # 1024 TLS sessions take longer there than the login timeout.
-            set_tests_properties(audit_server_${_case} PROPERTIES DISABLED ON)
-        endif()
     endforeach()
 
     add_executable(d7_column_store_test tests/test_d7_column_store.cpp)

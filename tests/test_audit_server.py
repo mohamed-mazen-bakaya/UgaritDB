@@ -204,19 +204,24 @@ def edition_limit(limit):
     """The edition decided nothing. Lite serves 16 sessions, Enterprise 1024."""
     def case(programs, root):
         with Server(programs, root, "most", f"max_clients = {limit}", "queue = 100") as server:
-            sessions = []
+            sessions, replies = [], [""] * min(limit, 80)
             try:
-                for number in range(min(limit, 80)):
+                for number in range(len(replies)):
                     session = subprocess.Popen(server.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
                     sessions.append(session)
                     session.stdin.write(f"{ADMIN}\nSELECT {number + 1000}\n")
                     session.stdin.flush()
-                    if number % 8 == 7:
-                        time.sleep(1)
+                    if number % 8 == 7:  # The next ones start when these are logged in.
+                        for i in range(number - 7, number + 1):
+                            while str(i + 1000) not in replies[i]:
+                                line = sessions[i].stdout.readline()
+                                assert line, replies[i]
+                                replies[i] += line
                 if limit > len(sessions):
                     assert "7" in server.run("SELECT 7").stdout
             finally:
-                replies = [session.communicate(timeout=60)[0] for session in sessions]
+                for session in sessions:
+                    session.communicate(timeout=60)
             assert all(str(number + 1000) in reply for number, reply in enumerate(replies)), replies
         try:
             with Server(programs, root, "more", f"max_clients = {limit + 1}"):

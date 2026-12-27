@@ -161,7 +161,8 @@ struct Load {
     }
     void more(std::size_t rows) {
         const auto from = count();
-        s.until("more rows", [&] { return count() >= from + rows; });
+        // The thread checker saves less than 100 rows in a second.
+        s.until("more rows", [&] { return count() >= from + rows; }, std::chrono::seconds(30U + rows / 20U));
     }
     void check() {
         threads.clear();
