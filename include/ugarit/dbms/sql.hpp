@@ -46,7 +46,7 @@ struct Predicate {
     std::optional<Name> qualifier = std::nullopt;
 };
 
-enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3, Geometry = 4 };
+enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3, Geometry = 4, Xml = 5 };
 enum class OnDeleteAction : std::uint8_t { Restrict = 0, Cascade = 1 };
 
 struct ColumnExtDef {
@@ -300,7 +300,7 @@ struct DropAuditPolicy {
 };
 
 enum class JoinKind { Inner, Left, Right, Full, Cross };
-enum class AggregateFunc { None, CountStar, Count, Sum, Min, Max, Avg };
+enum class AggregateFunc { None, CountStar, Count, Sum, Min, Max, Avg, XmlAgg };
 
 struct Expr;
 
@@ -372,7 +372,7 @@ struct Expr {
     std::shared_ptr<Select> subquery;
     std::vector<CaseWhen> when_clauses;
     framework::ColumnType cast_type = framework::ColumnType::INT64;
-    std::optional<WindowSpec> window;
+    std::optional<WindowSpec> window; // Of XMLAGG: only its ORDER BY
     bool ignore_nulls = false; // FIRST_VALUE and LAST_VALUE
     std::uint32_t height = 1; // Levels in this tree, including subqueries
 };
@@ -429,9 +429,18 @@ struct RowLocks {
 
 // A function in FROM. It is a query without FROM of its own, whose items are the arguments.
 struct TableFunction {
-    enum class Kind { Series };
+    enum class Kind { Series, XmlTable };
+    struct XmlColumn {
+        std::string path;
+        bool number = false;          // FOR ORDINALITY
+        bool required = false;        // NOT NULL
+        std::size_t default_item = 0; // Or 0
+    };
     Kind kind = Kind::Series;
     std::vector<framework::ColumnDef> columns; // Of its rows
+    std::vector<ColumnExtDef> types{};         // Of the columns, when they have others than those of columns
+    std::vector<XmlColumn> xml{};
+    std::string spaces{};                      // The namespaces, for the beginning of each path
     bool of_times = false;                     // Series: times, else numbers
     bool lateral = false; // An argument can depend on the tables before it. Then it runs for each of their rows.
 };

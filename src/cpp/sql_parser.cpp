@@ -1,7 +1,9 @@
 #include "ugarit/dbms/sql.hpp"
+#include "xml.hpp"
 #include "recursion_guard.hpp"
 #include "text_functions.hpp"
 
+#include <set>
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -378,6 +380,10 @@ private:
         }
         if (accept("geometry")) {
             ext.logical_type = LogicalType::Geometry;
+            return ColumnType::TEXT;
+        }
+        if (accept("xml")) {
+            ext.logical_type = LogicalType::Xml;
             return ColumnType::TEXT;
         }
         ext.logical_type = LogicalType::Native;
@@ -1665,9 +1671,17 @@ private:
             expect(Kind::Left, "'('");
             auto inner = parse_expr();
             expect("as");
+            auto node = std::make_shared<Expr>();
+            if (accept("xml")) {
+                expect(Kind::Right, "')'");
+                node->kind = Expr::Kind::FuncCall;
+                node->offset = off;
+                node->func_name = "xmlparse";
+                node->args = {std::move(inner), text_literal("content", off)};
+                return measured(std::move(node));
+            }
             auto target_type = type();
             expect(Kind::Right, "')'");
-            auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Cast;
             node->offset = off;
             node->lhs = std::move(inner);
@@ -1721,6 +1735,10 @@ private:
             node->kind = Expr::Kind::FuncCall;
             node->offset = off;
             node->func_name = c.text;
+            if (c.text.starts_with("xml") && xml_arguments(*node)) {
+                expect(Kind::Right, "')'");
+                return measured(std::move(node));
+            }
             if (accept("distinct")) node->distinct = true;
             if (accept(Kind::Star)) {
                 node->star_arg = true;
@@ -1773,6 +1791,164 @@ private:
         node->qualifier = std::move(q);
         node->column = std::move(c);
         return measured(std::move(node));
+    }
+
+    static std::shared_ptr<Expr> text_literal(std::string text, std::size_t offset) {
+        auto out = std::make_shared<Expr>();
+        out->offset = offset;
+        out->literal = Literal{std::move(text), offset};
+        return out;
+    }
+
+    // expression AS name, and without a name that of the column
+    void xml_named(std::vector<std::shared_ptr<Expr>> &out) {
+        const auto offset = current_.offset;
+        auto value = parse_expr();
+        std::string given;
+        if (accept("as")) given = name().text;
+        else if (value->kind == Expr::Kind::ColumnRef) given = value->column.text;
+        else throw ParseError{offset, "The value needs a name: AS name"};
+        out.push_back(text_literal(xml::name_of(given), offset));
+        out.push_back(std::move(value));
+    }
+
+    void passing(std::vector<std::shared_ptr<Expr>> &out) {
+        const auto way = [&] {
+            if (accept("by") && !accept("ref")) expect("value");
+        };
+        expect("passing");
+        way();
+        out.push_back(parse_expr());
+        way();
+    }
+
+    // The functions of SQL/XML that have words between their arguments. False: call is another one.
+    bool xml_arguments(Expr &call) {
+        auto &args = call.args;
+        const auto &function = call.func_name;
+        const auto element = [&] {
+            expect("name");
+            args.push_back(text_literal(xml::name_of(name().text), current_.offset));
+        };
+        const auto kind = [&] {
+            const auto offset = current_.offset;
+            const bool document = accept("document");
+            if (!document) expect("content");
+            return text_literal(document ? "document" : "content", offset);
+        };
+        if (function == "xmlelement") {
+            element();
+            auto count = text_literal({}, current_.offset);
+            args.push_back(count);
+            bool more = accept(Kind::Comma);
+            if (more && accept("xmlattributes")) {
+                expect(Kind::Left, "'('");
+                do {
+                    xml_named(args);
+                } while (accept(Kind::Comma));
+                expect(Kind::Right, "')'");
+                more = accept(Kind::Comma);
+            }
+            count->literal.value = static_cast<std::int64_t>((args.size() - 2U) / 2U);
+            while (more) {
+                args.push_back(parse_expr());
+                more = accept(Kind::Comma);
+            }
+        } else if (function == "xmlforest") {
+            do {
+                xml_named(args);
+            } while (accept(Kind::Comma));
+        } else if (function == "xmlpi") {
+            element();
+            if (accept(Kind::Comma)) args.push_back(parse_expr());
+        } else if (function == "xmlparse") {
+            auto what = kind();
+            args = {parse_expr(), std::move(what)};
+            if (accept("preserve")) expect("whitespace");
+        } else if (function == "xmlserialize") {
+            auto what = kind();
+            args = {parse_expr(), std::move(what)};
+            expect("as");
+            const auto offset = current_.offset;
+            if (type() != ColumnType::TEXT) throw ParseError{offset, "XMLSERIALIZE gives TEXT"};
+        } else if (function == "xmlexists" || function == "xmlquery") {
+            args.push_back(parse_expr());
+            passing(args);
+            if (function == "xmlquery" && accept("returning")) expect("content");
+        } else if (function == "xmlagg") {
+            args.push_back(parse_expr());
+            if (accept("order")) {
+                expect("by");
+                parse_order_by_list(call.window.emplace().order_by);
+            }
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // XMLTABLE([XMLNAMESPACES(...),] rows PASSING document COLUMNS name type PATH '...', ...)
+    template <typename Argument>
+    void xml_table(TableFunction &function, const Argument &argument) {
+        function.kind = TableFunction::Kind::XmlTable;
+        const auto text = [&](const char *what) {
+            if (current_.kind != Kind::String) expected(what);
+            return take().text;
+        };
+        if (accept("xmlnamespaces")) {
+            expect(Kind::Left, "'('");
+            do {
+                const bool usual = accept("default");
+                const auto address = text("the address of a namespace");
+                const char quote = address.find('"') == std::string::npos ? '"' : '\'';
+                function.spaces += usual ? "declare default element namespace " : "declare namespace ";
+                if (!usual) {
+                    expect("as");
+                    function.spaces += name().text + " = ";
+                }
+                function.spaces += quote + address + quote + "; ";
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+            expect(Kind::Comma, "','");
+        }
+        argument(parse_expr());
+        std::vector<std::shared_ptr<Expr>> document;
+        passing(document);
+        argument(std::move(document.front()));
+        expect("columns");
+        std::size_t items = 2;
+        do {
+            const auto column = declared_name();
+            auto &def = function.columns.emplace_back(framework::ColumnDef{column.text, ColumnType::INT64, true, false});
+            auto &type = function.types.emplace_back();
+            auto &xml = function.xml.emplace_back();
+            if (accept("for")) {
+                expect("ordinality");
+                xml.number = true;
+                continue;
+            }
+            const auto offset = current_.offset;
+            def.type = parse_column_type(type);
+            if (def.type == ColumnType::BLOB) throw ParseError{offset, "A column of XMLTABLE cannot be a BLOB"};
+            xml.path = column.text;
+            for (;;) {
+                if (accept("path")) {
+                    xml.path = text("an XPath expression in quotes");
+                } else if (accept("default")) {
+                    argument(parse_expr());
+                    xml.default_item = items++;
+                } else if (accept("not")) {
+                    expect("null");
+                    xml.required = true;
+                } else if (!accept("null")) {
+                    break;
+                }
+            }
+        } while (accept(Kind::Comma));
+        std::set<std::string> names;
+        for (const auto &column : function.columns) {
+            if (!names.insert(column.name).second) throw ParseError{current_.offset, "Duplicate column " + column.name};
+        }
     }
 
     // ROWS or RANGE BETWEEN ... AND ..., or only the start
@@ -1859,6 +2035,8 @@ private:
                 return item.expr->kind == Expr::Kind::Literal && std::holds_alternative<std::string>(item.expr->literal.value);
             });
             function.columns = {{table.text, function.of_times ? ColumnType::TEXT : ColumnType::INT64, false, false}};
+        } else if (table.text == "xmltable") {
+            xml_table(function, argument);
         } else {
             throw ParseError{table.offset, "Not a function for FROM: " + table.text};
         }

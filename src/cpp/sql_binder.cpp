@@ -1,6 +1,7 @@
 #include "ugarit/dbms/sql_binder.hpp"
 #include "geometry.hpp"
 #include "time_series.hpp"
+#include "xml.hpp"
 #include "recursion_guard.hpp"
 #include "sql_table_meta.hpp"
 
@@ -700,6 +701,8 @@ Status bind_expr_node(const Expr &expr,
             out_type = spatial->type;
         } else if (times::is_function(fn)) {
             out_type = times::type_of(fn, first);
+        } else if (xml::is_function(fn)) {
+            out_type = xml::type_of(fn);
         } else if (fn == "first_value" || fn == "last_value") {
             out_type = first;
         } else if (fn == "count" || fn == "row_number" || fn == "rank" || fn == "dense_rank" ||
@@ -747,12 +750,12 @@ bool is_builtin_scalar_function(std::string_view fn) {
         "upper", "version"
     };
     const auto name = lower_fn(fn);
-    return kScalarFns.contains(name) || geometry::find_function(name) != nullptr || times::is_function(name);
+    return kScalarFns.contains(name) || geometry::find_function(name) != nullptr || times::is_function(name) || xml::is_function(name);
 }
 
 bool is_aggregate_function(std::string_view fn) {
     static const std::unordered_set<std::string_view> kAggFns{
-        "count", "sum", "min", "max", "avg"
+        "count", "sum", "min", "max", "avg", "xmlagg"
     };
     return kAggFns.contains(lower_fn(fn));
 }

@@ -66,7 +66,7 @@ void children(const Expr &expr, Visit visit) {
 }
 
 bool is_aggregate_name(const std::string &name) {
-    return name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg";
+    return name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" || name == "xmlagg";
 }
 
 bool has(const Expr *expr, bool windows) {

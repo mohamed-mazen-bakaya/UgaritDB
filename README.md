@@ -233,6 +233,19 @@ A column of type `GEOMETRY` keeps points, lines and areas as text: `POINT(1 2)`,
 A spatial index serves `ST_INTERSECTS`, `ST_CONTAINS`, `ST_WITHIN`, `ST_COVERS`, `ST_DWITHIN` and
 `ST_DISTANCE(a, b) < number` when one side is the column and the other a constant geometry.
 
+A column of type `XML` keeps well-formed XML as text. `XMLELEMENT`, `XMLATTRIBUTES`, `XMLFOREST`, `XMLCONCAT`, `XMLAGG(x ORDER BY y)`,
+`XMLCOMMENT` and `XMLPI` make it out of rows, and `XMLPARSE` and `XMLSERIALIZE` turn texts into XML and back. Searches are
+XPath 1.0:
+
+| Function | Result |
+|---|---|
+| `XMLEXISTS('//item[@price > 5]' PASSING doc)`, `XMLQUERY('//item' PASSING doc)` | Whether there is something, and the XML that was found |
+| `XPATH_STRING(doc, path)`, `XPATH_NUMBER(doc, path)`, `XPATH_BOOLEAN(doc, path)` | A value from the document |
+| `XMLTABLE('//item' PASSING doc COLUMNS nr FOR ORDINALITY, price DECIMAL(8,2) PATH '@price')` in `FROM` | Rows and columns |
+
+A path with prefixes begins with `declare namespace p = "address";`, and `XMLTABLE` takes `XMLNAMESPACES('address' AS p)`. XML
+never loads files or addresses: a document with a `DOCTYPE` is refused, and so are its entities.
+
 Rows that come one after the other in time are grouped and compared with:
 
 | Function | Result |

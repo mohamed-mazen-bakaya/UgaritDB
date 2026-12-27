@@ -20,6 +20,7 @@
 #include "statement_context.hpp"
 #include "text_functions.hpp"
 #include "time_series.hpp"
+#include "xml.hpp"
 #include "text_search.hpp"
 
 #include <algorithm>
@@ -394,6 +395,7 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
     case Expr::Kind::FuncCall:
         if (const auto *spatial = geometry::find_function(e->func_name)) return spatial->type;
         if (times::is_function(e->func_name)) return times::type_of(e->func_name, e->args.empty() ? ColumnType::TEXT : infer_expr_type(e->args[0].get(), cols));
+        if (xml::is_function(e->func_name)) return xml::type_of(e->func_name);
         if (e->func_name == "unhex") return ColumnType::BLOB;
         if (e->func_name == "text_match") return ColumnType::BOOL;
         if (e->func_name == "count" || e->func_name == "length" || e->func_name == "octet_length" || e->func_name == "char_length" ||
@@ -431,6 +433,7 @@ bool is_agg_name(std::string_view fn, AggregateFunc &out) {
     if (fn == "min") { out = AggregateFunc::Min; return true; }
     if (fn == "max") { out = AggregateFunc::Max; return true; }
     if (fn == "avg") { out = AggregateFunc::Avg; return true; }
+    if (fn == "xmlagg") { out = AggregateFunc::XmlAgg; return true; }
     return false;
 }
 
@@ -502,6 +505,7 @@ bool eval_predicate_value(const sql::Predicate &pred, const Value &cell) {
 std::string default_agg_name(const SelectItem &item) {
     if (item.alias) return item.alias->text;
     switch (item.agg) {
+    case AggregateFunc::XmlAgg:
     case AggregateFunc::None: return item.column.text;
     case AggregateFunc::CountStar: return "count";
     case AggregateFunc::Count: return "count_" + item.column.text;
@@ -545,6 +549,7 @@ struct SubqueryResult {
     bool has_null = false;
     std::optional<std::size_t> kind;     // Of the values, if keys holds them
     std::unordered_set<std::string> keys;
+    bool xml = false;                    // The first column
     MemoryHold held;
 };
 using SubqueryCache = std::unordered_map<const Select *, std::shared_ptr<const SubqueryResult>>;
@@ -1093,6 +1098,41 @@ bool decimal_result(const Expr &expr, const std::vector<CombinedCol> &cols, std:
            (decimal_column(*expr.lhs, cols, scale) || decimal_column(*expr.rhs, cols, scale));
 }
 
+// Whether the value is XML. column says it of a column.
+bool is_xml(const Expr &expr, const std::function<bool(const Expr &)> &column) {
+    const auto any = [&](const auto &list) { return std::any_of(list.begin(), list.end(), [&](const auto &one) { return is_xml(*one, column); }); };
+    switch (expr.kind) {
+    case Expr::Kind::ColumnRef: return column(expr);
+    case Expr::Kind::Case:
+        return (expr.third && is_xml(*expr.third, column)) ||
+               std::any_of(expr.when_clauses.begin(), expr.when_clauses.end(), [&](const auto &branch) { return is_xml(*branch.then_expr, column); });
+    case Expr::Kind::ScalarSubquery: {
+        const auto &items = expr.subquery->items;
+        return items.size() == 1U && items[0].expr && is_xml(*items[0].expr, [](const Expr &) { return false; });
+    }
+    case Expr::Kind::FuncCall:
+    case Expr::Kind::WindowCall: {
+        const auto &name = expr.func_name;
+        const bool keeps = name == "coalesce" || name == "ifnull" || name == "nvl" || name == "nullif" || name == "min" || name == "max" || name == "lag" || name == "lead" ||
+                           name == "first_value" || name == "last_value";
+        return keeps ? any(expr.args) : xml::gives_xml(name);
+    }
+    default: return false;
+    }
+}
+
+bool is_xml(const EvalScope &scope, const Expr &expr) {
+    return is_xml(expr, [&](const Expr &name) {
+        for (const auto *level = &scope; level != nullptr; level = level->outer) {
+            std::size_t column = 0;
+            if (level->cols != nullptr && resolve_combined_column(*level->cols, name.qualifier, name.column, column).ok()) {
+                return (*level->cols)[column].ext_def.logical_type == sql::LogicalType::Xml;
+            }
+        }
+        return false;
+    });
+}
+
 // The same for a column of a result, which can also be SUM, MIN or MAX of DECIMAL values.
 sql::ColumnExtDef result_ext(const Expr &expr, const std::vector<CombinedCol> &cols) {
     sql::ColumnExtDef ext;
@@ -1104,6 +1144,8 @@ sql::ColumnExtDef result_ext(const Expr &expr, const std::vector<CombinedCol> &c
         ext.logical_type = sql::LogicalType::Decimal;
         ext.precision = 18U;
         ext.scale = scale;
+    } else if (const EvalScope scope{&cols, nullptr, nullptr, nullptr, nullptr}; is_xml(scope, expr)) {
+        ext.logical_type = sql::LogicalType::Xml;
     }
     return ext;
 }
@@ -1147,8 +1189,10 @@ Status run_subquery(QueryContext &qctx, const EvalScope &scope, const std::share
     {
         const MemoryScope memory;
         QueryResult rows;
-        const auto status = execute_select_internal(qctx, *query, &scope, depth + 1U, rows, nullptr, cap);
+        std::vector<sql::ColumnExtDef> types;
+        const auto status = execute_select_internal(qctx, *query, &scope, depth + 1U, rows, &types, cap);
         if (!status.ok()) return status;
+        result->xml = !types.empty() && types[0].logical_type == sql::LogicalType::Xml;
         result->columns = rows.columns.size();
         result->rows = std::move(rows.rows);
     }
@@ -1180,6 +1224,34 @@ Status run_subquery(QueryContext &qctx, const EvalScope &scope, const std::share
     }
     out = std::move(result);
     return Status::Ok();
+}
+
+Status eval_expr(QueryContext &qctx, const EvalScope &scope, const Expr &expr, std::size_t depth, Value &out);
+
+#if defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+Status eval_xml(QueryContext &qctx, const EvalScope &scope, const Expr &expr, std::size_t depth, Value &out) {
+    std::vector<Value> args(expr.args.size());
+    std::vector<std::string> texts;
+    std::vector<bool> known;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto &arg = *expr.args[i];
+        const auto status = eval_expr(qctx, scope, arg, depth, args[i]);
+        if (!status.ok()) return status;
+        texts.push_back(to_sql_string(args[i]));
+        known.push_back(is_xml(scope, arg));
+        if (arg.kind == Expr::Kind::ScalarSubquery && !known.back() && !is_null_val(args[i])) {
+            const auto &item = arg.subquery->items.size() == 1U ? arg.subquery->items[0].expr : nullptr;
+            if (item && item->kind == Expr::Kind::ColumnRef) { // Only the result tells its type.
+                std::shared_ptr<const SubqueryResult> found;
+                const auto again = run_subquery(qctx, scope, arg.subquery, depth, 1U, found);
+                if (!again.ok()) return again;
+                known.back() = found->xml;
+            }
+        }
+    }
+    return xml::call(expr.func_name, args, texts, known, out);
 }
 
 Status eval_expr(QueryContext &qctx,
@@ -1530,6 +1602,7 @@ Status eval_expr(QueryContext &qctx,
         return Status::Ok();
     }
     case Expr::Kind::FuncCall: {
+        if (expr.func_name.starts_with('x') && xml::is_function(expr.func_name)) return eval_xml(qctx, scope, expr, depth, out);
         std::vector<Value> fargs;
         fargs.reserve(expr.args.size());
         for (const auto &a : expr.args) {
@@ -1684,6 +1757,90 @@ struct StoredTable {
     RowSecurity security;
 };
 
+// args: the path of the rows, the document, and the values of DEFAULT
+Status xml_rows(const sql::TableFunction &function, const std::vector<Value> &args, const RowVisitor &visit) {
+    if (is_null_val(args[0]) || is_null_val(args[1])) return Status::Ok();
+    xml::Path rows;
+    auto status = rows.parse(function.spaces + to_sql_string(args[0]));
+    std::vector<xml::Path> paths(function.xml.size());
+    for (std::size_t c = 0; c < paths.size() && status.ok(); ++c) {
+        if (!function.xml[c].number) status = paths[c].parse(function.spaces + function.xml[c].path);
+    }
+    xml::Document document;
+    if (status.ok()) status = document.parse(to_sql_string(args[1]), false);
+    xml::Result found;
+    if (status.ok()) status = rows.run(document, 0U, found);
+    if (!status.ok()) return status;
+    const auto *nodes = std::get_if<xml::Nodes>(&found);
+    if (nodes == nullptr) return error(UGARIT_ERR_INVALID_ARG, "The first path of XMLTABLE must find nodes, and not a number or a text");
+    std::int64_t number = 0;
+    bool done = false;
+    for (std::size_t n = 0; n < nodes->size() && !done; ++n) {
+        Row row;
+        ++number;
+        for (std::size_t c = 0; c < paths.size(); ++c) {
+            const auto &column = function.xml[c];
+            auto &value = row.emplace_back();
+            if (column.number) {
+                value = number;
+                continue;
+            }
+            xml::Result here;
+            status = paths[c].run(document, (*nodes)[n], here);
+            if (!status.ok()) return status;
+            const auto *several = std::get_if<xml::Nodes>(&here);
+            const auto &name = function.columns[c].name;
+            if (several != nullptr && several->empty()) {
+                if (column.default_item != 0U) value = args[column.default_item];
+            } else if (function.types[c].logical_type == sql::LogicalType::Xml) {
+                value = xml::to_xml(document, here);
+                continue;
+            } else if (several != nullptr && several->size() > 1U) {
+                return error(UGARIT_ERR_INVALID_ARG, "The path of column " + name + " finds more than one node. Only a column of type XML takes them");
+            } else {
+                value = xml::to_text(document, here);
+            }
+            if (is_null_val(value)) {
+                if (column.required) return error(UGARIT_ERR_INVALID_ARG, "Column " + name + " of XMLTABLE is NOT NULL, and a row has no value for it");
+                continue;
+            }
+            const auto type = function.columns[c].type;
+            if (type == ColumnType::TEXT) {
+                if (function.types[c].logical_type != sql::LogicalType::Native) {
+                    Value normal;
+                    status = sql_meta::normalize_logical_value(function.types[c], value, normal);
+                    value = std::move(normal);
+                } else if (!std::holds_alternative<std::string>(value)) {
+                    value = to_sql_string(value);
+                }
+            } else {
+                if (auto *text = std::get_if<std::string>(&value)) {
+                    constexpr std::string_view spaces = " \t\r\n";
+                    text->erase(text->find_last_not_of(spaces) + 1U);
+                    text->erase(0U, std::min(text->find_first_not_of(spaces), text->size()));
+                }
+                std::int64_t whole = 0;
+                double real = 0.0;
+                bool yes = false;
+                if (type == ColumnType::INT64) {
+                    status = to_int64(value, whole);
+                    value = whole;
+                } else if (type == ColumnType::DOUBLE) {
+                    status = to_double(value, real);
+                    value = real;
+                } else {
+                    status = to_bool(value, yes);
+                    value = yes;
+                }
+            }
+            if (!status.ok()) return error(status.code, "Column " + name + " of XMLTABLE: " + status.message);
+        }
+        status = visit(std::move(row), done);
+        if (!status.ok()) return status;
+    }
+    return status;
+}
+
 // The rows of a function in FROM. scope has the tables that its arguments can use.
 Status function_rows(QueryContext &qctx, const Select &call, const EvalScope &scope, std::size_t depth, const RowVisitor &visit) {
     std::vector<Value> args(call.items.size());
@@ -1697,6 +1854,7 @@ Status function_rows(QueryContext &qctx, const Select &call, const EvalScope &sc
     };
     switch (call.function->kind) {
     case sql::TableFunction::Kind::Series: return times::series(args, call.function->of_times, each);
+    case sql::TableFunction::Kind::XmlTable: return xml_rows(*call.function, args, each);
     }
     return Status::Ok();
 }
@@ -1713,6 +1871,7 @@ Status open_table_source(QueryContext &qctx,
     if (derived && derived->function) {
         src.table_name = src.alias = src.schema.name = tname.text;
         src.schema.columns = derived->function->columns;
+        src.col_exts = derived->function->types;
         src.is_derived = true;
         src.estimated_rows = 100.0;
         if (after_others && derived->function->lateral) return Status::Ok();
@@ -1975,6 +2134,8 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
                         dt = "TIMESTAMP";
                     } else if (ce.logical_type == sql::LogicalType::Geometry) {
                         dt = "GEOMETRY";
+                    } else if (ce.logical_type == sql::LogicalType::Xml) {
+                        dt = "XML";
                     }
                     if (ce.default_value) def_v = to_sql_string(ce.default_value->value);
                 }
@@ -2461,7 +2622,7 @@ bool same_expression(const Expr &a, const Expr &b, const std::vector<CombinedCol
         if (a.cast_type != b.cast_type) return false;
         break;
     case Expr::Kind::FuncCall:
-        if (a.func_name != b.func_name || a.distinct != b.distinct || a.star_arg != b.star_arg) return false;
+        if (a.func_name != b.func_name || a.distinct != b.distinct || a.star_arg != b.star_arg || a.window || b.window) return false;
         break;
     case Expr::Kind::Like:
     case Expr::Kind::Between:
@@ -2906,6 +3067,7 @@ Status FromRows::may_write(bool &out) {
             if (!functions.empty() && !is_agg_name(expr->func_name, aggregate) &&
                 (!qctx_.store.get(qctx_.tx, "__sys/routines/functions/" + expr->func_name, &found, &data).ok() || found)) return true;
         }
+        if (expr->window && std::any_of(expr->window->order_by.begin(), expr->window->order_by.end(), [&](const auto &key) { return self(self, key.expr.get()); })) return true;
         return self(self, expr->lhs.get()) || self(self, expr->rhs.get()) || self(self, expr->third.get()) ||
                std::any_of(expr->args.begin(), expr->args.end(), [&](const auto &arg) { return self(self, arg.get()); }) ||
                std::any_of(expr->when_clauses.begin(), expr->when_clauses.end(), [&](const auto &branch) {
@@ -4081,6 +4243,7 @@ public:
         for (const auto *call : calls) {
             auto &known = kinds_.emplace_back();
             (void)is_agg_name(call->func_name, known.function);
+            if (known.function == AggregateFunc::XmlAgg) continue;
             known.decimal = call->args.size() == 1U && decimal_result(*call->args[0], cols, known.scale);
         }
     }
@@ -4141,7 +4304,7 @@ public:
             for (const auto &expr : group_by_) take(*expr, key_numbers_);
             for (const auto *call : calls_) {
                 if (call->star_arg && call->func_name == "count") call_numbers_.push_back(0U);
-                else if (call->args.size() != 1U) for_batches_ = false;
+                else if (call->args.size() != 1U || call->func_name == "xmlagg") for_batches_ = false;
                 else take(*call->args[0], call_numbers_);
             }
         }
@@ -4254,6 +4417,12 @@ private:
         sql_meta::i128 best_decimal = 0;
         std::uint64_t best_position = 0; // Equal values can look different, such as 1.5 and 1.50.
         std::unique_ptr<std::unordered_set<std::string>> seen; // For DISTINCT
+        struct Piece {
+            Row keys; // Of ORDER BY
+            std::uint64_t position = 0;
+            std::string text;
+        };
+        std::vector<Piece> pieces; // For XMLAGG
     };
     struct Group {
         bool has_row = false;
@@ -4389,7 +4558,26 @@ private:
         if (call.args.size() != 1U) return error(UGARIT_ERR_INVALID_ARG, "Aggregate function requires 1 argument");
         Value value;
         const auto status = eval_expr(qctx_, scope, *call.args[0], depth_, value);
+        if (kinds_[c].function == AggregateFunc::XmlAgg) return status.ok() && !is_null_val(value) ? add_piece(scope, call, state, value, position) : status;
         return status.ok() && !is_null_val(value) ? apply(c, state, std::move(value), position) : status;
+    }
+
+    Status add_piece(const EvalScope &scope, const Expr &call, State &state, const Value &value, std::uint64_t position) {
+        typename State::Piece piece{{}, position, to_sql_string(value)};
+        if (!is_xml(scope, *call.args[0])) {
+            const auto status = xml::check(piece.text, false);
+            if (!status.ok()) return status;
+        }
+        for (std::size_t k = 0; call.window && k < call.window->order_by.size(); ++k) {
+            const auto &expr = *call.window->order_by[k].expr;
+            const auto status = eval_expr(qctx_, scope, expr, depth_, piece.keys.emplace_back());
+            if (!status.ok()) return status;
+            if (expr.kind != Expr::Kind::Literal) decimal_sort_key(piece.keys.back(), expr, cols_, nullptr);
+        }
+        ++state.count;
+        const auto bytes = sizeof(piece) + piece.text.size() + row_bytes(piece.keys);
+        state.pieces.push_back(std::move(piece));
+        return held_.add(bytes);
     }
 
     Status apply(std::size_t c, State &state, Value &&value, std::uint64_t position) {
@@ -4455,6 +4643,7 @@ private:
         state.sum += other.sum;
         state.real_sum.add(other.real_sum);
         state.any_double = state.any_double || other.any_double;
+        std::move(other.pieces.begin(), other.pieces.end(), std::back_inserter(state.pieces));
         if (kind.function != AggregateFunc::Min && kind.function != AggregateFunc::Max) return Status::Ok();
         auto status = Status::Ok();
         int order = 0;
@@ -4487,9 +4676,19 @@ private:
         return Status::Ok();
     }
 
-    Status result(const Kind &kind, State &state, Value &out) const {
+    Status result(const Kind &kind, const Expr &call, State &state, Value &out) const {
         if (kind.function == AggregateFunc::Count) out = state.count;
         else if (state.count == 0) out = std::monostate{};
+        else if (kind.function == AggregateFunc::XmlAgg) {
+            std::stable_sort(state.pieces.begin(), state.pieces.end(), [&](const auto &a, const auto &b) {
+                const int order = call.window ? compare_keys(a.keys, b.keys, 0U, call.window->order_by) : 0;
+                return order != 0 ? order < 0 : a.position < b.position;
+            });
+            const std::vector<Value> known(state.pieces.size(), true); // None is NULL.
+            std::vector<std::string> texts;
+            for (auto &piece : state.pieces) texts.push_back(std::move(piece.text));
+            return xml::call("xmlconcat", known, texts, std::vector<bool>(texts.size(), true), out);
+        }
         else if (kind.function == AggregateFunc::Avg) {
             const auto count = static_cast<double>(state.count);
             out = kind.decimal ? static_cast<double>(state.sum) / (static_cast<double>(sql_meta::pow10_i128(kind.scale)) * count)
@@ -4520,7 +4719,7 @@ private:
             if (statement_context.trace != nullptr && counts_) ++statement_context.trace->groups;
             Values values;
             for (std::size_t c = 0; c < calls_.size(); ++c) {
-                const auto status = result(kinds_[c], group.states[c], values[calls_[c]]);
+                const auto status = result(kinds_[c], *calls_[c], group.states[c], values[calls_[c]]);
                 if (!status.ok()) return status;
             }
             const auto status = output_(group.first, values, done);

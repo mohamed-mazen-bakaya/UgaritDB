@@ -2,6 +2,7 @@
 
 #include "ugarit/dbms/sql.hpp"
 #include "geometry.hpp"
+#include "xml.hpp"
 #include "ugarit/framework/catalog.hpp"
 #include "ugarit/framework/mvcc.hpp"
 #include "ugarit/framework/status.hpp"
@@ -580,6 +581,13 @@ inline Status normalize_logical_value(const sql::ColumnExtDef &ext, const sql::V
         std::string shape;
         const auto status = geometry::normalize(*text, shape);
         if (status.ok()) out = std::move(shape);
+        return status;
+    }
+    case sql::LogicalType::Xml: {
+        const auto *text = std::get_if<std::string>(&in);
+        if (!text) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "XML takes a text");
+        const auto status = xml::check(*text, false);
+        if (status.ok()) out = in;
         return status;
     }
     }

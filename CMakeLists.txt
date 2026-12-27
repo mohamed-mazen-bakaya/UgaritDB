@@ -113,6 +113,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/text_search.cpp
     src/cpp/geometry.cpp
     src/cpp/time_series.cpp
+    src/cpp/xml.cpp
     src/cpp/sql_executor.cpp
     src/cpp/sql_monitor.cpp
     src/cpp/sql_catalog.cpp
@@ -490,7 +491,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_alerts_cases full_disk full_log failed_backup restart rules channels)
     set(audit_geometry_cases same_as_geos functions rules same_as_plain_1 same_as_plain_2)
     set(audit_series_cases functions series by_hour rules retention windows_1 windows_2)
-    set(UGARIT_AUDIT_TESTS series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_xml_cases same_as_libxml functions table_function attacks)
+    set(UGARIT_AUDIT_TESTS xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES
@@ -519,7 +521,7 @@ if(UGARIT_DBMS_BUILD_FUZZER)
         message(FATAL_ERROR "The DBMS SQL parser fuzzer requires Linux and Clang")
     endif()
     # Compile the parser directly so its branches are visible to the fuzzer.
-    add_executable(fuzz_sql_parser tests/fuzz_sql_parser.cpp src/cpp/sql_parser.cpp)
+    add_executable(fuzz_sql_parser tests/fuzz_sql_parser.cpp src/cpp/sql_parser.cpp src/cpp/xml.cpp)
     target_compile_features(fuzz_sql_parser PRIVATE cxx_std_20)
     set_target_properties(fuzz_sql_parser PROPERTIES CXX_EXTENSIONS OFF)
     target_link_libraries(fuzz_sql_parser PRIVATE ugarit::dbms)
