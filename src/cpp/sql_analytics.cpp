@@ -1,17 +1,21 @@
+#include "change_streams.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/sql_executor.hpp"
 #include "ugarit/framework/cpu_features.h"
+#include "ugarit/framework/crypto_openssl.h"
 #include "checked_arithmetic.hpp"
 #include "recursion_guard.hpp"
 #include "batch.hpp"
 #include "exact_sum.hpp"
+#include "foreign.hpp"
 #include "geometry.hpp"
 #include "graphs.hpp"
 #include "json.hpp"
 #include "parallel.hpp"
 #include "row_set.hpp"
 #include "sql_access.hpp"
+#include "sql_access_path.hpp"
 #include "sql_dependencies.hpp"
 #include "sql_indexes.hpp"
 #include "sql_partitions.hpp"
@@ -340,8 +344,25 @@ std::vector<sql::ColumnExtDef> columns_of(const TableSchema &table, const sql_me
     return out;
 }
 
+// Finds the types of subqueries and of functions that are stored in the database. Set while a query finds those of its results.
+thread_local const std::function<std::optional<ColumnType>(const Expr &)> *type_finder = nullptr;
+
+ColumnType found_type(const Expr &expr) {
+    return type_finder != nullptr ? (*type_finder)(expr).value_or(ColumnType::TEXT) : ColumnType::TEXT;
+}
+
 ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) {
     if (!e) return ColumnType::TEXT;
+    // Of a value that is one of these. NULL has no type, and whole numbers go with DOUBLE.
+    const auto one_of = [&](const std::vector<const Expr *> &parts) {
+        std::optional<ColumnType> type;
+        for (const auto *part : parts) {
+            if (part == nullptr || (part->kind == Expr::Kind::Literal && std::holds_alternative<std::monostate>(part->literal.value))) continue;
+            const auto next = infer_expr_type(part, cols);
+            if (!type || (*type == ColumnType::INT64 && next == ColumnType::DOUBLE)) type = next;
+        }
+        return type.value_or(ColumnType::TEXT);
+    };
     switch (e->kind) {
     case Expr::Kind::Literal:
         if (std::holds_alternative<std::int64_t>(e->literal.value)) return ColumnType::INT64;
@@ -383,9 +404,12 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
         return ColumnType::BOOL;
     case Expr::Kind::Cast:
         return e->cast_type;
-    case Expr::Kind::Case:
-        if (!e->when_clauses.empty()) return infer_expr_type(e->when_clauses.front().then_expr.get(), cols);
-        return ColumnType::TEXT;
+    case Expr::Kind::Case: {
+        std::vector<const Expr *> parts;
+        for (const auto &branch : e->when_clauses) parts.push_back(branch.then_expr.get());
+        parts.push_back(e->third.get());
+        return one_of(parts);
+    }
     case Expr::Kind::WindowCall:
         if (e->func_name == "row_number" || e->func_name == "rank" || e->func_name == "dense_rank" ||
             e->func_name == "count") {
@@ -399,10 +423,20 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
         if (times::is_function(e->func_name)) return times::type_of(e->func_name, e->args.empty() ? ColumnType::TEXT : infer_expr_type(e->args[0].get(), cols));
         if (xml::is_function(e->func_name)) return xml::type_of(e->func_name);
         if (e->func_name == "unhex") return ColumnType::BLOB;
-        if (e->func_name == "text_match") return ColumnType::BOOL;
+        if (e->func_name == "text_match" || e->func_name == "json_valid") return ColumnType::BOOL;
+        if (e->func_name == "mod") {
+            const bool whole = std::all_of(e->args.begin(), e->args.end(), [&](const auto &arg) { return infer_expr_type(arg.get(), cols) == ColumnType::INT64; });
+            return whole ? ColumnType::INT64 : ColumnType::DOUBLE;
+        }
+        if (e->func_name == "coalesce" || e->func_name == "ifnull" || e->func_name == "nvl" || e->func_name == "least" || e->func_name == "greatest") {
+            std::vector<const Expr *> parts;
+            for (const auto &arg : e->args) parts.push_back(arg.get());
+            return one_of(parts);
+        }
         if (e->func_name == "count" || e->func_name == "length" || e->func_name == "octet_length" || e->func_name == "char_length" ||
             e->func_name == "instr" || e->func_name == "strpos" || e->func_name == "ascii" ||
-            e->func_name == "sign" || e->func_name == "unix_timestamp" || e->func_name == "epoch_seconds") {
+            e->func_name == "sign" || e->func_name == "unix_timestamp" || e->func_name == "epoch_seconds" ||
+            e->func_name == "nextval" || e->func_name == "currval" || e->func_name == "json_array_length") {
             return ColumnType::INT64;
         }
         if (e->func_name == "avg" || e->func_name == "sqrt" || e->func_name == "power" ||
@@ -411,9 +445,7 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
             return ColumnType::DOUBLE;
         }
         if (e->func_name == "sum" || e->func_name == "min" || e->func_name == "max" ||
-            e->func_name == "abs" || e->func_name == "coalesce" || e->func_name == "ifnull" ||
-            e->func_name == "nvl" || e->func_name == "nullif" || e->func_name == "least" ||
-            e->func_name == "greatest") {
+            e->func_name == "abs" || e->func_name == "nullif") {
             if (!e->args.empty()) return infer_expr_type(e->args[0].get(), cols);
             return ColumnType::INT64;
         }
@@ -422,9 +454,9 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
             if (!e->args.empty()) return infer_expr_type(e->args[0].get(), cols);
             return ColumnType::DOUBLE;
         }
-        return ColumnType::TEXT;
+        return found_type(*e);
     case Expr::Kind::ScalarSubquery:
-        return ColumnType::TEXT;
+        return found_type(*e);
     }
     return ColumnType::TEXT;
 }
@@ -559,6 +591,16 @@ using SubqueryCache = std::unordered_map<const Select *, std::shared_ptr<const S
 // Changes when a function ran that can write or give another value each time.
 thread_local std::uint64_t changing_calls = 0;
 
+// The models that a statement has used, for all of its threads
+struct OpenModels {
+    struct One {
+        models::Entry entry;
+        std::shared_ptr<const onnx::Model> model;
+    };
+    std::mutex mu;
+    std::map<std::string, One, std::less<>> known;
+};
+
 struct QueryContext {
     Database &db;
     MvccStore &store;
@@ -572,6 +614,8 @@ struct QueryContext {
     std::function<Status(std::string_view, const std::vector<Value> &, QueryResult &)> call_scalar_fn;
     SubqueryCache *subqueries = nullptr;
     const EvalScope *fixed = nullptr; // Of the queries around this one, whose rows do not change while it runs
+    std::function<std::optional<ColumnType>(const Expr &)> type_of_call{}; // Of a function that is stored in the database
+    std::shared_ptr<OpenModels> models = std::make_shared<OpenModels>();
 };
 
 // A result, which can be larger than memory.
@@ -1230,6 +1274,33 @@ Status run_subquery(QueryContext &qctx, const EvalScope &scope, const std::share
 
 Status eval_expr(QueryContext &qctx, const EvalScope &scope, const Expr &expr, std::size_t depth, Value &out);
 
+// PREDICT
+#if defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+Status eval_predict(QueryContext &qctx, const EvalScope &scope, const Expr &expr, std::size_t depth, Value &out) {
+    const auto *name = expr.args.size() > models::first_input ? std::get_if<std::string>(&expr.args[0]->literal.value) : nullptr;
+    if (name == nullptr) return error(UGARIT_ERR_INVALID_ARG, "PREDICT needs a model and values");
+    OpenModels::One *model = nullptr;
+    {
+        const std::lock_guard lock(qctx.models->mu);
+        auto known = qctx.models->known.find(*name);
+        if (known == qctx.models->known.end()) {
+            OpenModels::One one;
+            const auto status = SqlAccess::open_model(qctx.db, qctx.tx, *name, qctx.caller_user, qctx.caller_is_admin, one.entry, one.model);
+            if (!status.ok()) return status;
+            known = qctx.models->known.emplace(*name, std::move(one)).first;
+        }
+        model = &known->second;
+    }
+    std::vector<Value> inputs(expr.args.size() - models::first_input);
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto status = eval_expr(qctx, scope, *expr.args[models::first_input + i], depth, inputs[i]);
+        if (!status.ok()) return status;
+    }
+    return models::predict(model->entry, *model->model, expr, inputs, out);
+}
+
 #if defined(__GNUC__)
 [[gnu::noinline]]
 #endif
@@ -1605,6 +1676,7 @@ Status eval_expr(QueryContext &qctx,
     }
     case Expr::Kind::FuncCall: {
         if (expr.func_name.starts_with('x') && xml::is_function(expr.func_name)) return eval_xml(qctx, scope, expr, depth, out);
+        if (expr.func_name == "predict") return eval_predict(qctx, scope, expr, depth, out);
         std::vector<Value> fargs;
         fargs.reserve(expr.args.size());
         for (const auto &a : expr.args) {
@@ -1702,7 +1774,7 @@ const CteEnv no_ctes;
 
 QueryContext without_ctes(const QueryContext &qctx) {
     return {qctx.db, qctx.store, qctx.catalog, qctx.tx, qctx.caller_user, qctx.caller_is_admin, qctx.result_budget,
-            no_ctes, qctx.get_storage_kind, qctx.call_scalar_fn, qctx.subqueries};
+            no_ctes, qctx.get_storage_kind, qctx.call_scalar_fn, qctx.subqueries, nullptr, qctx.type_of_call, qctx.models};
 }
 
 Status row_visible(QueryContext &qctx, const RowSecurity &security, const std::vector<CombinedCol> &cols,
@@ -1739,6 +1811,9 @@ Status hide_catalog_rows(QueryContext &qctx, TableSource &src) {
         if (view == "triggers") return !in(1, visible.tables);
         if (view == "property_graphs") return !in(0, visible.graphs);
         if (view == "foreign_servers") return !in(0, visible.servers);
+        if (view == "streams") return !in(0, visible.streams);
+        if (view == "models") return !in(0, visible.models);
+        if (view == "continuous_views" && !in(1, visible.tables)) return true;
         if (view == "object_dependencies") {
             const auto &kind = std::get<std::string>(row[0]);
             if (kind == "PROPERTY_GRAPH") return !in(1, visible.graphs);
@@ -1881,6 +1956,35 @@ Status xml_rows(const sql::TableFunction &function, const std::vector<Value> &ar
     return status;
 }
 
+// STREAM_CHANGES(stream[, position[, count]])
+Status stream_rows(QueryContext &qctx, const std::string &name, const std::vector<Value> &args, const RowVisitor &visit) {
+    std::optional<std::string> after;
+    std::size_t most = std::numeric_limits<std::size_t>::max();
+    if (!args.empty() && !is_null_val(args[0])) {
+        const auto *position = std::get_if<std::string>(&args[0]);
+        if (position == nullptr) return error(UGARIT_ERR_INVALID_ARG, "The change_id of a stream is a text");
+        after = *position;
+    }
+    if (args.size() > 1U && !is_null_val(args[1])) {
+        const auto *count = std::get_if<std::int64_t>(&args[1]);
+        if (count == nullptr || *count < 1) return error(UGARIT_ERR_INVALID_ARG, "STREAM_CHANGES needs a number of changes from 1");
+        most = static_cast<std::size_t>(*count);
+    }
+    streams::Stream stream;
+    const auto status = streams::load(qctx.store, qctx.tx, name, stream);
+    if (!status.ok()) return status;
+    std::size_t found = 0;
+    return streams::read(qctx.store, qctx.tx, stream.number, after, [&](const streams::Position &position, streams::Change &&change, bool &done) -> Status {
+        // Not those of a table that was dropped
+        if (std::none_of(stream.tables.begin(), stream.tables.end(), [&](const auto &table) { return table.number == change.table_number; })) return statement_limits.check();
+        const std::string_view operation = change.kind == streams::Change::Kind::Insert ? "INSERT" : change.kind == streams::Change::Kind::Update ? "UPDATE" : "DELETE";
+        const auto json = [&](const std::optional<Row> &row) { return row ? Value{streams::to_json(change, *row)} : Value{}; };
+        done = ++found == most;
+        return visit({streams::to_text(position), static_cast<std::int64_t>(position.commit), times::to_text({change.micros, false}), change.table,
+                      std::string(operation), json(change.before), json(change.after)}, done);
+    });
+}
+
 // The rows of a function in FROM. scope has the tables that its arguments can use.
 Status function_rows(QueryContext &qctx, const Select &call, const graphs::Edges *paths, const EvalScope &scope, std::size_t depth,
                      const RowVisitor &visit) {
@@ -1897,6 +2001,7 @@ Status function_rows(QueryContext &qctx, const Select &call, const graphs::Edges
     case sql::TableFunction::Kind::Series: return times::series(args, call.function->of_times, each);
     case sql::TableFunction::Kind::XmlTable: return xml_rows(*call.function, args, each);
     case sql::TableFunction::Kind::Paths: return paths != nullptr ? paths->paths(args, each) : Status::Ok();
+    case sql::TableFunction::Kind::Changes: return stream_rows(qctx, call.function->stream, args, each);
     }
     return Status::Ok();
 }
@@ -2376,6 +2481,67 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             if (st.ok()) st = foreign::decode(r.value, server);
             if (!st.ok()) return st;
             src.rows.push_back({r.key.substr(foreign::servers_root.size()), server.source, foreign::to_text(server.options)});
+        }
+        return st;
+    }
+    if (tname.text == "information_schema.models") {
+        src.schema.columns = {
+            {"model_name", ColumnType::TEXT, false, false},
+            {"inputs", ColumnType::TEXT, false, false},
+            {"outputs", ColumnType::TEXT, false, false},
+            {"size_bytes", ColumnType::INT64, false, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, std::string(models::root), &rows);
+        for (const auto &r : rows) {
+            models::Entry entry;
+            if (st.ok()) st = models::decode(r.value, entry);
+            if (!st.ok()) return st;
+            src.rows.push_back({r.key.substr(models::root.size()), models::to_text(entry.inputs), models::to_text(entry.outputs), static_cast<std::int64_t>(entry.size)});
+        }
+        return st;
+    }
+    if (tname.text == "information_schema.streams") {
+        src.schema.columns = {
+            {"stream_name", ColumnType::TEXT, false, false},
+            {"table_names", ColumnType::TEXT, false, false},
+            {"keep", ColumnType::TEXT, true, false},
+            {"last_change_id", ColumnType::TEXT, true, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, std::string(streams::root), &rows);
+        for (const auto &r : rows) {
+            streams::Stream stream;
+            std::optional<streams::Position> last;
+            if (st.ok()) st = streams::decode(r.value, stream);
+            if (st.ok()) st = streams::last_position(qctx.store, qctx.tx, stream.number, last);
+            if (!st.ok()) return st;
+            std::string names;
+            for (const auto &table : stream.tables) names += (names.empty() ? "" : ", ") + table.name;
+            src.rows.push_back({r.key.substr(streams::root.size()), std::move(names), stream.keep.empty() ? Value{} : Value{stream.keep},
+                                last ? Value{streams::to_text(*last)} : Value{}});
+        }
+        return st;
+    }
+    if (tname.text == "information_schema.continuous_views") {
+        src.schema.columns = {
+            {"view_name", ColumnType::TEXT, false, false},
+            {"table_name", ColumnType::TEXT, false, false},
+            {"up_to_date", ColumnType::BOOL, false, false},
+            {"last_error", ColumnType::TEXT, true, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, std::string(streams::views_root), &rows);
+        for (const auto &r : rows) {
+            streams::ContinuousView view;
+            bool behind = false;
+            if (st.ok()) st = streams::decode(r.value, view);
+            if (st.ok()) st = streams::is_behind(qctx.store, qctx.tx, view.number, behind);
+            if (!st.ok()) return st;
+            auto name = r.key.substr(streams::views_root.size());
+            const auto problem = SqlAccess::view_error(qctx.db, name);
+            // The text can have values of rows.
+            src.rows.push_back({std::move(name), view.table, !behind, problem.empty() ? Value{} : Value{qctx.caller_is_admin ? problem : "The view could not be brought up to date"}});
         }
         return st;
     }
@@ -4826,36 +4992,17 @@ private:
     }
 
     Status result(const Kind &kind, const Expr &call, State &state, Value &out) const {
-        if (kind.function == AggregateFunc::Count) out = state.count;
-        else if (state.count == 0) out = std::monostate{};
-        else if (kind.function == AggregateFunc::XmlAgg) {
-            std::stable_sort(state.pieces.begin(), state.pieces.end(), [&](const auto &a, const auto &b) {
-                const int order = call.window ? compare_keys(a.keys, b.keys, 0U, call.window->order_by) : 0;
-                return order != 0 ? order < 0 : a.position < b.position;
-            });
-            const std::vector<Value> known(state.pieces.size(), true); // None is NULL.
-            std::vector<std::string> texts;
-            for (auto &piece : state.pieces) texts.push_back(std::move(piece.text));
-            return xml::call("xmlconcat", known, texts, std::vector<bool>(texts.size(), true), out);
+        if (kind.function != AggregateFunc::XmlAgg || state.count == 0) {
+            return value_of(kind.function, kind.decimal, kind.scale, state.count, state.sum, state.real_sum, state.any_double, std::move(state.best), out);
         }
-        else if (kind.function == AggregateFunc::Avg) {
-            const auto count = static_cast<double>(state.count);
-            out = kind.decimal ? static_cast<double>(state.sum) / (static_cast<double>(sql_meta::pow10_i128(kind.scale)) * count)
-                               : (state.any_double ? real_sum(state) : static_cast<double>(state.sum)) / count;
-        } else if (kind.function != AggregateFunc::Sum) out = std::move(state.best);
-        else if (kind.decimal) out = sql_meta::format_decimal(state.sum, kind.scale);
-        else if (state.any_double) out = real_sum(state);
-        else return bigint_sum(state.sum, out);
-        return Status::Ok();
-    }
-
-    // With the whole numbers, in two parts that a DOUBLE can hold
-    static double real_sum(const State &state) {
-        constexpr sql_meta::i128 half = sql_meta::i128{1} << 40U;
-        auto sum = state.real_sum;
-        sum.add(static_cast<double>(state.sum / half) * static_cast<double>(half));
-        sum.add(static_cast<double>(state.sum % half));
-        return sum.value();
+        std::stable_sort(state.pieces.begin(), state.pieces.end(), [&](const auto &a, const auto &b) {
+            const int order = call.window ? compare_keys(a.keys, b.keys, 0U, call.window->order_by) : 0;
+            return order != 0 ? order < 0 : a.position < b.position;
+        });
+        const std::vector<Value> known(state.pieces.size(), true); // None is NULL.
+        std::vector<std::string> texts;
+        for (auto &piece : state.pieces) texts.push_back(std::move(piece.text));
+        return xml::call("xmlconcat", known, texts, std::vector<bool>(texts.size(), true), out);
     }
 
     Status put_out(bool &done) {
@@ -4881,6 +5028,28 @@ private:
     }
 
 public:
+    // The result of an aggregate function without DISTINCT, or with only its different values
+    static Status value_of(AggregateFunc function, bool decimal, std::uint8_t scale, std::int64_t count, sql_meta::i128 sum, const ExactSum &reals, bool any_real,
+                           Value best, Value &out) {
+        const auto real_sum = [&] { // With the whole numbers, in two parts that a DOUBLE can hold
+            constexpr sql_meta::i128 half = sql_meta::i128{1} << 40U;
+            auto all = reals;
+            all.add(static_cast<double>(sum / half) * static_cast<double>(half));
+            all.add(static_cast<double>(sum % half));
+            return all.value();
+        };
+        if (function == AggregateFunc::Count) out = count;
+        else if (count == 0) out = std::monostate{};
+        else if (function == AggregateFunc::Avg) {
+            const auto rows = static_cast<double>(count);
+            out = decimal ? static_cast<double>(sum) / (static_cast<double>(sql_meta::pow10_i128(scale)) * rows) : (any_real ? real_sum() : static_cast<double>(sum)) / rows;
+        } else if (function != AggregateFunc::Sum) out = std::move(best);
+        else if (decimal) out = sql_meta::format_decimal(sum, scale);
+        else if (any_real) out = real_sum();
+        else return bigint_sum(sum, out);
+        return Status::Ok();
+    }
+
     void count_groups() { counts_ = true; } // For EXPLAIN ANALYZE
 
     // Whether threads can group some rows each. The values of others are needed one by one.
@@ -5001,7 +5170,7 @@ Status execute_select_single(QueryContext &qctx,
     SubqueryCache subqueries;
     QueryContext local_ctx{qctx.db, qctx.store, qctx.catalog, qctx.tx, qctx.caller_user,
                            qctx.caller_is_admin, qctx.result_budget, local_ctes,
-                           qctx.get_storage_kind, qctx.call_scalar_fn, &subqueries, outer};
+                           qctx.get_storage_kind, qctx.call_scalar_fn, &subqueries, outer, qctx.type_of_call, qctx.models};
     for (const auto &cte : select.ctes) {
         const auto rename = [&](TableSource &source) -> Status {
             source.table_name = source.alias = source.schema.name = cte.name.text;
@@ -5152,6 +5321,35 @@ Status execute_select_single(QueryContext &qctx,
     std::vector<const Expr *> win_exprs;
     for (const auto &it : select.items) collect_windows(it.expr.get(), win_exprs);
 
+    // The type of a subquery is that of its column. It is only planned for that.
+    const std::function<std::optional<ColumnType>(const Expr &)> find_type = [&](const Expr &expr) -> std::optional<ColumnType> {
+        if (expr.kind == Expr::Kind::FuncCall) return local_ctx.type_of_call ? local_ctx.type_of_call(expr) : std::nullopt;
+        if (expr.kind != Expr::Kind::ScalarSubquery || !expr.subquery || expr.subquery->all_columns || depth >= 64U) return std::nullopt;
+        sql_planner::Trace trace;
+        trace.plan_only = true;
+        auto context = statement_context;
+        context.trace = &trace;
+        const StatementContextScope planning(context);
+        const MemoryScope memory;
+        const Row nothing(combined_cols.size());
+        const EvalScope scope{&combined_cols, &nothing, outer, nullptr, nullptr};
+        std::vector<bool> used;
+        for (const auto *cur = outer; cur != nullptr; cur = cur->outer) used.push_back(cur->used);
+        ResultRows result;
+        const auto planned = select_rows(local_ctx, *expr.subquery, &scope, depth + 1U, std::nullopt, result);
+        std::size_t i = 0;
+        for (const auto *cur = outer; cur != nullptr; cur = cur->outer) cur->used = used[i++];
+        if (!planned.ok() || result.columns.empty()) return std::nullopt; // A mistake is reported when the subquery runs.
+        return result.columns.front().type;
+    };
+    struct FinderScope {
+        const std::function<std::optional<ColumnType>(const Expr &)> *previous;
+        explicit FinderScope(const std::function<std::optional<ColumnType>(const Expr &)> *finder) : previous(std::exchange(type_finder, finder)) {}
+        ~FinderScope() { type_finder = previous; }
+        FinderScope(const FinderScope &) = delete;
+        FinderScope &operator=(const FinderScope &) = delete;
+    };
+
     // Expand output columns
     struct OutItem {
         std::string name;
@@ -5219,6 +5417,7 @@ Status execute_select_single(QueryContext &qctx,
                         oi.ext_def = combined_cols[cidx].ext_def;
                     }
                 }
+                const FinderScope finding(&find_type);
                 ColumnType ctype = infer_expr_type(item.expr.get(), combined_cols);
                 oi.def = {oi.name, ctype, true, false};
                 if (item.expr && item.expr->kind != Expr::Kind::ColumnRef) oi.ext_def = result_ext(*item.expr, combined_cols);
@@ -5297,6 +5496,8 @@ Status execute_select_single(QueryContext &qctx,
             Value value;
             const auto evaluated = eval_expr(local_ctx, source, *oi.expr, depth, value);
             if (!evaluated.ok()) return evaluated;
+            // Such as a branch of CASE with whole numbers beside one with DOUBLE
+            if (const auto *whole = oi.def.type == ColumnType::DOUBLE ? std::get_if<std::int64_t>(&value) : nullptr; whole != nullptr) value = static_cast<double>(*whole);
             row.push_back(std::move(value));
         }
         if (!sort_here || by_index) {
@@ -5988,6 +6189,19 @@ NativeFilterDiagnostics Database::native_filter_diagnostics() const {
     return diag;
 }
 
+std::optional<ColumnType> Database::type_of_call_locked(const MvccTransaction &tx, const Expr &call) const {
+    if (call.func_name == "predict") {
+        models::Entry model;
+        ColumnType type = ColumnType::TEXT;
+        const auto *name = call.args.empty() ? nullptr : std::get_if<std::string>(&call.args[0]->literal.value);
+        return name != nullptr && models::load(*store_, tx, *name, model).ok() && models::type_of(model, call, type).ok() ? std::optional(type) : std::nullopt;
+    }
+    sql::RoutineSignature function;
+    if (!get_routine_locked(tx, sql::RoutineKind::Function, call.func_name, function).ok() || !function.returns) return std::nullopt;
+    const auto *type = std::get_if<ColumnType>(&*function.returns);
+    return type != nullptr ? std::optional(*type) : std::nullopt;
+}
+
 Status Database::execute_analytics_select_locked(MvccTransaction &tx,
                                                  const Select &select,
                                                  QueryResult &out,
@@ -6022,6 +6236,7 @@ Status Database::execute_analytics_select_locked(MvccTransaction &tx,
             return call_routine_as(tx, sql::RoutineKind::Function, fn_name, fargs,
                                    caller_user, caller_is_admin, 0U, fn_out, result_budget);
         }};
+    qctx.type_of_call = [&](const Expr &call) { return type_of_call_locked(tx, call); };
     const auto status = execute_select_internal(qctx, select, nullptr, 0U, out, out_exts);
     if (!status.ok() || !select.locks) return status;
     std::size_t columns = out.columns.size();
@@ -6084,6 +6299,582 @@ Status Database::eval_row_check_locked(MvccTransaction &tx,
     return to_bool(res, out_passed);
 }
 
+namespace {
+
+Status coerce_cell(const ColumnDef &col, const sql::ColumnExtDef &ext, const Value &v, Value &out_val) {
+    if (is_null_val(v)) {
+        if (!col.nullable || col.primary_key) {
+            return error(UGARIT_ERR_INVALID_ARG, "Column " + col.name + " requires a non-NULL value");
+        }
+        out_val = std::monostate{};
+        return Status::Ok();
+    }
+    if (ext.logical_type != sql::LogicalType::Native) {
+        return sql_meta::normalize_logical_value(ext, v, out_val);
+    }
+    switch (col.type) {
+    case ColumnType::INT64:
+        if (const auto *iv = std::get_if<std::int64_t>(&v)) { out_val = *iv; return Status::Ok(); }
+        break;
+    case ColumnType::DOUBLE:
+        if (const auto *dv = std::get_if<double>(&v)) { out_val = *dv; return Status::Ok(); }
+        if (const auto *iv = std::get_if<std::int64_t>(&v)) { out_val = static_cast<double>(*iv); return Status::Ok(); }
+        break;
+    case ColumnType::TEXT:
+    case ColumnType::BLOB:
+        if (const auto *sv = std::get_if<std::string>(&v)) { out_val = *sv; return Status::Ok(); }
+        break;
+    case ColumnType::BOOL:
+        if (const auto *bv = std::get_if<bool>(&v)) { out_val = *bv; return Status::Ok(); }
+        break;
+    }
+    return error(UGARIT_ERR_INVALID_ARG, "Expression type does not match column " + col.name);
+}
+
+// The rows of a table that can pass these comparisons, with their IDs
+Status read_stored_rows(MvccStore &store, framework::Catalog &catalog, const MvccTransaction &tx, const TableSchema &table, const sql_meta::TableExtendedMeta &meta, bool columnar,
+                        const std::vector<sql_access_path::Comparison> &wanted, const std::function<Status(std::string &&rid, Row &&cells, bool &done)> &visit) {
+    if (columnar) {
+        ColumnScan scan;
+        std::vector<sql_planner::Filter> filters;
+        for (const auto &one : wanted) filters.push_back({one.column, one.op, one.value});
+        if (!filters.empty()) scan.filters = &filters;
+        return ColumnStore(store, catalog).scan(tx, table, scan, [&](const std::string &rid, Row &&cells, bool &done) { return visit(std::string(rid), std::move(cells), done); });
+    }
+    sql_access_path::Path path;
+    const auto status = sql_access_path::choose(store, tx, table, meta, wanted, path);
+    if (!status.ok()) return status;
+    const auto prefix = ("__row/" + std::to_string(table.table_id) + "/r/").size();
+    return sql_access_path::visit(store, tx, table, path, [&](MvccRow &&entry, bool &done) -> Status {
+        Row cells;
+        if (!decode_row_record(entry.value, table, {}, cells)) return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
+        return visit(entry.key.substr(prefix), std::move(cells), done);
+    });
+}
+
+template <typename Visit>
+void visit_parts(const Expr &expr, const Visit &visit) {
+    const auto each = [&](const std::shared_ptr<Expr> &part) {
+        if (part) visit(*part);
+    };
+    each(expr.lhs);
+    each(expr.rhs);
+    each(expr.third);
+    for (const auto &arg : expr.args) each(arg);
+    for (const auto &branch : expr.when_clauses) {
+        each(branch.when_expr);
+        each(branch.then_expr);
+    }
+}
+
+// The query of a continuous materialized view: groups of one table with aggregates that can also take a row back.
+struct ContinuousQuery {
+    Select select;
+    TableSchema table;
+    sql_meta::TableExtendedMeta meta;
+    std::vector<sql::ColumnExtDef> exts;
+    std::vector<CombinedCol> cols;
+    std::vector<std::shared_ptr<Expr>> keys;
+    std::vector<const Expr *> calls;
+    std::vector<std::pair<const Expr *, std::size_t>> key_uses; // Parts of the result that are a key
+
+    Status open(const MvccStore &store, const framework::Catalog &catalog, const MvccTransaction &tx) {
+        const auto refuse = [](const std::string &why) { return error(UGARIT_ERR_INVALID_ARG, "A continuous materialized view " + why); };
+        if (!select.has_from || select.function || select.graph || select.from_subquery || select.join || !select.joins.empty() || !select.ctes.empty() || !select.unions.empty()) {
+            return refuse("reads one stored table, without joins, subqueries, WITH and UNION");
+        }
+        if (select.distinct || !select.order_by.empty() || select.limit || select.offset != 0U || select.locks) return refuse("has no DISTINCT, ORDER BY, LIMIT and FOR UPDATE. Use them in queries of the view");
+        auto status = catalog.get_table(tx, select.table.text, &table);
+        std::string server;
+        if (status.ok()) status = foreign::server_of(store, tx, table.name, server);
+        if (status.code == UGARIT_ERR_NOT_FOUND || !server.empty()) return refuse("needs a stored table, which " + select.table.text + " is not");
+        if (status.ok()) status = sql_meta::load_table_meta(store, tx, table.name, meta);
+        if (!status.ok()) return status;
+        exts = columns_of(table, meta);
+        exts.resize(table.columns.size());
+        const auto alias = select.table_alias ? select.table_alias->text : table.name.substr(table.name.find('.') + 1U);
+        for (std::size_t i = 0; i < table.columns.size(); ++i) cols.push_back({alias, table.name, table.columns[i], exts[i]});
+
+        keys = select.group_by_exprs;
+        for (auto &key : keys) { // It can name an output column, as in any query.
+            std::size_t column = 0;
+            if (key->kind != Expr::Kind::ColumnRef || key->qualifier || resolve_combined_column(cols, key->qualifier, key->column, column).code != UGARIT_ERR_NOT_FOUND) continue;
+            const auto named = std::find_if(select.items.begin(), select.items.end(), [&](const auto &item) { return item.expr && item.alias && item.alias->text == key->column.text; });
+            if (named != select.items.end()) key = named->expr;
+        }
+        const auto check = [&](const auto &self, const Expr &expr) -> void {
+            if (expr.kind == Expr::Kind::ScalarSubquery || expr.kind == Expr::Kind::InSubquery || expr.kind == Expr::Kind::Exists || expr.kind == Expr::Kind::WindowCall) {
+                status = refuse("has no subqueries and no window functions");
+            } else if (expr.kind == Expr::Kind::FuncCall) {
+                static const std::unordered_set<std::string_view> changing{"now", "current_date", "current_time", "current_timestamp", "current_user", "nextval", "currval", "predict"};
+                const auto &name = expr.func_name;
+                AggregateFunc function = AggregateFunc::None;
+                if (is_agg_name(name, function)) {
+                    if (expr.distinct || function == AggregateFunc::XmlAgg) status = refuse("takes COUNT, SUM, AVG, MIN and MAX without DISTINCT");
+                } else if (!sql::is_builtin_scalar_function(name)) {
+                    status = refuse("takes no functions of users, because they can change: " + name);
+                } else if (changing.contains(name) || (expr.args.empty() && (name == "unix_timestamp" || name == "epoch_seconds"))) {
+                    status = refuse("takes no functions with another result each time: " + name);
+                }
+            }
+            visit_parts(expr, [&](const Expr &part) { self(self, part); });
+        };
+        if (select.where_expr) check(check, *select.where_expr);
+        for (const auto &key : keys) check(check, *key);
+        // The result has aggregates and keys, and no other columns.
+        const auto find = [&](const auto &self, const Expr &expr) -> void {
+            AggregateFunc function = AggregateFunc::None;
+            if (expr.kind == Expr::Kind::FuncCall && is_agg_name(expr.func_name, function)) {
+                calls.push_back(&expr);
+                return;
+            }
+            for (std::size_t k = 0; k < keys.size(); ++k) {
+                if (!same_expression(expr, *keys[k], cols)) continue;
+                key_uses.emplace_back(&expr, k);
+                return;
+            }
+            if (expr.kind == Expr::Kind::ColumnRef && status.ok()) status = refuse("needs the column " + expr.column.text + " in GROUP BY or in an aggregate function");
+            visit_parts(expr, [&](const Expr &part) { self(self, part); });
+        };
+        const auto add = [&](const Expr &expr) {
+            check(check, expr);
+            find(find, expr);
+        };
+        if (select.all_columns) return refuse("needs GROUP BY or aggregate functions, not all columns");
+        for (const auto &item : select.items) {
+            if (item.is_star || !item.expr) return refuse("needs GROUP BY or aggregate functions, not all columns");
+            add(*item.expr);
+        }
+        if (select.having_expr) add(*select.having_expr);
+        if (status.ok() && keys.empty() && calls.empty()) return refuse("needs GROUP BY or an aggregate function");
+        return status;
+    }
+};
+
+// What the aggregates of a view know about its groups. Rows come and go.
+class ContinuousGroups {
+public:
+    struct State {
+        std::int64_t count = 0, reals = 0; // Of these DOUBLE
+        sql_meta::i128 sum = 0;
+        ExactSum real_sum;
+        Value best;
+    };
+    struct Group {
+        Row key;
+        std::int64_t rows = 0;
+        std::vector<State> states;
+        bool stored = false;
+        bool unknown = false; // Its rows must be read again, for example without its largest value.
+    };
+
+    ContinuousGroups(QueryContext &qctx, const ContinuousQuery &query, std::string prefix) : qctx_(qctx), query_(query), prefix_(std::move(prefix)) {
+        for (const auto *call : query.calls) {
+            auto &kind = kinds_.emplace_back();
+            (void)is_agg_name(call->func_name, kind.function);
+            kind.decimal = call->args.size() == 1U && decimal_result(*call->args[0], query.cols, kind.scale);
+        }
+    }
+
+    std::map<std::string, Group> groups; // By the ID of their row
+    bool any_unknown = false;
+
+    // reading: the row comes from the table, for groups that are unknown, or for all groups.
+    Status add(const Row &row, bool comes, bool reading = false, bool all = false) {
+        const EvalScope scope{&query_.cols, &row, nullptr, nullptr, nullptr};
+        const auto &select = query_.select;
+        if (select.where_expr) {
+            Value condition;
+            const auto status = eval_expr(qctx_, scope, *select.where_expr, 0U, condition);
+            if (!status.ok()) return status;
+            bool good = false;
+            if (!is_null_val(condition)) {
+                const auto known = to_bool(condition, good);
+                if (!known.ok()) return known;
+            }
+            if (!good) return Status::Ok();
+        }
+        Row key(query_.keys.size());
+        for (std::size_t k = 0; k < key.size(); ++k) {
+            const auto status = eval_expr(qctx_, scope, *query_.keys[k], 0U, key[k]);
+            if (!status.ok()) return status;
+        }
+        const auto id = id_of(key);
+        auto known = groups.find(id);
+        if (known == groups.end()) {
+            if (reading && !all) return Status::Ok();
+            const auto status = open(id, std::move(key), !all, known);
+            if (!status.ok()) return status;
+        }
+        auto &group = known->second;
+        if (group.unknown != (reading && !all)) return Status::Ok();
+        group.rows += comes ? 1 : -1;
+        if (group.rows < 0) return error(UGARIT_ERR_CORRUPTION, "A group of the view lost more rows than it had");
+        for (std::size_t c = 0; c < kinds_.size(); ++c) {
+            const auto &call = *query_.calls[c];
+            auto &state = group.states[c];
+            if (call.star_arg) continue;
+            if (call.args.size() != 1U) return error(UGARIT_ERR_INVALID_ARG, "Aggregate function requires 1 argument");
+            Value value;
+            auto status = eval_expr(qctx_, scope, *call.args[0], 0U, value);
+            if (status.ok() && !is_null_val(value)) status = change(kinds_[c], state, std::move(value), comes, group);
+            if (!status.ok()) return status;
+        }
+        return Status::Ok();
+    }
+
+    Status open_only() { // Without GROUP BY there is one group, even without rows.
+        auto known = groups.begin();
+        return query_.keys.empty() && groups.empty() ? open(id_of({}), {}, true, known) : Status::Ok();
+    }
+
+    // Groups whose rows are read again start from nothing.
+    void clear_unknown() {
+        for (auto &[_, group] : groups) {
+            if (!group.unknown) continue;
+            group.rows = 0;
+            group.states.assign(kinds_.size(), {});
+        }
+    }
+    void all_known() {
+        for (auto &[_, group] : groups) group.unknown = false;
+        any_unknown = false;
+    }
+
+    // The values of a group for the expressions of the result
+    Status values(const Group &group, std::unordered_map<const Expr *, Value> &out) const {
+        for (const auto &[expr, key] : query_.key_uses) out[expr] = group.key[key];
+        for (std::size_t c = 0; c < kinds_.size(); ++c) {
+            const auto &state = group.states[c];
+            const auto &call = *query_.calls[c];
+            const auto status = Aggregation::value_of(kinds_[c].function, kinds_[c].decimal, kinds_[c].scale, call.star_arg ? group.rows : state.count,
+                                                      state.sum, state.real_sum, state.reals != 0, state.best, out[&call]);
+            if (!status.ok()) return status;
+        }
+        return Status::Ok();
+    }
+
+    static streams::Bytes encode(const Group &group) {
+        Row out = group.key;
+        out.emplace_back(group.rows);
+        for (const auto &state : group.states) {
+            const auto sum = static_cast<unsigned __int128>(state.sum);
+            out.emplace_back(state.count);
+            out.emplace_back(state.reals);
+            out.emplace_back(std::bit_cast<std::int64_t>(static_cast<std::uint64_t>(sum >> 64U)));
+            out.emplace_back(std::bit_cast<std::int64_t>(static_cast<std::uint64_t>(sum)));
+            out.push_back(state.best);
+            out.emplace_back(state.real_sum.special());
+            out.emplace_back(static_cast<std::int64_t>(state.real_sum.parts().size()));
+            for (const double part : state.real_sum.parts()) out.emplace_back(part);
+        }
+        return streams::encode(out);
+    }
+
+private:
+    struct Kind {
+        AggregateFunc function = AggregateFunc::None;
+        bool decimal = false;
+        std::uint8_t scale = 2U;
+    };
+
+    static std::string id_of(const Row &key) {
+        const auto text = row_key_signature(key);
+        std::array<std::uint8_t, 32> hash{};
+        (void)ugarit_crypto_sha256(reinterpret_cast<const std::uint8_t *>(text.data()), text.size(), hash.data());
+        constexpr std::string_view digits = "0123456789abcdef";
+        std::string out;
+        for (std::size_t i = 0; i < 16U; ++i) {
+            out += digits[hash[i] >> 4U];
+            out += digits[hash[i] & 15U];
+        }
+        return out;
+    }
+
+    Status open(const std::string &id, Row &&key, bool load, std::map<std::string, Group>::iterator &out) {
+        auto status = statement_limits.charge(256U + id.size() + 2U * row_bytes(key) + kinds_.size() * sizeof(State));
+        Bytes bytes;
+        Group group;
+        if (status.ok() && load) status = qctx_.store.get(qctx_.tx, prefix_ + id, &group.stored, &bytes);
+        if (!status.ok()) return status;
+        group.key = std::move(key);
+        group.states.resize(kinds_.size());
+        if (group.stored && !decode(bytes, group)) return error(UGARIT_ERR_CORRUPTION, "Invalid group of a continuous view");
+        out = groups.emplace(id, std::move(group)).first;
+        return status;
+    }
+
+    bool decode(const Bytes &bytes, Group &group) const {
+        Row row;
+        if (!streams::decode(bytes, row).ok()) return false;
+        std::size_t at = group.key.size();
+        const auto take = [&](auto &to) {
+            const auto *value = at < row.size() ? std::get_if<std::remove_reference_t<decltype(to)>>(&row[at++]) : nullptr;
+            if (value != nullptr) to = *value;
+            return value != nullptr;
+        };
+        if (!take(group.rows)) return false;
+        for (auto &state : group.states) {
+            std::int64_t high = 0, low = 0, count = 0;
+            double special = 0.0;
+            if (!take(state.count) || !take(state.reals) || !take(high) || !take(low) || at >= row.size()) return false;
+            state.best = row[at++];
+            if (!take(special) || !take(count) || count < 0 || static_cast<std::size_t>(count) > row.size() - at) return false;
+            std::vector<double> parts(static_cast<std::size_t>(count));
+            for (auto &part : parts) {
+                if (!take(part)) return false;
+            }
+            state.sum = static_cast<sql_meta::i128>(static_cast<unsigned __int128>(std::bit_cast<std::uint64_t>(high)) << 64U | std::bit_cast<std::uint64_t>(low));
+            state.real_sum = ExactSum(std::move(parts), special);
+        }
+        return at == row.size();
+    }
+
+    Status change(const Kind &kind, State &state, Value &&value, bool comes, Group &group) {
+        state.count += comes ? 1 : -1;
+        if (kind.function == AggregateFunc::Count) return Status::Ok();
+        const auto lost = [&] {
+            group.unknown = any_unknown = true;
+            return Status::Ok();
+        };
+        auto status = Status::Ok();
+        if (kind.function == AggregateFunc::Sum || kind.function == AggregateFunc::Avg) {
+            if (kind.decimal) {
+                sql_meta::i128 number = 0;
+                status = sql_meta::parse_decimal(value, 18U, kind.scale, number);
+                state.sum += comes ? number : -number;
+            } else if (const auto *whole = std::get_if<std::int64_t>(&value)) {
+                state.sum += comes ? sql_meta::i128{*whole} : -sql_meta::i128{*whole};
+            } else if (const auto *real = std::get_if<double>(&value)) {
+                if (!comes && (!std::isfinite(*real) || !state.real_sum.finite())) return lost(); // Infinity minus infinity is no number.
+                state.reals += comes ? 1 : -1;
+                state.real_sum.add(comes ? *real : -*real);
+            } else {
+                return error(UGARIT_ERR_INVALID_ARG, "SUM/AVG requires numeric argument");
+            }
+            return status;
+        }
+        if (state.count == (comes ? 1 : 0)) {
+            state.best = comes ? std::move(value) : Value{};
+            return status;
+        }
+        int order = 0;
+        if (kind.decimal) {
+            sql_meta::i128 a = 0, b = 0;
+            status = sql_meta::parse_decimal(value, 18U, kind.scale, a);
+            if (status.ok()) status = sql_meta::parse_decimal(state.best, 18U, kind.scale, b);
+            order = a < b ? -1 : a > b ? 1 : 0;
+        } else {
+            order = compare_values(value, state.best, status);
+        }
+        if (!status.ok()) return status;
+        const bool better = kind.function == AggregateFunc::Min ? order < 0 : order > 0;
+        if (!comes) return order == 0 || better ? lost() : status;
+        if (better) state.best = std::move(value);
+        return status;
+    }
+
+    QueryContext &qctx_;
+    const ContinuousQuery &query_;
+    std::string prefix_;
+    std::vector<Kind> kinds_;
+};
+
+} // namespace
+
+Status Database::check_continuous_locked(MvccTransaction &tx, const Select &select) {
+    ContinuousQuery query;
+    query.select = select;
+    return query.open(*store_, *catalog_, tx);
+}
+
+Status Database::keep_view_locked(MvccTransaction &tx, const std::string &name, bool from_table) {
+    constexpr std::size_t most_records = 100'000U; // At once, but always whole transactions
+    const bool changed_before = tx.has_writes();
+    std::optional<streams::ContinuousView> view;
+    auto status = streams::find_view(*store_, tx, name, view);
+    if (!status.ok()) return status;
+    if (!view) return error(UGARIT_ERR_NOT_FOUND, "Materialized view not found: " + name);
+    bool found = false;
+    Bytes bytes;
+    sql_meta::StoredMatView stored;
+    status = store_->get(tx, sql_meta::matview_key(name), &found, &bytes);
+    if (status.ok()) status = sql_meta::decode_matview(bytes, stored);
+    sql::Statement parsed;
+    if (status.ok()) status = sql::parse(stored.query_sql, parsed);
+    if (!status.ok()) return status;
+    auto *select = std::get_if<Select>(&parsed);
+    if (select == nullptr) return error(UGARIT_ERR_CORRUPTION, "Materialized view query is not SELECT");
+    ContinuousQuery query;
+    query.select = std::move(*select);
+    status = query.open(*store_, *catalog_, tx);
+    TableSchema target;
+    if (status.ok()) status = catalog_->get_table(tx, name, &target);
+    sql_meta::TableExtendedMeta target_meta;
+    if (status.ok()) status = sql_meta::load_table_meta(*store_, tx, name, target_meta);
+    TableStorageKind storage = TableStorageKind::Row;
+    if (status.ok()) status = get_table_storage_kind_locked(tx, query.table.name, storage);
+    if (!status.ok()) return status;
+    auto target_exts = columns_of(target, target_meta);
+    target_exts.resize(target.columns.size());
+
+    CteEnv empty_ctes;
+    QueryContext qctx{
+        *this, *store_, *catalog_, tx, {}, true, std::numeric_limits<std::size_t>::max(), empty_ctes,
+        [&](std::string_view table, TableStorageKind &kind) { return get_table_storage_kind_locked(tx, table, kind); },
+        [](std::string_view, const std::vector<Value> &, QueryResult &) { return error(UGARIT_ERR_INVALID_ARG, "A continuous materialized view takes no functions of users"); }};
+    ContinuousGroups groups(qctx, query, streams::groups_of(view->number));
+
+    // The changes since the last time. When the table is read, they are part of what is found there.
+    const auto position_key = streams::position_of(view->number);
+    const auto records = streams::records_of(view->number);
+    status = store_->get(tx, position_key, &found, &bytes);
+    if (!status.ok()) return status;
+    std::string next = found ? std::string(bytes.begin(), bytes.end()) : std::string{}, last = next;
+    std::uint64_t commit = 0;
+    std::size_t count = 0;
+    std::vector<std::size_t> places; // Of the columns of the table in a record
+    std::vector<ColumnDef> columns;
+    status = streams::read_from(*store_, tx, view->number, next, [&](const streams::Position &position, streams::Change &&change, bool &done) {
+        if (count >= most_records && position.commit != commit && !from_table && !groups.any_unknown) {
+            done = true;
+            return Status::Ok();
+        }
+        ++count;
+        commit = position.commit;
+        last = MvccStore::appended_key(records, position.commit, position.number);
+        const auto removed = store_->del(tx, last);
+        if (!removed.ok() || from_table) return removed;
+        const auto same = [](const ColumnDef &a, const ColumnDef &b) { return a.name == b.name; };
+        if (places.empty() || !std::equal(columns.begin(), columns.end(), change.columns.begin(), change.columns.end(), same)) {
+            columns = change.columns;
+            places.clear();
+            for (const auto &column : query.table.columns) {
+                places.push_back(static_cast<std::size_t>(std::find_if(columns.begin(), columns.end(), [&](const auto &one) { return one.name == column.name; }) - columns.begin()));
+            }
+        }
+        for (const bool comes : {false, true}) {
+            auto &row = comes ? change.after : change.before;
+            if (!row) continue;
+            Row now(places.size());
+            for (std::size_t c = 0; c < now.size(); ++c) {
+                if (places[c] < row->size()) now[c] = (*row)[places[c]];
+            }
+            const auto added = groups.add(now, comes);
+            if (!added.ok()) return added;
+        }
+        return Status::Ok();
+    });
+    if (!status.ok()) return status;
+    if (count != 0U) status = store_->put(tx, position_key, Bytes(last.begin(), last.end()));
+    if (!status.ok() || (count == 0U && !from_table)) return status;
+
+    if (from_table || groups.any_unknown) {
+        if (changed_before && !from_table) return error(UGARIT_ERR_INVALID_ARG, "REFRESH of a continuous materialized view must come before the changes of its transaction");
+        Select conditions;
+        conditions.table = query.select.table;
+        conditions.table_alias = query.select.table_alias;
+        conditions.where_expr = query.select.where_expr;
+        const auto alias = query.cols.empty() ? std::string{} : query.cols[0].source_alias;
+        const auto wanted = sql_access_path::comparisons(conditions, conditions.table_alias ? alias : conditions.table.text, query.table, query.exts);
+        const bool columnar = storage == TableStorageKind::Column;
+        // Few groups can be found with an index, or with the bounds of blocks.
+        std::vector<std::vector<sql_access_path::Comparison>> each;
+        std::vector<std::size_t> key_columns;
+        for (const auto &key : query.keys) {
+            std::size_t column = 0;
+            if (key->kind == Expr::Kind::ColumnRef && resolve_combined_column(query.cols, key->qualifier, key->column, column).ok() &&
+                query.exts[column].logical_type == sql::LogicalType::Native && query.table.columns[column].type != ColumnType::DOUBLE && query.table.columns[column].type != ColumnType::BLOB) {
+                key_columns.push_back(column);
+            }
+        }
+        groups.clear_unknown();
+        for (const auto &[_, group] : groups.groups) {
+            if (from_table || !group.unknown || each.size() > 16U) continue;
+            auto &filters = each.emplace_back(wanted);
+            for (const auto column : key_columns) {
+                const auto k = static_cast<std::size_t>(std::find_if(query.keys.begin(), query.keys.end(), [&](const auto &key) {
+                    std::size_t other = 0;
+                    return key->kind == Expr::Kind::ColumnRef && resolve_combined_column(query.cols, key->qualifier, key->column, other).ok() && other == column;
+                }) - query.keys.begin());
+                if (!is_null_val(group.key[k])) filters.push_back({column, BinaryOp::Eq, group.key[k]});
+            }
+        }
+        bool by_index = !from_table && !each.empty() && each.size() <= 16U;
+        for (const auto &filters : each) {
+            if (!by_index || columnar) break;
+            sql_access_path::Path path;
+            status = sql_access_path::choose(*store_, tx, query.table, query.meta, filters, path);
+            if (!status.ok()) return status;
+            by_index = !path.name.empty();
+        }
+        if (!by_index || (columnar && each.size() != 1U)) each = {wanted};
+        for (std::size_t g = 0; g < each.size() && status.ok(); ++g) {
+            // A group that was already read must not get its rows again.
+            status = read_stored_rows(*store_, *catalog_, tx, query.table, query.meta, columnar, each[g], [&](std::string &&, Row &&cells, bool &) {
+                if (each.size() > 1U) {
+                    const auto passes = [&](const auto &filter) { return filter(cells[filter.column]); };
+                    if (!std::all_of(each[g].begin(), each[g].end(), passes)) return Status::Ok();
+                    if (std::any_of(each.begin(), each.begin() + static_cast<std::ptrdiff_t>(g), [&](const auto &filters) { return std::all_of(filters.begin(), filters.end(), passes); })) return Status::Ok();
+                }
+                return groups.add(cells, true, true, from_table);
+            });
+        }
+        if (!status.ok()) return status;
+        groups.all_known();
+    }
+    status = groups.open_only();
+    if (!status.ok()) return status;
+
+    if (from_table) {
+        // Groups that are not there any more
+        std::vector<std::string> gone;
+        bool done = false;
+        for (const auto &prefix : {streams::groups_of(view->number), "__row/" + std::to_string(target.table_id) + "/r/"}) {
+            if (status.ok()) status = sql_storage::visit_prefix(*store_, tx, prefix, done, [&](MvccRow &&entry, bool &) {
+                auto id = entry.key.substr(prefix.size());
+                if (!groups.groups.contains(id)) gone.push_back(std::move(id));
+                return Status::Ok();
+            });
+        }
+        for (const auto &id : gone) {
+            if (status.ok()) status = store_->del(tx, streams::groups_of(view->number) + id);
+            if (status.ok()) status = replace_row_locked(tx, target, id, nullptr);
+        }
+    }
+    const Row nothing(query.cols.size());
+    for (const auto &[id, group] : groups.groups) {
+        if (status.ok()) status = statement_limits.check();
+        if (!status.ok()) return status;
+        const auto key = streams::groups_of(view->number) + id;
+        if (group.rows == 0 && !query.keys.empty()) {
+            if (group.stored) status = store_->del(tx, key);
+            if (status.ok()) status = replace_row_locked(tx, target, id, nullptr);
+            continue;
+        }
+        status = store_->put(tx, key, ContinuousGroups::encode(group));
+        std::unordered_map<const Expr *, Value> values;
+        if (status.ok()) status = groups.values(group, values);
+        const EvalScope scope{&query.cols, &nothing, nullptr, &values, nullptr};
+        if (status.ok() && query.select.having_expr) {
+            Value condition;
+            status = eval_expr(qctx, scope, *query.select.having_expr, 0U, condition);
+            if (status.ok() && !holds(condition)) {
+                status = replace_row_locked(tx, target, id, nullptr);
+                continue;
+            }
+        }
+        Row row(target.columns.size());
+        for (std::size_t c = 0; c < row.size() && status.ok(); ++c) {
+            Value value;
+            status = eval_expr(qctx, scope, *query.select.items[c].expr, 0U, value);
+            if (status.ok()) status = coerce_cell(target.columns[c], target_exts[c], value, row[c]);
+        }
+        if (status.ok()) status = replace_row_locked(tx, target, id, &row);
+    }
+    return status;
+}
+
 Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                                               const sql::Statement &statement,
                                               QueryResult &out,
@@ -6117,6 +6908,7 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     }
 
     CteEnv empty_ctes;
+    SubqueryCache subqueries; // All of them run before the first change.
     QueryContext qctx{
         *this, *store_, *catalog_, tx, caller_user, caller_is_admin, result_budget, empty_ctes,
         [&](std::string_view tn, TableStorageKind &okind) -> Status {
@@ -6129,37 +6921,8 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
             }
             return call_routine_as(tx, sql::RoutineKind::Function, fn_name, fargs,
                                    caller_user, caller_is_admin, 0U, fn_out, result_budget);
-        }};
-
-    auto coerce_cell = [](const ColumnDef &col, const sql::ColumnExtDef &ext, const Value &v, Value &out_val) -> Status {
-        if (is_null_val(v)) {
-            if (!col.nullable || col.primary_key) {
-                return error(UGARIT_ERR_INVALID_ARG, "Column " + col.name + " requires a non-NULL value");
-            }
-            out_val = std::monostate{};
-            return Status::Ok();
-        }
-        if (ext.logical_type != sql::LogicalType::Native) {
-            return sql_meta::normalize_logical_value(ext, v, out_val);
-        }
-        switch (col.type) {
-        case ColumnType::INT64:
-            if (const auto *iv = std::get_if<std::int64_t>(&v)) { out_val = *iv; return Status::Ok(); }
-            break;
-        case ColumnType::DOUBLE:
-            if (const auto *dv = std::get_if<double>(&v)) { out_val = *dv; return Status::Ok(); }
-            if (const auto *iv = std::get_if<std::int64_t>(&v)) { out_val = static_cast<double>(*iv); return Status::Ok(); }
-            break;
-        case ColumnType::TEXT:
-        case ColumnType::BLOB:
-            if (const auto *sv = std::get_if<std::string>(&v)) { out_val = *sv; return Status::Ok(); }
-            break;
-        case ColumnType::BOOL:
-            if (const auto *bv = std::get_if<bool>(&v)) { out_val = *bv; return Status::Ok(); }
-            break;
-        }
-        return error(UGARIT_ERR_INVALID_ARG, "Expression type does not match column " + col.name);
-    };
+        }, &subqueries};
+    qctx.type_of_call = [&](const Expr &call) { return type_of_call_locked(tx, call); };
 
     std::vector<std::size_t> targets;
     if (is_update) {
@@ -6258,28 +7021,19 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     const bool columnar = kind == TableStorageKind::Column;
     ColumnStore col_store(*store_, *catalog_);
     const std::string row_pfx = "__row/" + std::to_string(table.table_id) + "/r/";
-    if (columnar) {
-        ColumnScan scan;
-        status = col_store.scan(tx, table, scan, [&](const std::string &rid, std::vector<Value> &&cells, bool &done) {
-            const auto st = visit(rid, std::move(cells));
-            done = limit && changes.size() == *limit;
-            return st;
-        });
-        if (!status.ok()) return status;
-    } else {
-        std::vector<MvccRow> entries;
-        status = store_->scan_prefix(tx, row_pfx, &entries);
-        if (!status.ok()) return status;
-        for (const auto &entry : entries) {
-            std::vector<Value> cells;
-            if (!decode_row_record(entry.value, table, {}, cells)) {
-                return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
-            }
-            status = visit(entry.key.substr(row_pfx.size()), std::move(cells));
-            if (!status.ok()) return status;
-            if (limit && changes.size() == *limit) break;
-        }
+    std::vector<sql_access_path::Comparison> wanted;
+    if (security.masks.empty()) { // WHERE sees the masks and not the values.
+        Select conditions;
+        conditions.table = tname;
+        conditions.where_expr = where_expr;
+        wanted = sql_access_path::comparisons(conditions, tname.text, table, exts);
     }
+    status = read_stored_rows(*store_, *catalog_, tx, table, tmeta, columnar, wanted, [&](std::string &&rid, std::vector<Value> &&cells, bool &done) {
+        const auto st = visit(std::move(rid), std::move(cells));
+        done = limit && changes.size() == *limit;
+        return st;
+    });
+    if (!status.ok()) return status;
     out = QueryResult{{}, {}, 0U};
     if (changes.empty()) return Status::Ok();
 
@@ -6371,6 +7125,9 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
         return Status::Ok();
     };
 
+    streams::Recorder recorder(*store_, tx);
+    status = recorder.open(table.name);
+    if (!status.ok()) return status;
     std::size_t affected = 0;
     const auto apply = [&](std::span<Change> group) -> Status {
         if (!is_update && !referenced.empty()) {
@@ -6426,6 +7183,10 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
             }
             auto st = update_composite_indexes_locked(tx, table, change.new_rid, nullptr, &change.after,
                                                       change.rid == change.new_rid ? &change.before : nullptr);
+            if (!st.ok()) return st;
+        }
+        for (const auto &change : group) {
+            const auto st = recorder.add(table, &change.before, is_update ? &change.after : nullptr);
             if (!st.ok()) return st;
         }
         for (const auto &change : group) {

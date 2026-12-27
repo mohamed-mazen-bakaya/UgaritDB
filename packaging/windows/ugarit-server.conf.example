@@ -73,3 +73,7 @@ temp_mb = 0
 # The files of csv and parquet must be below foreign_dir.
 # foreign_sources = csv, parquet
 # foreign_dir = C:\ProgramData\Ugarit-DBMS\foreign
+
+# Trained models in the ONNX format, with CREATE MODEL and PREDICT. CREATE MODEL ... FROM reads files below model_dir.
+# onnx_models = yes
+# model_dir = C:\ProgramData\Ugarit-DBMS\models

@@ -117,6 +117,9 @@ add_library(ugarit_dbms STATIC
     src/cpp/graphs.cpp
     src/cpp/network.cpp
     src/cpp/parquet.cpp
+    src/cpp/change_streams.cpp
+    src/cpp/models.cpp
+    src/cpp/onnx.cpp
     src/cpp/foreign.cpp
     src/cpp/foreign_postgres.cpp
     src/cpp/foreign_odbc.cpp
@@ -506,7 +509,10 @@ if(UGARIT_BUILD_TESTS)
     set(audit_xml_cases same_as_libxml functions table_function attacks)
     set(audit_graphs_cases dbtest random_graphs rules large)
     set(audit_foreign_cases dbtest parquet damaged rules)
-    set(UGARIT_AUDIT_TESTS foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_streams_cases reconnect_rows reconnect_columns others rules keep dbtest)
+    set(audit_continuous_cases same_rows same_columns worker numbers rules dbtest)
+    set(audit_models_cases same_as_onnxruntime dbtest rules limits)
+    set(UGARIT_AUDIT_TESTS models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

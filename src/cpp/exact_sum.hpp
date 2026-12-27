@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <utility>
 #include <vector>
 
 namespace ugarit::dbms {
@@ -38,6 +39,13 @@ public:
         special_ += other.special_;
         for (const double part : other.parts_) add(part);
     }
+
+    // To store it and to go on later. A value that was added can only be taken back with add(-value) while the sum is finite.
+    ExactSum() = default;
+    ExactSum(std::vector<double> parts, double special) : parts_(std::move(parts)), special_(special) {}
+    [[nodiscard]] const std::vector<double> &parts() const { return parts_; }
+    [[nodiscard]] double special() const { return special_; }
+    [[nodiscard]] bool finite() const { return special_ == 0.0; }
 
     [[nodiscard]] double value() const {
         if (special_ != 0.0 || std::isnan(special_)) return special_;

@@ -4,6 +4,7 @@
 // whole statements.
 
 #include "foreign.hpp"
+#include "models.hpp"
 #include "ugarit/dbms/database.hpp"
 
 #include <cstdint>
@@ -27,6 +28,8 @@ struct SqlAccess {
         NameSet routines;
         NameSet sequences;
         NameSet servers; // Of foreign tables
+        NameSet streams;
+        NameSet models;
         NameSet hidden_columns; // table.column, by their labels
     };
 
@@ -43,6 +46,22 @@ struct SqlAccess {
                                               std::shared_ptr<const sql_meta::StoredTableStats> &out);
 
     static foreign::Settings foreign_settings(const Database &db) { return {db.foreign_sources_, db.foreign_dir_}; }
+
+    static framework::Status models_allowed(const Database &db) {
+        return db.onnx_models_ ? framework::Status::Ok()
+                               : framework::Status::Error(UGARIT_ERR_PERMISSION_DENIED, framework::StatusDetail::NONE,
+                                                          "Models are switched off. The configuration of the server switches them on with onnx_models");
+    }
+    // A model that this user may use
+    static framework::Status open_model(Database &db, const framework::MvccTransaction &tx, const std::string &name, std::string_view username, bool admin,
+                                        models::Entry &entry, std::shared_ptr<const onnx::Model> &out);
+
+    // Why a continuous view could not be brought up to date, or empty
+    static std::string view_error(const Database &db, const std::string &name) {
+        const std::lock_guard lock(db.view_errors_mu_);
+        const auto known = db.view_errors_.find(name);
+        return known == db.view_errors_.end() ? std::string{} : known->second;
+    }
 
     static sql::QueryResult health(const Database &db) { return db.health_locked(); }
 };

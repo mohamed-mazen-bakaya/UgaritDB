@@ -82,20 +82,8 @@ bool is_file(std::string_view source) { return source == "csv" || source == "par
 bool is_true(const std::string *value) { return value != nullptr && (*value == "true" || *value == "on" || *value == "yes" || *value == "1"); }
 bool is_choice(const std::string *value) { return value == nullptr || is_true(value) || *value == "false" || *value == "off" || *value == "no" || *value == "0"; }
 
-// The file must really be below the folder, also behind links.
 Status resolve(const Settings &settings, const Table &table, std::filesystem::path &out) {
-    namespace fs = std::filesystem;
-    if (settings.directory.empty()) return error(UGARIT_ERR_PERMISSION_DENIED, "Files can only be read after foreign_dir is set in the configuration of the server");
-    const auto &name = *find(table.options, "filename");
-    std::error_code problem;
-    const auto as_path = [](const std::string &text) { return fs::path(std::u8string(text.begin(), text.end())); };
-    const auto root = fs::canonical(as_path(settings.directory), problem);
-    if (problem) return error(UGARIT_ERR_IO, "The folder foreign_dir cannot be read");
-    out = fs::canonical(root / as_path(name), problem);
-    if (problem || std::mismatch(root.begin(), root.end(), out.begin(), out.end()).first != root.end() || !fs::is_regular_file(out, problem)) {
-        return error(UGARIT_ERR_NOT_FOUND, "There is no file " + name + " in foreign_dir");
-    }
-    return Status::Ok();
+    return file_below("foreign_dir", settings.directory, *find(table.options, "filename"), out);
 }
 
 // A value that already has a type
@@ -228,6 +216,20 @@ std::string as_identifier(std::string_view name, std::string_view quote) {
 }
 
 } // namespace
+
+Status file_below(std::string_view setting, const std::string &folder, const std::string &name, std::filesystem::path &out) {
+    namespace fs = std::filesystem;
+    if (folder.empty()) return error(UGARIT_ERR_PERMISSION_DENIED, "Files can only be read after " + std::string(setting) + " is set in the configuration of the server");
+    std::error_code problem;
+    const auto as_path = [](const std::string &text) { return fs::path(std::u8string(text.begin(), text.end())); };
+    const auto root = fs::canonical(as_path(folder), problem);
+    if (problem) return error(UGARIT_ERR_IO, "The folder " + std::string(setting) + " cannot be read");
+    out = fs::canonical(root / as_path(name), problem);
+    if (problem || std::mismatch(root.begin(), root.end(), out.begin(), out.end()).first != root.end() || !fs::is_regular_file(out, problem)) {
+        return error(UGARIT_ERR_NOT_FOUND, "There is no file " + name + " in " + std::string(setting));
+    }
+    return Status::Ok();
+}
 
 Status Settings::allow(std::string_view source) const {
     if (std::ranges::find(sources, source) != sources.end()) return Status::Ok();

@@ -53,6 +53,39 @@ inline bool valid_utf8(std::string_view s) {
     return true;
 }
 
+inline constexpr std::string_view base64_digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+inline std::string to_base64(std::string_view bytes) {
+    std::string out;
+    out.reserve((bytes.size() + 2U) / 3U * 4U);
+    for (std::size_t i = 0; i < bytes.size(); i += 3U) {
+        std::uint32_t group = 0;
+        const auto count = std::min<std::size_t>(3U, bytes.size() - i);
+        for (std::size_t b = 0; b < 3U; ++b) group = group << 8U | (b < count ? static_cast<unsigned char>(bytes[i + b]) : 0U);
+        for (std::size_t d = 0; d < 4U; ++d) out += d <= count ? base64_digits[group >> (18U - 6U * d) & 63U] : '=';
+    }
+    return out;
+}
+
+inline bool from_base64(std::string_view text, std::string &out) {
+    if (text.empty() || text.size() % 4U != 0U) return false;
+    std::size_t padding = text.ends_with("==") ? 2U : text.ends_with('=') ? 1U : 0U;
+    text.remove_suffix(padding);
+    std::uint32_t group = 0;
+    unsigned bits = 0;
+    out.reserve(text.size());
+    for (const char c : text) {
+        const auto digit = base64_digits.find(c);
+        if (digit == std::string_view::npos) return false;
+        group = (group << 6U | static_cast<std::uint32_t>(digit)) & 0xFFFFFFU;
+        bits += 6U;
+        if (bits < 8U) continue;
+        bits -= 8U;
+        out.push_back(static_cast<char>(group >> bits & 0xFFU));
+    }
+    return true;
+}
+
 inline std::string to_hex(std::string_view bytes) {
     constexpr std::string_view digits = "0123456789abcdef";
     std::string out;

@@ -73,6 +73,15 @@ void insert_calculations(Fixture &f) {
         f.ok("EXECUTE p (20, 1, 'it''s')");
         SAME("SELECT n, s FROM " + t + " WHERE id = 20", "2,it's");
         f.ok("DEALLOCATE p");
+        // Clients see the types of subqueries and of own functions.
+        const std::string twice = "calc_twice_" + kind;
+        f.ok("CREATE FUNCTION " + twice + "(x BIGINT) RETURNS BIGINT LANGUAGE UGARITSCRIPT AS BEGIN RETURN x * 2; END");
+        const auto typed = f.ok("SELECT (SELECT MAX(id) FROM " + t + ") + 1, (SELECT o.n FROM " + t + " o WHERE o.id = q.id), (SELECT AVG(n) FROM " + t + "), " + twice +
+                                "(id), (SELECT MIN(s) FROM " + t + ") FROM " + t + " q WHERE id = 1");
+        const std::array types{fw::ColumnType::INT64, fw::ColumnType::INT64, fw::ColumnType::DOUBLE, fw::ColumnType::INT64, fw::ColumnType::TEXT};
+        CHECK(typed.columns.size() == types.size() && typed.rows.size() == 1U);
+        for (std::size_t i = 0; i < types.size(); ++i) CHECK(typed.columns[i].type == types[i]);
+        CHECK(std::get<std::int64_t>(typed.rows[0][0]) == 21 && std::get<std::int64_t>(typed.rows[0][1]) == 14 && std::get<std::int64_t>(typed.rows[0][3]) == 2);
     }
 }
 

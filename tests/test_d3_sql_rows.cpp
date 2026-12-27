@@ -681,7 +681,7 @@ void check_storage_kind_metadata() {
         { 'U', 'G', 'T', 'S', 1 },
         { 'B', 'A', 'D', '!', 1, 1 },
         { 'U', 'G', 'T', 'S', 2, 1 },
-        { 'U', 'G', 'T', 'S', 1, 2 },
+        { 'U', 'G', 'T', 'S', 1, 3 }, // 0 to 2 are known
     }};
     for (const auto &bad : malformed) {
         CHECK(db.store()->put(tx, "__sys/table_storage/kind_corrupt", bad).ok());

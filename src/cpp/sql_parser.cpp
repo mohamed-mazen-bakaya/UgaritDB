@@ -1,4 +1,6 @@
 #include "ugarit/dbms/sql.hpp"
+
+#include "change_streams.hpp"
 #include "xml.hpp"
 #include "recursion_guard.hpp"
 #include "text_functions.hpp"
@@ -683,6 +685,8 @@ private:
             }
             if (accept("schema")) return DropSchema{name()};
             if (accept("sequence")) return DropSequence{name()};
+            if (accept("stream")) return DropStream{name()};
+            if (accept("model")) return DropModel{name()};
             if (accept("server")) {
                 DropServer drop{name()};
                 drop.cascade = accept("cascade");
@@ -739,6 +743,7 @@ private:
             if (accept("materialized")) {
                 expect("view");
                 auto mvname = object_name(true);
+                const bool continuous = accept("continuous");
                 expect("as");
                 if (current_.kind == Kind::End) expected("SELECT");
                 const std::size_t qoff = current_.offset;
@@ -747,7 +752,7 @@ private:
                 while (!qsql.empty() && (qsql.back() == ' ' || qsql.back() == '\t' || qsql.back() == '\n' || qsql.back() == '\r' || qsql.back() == ';')) {
                     qsql.remove_suffix(1);
                 }
-                return CreateMaterializedView{std::move(mvname), std::string(qsql), std::make_shared<Select>(std::move(sel)), replace};
+                return CreateMaterializedView{std::move(mvname), std::string(qsql), std::make_shared<Select>(std::move(sel)), replace, continuous};
             }
             if (accept("trigger")) return create_trigger(replace);
             if (accept("policy")) return create_policy(replace);
@@ -755,10 +760,36 @@ private:
                 expect("policy");
                 return create_masking_policy(replace);
             }
+            if (accept("model")) {
+                CreateModel create{declared_name(), {}, {}, replace};
+                if (accept("from")) {
+                    const auto file = literal();
+                    if (!std::holds_alternative<std::string>(file.value)) expected("the name of a file in quotes");
+                    create.file = std::get<std::string>(file.value);
+                    if (create.file.empty()) expected("the name of a file");
+                } else {
+                    expect("as");
+                    create.query = std::make_shared<Select>(explain_target());
+                }
+                return create;
+            }
             if (replace) {
-                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, MATERIALIZED VIEW, TRIGGER, and POLICY"};
+                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, MATERIALIZED VIEW, MODEL, TRIGGER, and POLICY"};
             }
             if (accept("schema")) return CreateSchema{declared_name()};
+            if (accept("stream")) {
+                CreateStream create{declared_name(), {}};
+                expect("on");
+                do {
+                    create.tables.push_back(object_name());
+                } while (accept(Kind::Comma));
+                if (accept("keep")) {
+                    const auto keep = literal();
+                    if (!std::holds_alternative<std::string>(keep.value)) expected("an interval such as '7 days'");
+                    create.keep = std::get<std::string>(keep.value);
+                }
+                return create;
+            }
             if (accept("server")) {
                 CreateServer create{declared_name(), {}};
                 expect("foreign");
@@ -942,6 +973,16 @@ private:
                 auto server = name();
                 expect(revoke ? "from" : "to");
                 return ChangeServerPrivilege{std::move(server), name(), revoke};
+            }
+            if (accept("stream")) {
+                auto stream = name();
+                expect(revoke ? "from" : "to");
+                return ChangeStreamPrivilege{std::move(stream), name(), revoke};
+            }
+            if (accept("model")) {
+                auto model = name();
+                expect(revoke ? "from" : "to");
+                return ChangeModelPrivilege{std::move(model), name(), revoke};
             }
             expect("sequence");
             auto sequence = name();
@@ -1909,7 +1950,8 @@ private:
             node->kind = Expr::Kind::FuncCall;
             node->offset = off;
             node->func_name = c.text;
-            if (c.text.starts_with("xml") && xml_arguments(*node)) {
+            if (c.text == "predict") predict_arguments(*node);
+            if (c.text == "predict" || (c.text.starts_with("xml") && xml_arguments(*node))) {
                 expect(Kind::Right, "')'");
                 return measured(std::move(node));
             }
@@ -1994,6 +2036,28 @@ private:
         way();
         out.push_back(parse_expr());
         way();
+    }
+
+    // PREDICT(model [, output [, class or position]] USING value, ...)
+    void predict_arguments(Expr &call) {
+        const auto model = name();
+        call.args.push_back(text_literal(model.text, model.offset));
+        for (std::size_t i = 0; i < 2U; ++i) {
+            const auto offset = current_.offset;
+            auto choice = text_literal({}, offset);
+            choice->literal.value = std::monostate{};
+            if (call.args.size() == i + 1U && accept(Kind::Comma)) {
+                choice->literal = literal();
+                const auto &value = choice->literal.value;
+                if (i == 0U && std::holds_alternative<std::int64_t>(value)) throw ParseError{offset, "PREDICT needs the name of the output in quotes"};
+                if (!std::holds_alternative<std::string>(value) && !std::holds_alternative<std::int64_t>(value) && !std::holds_alternative<std::monostate>(value)) throw ParseError{offset, "PREDICT needs the name of a class in quotes or a position"};
+            }
+            call.args.push_back(std::move(choice));
+        }
+        expect("using");
+        do {
+            call.args.push_back(parse_expr());
+        } while (accept(Kind::Comma));
     }
 
     // The functions of SQL/XML that have words between their arguments. False: call is another one.
@@ -2353,6 +2417,13 @@ private:
             function.columns = {{table.text, function.of_times ? ColumnType::TEXT : ColumnType::INT64, false, false}};
         } else if (table.text == "xmltable") {
             xml_table(function, argument);
+        } else if (table.text == "stream_changes") {
+            function.kind = TableFunction::Kind::Changes;
+            function.stream = name().text;
+            while (accept(Kind::Comma)) argument(parse_expr());
+            if (derived->items.size() > 2U) throw ParseError{table.offset, "STREAM_CHANGES takes a stream, and optionally a change_id and a number of changes"};
+            function.columns = streams::columns();
+            function.types = streams::types();
         } else {
             throw ParseError{table.offset, "Not a function for FROM: " + table.text};
         }

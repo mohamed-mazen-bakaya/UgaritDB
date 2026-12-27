@@ -1,3 +1,4 @@
+#include "change_streams.hpp"
 #include "csv.hpp"
 #include "foreign.hpp"
 #include "ugarit/dbms/database.hpp"
@@ -1066,6 +1067,9 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
                 if (!st.ok()) return st;
             }
             st = update_composite_indexes_locked(tx, level.table, level.rid, &level.cells, nullptr);
+            streams::Recorder recorder(*store_, tx);
+            if (st.ok()) st = recorder.open(level.table.name);
+            if (st.ok()) st = recorder.add(level.table, &level.cells, nullptr);
             if (!st.ok()) return st;
             st = fire(level, sql::TriggerTiming::After);
             if (!st.ok()) return st;
@@ -1073,6 +1077,30 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
         levels.pop_back();
     }
     return Status::Ok();
+}
+
+Status Database::replace_row_locked(MvccTransaction &tx, const framework::TableSchema &table, const std::string &rid, const std::vector<Value> *after) {
+    const auto key = table_prefix(table) + "r/" + rid;
+    bool found = false;
+    Bytes data;
+    auto status = store_->get(tx, key, &found, &data);
+    if (!status.ok()) return status;
+    std::vector<Value> before;
+    if (found && !decode_row(data, table, before)) return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
+    if (found ? after != nullptr && before == *after : after == nullptr) return status;
+    std::vector<sql_storage::IndexedColumn> indexes;
+    status = sql_storage::load_write_indexes(*store_, tx, table, indexes);
+    for (const auto &[index, column, physical_name] : indexes) {
+        if (status.ok() && found) status = erase_index_entry(*store_, tx, table, index, physical_name, before[column], key);
+    }
+    if (status.ok()) status = after != nullptr ? store_->put(tx, key, encode_row(*after)) : store_->del(tx, key);
+    for (const auto &[index, column, physical_name] : indexes) {
+        if (status.ok() && after != nullptr) status = put_index_entry(*store_, tx, table, index, physical_name, (*after)[column], key);
+    }
+    if (status.ok()) status = update_composite_indexes_locked(tx, table, rid, found ? &before : nullptr, after);
+    streams::Recorder recorder(*store_, tx);
+    if (status.ok()) status = recorder.open(table.name);
+    return status.ok() ? recorder.add(table, found ? &before : nullptr, after) : status;
 }
 
 Status Database::execute_copy_locked(MvccTransaction &tx,
@@ -1260,6 +1288,10 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         status = foreign::server_of(*store_, tx, target->text, server);
         if (!status.ok()) return status;
         if (!server.empty()) return error(UGARIT_ERR_INVALID_ARG, target->text + " is a foreign table, which can only be read");
+        std::optional<streams::ContinuousView> view;
+        status = streams::find_view(*store_, tx, target->text, view);
+        if (!status.ok()) return status;
+        if (view) return error(UGARIT_ERR_INVALID_ARG, target->text + " is a continuous materialized view, which only follows the table " + view->table);
     }
     if (std::holds_alternative<sql::ShowTables>(statement)) {
         std::vector<framework::TableSchema> tables;
@@ -1354,6 +1386,9 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         status = store_->scan_prefix_page(tx, sql_meta::trigger_prefix(tbl_schema.name), {}, 1U, &trig_probe);
         if (!status.ok()) return status;
         const bool has_triggers = !trig_probe.empty();
+        streams::Recorder recorder(*store_, tx);
+        status = recorder.open(tbl_schema.name);
+        if (!status.ok()) return status;
 
         // Apply DEFAULT values for omitted columns when meta_found
         if (meta_found && !ins_ptr->columns.empty() && meta.columns.size() == tbl_schema.columns.size()) {
@@ -1382,6 +1417,11 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         status = get_table_storage_kind_locked(tx, bound.table.name, kind);
         if (!status.ok()) return status;
 
+        const auto full = [&](const std::vector<sql::Literal> &values) {
+            std::vector<Value> row(bound.table.columns.size());
+            for (std::size_t i = 0; i < bound.columns.size(); ++i) row[bound.columns[i]] = values[i].value;
+            return row;
+        };
         if (!meta_found && !has_triggers) {
             if (kind == TableStorageKind::Column) {
                 ColumnStore col_store(*store_, *catalog_);
@@ -1389,16 +1429,17 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             } else {
                 status = insert_rows(*store_, tx, bound, out);
             }
+            for (std::size_t r = 0; r < bound.rows.size() && recorder.used() && status.ok(); ++r) {
+                const auto row = full(bound.rows[r]);
+                status = recorder.add(bound.table, nullptr, &row);
+            }
             if (!status.ok()) discard_locked(tx);
             return status;
         }
 
         std::size_t total_inserted = 0;
         for (const auto &lit_row : bound.rows) {
-            std::vector<Value> full_row(bound.table.columns.size(), std::monostate{});
-            for (std::size_t i = 0; i < bound.columns.size(); ++i) {
-                full_row[bound.columns[i]] = lit_row[i].value;
-            }
+            auto full_row = full(lit_row);
             status = check_write_constraints_locked(tx, bound.table, full_row);
             if (!status.ok()) { discard_locked(tx); return status; }
 
@@ -1425,6 +1466,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             if (!status.ok()) { discard_locked(tx); return status; }
 
             status = update_composite_indexes_locked(tx, bound.table, row_ids.front(), nullptr, &full_row);
+            if (status.ok()) status = recorder.add(bound.table, nullptr, &full_row);
             if (!status.ok()) { discard_locked(tx); return status; }
 
             status = fire_triggers_locked(tx, bound.table.name, sql::TriggerTiming::After, sql::TriggerEvent::Insert,
@@ -1479,8 +1521,10 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
                                                      (partitions.keyed() && assigns(schema.columns[*partitions.primary].name)));
         std::unordered_set<std::string> referenced;
         status = fk_referenced_columns_locked(tx, update->table.text, referenced);
+        streams::Recorder recorder(*store_, tx);
+        if (status.ok()) status = recorder.open(schema.name);
         if (!status.ok()) return status;
-        if (expr_where || expr_assign || meta_found || !trig_probe.empty() || partitioned ||
+        if (recorder.used() || expr_where || expr_assign || meta_found || !trig_probe.empty() || partitioned ||
             std::any_of(referenced.begin(), referenced.end(), assigns)) {
             return execute_expr_mutation_locked(tx, statement, out, result_budget, caller_user, caller_is_admin);
         }
@@ -1492,8 +1536,10 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         (void)store_->scan_prefix_page(tx, sql_meta::trigger_prefix(remove->table.text), {}, 1U, &trig_probe);
         std::unordered_set<std::string> referenced;
         status = fk_referenced_columns_locked(tx, remove->table.text, referenced);
+        streams::Recorder recorder(*store_, tx);
+        if (status.ok()) status = recorder.open(remove->table.text);
         if (!status.ok()) return status;
-        if ((remove->where_expr && !remove->where) || meta_found || !trig_probe.empty() || !referenced.empty()) {
+        if (recorder.used() || (remove->where_expr && !remove->where) || meta_found || !trig_probe.empty() || !referenced.empty()) {
             return execute_expr_mutation_locked(tx, statement, out, result_budget, caller_user, caller_is_admin);
         }
     }

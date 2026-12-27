@@ -2,6 +2,8 @@
 
 // JSON documents of SQL functions and of the REST interface
 
+#include "ugarit/dbms/sql.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -30,5 +32,8 @@ struct Node {
 
 // A JSON string. Bytes that are not UTF-8 become U+FFFD.
 [[nodiscard]] std::string quote(std::string_view text);
+
+// Appends a value of SQL. Binary data is base64.
+void add_value(std::string &out, const sql::Value &value, bool binary);
 
 } // namespace ugarit::dbms::json

@@ -44,6 +44,9 @@ struct AuditEvent;
 struct SessionTxState;
 struct SqlAccess;
 class MemoryBudget;
+namespace models {
+class Cache;
+}
 class Scheduler;
 class SpillSpace;
 
@@ -95,6 +98,9 @@ struct DatabaseConfig {
     // Removes partitions that are older than the RETENTION of their table. On or off like automatic_reclamation.
     std::optional<bool> automatic_retention;
     std::chrono::milliseconds retention_interval{std::chrono::minutes{1}};
+    // Brings continuous materialized views up to date. On or off like automatic_reclamation.
+    std::optional<bool> automatic_views;
+    std::chrono::milliseconds view_interval{100};
     // Statements that write fail while the log is larger. 0 = the smaller of 32 GiB
     // and a quarter of the disk. Used unless wal_config sets a limit of its own.
     std::uint64_t max_log_bytes = 0U;
@@ -124,6 +130,8 @@ struct DatabaseConfig {
     // From where foreign tables may read: csv, parquet, postgresql, odbc. Empty: there are none.
     std::vector<std::string> foreign_sources;
     std::string foreign_dir; // The files of csv and parquet are below it.
+    bool onnx_models = false; // Whether there is CREATE MODEL and PREDICT
+    std::string model_dir;    // CREATE MODEL ... FROM 'file' reads files below it.
 };
 
 struct DatabaseOpenInfo {
@@ -397,6 +405,7 @@ private:
     framework::Status stage_drop_graph(framework::MvccTransaction &tx, const sql::DropGraph &graph);
     framework::Status stage_create_server(framework::MvccTransaction &tx, const sql::CreateServer &server);
     framework::Status stage_drop_server(framework::MvccTransaction &tx, const sql::DropServer &server);
+    framework::Status stage_create_stream(framework::MvccTransaction &tx, const sql::CreateStream &create);
     framework::Status stage_create_foreign_table(framework::MvccTransaction &tx, const sql::CreateForeignTable &create);
     framework::Status stage_create_trigger(framework::MvccTransaction &tx, const sql::CreateTrigger &trig);
     framework::Status stage_drop_trigger(framework::MvccTransaction &tx, const sql::DropTrigger &trig);
@@ -501,6 +510,18 @@ private:
                                                      std::string_view caller_user, bool caller_is_admin, std::size_t result_budget);
     framework::Status stage_refresh_materialized_view(framework::MvccTransaction &tx, const sql::RefreshMaterializedView &mv,
                                                       std::string_view caller_user, bool caller_is_admin, std::size_t result_budget);
+    framework::Status stage_create_model(framework::MvccTransaction &tx, const sql::CreateModel &create,
+                                         std::string_view caller_user, bool caller_is_admin, std::size_t result_budget);
+    // What a function that is stored in the database returns
+    std::optional<framework::ColumnType> type_of_call_locked(const framework::MvccTransaction &tx, const sql::Expr &call) const;
+    // Whether a continuous view can have this query
+    framework::Status check_continuous_locked(framework::MvccTransaction &tx, const sql::Select &query);
+    // Adds what has changed since the last time to a continuous view, or reads its whole table again.
+    framework::Status keep_view_locked(framework::MvccTransaction &tx, const std::string &name, bool from_table);
+    // Gives a table that is stored by rows this row under an ID that the caller chose, or none.
+    framework::Status replace_row_locked(framework::MvccTransaction &tx, const framework::TableSchema &table,
+                                         const std::string &rid, const std::vector<sql::Value> *after);
+    void run_views(std::stop_token stop);
     framework::Status stage_drop_materialized_view(framework::MvccTransaction &tx, const sql::DropMaterializedView &mv);
     // Leaves out events that no audit policy asks for. The numbers are unique
     // even when the transaction is rolled back.
@@ -563,6 +584,7 @@ private:
     struct Maintenance;
     void run_maintenance(std::stop_token stop);
     void remove_old_partitions(std::stop_token stop);
+    void remove_old_changes(std::stop_token stop);
     void maintain_log(Maintenance &state, std::stop_token stop);
     void vacuum_by_itself(Maintenance &state, std::stop_token stop);
     [[nodiscard]] framework::Status merge_column_table_locked(std::string_view table_name);
@@ -635,12 +657,19 @@ private:
     bool checkpoints_ = false;
     std::shared_ptr<framework::PasswordDerivationQueue> provisioning_;
     std::jthread maintenance_worker_;
+    std::jthread view_worker_;
+    std::chrono::milliseconds view_interval_{};
+    mutable std::mutex view_errors_mu_;
+    std::map<std::string, std::string> view_errors_; // Of views that could not be brought up to date
     SqlMonitor monitor_;
     mutable sql::SqlPlanCache plan_cache_{256U};
     std::shared_ptr<StatisticsCache> statistics_ = make_statistics_cache();
     std::atomic<std::uint64_t> schema_epoch_{1U};
     std::vector<std::string> foreign_sources_;
     std::string foreign_dir_;
+    bool onnx_models_ = false;
+    std::string model_dir_;
+    std::shared_ptr<models::Cache> model_cache_;
     std::size_t max_query_rows_ = 0U;
     std::chrono::milliseconds statement_timeout_{0};
     std::size_t max_statement_memory_bytes_ = 0U;

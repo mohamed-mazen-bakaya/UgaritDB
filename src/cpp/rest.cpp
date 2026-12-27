@@ -1,6 +1,7 @@
 #include "rest.hpp"
 
 #include "json.hpp"
+#include "text_functions.hpp"
 #include "parameters.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/ugarit_abi.h"
@@ -46,39 +47,6 @@ bool token_text(std::string_view text) {
     });
 }
 
-constexpr std::string_view base64_digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-std::string to_base64(std::string_view bytes) {
-    std::string out;
-    out.reserve((bytes.size() + 2U) / 3U * 4U);
-    for (std::size_t i = 0; i < bytes.size(); i += 3U) {
-        std::uint32_t group = 0;
-        const auto count = std::min<std::size_t>(3U, bytes.size() - i);
-        for (std::size_t b = 0; b < 3U; ++b) group = group << 8U | (b < count ? static_cast<unsigned char>(bytes[i + b]) : 0U);
-        for (std::size_t d = 0; d < 4U; ++d) out += d <= count ? base64_digits[group >> (18U - 6U * d) & 63U] : '=';
-    }
-    return out;
-}
-
-bool from_base64(std::string_view text, std::string &out) {
-    if (text.empty() || text.size() % 4U != 0U) return false;
-    std::size_t padding = text.ends_with("==") ? 2U : text.ends_with('=') ? 1U : 0U;
-    text.remove_suffix(padding);
-    std::uint32_t group = 0;
-    unsigned bits = 0;
-    out.reserve(text.size());
-    for (const char c : text) {
-        const auto digit = base64_digits.find(c);
-        if (digit == std::string_view::npos) return false;
-        group = (group << 6U | static_cast<std::uint32_t>(digit)) & 0xFFFFFFU;
-        bits += 6U;
-        if (bits < 8U) continue;
-        bits -= 8U;
-        out.push_back(static_cast<char>(group >> bits & 0xFFU));
-    }
-    return true;
-}
-
 std::string hash_of(std::string_view token) {
     std::array<std::uint8_t, 32> hash{};
     if (ugarit_crypto_sha256(reinterpret_cast<const std::uint8_t *>(token.data()), token.size(), hash.data()) != UGARIT_OK) return {};
@@ -96,26 +64,6 @@ const char *type_name(framework::ColumnType type) {
     return "TEXT";
 }
 
-void add_value(std::string &out, const sql::Value &value, bool binary) {
-    if (std::holds_alternative<std::monostate>(value)) {
-        out += "null";
-    } else if (const auto *b = std::get_if<bool>(&value)) {
-        out += *b ? "true" : "false";
-    } else if (const auto *i = std::get_if<std::int64_t>(&value)) {
-        out += std::to_string(*i);
-    } else if (const auto *d = std::get_if<double>(&value)) {
-        if (std::isfinite(*d)) {
-            std::array<char, 32> digits{};
-            out.append(digits.data(), std::to_chars(digits.data(), digits.data() + digits.size(), *d).ptr);
-        } else {
-            out += std::isnan(*d) ? "\"NaN\"" : *d > 0.0 ? "\"Infinity\"" : "\"-Infinity\"";
-        }
-    } else {
-        const auto &text = std::get<std::string>(value);
-        out += json::quote(binary ? to_base64(text) : text);
-    }
-}
-
 std::string result_json(const sql::QueryResult &result) {
     std::string out = "{\"columns\":[";
     for (std::size_t c = 0; c < result.columns.size(); ++c) {
@@ -128,7 +76,7 @@ std::string result_json(const sql::QueryResult &result) {
         out += r != 0U ? ",[" : "[";
         for (std::size_t c = 0; c < result.rows[r].size(); ++c) {
             if (c != 0U) out += ',';
-            add_value(out, result.rows[r][c], c < result.columns.size() && result.columns[c].type == framework::ColumnType::BLOB);
+            json::add_value(out, result.rows[r][c], c < result.columns.size() && result.columns[c].type == framework::ColumnType::BLOB);
         }
         out += ']';
     }
@@ -290,7 +238,7 @@ Status Api::log_in(std::string_view credentials, const std::string &source, SqlS
     too_many = place.before >= limits_.logins;
     if (too_many) return error(UGARIT_ERR_LIMIT_EXCEEDED, "Too many logins at the same time");
     std::string text;
-    if (!from_base64(credentials, text)) return error(UGARIT_ERR_PERMISSION_DENIED, "Authentication failed");
+    if (!text::from_base64(credentials, text)) return error(UGARIT_ERR_PERMISSION_DENIED, "Authentication failed");
     const auto colon = std::min(text.find(':'), text.size());
     auto password = text.substr(std::min(colon + 1U, text.size()));
     const auto status = backend_.login(text.substr(0, colon), password, source, out);

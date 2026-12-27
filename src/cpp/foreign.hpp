@@ -9,6 +9,7 @@
 #include "ugarit/framework/catalog.hpp"
 #include "ugarit/framework/mvcc.hpp"
 
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,6 +23,9 @@ inline constexpr std::string_view tables_root = "__sys/foreign/tables/";
 inline constexpr std::string_view grants_root = "__sys/auth/servers/";
 [[nodiscard]] inline std::string server_key(std::string_view name) { return std::string(servers_root) + std::string(name); }
 [[nodiscard]] inline std::string table_key(std::string_view name) { return std::string(tables_root) + std::string(name); }
+
+// A file below a folder of the server, also behind links. The setting is the name of the folder in the configuration.
+[[nodiscard]] framework::Status file_below(std::string_view setting, const std::string &folder, const std::string &name, std::filesystem::path &out);
 
 // What the configuration of the server allows
 struct Settings {

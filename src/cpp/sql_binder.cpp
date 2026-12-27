@@ -1,3 +1,4 @@
+#include "models.hpp"
 #include "ugarit/dbms/sql_binder.hpp"
 #include "geometry.hpp"
 #include "graphs.hpp"
@@ -224,6 +225,27 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
         cols = {{"foreign_server_name", ColumnType::TEXT, false, false},
                 {"foreign_data_wrapper_name", ColumnType::TEXT, false, false},
                 {"options", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.models") {
+        cols = {{"model_name", ColumnType::TEXT, false, false},
+                {"inputs", ColumnType::TEXT, false, false},
+                {"outputs", ColumnType::TEXT, false, false},
+                {"size_bytes", ColumnType::INT64, false, false}};
+        return true;
+    }
+    if (t == "information_schema.streams") {
+        cols = {{"stream_name", ColumnType::TEXT, false, false},
+                {"table_names", ColumnType::TEXT, false, false},
+                {"keep", ColumnType::TEXT, true, false},
+                {"last_change_id", ColumnType::TEXT, true, false}};
+        return true;
+    }
+    if (t == "information_schema.continuous_views") {
+        cols = {{"view_name", ColumnType::TEXT, false, false},
+                {"table_name", ColumnType::TEXT, false, false},
+                {"up_to_date", ColumnType::BOOL, false, false},
+                {"last_error", ColumnType::TEXT, true, false}};
         return true;
     }
     if (t == "information_schema.foreign_tables") {
@@ -729,6 +751,12 @@ Status bind_expr_node(const Expr &expr,
         }
         if (const auto *spatial = geometry::find_function(fn)) {
             out_type = spatial->type;
+        } else if (fn == "predict") {
+            models::Entry model;
+            const auto *name = expr.args.empty() ? nullptr : std::get_if<std::string>(&expr.args[0]->literal.value);
+            auto st = name == nullptr ? at(expr.offset, "PREDICT needs a model") : models::load(store, tx, *name, model);
+            if (st.ok()) st = models::type_of(model, expr, out_type);
+            if (!st.ok()) return at(expr.offset, st.message, st.code);
         } else if (times::is_function(fn)) {
             out_type = times::type_of(fn, first);
         } else if (xml::is_function(fn)) {
@@ -774,7 +802,7 @@ bool is_builtin_scalar_function(std::string_view fn) {
         "current_date", "current_timestamp", "current_user", "currval", "epoch_seconds", "exp",
         "floor", "greatest", "hex", "ifnull", "instr", "json_array_length", "json_extract", "json_keys",
         "json_type", "json_valid", "lcase", "least", "left", "length", "ln", "log", "log10",
-        "lower", "lpad", "ltrim", "mod", "nextval", "now", "nullif", "nvl", "octet_length", "pi", "pow", "power",
+        "lower", "lpad", "ltrim", "mod", "nextval", "now", "nullif", "nvl", "octet_length", "pi", "pow", "power", "predict",
         "repeat", "replace", "reverse", "right", "round", "rpad", "rtrim", "sign", "sqrt",
         "strpos", "substr", "substring", "text_match", "text_rank", "trim", "trunc", "truncate", "ucase", "unhex", "unix_timestamp",
         "upper", "version"

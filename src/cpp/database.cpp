@@ -1,4 +1,6 @@
+#include "change_streams.hpp"
 #include "ugarit/dbms/database.hpp"
+#include "models.hpp"
 #include "row_set.hpp"
 #include "scheduler.hpp"
 #include "sql_indexes.hpp"
@@ -72,6 +74,10 @@ Database::~Database() {
 }
 
 void Database::reset_components_locked() noexcept {
+    if (view_worker_.joinable()) {
+        view_worker_.request_stop();
+        view_worker_.join();
+    }
     if (maintenance_worker_.joinable()) {
         maintenance_worker_.request_stop();
         maintenance_worker_.join();
@@ -231,6 +237,9 @@ framework::Status Database::open(
     }
     foreign_sources_ = cfg.foreign_sources;
     foreign_dir_ = cfg.foreign_dir;
+    onnx_models_ = cfg.onnx_models;
+    model_dir_ = cfg.model_dir;
+    model_cache_ = std::make_shared<models::Cache>();
     max_query_rows_ = cfg.max_query_rows;
     statement_timeout_ = cfg.statement_timeout;
     max_statement_memory_bytes_ = cfg.max_statement_memory_bytes;
@@ -388,6 +397,16 @@ framework::Status Database::open(
                                             "Could not start the maintenance worker");
         }
     }
+    view_errors_.clear();
+    view_interval_ = cfg.view_interval;
+    if (cfg.automatic_views.value_or(cfg.filesystem == nullptr)) {
+        try {
+            view_worker_ = std::jthread([this](std::stop_token stop) { run_views(stop); });
+        } catch (const std::system_error &) {
+            reset_components_locked();
+            return framework::Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, "Could not start the worker for materialized views");
+        }
+    }
     if (out_info != nullptr) {
         out_info->db_uuid = wrec.manifest.db_uuid;
         out_info->generation_id = wrec.manifest.generation_id;
@@ -455,6 +474,7 @@ void Database::run_maintenance(std::stop_token stop) {
         if (vacuums_ && Maintenance::Clock::now() >= state.next_vacuum) vacuum_by_itself(state, stop);
         if (retains_ && Maintenance::Clock::now() >= state.next_retention) {
             remove_old_partitions(stop);
+            remove_old_changes(stop);
             state.next_retention = Maintenance::Clock::now() + retention_interval_;
         }
     }
@@ -508,6 +528,124 @@ void Database::remove_old_partitions(std::stop_token stop) {
         else if (removed.code != UGARIT_ERR_WRITE_BUSY && removed.code != UGARIT_ERR_STALE_SNAPSHOT && removed.code != UGARIT_ERR_NOT_FOUND) status = removed;
     }
     retention_status_ = status.code;
+}
+
+void Database::run_views(std::stop_token stop) {
+    using Clock = std::chrono::steady_clock;
+    struct Stopped : CancelRequest {
+        std::stop_token stop;
+        bool cancelled() override { return stop.stop_requested(); }
+    } stopped;
+    stopped.stop = stop;
+    const CancelRequestScope cancel(stopped);
+    std::condition_variable_any wake;
+    std::mutex sleep_mu;
+    std::unique_lock sleeper(sleep_mu);
+    std::optional<std::uint64_t> seen; // The snapshot that has nothing new for any view
+    struct Waiting {
+        Clock::time_point until;
+        std::chrono::seconds pause{1};
+    };
+    std::map<std::string, Waiting> waiting; // Views with an error
+    while (!stop.stop_requested()) {
+        wake.wait_for(sleeper, stop, view_interval_, [] { return false; });
+        if (stop.stop_requested()) continue;
+        if (wal_->is_poisoned()) continue;
+        // Close can hold lifecycle_mu_ while it waits for this worker, so that lock is only tried.
+        const std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
+        if (!lock.owns_lock()) continue;
+        StatementLimits limits;
+        limits.budget = memory_budget_.get();
+        const StatementLimitsScope limited(limits);
+        const auto in_transaction = [&](const auto &work) {
+            framework::MvccTransaction tx;
+            auto status = store_->begin(&tx);
+            if (status.ok()) status = work(tx);
+            if (status.ok()) status = store_->commit(tx);
+            if (tx.is_active()) store_->abort(tx);
+            return status;
+        };
+        std::vector<std::string> behind;
+        std::set<std::string> known;
+        std::uint64_t snapshot = 0;
+        bool quiet = false;
+        auto status = in_transaction([&](auto &tx) {
+            snapshot = tx.snapshot_ts();
+            quiet = seen == snapshot && waiting.empty();
+            if (quiet) return framework::Status::Ok();
+            std::vector<framework::MvccRow> rows;
+            auto found = store_->scan_prefix(tx, std::string(streams::views_root), &rows);
+            for (const auto &row : rows) {
+                streams::ContinuousView view;
+                bool late = false;
+                if (found.ok()) found = streams::decode(row.value, view);
+                if (found.ok()) found = streams::is_behind(*store_, tx, view.number, late);
+                const auto name = row.key.substr(streams::views_root.size());
+                known.insert(name);
+                if (late) behind.push_back(name);
+            }
+            return found;
+        });
+        if (!status.ok() || quiet) continue;
+        std::erase_if(waiting, [&](const auto &one) { return !known.contains(one.first); });
+        {
+            const std::lock_guard errors(view_errors_mu_);
+            std::erase_if(view_errors_, [&](const auto &one) { return !known.contains(one.first); });
+        }
+        bool again = false;
+        for (const auto &name : behind) {
+            const auto late = waiting.find(name);
+            if (late != waiting.end() && Clock::now() < late->second.until) continue;
+            const auto busy = [&] { return status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT || stop.stop_requested(); };
+            const auto keep = [&](bool from_table) { status = in_transaction([&](auto &tx) { return keep_view_locked(tx, name, from_table); }); };
+            keep(false);
+            // A value that no result can have may already be gone again.
+            if (!status.ok() && !busy()) keep(true);
+            again = again || busy();
+            const std::lock_guard errors(view_errors_mu_);
+            if (status.ok()) {
+                waiting.erase(name);
+                view_errors_.erase(name);
+            } else if (!busy()) {
+                auto &wait = waiting[name];
+                wait.until = Clock::now() + wait.pause;
+                wait.pause = std::min(wait.pause * 2, std::chrono::seconds(60));
+                view_errors_[name] = status.message;
+            }
+        }
+        if (!again) seen = snapshot;
+    }
+}
+
+// Streams keep changes only for some time, when they say so.
+void Database::remove_old_changes(std::stop_token stop) {
+    constexpr std::size_t at_once = 1024U;
+    auto status = framework::Status::Ok();
+    std::vector<framework::MvccRow> rows;
+    const auto step = [&](const auto &work) {
+        const std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
+        if (!lock.owns_lock() || wal_->is_poisoned()) return false;
+        framework::MvccTransaction tx;
+        status = store_->begin(&tx);
+        if (status.ok()) status = work(tx);
+        if (status.ok()) status = store_->commit(tx);
+        if (tx.is_active()) store_->abort(tx);
+        return status.ok();
+    };
+    if (!step([&](auto &tx) { return store_->scan_prefix(tx, std::string(streams::root), &rows); })) return;
+    for (const auto &row : rows) {
+        streams::Stream stream;
+        times::Interval keep;
+        if (!streams::decode(row.value, stream).ok() || stream.keep.empty() || !times::parse_interval(stream.keep, keep).ok()) continue;
+        const auto limit = times::add(times::now().micros, -keep);
+        std::size_t removed = at_once;
+        while (limit && removed >= at_once && !stop.stop_requested()) {
+            removed = 0;
+            if (!step([&](auto &tx) { return streams::remove_old(*store_, tx, stream.number, *limit, at_once, removed); })) break;
+        }
+        // Another change came first, and the next search finds what is left.
+        if (!status.ok() && status.code != UGARIT_ERR_WRITE_BUSY && status.code != UGARIT_ERR_STALE_SNAPSHOT) retention_status_ = status.code;
+    }
 }
 
 void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
@@ -1209,6 +1347,12 @@ sql::QueryResult Database::health_locked() const {
     add("vacuum", state.vacuum_status == UGARIT_OK ? "OK" : "FAILED",
         "merges=" + std::to_string(state.automatic_merges) + " shrinks=" + std::to_string(state.automatic_shrinks));
     add("retention", state.retention_status == UGARIT_OK ? "OK" : "FAILED", "removed_partitions=" + std::to_string(state.removed_partitions));
+    {
+        const std::lock_guard errors(view_errors_mu_);
+        std::string names;
+        for (const auto &[name, _] : view_errors_) names += (names.empty() ? " views=" : ",") + name;
+        add("continuous_views", view_errors_.empty() ? "OK" : "FAILED", "failed=" + std::to_string(view_errors_.size()) + names);
+    }
     add("memory", "OK", "statement_bytes=" + std::to_string(state.statement_memory) + " statement_limit=" +
                             std::to_string(memory_budget_ ? memory_budget_->total() : 0U) + " temp_bytes=" + std::to_string(state.temp_bytes) +
                             " temp_limit=" + std::to_string(spill_ ? spill_->max_bytes() : 0U) +

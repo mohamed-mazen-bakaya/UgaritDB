@@ -97,6 +97,8 @@ struct ServerOptions {
     std::string temp_dir;
     std::vector<std::string> foreign_sources;
     std::string foreign_dir;
+    bool onnx_models = false;
+    std::string model_dir;
     KeystoreOptions keystore;
     std::string backup_key_file;
     std::string backup_key_id = "backup";
@@ -232,6 +234,7 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "keystore_pkcs11_module_sha256") opts.keystore.pkcs11_module_sha256 = std::string(val);
         else if (key == "backup_key_id") opts.backup_key_id = std::string(val);
         else if (key == "archive_dir") opts.archive_dir = std::string(val);
+        else if (key == "model_dir") opts.model_dir = std::string(val);
         else if (key == "foreign_dir") opts.foreign_dir = std::string(val);
         else if (key == "foreign_sources") {
             for (std::string_view rest = val; !rest.empty();) {
@@ -248,6 +251,13 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "alert_password_file") opts.alert_password_file = std::string(val);
         else if (key == "alert_ca") opts.alert_ca = std::string(val);
         else if (key == "alert_rule") opts.alert_rules.emplace_back(val);
+        else if (key == "onnx_models") {
+            if (val != "yes" && val != "no") {
+                std::cerr << "ERROR: onnx_models in config line " << line_no << " must be yes or no\n";
+                return false;
+            }
+            opts.onnx_models = val == "yes";
+        }
         else if (key == "alert_system_log") {
             if (val != "yes" && val != "no") {
                 std::cerr << "ERROR: alert_system_log in config line " << line_no << " must be yes or no\n";
@@ -576,6 +586,8 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     db_cfg.temp_dir = opts.temp_dir;
     db_cfg.foreign_sources = opts.foreign_sources;
     db_cfg.foreign_dir = opts.foreign_dir;
+    db_cfg.onnx_models = opts.onnx_models;
+    db_cfg.model_dir = opts.model_dir;
     db_cfg.max_temp_bytes = static_cast<std::uint64_t>(opts.temp_mb) * 1024U * 1024U;
     if (!opts.backup_key_file.empty()) {
         auto keys = std::make_shared<fw::KekFileKeyProvider>(opts.backup_key_file, opts.data_dir);

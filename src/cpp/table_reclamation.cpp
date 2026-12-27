@@ -1,4 +1,5 @@
 #include "ugarit/dbms/database.hpp"
+#include "change_streams.hpp"
 #include "foreign.hpp"
 #include "graphs.hpp"
 #include "sql_dependencies.hpp"
@@ -41,6 +42,13 @@ Status read_ranges(std::string_view marker, std::vector<std::string> &ranges) {
                   "__col/" + suffix, "__coldelta/" + suffix, "__colexist/" + suffix,
                   "__colpk/" + suffix, "__colidx/" + suffix,
                   "__colmain/" + suffix, "__colmeta/" + suffix, "__partkey/" + suffix};
+        return Status::Ok();
+    }
+    for (const auto &[retired, stored] : {std::pair{storage::retired_streams, "__stream/"}, std::pair{storage::retired_models, "__model/"}}) {
+        if (!marker.starts_with(retired)) continue;
+        const auto number = marker.substr(retired.size());
+        if (!storage::valid_number(number)) return corruption();
+        ranges = {stored + std::string(number) + "/"};
         return Status::Ok();
     }
     if (!marker.starts_with(storage::retired_indexes)) return corruption();
@@ -156,6 +164,22 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
         }
     }
 
+    std::vector<streams::Follower> followers;
+    status = streams::followers_of(*store_, tx, drop.table.text, followers);
+    if (!status.ok()) return status;
+    for (const auto &follower : followers) {
+        if (!drop.cascade) {
+            return Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE,
+                                 "Cannot drop table that the " + std::string(follower.view ? "continuous materialized view " : "stream ") + follower.name + " follows");
+        }
+        if (follower.view) status = stage_drop_materialized_view(tx, sql::DropMaterializedView{{follower.name}, true});
+        else status = streams::remove_table(*store_, tx, follower.name, drop.table.text);
+        if (!status.ok()) return status;
+    }
+    status = streams::drop_view(*store_, tx, drop.table.text);
+    if (status.ok()) status = store_->del(tx, sql_meta::matview_key(drop.table.text)); // When it is one
+    if (!status.ok()) return status;
+
     if (!keep_dependent_views) {
         std::vector<framework::MvccRow> views;
         status = store_->scan_prefix(tx, "__sys/views/", &views);
@@ -244,12 +268,12 @@ Status Database::reclaim_dropped_tables_locked(std::size_t max_batches, std::siz
         auto status = store_->begin(&tx);
         if (!status.ok()) return status;
         std::vector<MvccRow> jobs;
-        status = store_->scan_prefix_page(tx, storage::retired_indexes, {}, 1U, &jobs);
-        if (!status.ok()) return status;
-        if (jobs.empty()) {
-            status = store_->scan_prefix_page(tx, storage::retired_tables, {}, 1U, &jobs);
-            if (!status.ok() || jobs.empty()) return status;
+        for (const auto root : {storage::retired_indexes, storage::retired_streams, storage::retired_models, storage::retired_tables}) {
+            status = store_->scan_prefix_page(tx, root, {}, 1U, &jobs);
+            if (!status.ok()) return status;
+            if (!jobs.empty()) break;
         }
+        if (jobs.empty()) return status;
         std::vector<std::string> ranges;
         status = read_ranges(jobs.front().key, ranges);
         if (!status.ok()) return status;

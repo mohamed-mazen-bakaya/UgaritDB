@@ -2,8 +2,11 @@
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"
+#include "change_streams.hpp"
 #include "foreign.hpp"
 #include "graphs.hpp"
+#include "models.hpp"
+#include "sql_access.hpp"
 #include "sql_partitions.hpp"
 #include "sql_statistics.hpp"
 #include "sql_table_meta.hpp"
@@ -14,6 +17,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <unordered_set>
 #include <utility>
@@ -410,7 +415,7 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
     return drop_routine(store, tx, std::get<sql::DropRoutine>(statement));
 }
 
-// The changes of a table that need its rows here, and foreign keys to it
+// The changes of a table that need its rows here, and foreign keys to it. A continuous view takes them neither.
 Status refuse_foreign(const framework::MvccStore &store, const framework::MvccTransaction &tx, const sql::Statement &statement) {
     std::vector<std::string> tables;
     std::visit([&](const auto &change) {
@@ -433,6 +438,12 @@ Status refuse_foreign(const framework::MvccStore &store, const framework::MvccTr
         const auto status = foreign::server_of(store, tx, table, server);
         if (!status.ok()) return status;
         if (!server.empty()) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, table + " is a foreign table, and its rows are elsewhere. This needs a table of this database");
+        std::optional<streams::ContinuousView> view;
+        const auto kept = streams::find_view(store, tx, table, view);
+        if (!kept.ok()) return kept;
+        if (view && !std::holds_alternative<sql::CreateIndex>(statement) && !std::holds_alternative<sql::AnalyzeTable>(statement)) {
+            return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, table + " is a continuous materialized view, which allows only indexes and streams");
+        }
     }
     return Status::Ok();
 }
@@ -576,6 +587,9 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::CreateServer>(statement) &&
         !std::holds_alternative<sql::DropServer>(statement) &&
         !std::holds_alternative<sql::CreateForeignTable>(statement) &&
+        !std::holds_alternative<sql::CreateStream>(statement) &&
+        !std::holds_alternative<sql::DropStream>(statement) &&
+        !std::holds_alternative<sql::DropModel>(statement) &&
         !std::holds_alternative<sql::CreateTrigger>(statement) &&
         !std::holds_alternative<sql::DropTrigger>(statement) &&
         !std::holds_alternative<sql::CreatePolicy>(statement) &&
@@ -637,6 +651,12 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_drop_server(tx, *dserver);
     } else if (const auto *cforeign = std::get_if<sql::CreateForeignTable>(&statement)) {
         status = stage_create_foreign_table(tx, *cforeign);
+    } else if (const auto *cstream = std::get_if<sql::CreateStream>(&statement)) {
+        status = stage_create_stream(tx, *cstream);
+    } else if (const auto *dstream = std::get_if<sql::DropStream>(&statement)) {
+        status = streams::drop(*store_, tx, dstream->name.text);
+    } else if (const auto *dmodel = std::get_if<sql::DropModel>(&statement)) {
+        status = models::drop(*store_, tx, dmodel->name.text);
     } else if (const auto *ctrig = std::get_if<sql::CreateTrigger>(&statement)) {
         status = stage_create_trigger(tx, *ctrig);
     } else if (const auto *dtrig = std::get_if<sql::DropTrigger>(&statement)) {
@@ -909,6 +929,70 @@ Status Database::stage_drop_server(framework::MvccTransaction &tx, const sql::Dr
     return status.ok() ? store_->del(tx, foreign::server_key(server.name.text)) : status;
 }
 
+Status Database::stage_create_model(framework::MvccTransaction &tx, const sql::CreateModel &create,
+                                    std::string_view caller_user, bool caller_is_admin, std::size_t result_budget) {
+    const auto refuse = [](std::string message) { return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, std::move(message)); };
+    if (!valid_catalog_name(create.name.text)) return refuse("Invalid name of a model");
+    auto status = SqlAccess::models_allowed(*this);
+    if (!status.ok()) return status;
+    std::string bytes;
+    if (create.query) {
+        sql::QueryResult result;
+        status = execute_analytics_select_locked(tx, *create.query, result, result_budget, caller_user, caller_is_admin);
+        if (!status.ok()) return status;
+        if (result.rows.size() != 1U || result.rows[0].size() != 1U || !std::holds_alternative<std::string>(result.rows[0][0])) return refuse("CREATE MODEL needs a query with one row and one BLOB");
+        bytes = std::move(std::get<std::string>(result.rows[0][0]));
+    } else {
+        std::filesystem::path path;
+        status = foreign::file_below("model_dir", model_dir_, create.file, path);
+        if (!status.ok()) return status;
+        std::error_code problem;
+        const auto size = std::filesystem::file_size(path, problem);
+        if (problem || size > models::max_file_bytes) return refuse("The file of a model can have at most " + std::to_string(models::max_file_bytes / 1024U / 1024U) + " MiB");
+        std::ifstream in(path, std::ios::binary);
+        bytes.resize(static_cast<std::size_t>(size));
+        if (!in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return Status::Error(UGARIT_ERR_IO, StatusDetail::NONE, "The file " + create.file + " cannot be read");
+    }
+    return models::create(*store_, tx, create.name.text, {reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()}, create.replace);
+}
+
+Status Database::stage_create_stream(framework::MvccTransaction &tx, const sql::CreateStream &create) {
+    const auto refuse = [](std::string message) { return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, std::move(message)); };
+    if (!valid_catalog_name(create.name.text)) return refuse("Invalid name of a stream");
+    if (!create.keep.empty()) {
+        times::Interval interval;
+        const auto status = times::parse_interval(create.keep, interval);
+        if (!status.ok()) return status;
+        if (interval.months < 0 || interval.micros < 0 || (interval.months == 0 && interval.micros == 0)) return refuse("KEEP must be longer than 0");
+    }
+    const auto key = std::string(streams::root) + create.name.text;
+    bool found = false;
+    std::vector<std::uint8_t> ignored;
+    auto status = store_->get(tx, key, &found, &ignored);
+    if (!status.ok()) return status;
+    if (found) return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Stream already exists: " + create.name.text);
+    streams::Stream stream;
+    stream.keep = create.keep;
+    status = streams::new_number(*store_, tx, stream.number);
+    for (const auto &name : create.tables) {
+        framework::TableSchema table;
+        if (status.ok()) status = catalog_->get_table(tx, name.text, &table);
+        std::string server;
+        if (status.ok()) status = foreign::server_of(*store_, tx, name.text, server);
+        if (!status.ok()) return status;
+        if (!server.empty()) return refuse(name.text + " is a foreign table, whose changes are not seen here");
+        if (std::any_of(stream.tables.begin(), stream.tables.end(), [&](const auto &other) { return other.name == name.text; })) return refuse("The stream names " + name.text + " twice");
+        // What an open transaction has already changed would be missing.
+        status = lock_table_definition(*store_, tx, name.text);
+        const auto number = static_cast<std::uint32_t>(stream.tables.size());
+        if (status.ok()) status = streams::follow(*store_, tx, name.text, {create.name.text}, stream.number, number);
+        stream.tables.push_back({number, name.text});
+    }
+    // Its first record gives a position to begin at.
+    if (status.ok()) status = streams::Recorder(*store_, tx).start(stream.number);
+    return status.ok() ? store_->put(tx, key, streams::encode(stream)) : status;
+}
+
 Status Database::stage_create_foreign_table(framework::MvccTransaction &tx, const sql::CreateForeignTable &create) {
     const foreign::Settings settings{foreign_sources_, foreign_dir_};
     foreign::Server server;
@@ -1100,6 +1184,16 @@ Status Database::stage_alter_add_column(framework::MvccTransaction &tx, const sq
     framework::TableSchema old_schema;
     auto st = catalog_->get_table(tx, alter.table.text, &old_schema);
     if (!st.ok()) return st;
+    std::vector<streams::Follower> followers;
+    st = streams::followers_of(*store_, tx, alter.table.text, followers);
+    for (const auto &follower : followers) {
+        framework::TableSchema view;
+        if (!st.ok() || !follower.view) continue;
+        st = catalog_->get_table(tx, follower.name, &view);
+        if (std::none_of(view.columns.begin(), view.columns.end(), [&](const auto &column) { return column.name == alter.column.name; })) continue;
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "The continuous materialized view " + follower.name + " has a column " + alter.column.name + " too, so its query would mean something else");
+    }
+    if (!st.ok()) return st;
     for (const auto &c : old_schema.columns) {
         if (c.name == alter.column.name) {
             return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE,
@@ -1193,6 +1287,19 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
     if (!st.ok()) return st;
     if (std::find(meta.composite_pk.begin(), meta.composite_pk.end(), alter.column.text) != meta.composite_pk.end()) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Cannot drop PRIMARY KEY column");
+    }
+
+    std::vector<streams::Follower> followers;
+    st = streams::followers_of(*store_, tx, old_schema.name, followers);
+    std::map<std::string, std::uint8_t, std::less<>> labels;
+    if (st.ok()) st = sql_meta::load_labels(*store_, tx, old_schema.name, labels);
+    if (!st.ok()) return st;
+    for (const auto &follower : followers) {
+        // Without the label, everybody who may read the stream would see the old values.
+        if (!follower.view && !labels.contains(alter.column.text)) continue;
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE,
+                             follower.view ? "Cannot drop a column of the table that the continuous materialized view " + follower.name + " follows"
+                                           : "Cannot drop a column with a label while the stream " + follower.name + " keeps its values");
     }
 
     std::string graph;
@@ -1494,6 +1601,9 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
     std::unordered_set<std::string> referenced;
     st = fk_referenced_columns_locked(tx, table.name, referenced);
     if (!st.ok()) return st;
+    streams::Recorder recorder(*store_, tx);
+    st = recorder.open(table.name);
+    if (!st.ok()) return st;
     std::map<std::string, std::vector<sql::Value>> rows; // Of the new table
     const std::vector<sql::Value> none(table.columns.size());
     const auto leaves = [&](const std::string &id, std::vector<sql::Value> &&cells) -> Status {
@@ -1505,7 +1615,8 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
             const auto status = update_composite_indexes_locked(tx, table, id, &cells, nullptr);
             if (!status.ok()) return status;
         }
-        if (!change.detach) return Status::Ok();
+        const auto recorded = recorder.add(table, &cells, nullptr);
+        if (!recorded.ok() || !change.detach) return recorded;
         const auto bytes = row_bytes(cells);
         rows.emplace_hint(rows.end(), id.substr(part.size()), std::move(cells));
         return statement_limits.charge(bytes);
@@ -1744,11 +1855,17 @@ Status Database::stage_create_materialized_view(framework::MvccTransaction &tx,
 
     sql::QueryResult res;
     sql::CreateTable ct;
-    st = execute_analytics_select_locked(tx, *mv.query, res, result_budget, caller_user, caller_is_admin, &ct.column_ext);
+    auto query = *mv.query;
+    if (mv.continuous) {
+        st = check_continuous_locked(tx, query);
+        if (!st.ok()) return st;
+        query.limit = 0; // Only its columns are needed here.
+    }
+    st = execute_analytics_select_locked(tx, query, res, result_budget, caller_user, caller_is_admin, &ct.column_ext);
     if (!st.ok()) return st;
 
     ct.table = mv.name;
-    ct.storage_kind = TableStorageKind::Column;
+    ct.storage_kind = mv.continuous ? TableStorageKind::Row : TableStorageKind::Column;
     ct.columns = res.columns;
     for (auto &c : ct.columns) {
         c.nullable = true;
@@ -1774,7 +1891,14 @@ Status Database::stage_create_materialized_view(framework::MvccTransaction &tx,
     st = label_copy_locked(tx, *mv.query, mv.name.text, ct.columns);
     if (!st.ok()) return st;
     sql_meta::StoredMatView smv{mv.name.text, mv.query_sql};
-    return store_->put(tx, key, sql_meta::encode_matview(smv));
+    st = store_->put(tx, key, sql_meta::encode_matview(smv));
+    if (!st.ok() || !mv.continuous) return st;
+    streams::ContinuousView view{0U, query.table.text};
+    st = lock_table_definition(*store_, tx, view.table);
+    if (st.ok()) st = streams::new_number(*store_, tx, view.number);
+    if (st.ok()) st = store_->put(tx, std::string(streams::views_root) + mv.name.text, streams::encode(view));
+    if (st.ok()) st = streams::follow(*store_, tx, view.table, {mv.name.text, true}, view.number);
+    return st.ok() ? keep_view_locked(tx, mv.name.text, true) : st;
 }
 
 Status Database::stage_refresh_materialized_view(framework::MvccTransaction &tx,
@@ -1790,6 +1914,10 @@ Status Database::stage_refresh_materialized_view(framework::MvccTransaction &tx,
     if (!found) {
         return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Materialized view not found: " + mv.name.text);
     }
+    std::optional<streams::ContinuousView> view;
+    st = streams::find_view(*store_, tx, mv.name.text, view);
+    if (!st.ok()) return st;
+    if (view) return keep_view_locked(tx, mv.name.text, false);
     sql_meta::StoredMatView smv;
     st = sql_meta::decode_matview(raw, smv);
     if (!st.ok()) return st;

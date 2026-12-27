@@ -297,6 +297,63 @@ GRANT USAGE ON FOREIGN SERVER files TO clerk; -- Beside SELECT on the table
 - The password of a server is stored in the encrypted database. `information_schema.foreign_servers`, the audit log and the
   list of slow queries do not show it.
 
+A stream gives other programs every change of some tables, in the order of the commits.
+
+```sql
+CREATE STREAM order_changes ON sales.orders, sales.order_items KEEP '7 days';
+SELECT * FROM STREAM_CHANGES(order_changes, NULL, 500);
+SELECT * FROM STREAM_CHANGES(order_changes, '1234.0.8f3a21bc', 500);
+```
+
+- Each row has a `change_id`, the number and the time of the commit, the table, the operation, and the old and the new row
+  as JSON. A program saves the last `change_id` together with its work and asks for what comes behind it. So it misses no
+  change and gets none twice, also after a crash of the program or of the database.
+- The changes are written in the same transaction as the rows. A transaction that is rolled back leaves none. Cascades,
+  triggers, `COPY` and partitions that leave a table are changes too. Another storage or a new column is none.
+- `KEEP` removes older changes. A program that waited longer gets an error and not a gap. It then reads the tables again and
+  goes on from `last_change_id` in `information_schema.streams`. Without `KEEP` the stream keeps everything.
+- A role needs `GRANT USAGE ON STREAM order_changes TO role` and `SELECT` on all columns of the tables. When a row policy or a
+  mask of a table applies to the caller, the stream is refused, because it would show what they hide.
+
+`CREATE MATERIALIZED VIEW ... CONTINUOUS AS` keeps the result of a query up to date.
+
+```sql
+CREATE MATERIALIZED VIEW sales.by_country CONTINUOUS AS
+SELECT country, COUNT(*) AS customers, MIN(created_at) AS first FROM sales.customers GROUP BY country;
+```
+
+- The database adds only what has changed to the groups, about ten times a second and in the background. A view is always the
+  state after some commit and never half a transaction. `REFRESH MATERIALIZED VIEW` waits for all commits so far.
+- The query reads one stored table and has `GROUP BY`, `COUNT`, `SUM`, `AVG`, `MIN` or `MAX`, with `WHERE` and `HAVING`. It has
+  no joins, subqueries, `DISTINCT`, functions of users and functions such as `now()`. Another continuous view can be its table.
+- When the smallest or the largest value of a group is deleted, the rows of that group are read again. An index on the columns of
+  `GROUP BY` makes this fast in a row table.
+- `information_schema.continuous_views` shows whether a view has all changes. When a value is not possible, such as a `SUM` that
+  is too large for `BIGINT`, the view keeps its last result, `SHOW HEALTH` reports it, and the database tries again.
+
+`PREDICT` uses trained models in the ONNX format, which scikit-learn, PyTorch and most other tools can export. Models are
+switched off until the configuration has `onnx_models = yes`. Files must be below the folder `model_dir`.
+
+```sql
+CREATE MODEL churn FROM 'churn.onnx';
+CREATE MODEL loaded AS SELECT file FROM uploads WHERE id = 1; -- From a BLOB
+SELECT id, PREDICT(churn USING age, country, orders) AS answer,
+       PREDICT(churn, 'output_probability', 'yes' USING age, country, orders) AS chance
+FROM customers ORDER BY chance DESC LIMIT 20;
+GRANT USAGE ON MODEL churn TO clerk;
+```
+
+- `PREDICT(model, output, class USING values)` gives one value of an output: by the name of a class, or by its position from 1.
+  Without a class it gives the only value, or all values as a JSON text. Without an output it takes the first one.
+- `information_schema.models` lists the inputs, in the order that `USING` needs, and the outputs with their classes.
+- `NULL` goes into the model as a missing number (NaN). When an input is a text or a whole number, the result is `NULL`.
+- Supported are linear models, decision trees and forests, boosted trees, support vector machines, neural networks of dense
+  layers, and what prepares their inputs. The tests compare the results with ONNX Runtime. Convolutions, recurrent layers,
+  attention, nearest neighbours, graphs inside of operators and values in other files are refused by `CREATE MODEL`.
+- Models are read and calculated by code of UgaritDB itself, which cannot reach files or the network. A statement with
+  `PREDICT` keeps its limits of time and memory, one row uses at most 256 MiB, and a file has at most 64 MiB.
+- Only administrators create models. They are stored in the encrypted database, so backups contain them.
+
 Rows that come one after the other in time are grouped and compared with:
 
 | Function | Result |
@@ -644,14 +701,14 @@ command-line tool, and a test-only C++ client.
 ## Framework Consumption
 - **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
-- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v12`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
+- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v13`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
 - **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
 - **CMake integration:** `CMakeLists.txt` builds the Framework with `add_subdirectory(... EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
 - **Installed SDK scope:** Prebuilt installed `find_package()` SDK distribution is deferred to the C17-stable `libugarit.h` package in Release v4.
 
 ## Quick Build
 ```bash
-git clone --branch v12 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
+git clone --branch v13 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
 git clone https://git.intelligent-business-solutions.com/ibs/ugaritdb.git
 cd ugaritdb
 cmake --preset windows-clang-debug

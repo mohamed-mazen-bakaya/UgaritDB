@@ -1,3 +1,4 @@
+#include "change_streams.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"
@@ -285,6 +286,10 @@ Status drop_role(MvccStore &store, MvccTransaction &tx, const std::string &role)
     if (!status.ok()) return status;
     status = erase_catalog_entries(store, tx, foreign::grants_root, suffix);
     if (!status.ok()) return status;
+    status = erase_catalog_entries(store, tx, models::grants_root, suffix);
+    if (!status.ok()) return status;
+    status = erase_catalog_entries(store, tx, streams::grants_root, suffix);
+    if (!status.ok()) return status;
     status = erase_catalog_entries(store, tx, sql_meta::col_grants_root, suffix);
     if (!status.ok()) return status;
     status = store.del(tx, std::string(sql_meta::role_levels_root) + role);
@@ -420,19 +425,37 @@ Status change_sequence_privilege(MvccStore &store, MvccTransaction &tx, const sq
     return found ? Status::Ok() : store.put(tx, key, {format_version});
 }
 
-Status change_server_privilege(MvccStore &store, MvccTransaction &tx, const sql::ChangeServerPrivilege &change) {
-    if (!valid_name(change.server.text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid name of a foreign server");
-    auto status = require_role(store, tx, change.role.text);
+// The right USAGE on something that is there
+Status change_usage(MvccStore &store, MvccTransaction &tx, std::string_view root, const std::string &name, const std::string &role, bool revoke) {
+    auto status = require_role(store, tx, role);
     if (!status.ok()) return status;
-    foreign::Server server;
-    status = foreign::load(store, tx, change.server.text, server);
-    if (!status.ok()) return status;
-    const auto key = std::string(foreign::grants_root) + change.server.text + "/" + change.role.text;
+    const auto key = std::string(root) + name + "/" + role;
     bool found = false;
     status = read_marker(store, tx, key, found);
     if (!status.ok()) return status;
-    if (change.revoke) return found ? store.del(tx, key) : Status::Ok();
+    if (revoke) return found ? store.del(tx, key) : Status::Ok();
     return found ? Status::Ok() : store.put(tx, key, {format_version});
+}
+
+Status change_server_privilege(MvccStore &store, MvccTransaction &tx, const sql::ChangeServerPrivilege &change) {
+    if (!valid_name(change.server.text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid name of a foreign server");
+    foreign::Server server;
+    const auto status = foreign::load(store, tx, change.server.text, server);
+    return status.ok() ? change_usage(store, tx, foreign::grants_root, change.server.text, change.role.text, change.revoke) : status;
+}
+
+Status change_model_privilege(MvccStore &store, MvccTransaction &tx, const sql::ChangeModelPrivilege &change) {
+    if (!valid_name(change.model.text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid name of a model");
+    models::Entry entry;
+    const auto status = models::load(store, tx, change.model.text, entry);
+    return status.ok() ? change_usage(store, tx, models::grants_root, change.model.text, change.role.text, change.revoke) : status;
+}
+
+Status change_stream_privilege(MvccStore &store, MvccTransaction &tx, const sql::ChangeStreamPrivilege &change) {
+    if (!valid_name(change.stream.text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid name of a stream");
+    streams::Stream stream;
+    const auto status = streams::load(store, tx, change.stream.text, stream);
+    return status.ok() ? change_usage(store, tx, streams::grants_root, change.stream.text, change.role.text, change.revoke) : status;
 }
 
 Status authorize_routine_execute(const MvccStore &store, const MvccTransaction &tx,
@@ -469,6 +492,7 @@ struct RowAccess {
     std::vector<std::string> columns{}; // Read by a SELECT access
     bool locking = false; // By LOCK TABLE, FOR UPDATE or FOR SHARE
     std::vector<std::string> written{}; // By INSERT or UPDATE
+    std::string stream{};               // That the changes of the table are read from
 };
 
 constexpr auto select_privilege = static_cast<std::uint8_t>(TablePrivilege::Select);
@@ -566,6 +590,14 @@ public:
             for (const auto &edges : query.function->edges) {
                 const auto status = select(*edges.query, {});
                 if (!status.ok()) return status;
+            }
+            if (query.function->kind == sql::TableFunction::Kind::Changes) {
+                const auto &name = query.function->stream;
+                streams::Stream stream;
+                const auto status = streams::load(store_, tx_, name, stream);
+                if (!status.ok() && status.code != UGARIT_ERR_NOT_FOUND) return status;
+                if (stream.tables.empty()) stream.tables.push_back({0U, name});
+                for (const auto &table : stream.tables) out_.push_back({table.name, select_privilege, false, true, {}, false, {}, name});
             }
         }
 
@@ -940,6 +972,17 @@ Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const f
             }
             continue;
         }
+        if (!access.stream.empty()) {
+            bool usable = false, secured = false;
+            for (const auto &role : roles) {
+                const auto status = usable ? Status::Ok() : read_marker(store, tx, std::string(streams::grants_root) + access.stream + "/" + role, usable);
+                if (!status.ok()) return status;
+            }
+            if (!usable) return error(UGARIT_ERR_PERMISSION_DENIED, "No role of this user has the right USAGE on the stream " + access.stream);
+            const auto status = sql_meta::has_row_security(store, tx, access.table, secured);
+            if (!status.ok()) return status;
+            if (secured) return error(UGARIT_ERR_PERMISSION_DENIED, "Only administrators read the changes of " + access.table + ", because it has a row policy or a mask");
+        }
         framework::TableSchema table;
         auto status = catalog.get_table(tx, access.table, &table);
         if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_INVALID_ARG) {
@@ -1038,6 +1081,12 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::CreateServer>) return on("CREATE_SERVER", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropServer>) return on("DROP_SERVER", s.name.text);
         else if constexpr (std::is_same_v<S, sql::CreateForeignTable>) return on("CREATE_FOREIGN_TABLE", s.table.table.text);
+        else if constexpr (std::is_same_v<S, sql::CreateStream>) return on("CREATE_STREAM", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropStream>) return on("DROP_STREAM", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::CreateModel>) return on("CREATE_MODEL", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropModel>) return on("DROP_MODEL", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::ChangeModelPrivilege>) return on(s.revoke ? "REVOKE" : "GRANT", s.model.text);
+        else if constexpr (std::is_same_v<S, sql::ChangeStreamPrivilege>) return on(s.revoke ? "REVOKE" : "GRANT", s.stream.text);
         else if constexpr (std::is_same_v<S, sql::ChangeServerPrivilege>) return on(s.revoke ? "REVOKE" : "GRANT", s.server.text);
         else if constexpr (std::is_same_v<S, sql::CreateMaterializedView>) return on("CREATE_MATERIALIZED_VIEW", s.name.text);
         else if constexpr (std::is_same_v<S, sql::RefreshMaterializedView>) return on("REFRESH_MATERIALIZED_VIEW", s.name.text);
@@ -1150,6 +1199,8 @@ Status SqlAccess::visible_objects(Database &db, const MvccTransaction &tx, std::
     };
     status = granted(exec_grants_root, 1U, out.routines);
     if (status.ok()) status = granted(sequence_grants_root, 0U, out.sequences);
+    if (status.ok()) status = granted(streams::grants_root, 0U, out.streams);
+    if (status.ok()) status = granted(models::grants_root, 0U, out.models);
     return status.ok() ? granted(foreign::grants_root, 0U, out.servers) : status;
 }
 
@@ -1187,6 +1238,23 @@ Status SqlAccess::table_statistics(Database &db, const MvccTransaction &tx, cons
     if (cache.tables.size() >= StatisticsCache::max_tables) cache.tables.clear();
     cache.tables[table] = {std::move(stored), std::move(decoded)};
     return Status::Ok();
+}
+
+Status SqlAccess::open_model(Database &db, const MvccTransaction &tx, const std::string &name, std::string_view username, bool admin,
+                             models::Entry &entry, std::shared_ptr<const onnx::Model> &out) {
+    const auto &store = *db.store_;
+    auto status = models_allowed(db);
+    if (status.ok() && !admin && statement_context.trigger_depth == 0U) {
+        std::vector<std::string> roles;
+        status = read_memberships(store, tx, username, roles);
+        bool granted = false;
+        for (const auto &role : roles) {
+            if (status.ok() && !granted) status = read_marker(store, tx, std::string(models::grants_root) + name + "/" + role, granted);
+        }
+        if (status.ok() && !granted) return error(UGARIT_ERR_PERMISSION_DENIED, "No role of this user has the right USAGE on the model " + name);
+    }
+    if (status.ok()) status = models::load(store, tx, name, entry);
+    return status.ok() ? models::open(store, tx, entry, *db.model_cache_, out) : status;
 }
 
 Status SqlAccess::sequence_value(Database &db, MvccTransaction &tx, const std::string &name, bool advance,
@@ -2059,6 +2127,13 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             st = change_sequence_privilege(*store_, tx, *sgrant);
         } else if (const auto *fgrant = std::get_if<sql::ChangeServerPrivilege>(&stmt)) {
             st = change_server_privilege(*store_, tx, *fgrant);
+        } else if (const auto *tgrant = std::get_if<sql::ChangeStreamPrivilege>(&stmt)) {
+            st = change_stream_privilege(*store_, tx, *tgrant);
+        } else if (const auto *mgrant = std::get_if<sql::ChangeModelPrivilege>(&stmt)) {
+            st = change_model_privilege(*store_, tx, *mgrant);
+        } else if (const auto *cmodel = std::get_if<sql::CreateModel>(&stmt)) {
+            st = stage_create_model(tx, *cmodel, session.username_, user.admin, result_budget);
+            if (!st.ok()) discard_locked(tx);
         } else if (const auto *copy = std::get_if<sql::CopyTable>(&stmt)) {
             st = execute_copy_locked(tx, *copy, result, result_budget, session.username_, user.admin);
             if (!st.ok()) discard_locked(tx);

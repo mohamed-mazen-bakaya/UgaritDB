@@ -4,6 +4,7 @@
 
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <functional>
 
 namespace ugarit::dbms::json {
@@ -194,6 +195,26 @@ bool parse(std::string_view src, Node &root) {
     if (!parse_val(root, 0)) return false;
     skip_ws();
     return pos == src.size();
+}
+
+void add_value(std::string &out, const sql::Value &value, bool binary) {
+    if (std::holds_alternative<std::monostate>(value)) {
+        out += "null";
+    } else if (const auto *b = std::get_if<bool>(&value)) {
+        out += *b ? "true" : "false";
+    } else if (const auto *i = std::get_if<std::int64_t>(&value)) {
+        out += std::to_string(*i);
+    } else if (const auto *d = std::get_if<double>(&value)) {
+        if (std::isfinite(*d)) {
+            std::array<char, 32> digits{};
+            out.append(digits.data(), std::to_chars(digits.data(), digits.data() + digits.size(), *d).ptr);
+        } else {
+            out += std::isnan(*d) ? "\"NaN\"" : *d > 0.0 ? "\"Infinity\"" : "\"-Infinity\"";
+        }
+    } else {
+        const auto &text = std::get<std::string>(value);
+        out += quote(binary ? text::to_base64(text) : text);
+    }
 }
 
 } // namespace ugarit::dbms::json

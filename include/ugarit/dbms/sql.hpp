@@ -133,6 +133,29 @@ struct CreateForeignTable {
     ForeignOptions options{};
 };
 
+// Keeps the changes of tables for other programs
+struct CreateStream {
+    Name name;
+    std::vector<Name> tables;
+    std::string keep{}; // An interval. Empty: all of them
+};
+
+struct DropStream {
+    Name name;
+};
+
+// A trained model in the ONNX format, from a file of the server or from a query with one value
+struct CreateModel {
+    Name name;
+    std::string file{};
+    std::shared_ptr<Select> query{};
+    bool replace = false;
+};
+
+struct DropModel {
+    Name name;
+};
+
 struct AlterTableStorage {
     Name table;
     ugarit::dbms::TableStorageKind storage_kind = ugarit::dbms::TableStorageKind::Column;
@@ -520,7 +543,7 @@ struct PathEdges {
 };
 
 struct TableFunction {
-    enum class Kind { Series, XmlTable, Paths };
+    enum class Kind { Series, XmlTable, Paths, Changes };
     struct PathValue {
         enum class Kind { Count, Sum, Avg, Min, Max, List };
         Kind kind = Kind::Count;
@@ -547,6 +570,7 @@ struct TableFunction {
     std::uint32_t least = 1;
     std::optional<std::uint32_t> most{};
     bool of_times = false;                     // Series: times, else numbers
+    std::string stream{};                      // Changes
     bool lateral = false; // An argument can depend on the tables before it. Then it runs for each of their rows.
 };
 
@@ -673,6 +697,7 @@ struct CreateMaterializedView {
     std::string query_sql;
     std::shared_ptr<Select> query;
     bool replace = false;
+    bool continuous = false; // It follows the changes of its table.
 };
 
 struct RefreshMaterializedView {
@@ -734,6 +759,18 @@ struct ChangeSequencePrivilege {
     bool revoke = false;
 };
 
+struct ChangeModelPrivilege {
+    Name model;
+    Name role;
+    bool revoke = false;
+};
+
+struct ChangeStreamPrivilege {
+    Name stream;
+    Name role;
+    bool revoke = false;
+};
+
 struct ChangeServerPrivilege {
     Name server;
     Name role;
@@ -752,7 +789,8 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
                                ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase, ChangeKey,
                                SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, LockTable, Reindex,
-                               CreateGraph, DropGraph, CreateServer, DropServer, CreateForeignTable, ChangeServerPrivilege>;
+                               CreateGraph, DropGraph, CreateServer, DropServer, CreateForeignTable, ChangeServerPrivilege,
+                               CreateStream, DropStream, ChangeStreamPrivilege, CreateModel, DropModel, ChangeModelPrivilege>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {
