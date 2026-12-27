@@ -56,3 +56,14 @@ temp_mb = 0
 # Copies the log to another disk, so that a backup can be restored up to any later moment
 # archive_dir = /var/backups/ugarit-dbms/log
 # archive_interval_seconds = 60
+
+# Alerts: one message when a part of SHOW HEALTH is not OK (full log disk, failed backup, ...) or a rule holds, and one
+# when it is over. Try them with ugarit-server --config <this file> --test-alerts
+#alert_url = https://hooks.example.com/ugaritdb
+#alert_smtp = smtps://mail.example.com:465
+#alert_from = db@example.com
+#alert_to = ann@example.com
+#alert_user = db@example.com
+#alert_password_file =
+#alert_system_log = yes
+#alert_rule = disk_free_mb < 1024

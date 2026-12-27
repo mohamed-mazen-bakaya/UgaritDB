@@ -1525,6 +1525,8 @@ Status Database::backup_statement(const SqlSession &session, const sql::BackupDa
         }
         return create_backup(backup.path, keys.get(), key_id, {}, &manifest);
     });
+    // Also a backup that could not begin is one that is missing.
+    if (!status.ok() && status.code != UGARIT_ERR_PERMISSION_DENIED) note_backup(status);
     if (!status.ok()) return status;
     std::uint64_t bytes = manifest.checkpoint_bytes;
     for (const auto &segment : manifest.segments) bytes += segment.bytes;

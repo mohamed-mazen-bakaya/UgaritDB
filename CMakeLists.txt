@@ -115,6 +115,8 @@ add_library(ugarit_dbms STATIC
     src/cpp/batch.cpp
     src/cpp/json.cpp
     src/cpp/rest.cpp
+    src/cpp/alerts.cpp
+    src/cpp/alert_channels.cpp
     src/cpp/row_set.cpp
     src/cpp/sql_security.cpp
     src/cpp/table_reclamation.cpp
@@ -318,6 +320,10 @@ if(UGARIT_BUILD_TESTS)
     if(UGARIT_EDITION STREQUAL "Lite")
         set_tests_properties(audit_server_pool PROPERTIES ENVIRONMENT "UGARIT_LITE=1")
     endif()
+    add_test(NAME audit_alerts_delivery
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_alerts.py
+                $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
+    set_tests_properties(audit_alerts_delivery PROPERTIES TIMEOUT 300)
     foreach(_case IN ITEMS requests sessions hostile)
         add_test(NAME audit_rest_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_rest.py ${_case}
@@ -474,7 +480,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_memory_cases same_results_1 same_results_2 uses_disk files many_at_once subqueries)
     set(audit_indexes_cases dbtest transactions reindex reindex_stopped damaged definitions same_as_plain_1 same_as_plain_2 same_as_plain_3 same_as_plain_4)
     set(audit_parallel_cases rows columns partitions little_memory stops settings scheduler many_sessions)
-    set(UGARIT_AUDIT_TESTS critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_alerts_cases full_disk full_log failed_backup restart rules channels)
+    set(UGARIT_AUDIT_TESTS alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

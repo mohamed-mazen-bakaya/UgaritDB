@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <condition_variable>
 #include <filesystem>
 #include <limits>
@@ -356,6 +357,7 @@ framework::Status Database::open(
     archive_interval_ = cfg.archive_interval;
     archived_segment_ = 0;
     archived_lsn_ = 0;
+    backup_time_ = 0;
     archive_status_ = UGARIT_OK;
     last_seal_ = std::chrono::steady_clock::now();
     {
@@ -874,7 +876,23 @@ framework::Status Database::sweep_orphans(
         out_result);
 }
 
+void Database::note_backup(const framework::Status &status) {
+    backup_status_ = status.code;
+    backup_time_ = static_cast<std::int64_t>(std::time(nullptr));
+}
+
 framework::Status Database::create_backup(
+    const std::string &backup_dir,
+    framework::KeyProvider *kek_provider,
+    const std::string &kek_id,
+    const framework::BackupOptions &opts,
+    framework::BackupManifest *out_manifest) {
+    const auto status = write_backup(backup_dir, kek_provider, kek_id, opts, out_manifest);
+    note_backup(status);
+    return status;
+}
+
+framework::Status Database::write_backup(
     const std::string &backup_dir,
     framework::KeyProvider *kek_provider,
     const std::string &kek_id,
@@ -1088,6 +1106,11 @@ DatabaseStats Database::stats() const {
     return stats_locked();
 }
 
+sql::QueryResult Database::health() const {
+    std::shared_lock lk(lifecycle_mu_);
+    return health_locked();
+}
+
 sql::QueryResult Database::health_locked() const {
     const auto state = stats_locked();
     const auto queries = monitor_.snapshot();
@@ -1108,7 +1131,9 @@ sql::QueryResult Database::health_locked() const {
                                " cache_hit_percent=" + std::to_string(reads == 0U ? 100U : p.cache_hits * 100U / reads) +
                                " changed_bytes=" + std::to_string(state.version_bytes));
     }
-    add("wal", state.is_poisoned ? "POISONED" : "OK",
+    // With a full log, statements that change something fail until a checkpoint shortens it.
+    const bool full = state.max_log_bytes != 0U && state.log_bytes > state.max_log_bytes;
+    add("wal", state.is_poisoned ? "POISONED" : full ? "FULL" : "OK",
         "last_lsn=" + std::to_string(state.last_lsn) + " log_bytes=" + std::to_string(state.log_bytes));
     add("checkpoints", state.checkpoint_status == UGARIT_OK ? "OK" : "FAILED",
         "automatic=" + std::to_string(state.automatic_checkpoints));
@@ -1121,6 +1146,9 @@ sql::QueryResult Database::health_locked() const {
     if (state.archives_log) {
         add("log_archive", state.archive_status == UGARIT_OK ? "OK" : "FAILED",
             "archived_lsn=" + std::to_string(state.archived_lsn));
+    }
+    if (const auto time = backup_time_.load(); time != 0) {
+        add("backup", backup_status_ == UGARIT_OK ? "OK" : "FAILED", "last_backup=" + std::to_string(time));
     }
     add("query_engine", "OK", "queries_total=" + std::to_string(queries.queries_total) +
                                   " cache_hits=" + std::to_string(queries.plan_cache_hits));

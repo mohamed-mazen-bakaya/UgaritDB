@@ -450,6 +450,30 @@ Each request with a password checks it again, which takes a moment on purpose. F
 with the password returns a token for `Authorization: Bearer`. A session keeps its transaction and settings between requests,
 runs one statement at a time and ends with `DELETE /v1/session`, or after 300 seconds without a request, which rolls back an open transaction.
 
+### Alerts
+
+The server can tell people when something is wrong. Every part of `SHOW HEALTH` that is not `OK`, such as a full disk of the
+log, a failed backup or a log archive that is behind, sends one message, and one more when it has been good again for
+30 seconds (`alert_calm_seconds`). Rules on other numbers can be added. A restart sends nothing twice.
+
+```ini
+alert_url = https://hooks.example.com/ugaritdb       # A POST with JSON; many chat programs show its "text"
+alert_smtp = smtps://mail.example.com:465            # or smtp://mail.example.com:587 with STARTTLS
+alert_from = db@example.com
+alert_to = ann@example.com, ben@example.com
+alert_user = db@example.com                          # Without it there is no login
+alert_password_file = <a file like admin_password_file; on Windows from ugarit-admin protect-secret>
+alert_system_log = yes                               # syslog, or the event log of Windows
+alert_ca = <certificates to trust instead of those of the system>
+alert_rule = disk_free_mb < 1024
+alert_rule = errors_total_per_minute > 100 for 300
+```
+
+`ugarit-server --config <file> --test-alerts` sends one test message to each receiver and stops. A rule compares a number with
+`<`, `<=`, `>` or `>=`, and with `for` it must hold for so many seconds. A rule with a wrong name stops the start and lists all numbers;
+those in `SHOW HEALTH` have names such as `pages.cache_hit_percent`. A receiver that does not answer gets the message later, for up to
+the last 64 alerts. The alerts come from the server itself, so a server that does not run sends none.
+
 ### Limits of the server
 
 Default deadlines are 10 seconds for the TLS

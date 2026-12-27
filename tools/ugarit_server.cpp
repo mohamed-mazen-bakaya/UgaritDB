@@ -1,3 +1,4 @@
+#include "ugarit/dbms/alerts.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/tls_server.hpp"
 #include "ugarit/framework/crypto_openssl.h"
@@ -99,6 +100,11 @@ struct ServerOptions {
     std::string backup_key_id = "backup";
     std::string archive_dir;
     std::uint32_t archive_interval_s = 60;
+    std::string alert_url, alert_smtp, alert_from, alert_to, alert_user, alert_password_file, alert_ca;
+    std::vector<std::string> alert_rules;
+    bool alert_system_log = false;
+    bool test_alerts = false;
+    std::uint32_t alert_calm_s = 30;
     fw::KeyStoreProtection ks_mode = fw::KeyStoreProtection::AUTO;
     ClientCertificateMode cert_mode = ClientCertificateMode::none;
 };
@@ -224,6 +230,26 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "keystore_pkcs11_module_sha256") opts.keystore.pkcs11_module_sha256 = std::string(val);
         else if (key == "backup_key_id") opts.backup_key_id = std::string(val);
         else if (key == "archive_dir") opts.archive_dir = std::string(val);
+        else if (key == "alert_url") opts.alert_url = std::string(val);
+        else if (key == "alert_smtp") opts.alert_smtp = std::string(val);
+        else if (key == "alert_from") opts.alert_from = std::string(val);
+        else if (key == "alert_to") opts.alert_to = std::string(val);
+        else if (key == "alert_user") opts.alert_user = std::string(val);
+        else if (key == "alert_password_file") opts.alert_password_file = std::string(val);
+        else if (key == "alert_ca") opts.alert_ca = std::string(val);
+        else if (key == "alert_rule") opts.alert_rules.emplace_back(val);
+        else if (key == "alert_system_log") {
+            if (val != "yes" && val != "no") {
+                std::cerr << "ERROR: alert_system_log in config line " << line_no << " must be yes or no\n";
+                return false;
+            }
+            opts.alert_system_log = val == "yes";
+        } else if (key == "alert_calm_seconds") {
+            if (!parse_u32(val, opts.alert_calm_s)) {
+                std::cerr << "ERROR: invalid alert_calm_seconds in config line " << line_no << '\n';
+                return false;
+            }
+        }
         else if (key == "archive_interval_seconds") {
             if (!parse_u32(val, opts.archive_interval_s) || opts.archive_interval_s == 0U) {
                 std::cerr << "ERROR: invalid archive_interval_seconds in config line " << line_no << '\n';
@@ -452,8 +478,40 @@ int usage() {
         << "  --admin-password-dpapi-file <p> Read DPAPI-encrypted admin password file (Windows)\n"
         << "  --windows-service               Run as a Windows Service (requires DPAPI password file)\n"
         << "  --service-name <name>           Windows Service name (default: UgaritDBMS)\n"
+        << "  --test-alerts                   Send one message to each receiver of alerts in the config file, and stop\n"
         << "  --exit-on-stdin-eof             Shut down cleanly when stdin closes\n";
     return 2;
+}
+
+bool read_password_file(const std::string &path, SecretString &out) {
+#ifdef _WIN32
+    return read_dpapi_password_file(path, out);
+#else
+    return read_posix_password_file(path, out);
+#endif
+}
+
+fw::Status alert_channels(const ServerOptions &opts, std::vector<ugarit::dbms::AlertChannel> &out) {
+    ugarit::dbms::AlertChannel channel;
+    if (!opts.alert_url.empty()) {
+        const auto st = ugarit::dbms::web_channel(opts.alert_url, opts.alert_ca, channel);
+        if (!st.ok()) return st;
+        out.push_back(channel);
+    }
+    if (!opts.alert_smtp.empty()) {
+        SecretString password;
+        if (!opts.alert_password_file.empty() && !read_password_file(opts.alert_password_file, password)) {
+            return fw::Status::Error(UGARIT_ERR_IO, fw::StatusDetail::NONE, "alert_password_file cannot be read, or others can read it too");
+        }
+        const auto st = ugarit::dbms::mail_channel({opts.alert_smtp, opts.alert_user, password.value, opts.alert_from, opts.alert_to, opts.alert_ca}, channel);
+        if (!st.ok()) return st;
+        out.push_back(channel);
+    }
+    if (opts.alert_system_log) out.push_back(ugarit::dbms::system_log_channel());
+    if (out.empty() && (!opts.alert_rules.empty() || opts.test_alerts)) {
+        return fw::Status::Error(UGARIT_ERR_INVALID_ARG, fw::StatusDetail::NONE, "Alerts need alert_url, alert_smtp or alert_system_log");
+    }
+    return fw::Status::Ok();
 }
 
 int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t)> &on_ready) {
@@ -488,6 +546,12 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
         std::cerr << "ERROR: --admin-password-dpapi-file is only supported on Windows\n";
         return 2;
 #endif
+    }
+
+    ugarit::dbms::AlertConfig alert_cfg;
+    if (const auto ready = alert_channels(opts, alert_cfg.channels); !ready.ok()) {
+        std::cerr << "ERROR: " << ready.message << '\n';
+        return 2;
     }
 
     DatabaseConfig db_cfg;
@@ -566,6 +630,22 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
         }
     }
 
+    ugarit::dbms::AlertManager alerts;
+    if (!alert_cfg.channels.empty()) {
+        alert_cfg.rules = opts.alert_rules;
+        alert_cfg.data_dir = opts.data_dir;
+        alert_cfg.state_file = opts.data_dir + "/alerts.state";
+        alert_cfg.calm = std::chrono::seconds(opts.alert_calm_s);
+        st = alerts.start(db, std::move(alert_cfg));
+        if (!st.ok()) {
+            std::cerr << "ERROR: " << st.message << '\n';
+            rest_server.stop();
+            server.stop();
+            (void)db.close();
+            return 2;
+        }
+    }
+
     if (on_ready) {
         on_ready(server.port());
     }
@@ -615,6 +695,7 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
         }
     }
 
+    alerts.stop();
     rest_server.stop();
     server.stop();
     st = db.close();
@@ -702,6 +783,7 @@ int main(int argc, char **argv) {
         else if (arg == "--service-name") { if (!need_val(opts.service_name)) return usage(); }
         else if (arg == "--admin-password-stdin") { opts.admin_pw_stdin = true; }
         else if (arg == "--exit-on-stdin-eof") { opts.exit_on_eof = true; }
+        else if (arg == "--test-alerts") { opts.test_alerts = true; }
         else if (arg == "--windows-service") { opts.windows_service = true; }
         else if (arg == "--port") {
             std::string tmp;
@@ -757,6 +839,18 @@ int main(int argc, char **argv) {
         } else {
             return usage();
         }
+    }
+
+    if (opts.test_alerts) {
+        std::vector<ugarit::dbms::AlertChannel> channels;
+        auto st = alert_channels(opts, channels);
+        if (st.ok()) st = ugarit::dbms::AlertManager::test(channels);
+        if (!st.ok()) {
+            std::cerr << "ERROR: " << st.message << '\n';
+            return 1;
+        }
+        std::cout << "Sent\n";
+        return 0;
     }
 
     if (opts.data_dir.empty() || opts.cert_file.empty() || opts.key_file.empty() || opts.admin_user.empty()) {

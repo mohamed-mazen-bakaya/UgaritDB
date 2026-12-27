@@ -302,6 +302,7 @@ public:
     [[nodiscard]] bool is_open() const;
     [[nodiscard]] bool is_poisoned() const;
     [[nodiscard]] DatabaseStats stats() const;
+    [[nodiscard]] sql::QueryResult health() const; // The rows of SHOW HEALTH
     [[nodiscard]] NativeFilterDiagnostics native_filter_diagnostics() const;
 
     // Borrowed embedding interfaces. Keep the Database alive and open, and
@@ -552,6 +553,16 @@ private:
     // Held while files of the log and of checkpoints are copied, and to remove
     // them, to rotate keys and to close. Locked before lifecycle_mu_.
     std::mutex backup_mu_;
+    [[nodiscard]] framework::Status write_backup(
+        const std::string &backup_dir,
+        framework::KeyProvider *kek_provider,
+        const std::string &kek_id,
+        const framework::BackupOptions &opts,
+        framework::BackupManifest *out_manifest);
+    void note_backup(const framework::Status &status);
+    // Of the last backup since the database was opened
+    std::atomic<ugarit_status_t> backup_status_{UGARIT_OK};
+    std::atomic<std::int64_t> backup_time_{0}; // 0: none
     mutable std::shared_mutex lifecycle_mu_;
     // Statements pass through before they lock lifecycle_mu_. Whoever holds it
     // gets the exclusive lock once the running statements end.
