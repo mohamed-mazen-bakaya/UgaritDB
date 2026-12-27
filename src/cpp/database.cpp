@@ -1108,6 +1108,7 @@ framework::Status Database::checkpoint_locked(
 framework::Status Database::sweep_orphans(
     std::uint64_t now_epoch_s,
     framework::OrphanSweepResult *out_result) {
+    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
     std::lock_guard lk(lifecycle_mu_);
     if (!open_ || !fs_) {
         return framework::Status::Error(
@@ -1224,6 +1225,7 @@ framework::Status Database::write_backup(
 
 framework::Status Database::rotate_wal_key(std::uint32_t *out_new_key_id) {
     const std::lock_guard backup(backup_mu_);
+    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
     std::lock_guard lk(lifecycle_mu_);
     if (!open_ || !wal_) {
         return framework::Status::Error(
@@ -1324,7 +1326,9 @@ void Database::abort_transaction(framework::MvccTransaction &tx) {
 
 framework::Status Database::close() {
     const std::lock_guard backup(backup_mu_);
+    std::unique_lock gate(gate_); // Or new readers could keep it waiting
     std::lock_guard lk(lifecycle_mu_);
+    gate.unlock(); // A worker that is joined below can wait for it.
     if (!open_) {
         return framework::Status::Ok();
     }

@@ -572,6 +572,7 @@ Status Database::execute_ddl(framework::MvccTransaction &tx, std::string_view in
     sql::Statement statement;
     auto status = sql::parse(input, statement);
     if (!status.ok()) return status;
+    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
     std::lock_guard lock(lifecycle_mu_);
     if (!open_) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Database is not open");
     return execute_ddl_locked(tx, statement);
@@ -783,6 +784,7 @@ Status Database::write_table_storage_kind_locked(framework::MvccTransaction &tx,
 }
 
 Status Database::convert_table_storage(std::string_view table_name, TableStorageKind target_kind) {
+    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
     std::unique_lock lock(lifecycle_mu_);
     if (!open_ || !store_ || !catalog_)
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Database is not open");

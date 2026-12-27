@@ -31,6 +31,16 @@ inline std::string show_cell(const sql::Value &v) {
     }, v);
 }
 
+// Readers wait behind a writer. A std::shared_mutex can let new readers in forever, and does so on Linux.
+struct FairMutex {
+    void lock() { gate.lock(); mu.lock(); }
+    void unlock() { mu.unlock(); gate.unlock(); }
+    void lock_shared() { { const std::lock_guard wait(gate); } mu.lock_shared(); }
+    void unlock_shared() { mu.unlock_shared(); }
+    std::mutex gate;
+    std::shared_mutex mu;
+};
+
 struct Servers {
     struct Node {
         std::string name;

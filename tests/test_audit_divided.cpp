@@ -84,7 +84,11 @@ const std::vector<std::string> dbtest_queries = {
 
 void dbtest(Fixture &f) {
     // On a and b, several threads work also on small tables.
-    Servers s(3, [](DatabaseConfig &cfg) { cfg.parallel_min_rows = cfg.cluster->name == "c" ? 20000U : 1U; });
+    // The changes go to server a, which stays the main server on a busy computer too.
+    Servers s(3, [](DatabaseConfig &cfg) {
+        cfg.parallel_min_rows = cfg.cluster->name == "c" ? 20000U : 1U;
+        cfg.cluster->election_time = 3s;
+    });
     std::istringstream script(kDbtestSql);
     for (std::string line; std::getline(script, line);) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ';')) line.pop_back();
@@ -244,7 +248,7 @@ struct Transfers {
     }
 
     Servers &s;
-    std::shared_mutex mu; // Exclusive: a server is stopped or started.
+    FairMutex mu; // Exclusive: a server is stopped or started.
     std::mutex saved_mu;
     std::set<std::int64_t> confirmed;
     std::atomic<std::size_t> failed{0};

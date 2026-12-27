@@ -352,6 +352,30 @@ void stops(Fixture &f) {
 }
 
 // Many sessions sell the same products of DBTEST in any order. No sale is lost.
+// Work that needs the whole database gets its turn while eight threads never stop asking.
+void closing(Fixture &f) {
+    f.ok("CREATE ROW TABLE t (id BIGINT PRIMARY KEY)");
+    f.ok("INSERT INTO t (id) VALUES (1), (2), (3)");
+    std::atomic<int> answers{0};
+    std::vector<SqlSession> sessions(8);
+    for (auto &session : sessions) CHECK(f.db.authenticate("operator", "OperatorPass-2026!", session).ok());
+    std::vector<std::jthread> readers;
+    for (auto &session : sessions) {
+        readers.emplace_back([&f, &answers, &session] {
+            sql::QueryResult result;
+            while (f.db.execute_sql(session, "SELECT COUNT(*) FROM t", result).ok()) ++answers;
+        });
+    }
+    while (answers < 100) std::this_thread::yield();
+    const auto begin = std::chrono::steady_clock::now();
+    fw::OrphanSweepResult swept;
+    CHECK(f.db.sweep_orphans(0U, &swept).ok());
+    CHECK(f.db.convert_table_storage("t", ugarit::dbms::TableStorageKind::Column).ok());
+    CHECK(f.db.close().ok());
+    CHECK(std::chrono::steady_clock::now() - begin < std::chrono::seconds(30));
+    readers.clear(); // Each of them gets an error from the closed database.
+}
+
 void stress(Fixture &f) {
     std::istringstream script(kDbtestSql);
     for (std::string line; std::getline(script, line);) {
@@ -404,5 +428,5 @@ void stress(Fixture &f) {
 
 int main(int argc, char **argv) {
     return run_case(argc, argv, {{"waiting", waiting}, {"deadlock", deadlock}, {"for_update", for_update}, {"lock_table", lock_table},
-                                 {"rights", rights}, {"stops", stops}, {"stress", stress}});
+                                 {"rights", rights}, {"stops", stops}, {"stress", stress}, {"closing", closing}});
 }

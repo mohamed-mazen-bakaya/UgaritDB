@@ -175,7 +175,7 @@ struct Load {
     }
 
     Servers &s;
-    std::shared_mutex mu; // Exclusive: a server is stopped or started.
+    FairMutex mu; // Exclusive: a server is stopped or started.
     std::mutex saved_mu;
     std::set<std::int64_t> confirmed;
     std::atomic<std::size_t> failed{0};
