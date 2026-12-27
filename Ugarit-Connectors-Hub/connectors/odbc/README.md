@@ -44,7 +44,17 @@ sums, date formats and pivot tables work.
 
 Tested on 27 December 2026 with Excel 16.0 (build 20821) and the sample database DBTEST: tables of 1,000 and 2,000 rows, the
 sum of a `DECIMAL` column, dates, texts in three scripts, `NULL`, and a pivot table over three joined tables. To repeat the test on
-a computer with Excel, configure the hub with `-DUGARIT_TEST_EXCEL=ON` and run `ctest -R excel`. Power BI was not tested.
+a computer with Excel, configure the hub with `-DUGARIT_TEST_EXCEL=ON` and run `ctest -R excel`.
+
+## Power BI Desktop
+
+Get data > ODBC, then the DSN. If the DSN holds the user and the password, choose "Default or Custom" and leave the field empty.
+Otherwise choose "Database" and give both there. Power BI shows the schemas with their tables and views.
+
+Tested by hand on 27 December 2026 with Power BI Desktop 2.161.851.0 (December 2026) and DBTEST, in the mode "Import": customers,
+orders, order items and products were loaded with numbers, dates, `NULL` and texts in three scripts. Power BI found the three
+relationships between the tables by itself, and its sums for each country are equal to those of the server. DirectQuery and the
+Power BI service were not tested.
 
 ## Limits
 - Results are read only, and are read completely before the first row is returned.
