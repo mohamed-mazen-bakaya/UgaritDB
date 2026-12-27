@@ -7,6 +7,7 @@
 #include "batch.hpp"
 #include "exact_sum.hpp"
 #include "geometry.hpp"
+#include "graphs.hpp"
 #include "json.hpp"
 #include "parallel.hpp"
 #include "row_set.hpp"
@@ -171,6 +172,7 @@ struct TableSource {
     bool is_derived = false;
     double estimated_rows = 0.0; // For EXPLAIN, which reads nothing
     bool with_key = false;       // Each row ends with the key to lock, for FOR UPDATE
+    std::shared_ptr<const graphs::Edges> paths; // For the function Paths
     std::vector<bool> wanted;    // The columns that the query uses. Others of a stored table are read as NULL. Empty: all
 
     [[nodiscard]] double row_count() const { return data && !data->empty() ? static_cast<double>(data->size()) : estimated_rows; }
@@ -1735,8 +1737,11 @@ Status hide_catalog_rows(QueryContext &qctx, TableSource &src) {
         if (view == "routines") return !in(0, visible.routines);
         if (view == "sequences") return !in(0, visible.sequences);
         if (view == "triggers") return !in(1, visible.tables);
+        if (view == "property_graphs") return !in(0, visible.graphs);
         if (view == "object_dependencies") {
-            return !in(2, visible.tables) || (std::get<std::string>(row[0]) != "TRIGGER" && !in(1, visible.tables));
+            const auto &kind = std::get<std::string>(row[0]);
+            if (kind == "PROPERTY_GRAPH") return !in(1, visible.graphs);
+            return !in(2, visible.tables) || (kind != "TRIGGER" && !in(1, visible.tables));
         }
         // Numbers about the values of a column that the caller cannot read
         const auto column = view == "table_statistics" ? 2U : view == "column_storage" ? 1U : 0U;
@@ -1842,7 +1847,8 @@ Status xml_rows(const sql::TableFunction &function, const std::vector<Value> &ar
 }
 
 // The rows of a function in FROM. scope has the tables that its arguments can use.
-Status function_rows(QueryContext &qctx, const Select &call, const EvalScope &scope, std::size_t depth, const RowVisitor &visit) {
+Status function_rows(QueryContext &qctx, const Select &call, const graphs::Edges *paths, const EvalScope &scope, std::size_t depth,
+                     const RowVisitor &visit) {
     std::vector<Value> args(call.items.size());
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto status = eval_expr(qctx, scope, *call.items[i].expr, depth, args[i]);
@@ -1855,6 +1861,7 @@ Status function_rows(QueryContext &qctx, const Select &call, const EvalScope &sc
     switch (call.function->kind) {
     case sql::TableFunction::Kind::Series: return times::series(args, call.function->of_times, each);
     case sql::TableFunction::Kind::XmlTable: return xml_rows(*call.function, args, each);
+    case sql::TableFunction::Kind::Paths: return paths != nullptr ? paths->paths(args, each) : Status::Ok();
     }
     return Status::Ok();
 }
@@ -1874,16 +1881,35 @@ Status open_table_source(QueryContext &qctx,
         src.col_exts = derived->function->types;
         src.is_derived = true;
         src.estimated_rows = 100.0;
+        if (derived->function->kind == sql::TableFunction::Kind::Paths && !plan_only()) {
+            auto edges = std::make_shared<graphs::Edges>(*derived->function);
+            for (const auto &from : derived->function->edges) {
+                ResultRows rows;
+                auto edge_ctx = without_ctes(qctx);
+                auto st = select_rows(edge_ctx, *from.query, outer, depth + 1U, std::nullopt, rows);
+                if (st.ok()) st = edges->add(from, rows.rows);
+                if (!st.ok()) return st;
+            }
+            src.paths = std::move(edges);
+        }
         if (after_others && derived->function->lateral) return Status::Ok();
         src.data = std::make_shared<RowSet>();
         const std::vector<CombinedCol> no_columns;
         const Row no_row;
         const EvalScope scope{&no_columns, &no_row, outer, nullptr, nullptr};
-        return plan_only() ? Status::Ok() : function_rows(qctx, *derived, scope, depth + 1U, [&](Row &&row, bool &) { return src.data->add(std::move(row)); });
+        return plan_only() ? Status::Ok() : function_rows(qctx, *derived, src.paths.get(), scope, depth + 1U, [&](Row &&row, bool &) { return src.data->add(std::move(row)); });
     }
     if (derived) {
         ResultRows sub_res;
-        const auto st = select_rows(qctx, *derived, outer, depth + 1U, std::nullopt, sub_res);
+        Status st;
+        if (derived->graph) {
+            Select expanded;
+            auto graph_ctx = without_ctes(qctx);
+            st = graphs::expand(qctx.store, qctx.tx, qctx.catalog, *derived->graph, expanded);
+            if (st.ok()) st = select_rows(graph_ctx, expanded, outer, depth + 1U, std::nullopt, sub_res);
+        } else {
+            st = select_rows(qctx, *derived, outer, depth + 1U, std::nullopt, sub_res);
+        }
         if (!st.ok()) return st;
         src.table_name = alias_opt ? alias_opt->text : "__subquery";
         src.alias = src.table_name;
@@ -2262,6 +2288,17 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         }
         return Status::Ok();
     }
+    if (tname.text == "information_schema.property_graphs") {
+        src.schema.columns = {
+            {"graph_name", ColumnType::TEXT, false, false},
+            {"graph_definition", ColumnType::TEXT, false, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, std::string(graphs::root), &rows);
+        if (!st.ok()) return st;
+        for (const auto &r : rows) src.rows.push_back({r.key.substr(graphs::root.size()), std::string(r.value.begin(), r.value.end())});
+        return Status::Ok();
+    }
     if (tname.text == "information_schema.triggers") {
         src.schema.columns = {
             {"trigger_name", ColumnType::TEXT, false, false},
@@ -2578,6 +2615,15 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             if (slash == std::string::npos) continue;
             src.rows.push_back({std::string("TRIGGER"), rest.substr(slash + 1), rest.substr(0, slash)});
         }
+        std::vector<MvccRow> grows;
+        st = qctx.store.scan_prefix(qctx.tx, std::string(graphs::root), &grows);
+        if (!st.ok()) return st;
+        for (const auto &r : grows) {
+            const auto sources = sql_deps::query_sources(std::string(r.value.begin(), r.value.end()));
+            for (const auto &t : tables) {
+                if (sources.contains(t.name)) src.rows.push_back({std::string("PROPERTY_GRAPH"), r.key.substr(graphs::root.size()), t.name});
+            }
+        }
         std::vector<MvccRow> vrows;
         st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &vrows);
         if (!st.ok()) return st;
@@ -2666,6 +2712,13 @@ struct Mentioned {
         if (expr->subquery) add(*expr->subquery);
     }
     void add(const Select &select) {
+        if (select.graph) { // Its conditions can use columns of the query around it.
+            for (const auto &pattern : select.graph->patterns) {
+                for (const auto &element : pattern.elements) add(element.where.get());
+            }
+            add(select.graph->where.get());
+            for (const auto &item : select.graph->columns) add(item.expr.get());
+        }
         for (const auto &cte : select.ctes) {
             if (cte.query) add(*cte.query);
         }
@@ -3965,7 +4018,7 @@ Status FromRows::lateral(Lane &lane, std::size_t number, Row &&a, bool &done) {
     const EvalScope scope{&join.left_cols, &a, outer_, nullptr, nullptr};
     bool matched = false;
     std::uint64_t read = 0, kept = 0;
-    const auto status = function_rows(qctx_, *join.call, scope, depth_ + 1U, [&](Row &&b, bool &stop) -> Status {
+    const auto status = function_rows(qctx_, *join.call, tables_[source].paths.get(), scope, depth_ + 1U, [&](Row &&b, bool &stop) -> Status {
         ++read;
         bool good = false;
         auto checked = check(source, names, b, good);

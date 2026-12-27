@@ -2,6 +2,7 @@
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"
+#include "graphs.hpp"
 #include "sql_partitions.hpp"
 #include "sql_statistics.hpp"
 #include "sql_table_meta.hpp"
@@ -542,6 +543,8 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::DropIndex>(statement) &&
         !std::holds_alternative<sql::CreateView>(statement) &&
         !std::holds_alternative<sql::DropView>(statement) &&
+        !std::holds_alternative<sql::CreateGraph>(statement) &&
+        !std::holds_alternative<sql::DropGraph>(statement) &&
         !std::holds_alternative<sql::CreateTrigger>(statement) &&
         !std::holds_alternative<sql::DropTrigger>(statement) &&
         !std::holds_alternative<sql::CreatePolicy>(statement) &&
@@ -569,6 +572,7 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
     const sql::Name *created = nullptr;
     if (const auto *table = std::get_if<sql::CreateTable>(&statement)) created = &table->table;
     else if (const auto *view = std::get_if<sql::CreateView>(&statement)) created = &view->name;
+    else if (const auto *graph = std::get_if<sql::CreateGraph>(&statement)) created = &graph->name;
     if (created) status = require_schema(*store_, tx, created->text);
     if (!status.ok()) {
         discard_locked(tx);
@@ -590,6 +594,10 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_create_view(tx, *cview);
     } else if (const auto *dview = std::get_if<sql::DropView>(&statement)) {
         status = stage_drop_view(tx, *dview);
+    } else if (const auto *cgraph = std::get_if<sql::CreateGraph>(&statement)) {
+        status = stage_create_graph(tx, *cgraph);
+    } else if (const auto *dgraph = std::get_if<sql::DropGraph>(&statement)) {
+        status = stage_drop_graph(tx, *dgraph);
     } else if (const auto *ctrig = std::get_if<sql::CreateTrigger>(&statement)) {
         status = stage_create_trigger(tx, *ctrig);
     } else if (const auto *dtrig = std::get_if<sql::DropTrigger>(&statement)) {
@@ -759,7 +767,9 @@ Status Database::stage_create_view(framework::MvccTransaction &tx, const sql::Cr
     const auto key = sql_meta::view_key(view.name.text);
     bool found = false;
     std::vector<std::uint8_t> dummy;
-    auto st = store_->get(tx, key, &found, &dummy);
+    auto st = store_->get(tx, graphs::key_of(view.name.text), &found, &dummy);
+    if (st.ok() && found) return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Property graph already exists: " + view.name.text);
+    if (st.ok()) st = store_->get(tx, key, &found, &dummy);
     if (!st.ok()) return st;
     if (found && !view.replace) {
         return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE,
@@ -782,6 +792,41 @@ Status Database::stage_drop_view(framework::MvccTransaction &tx, const sql::Drop
         return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE,
                              "View does not exist: " + view.name.text);
     }
+    return store_->del(tx, key);
+}
+
+Status Database::stage_create_graph(framework::MvccTransaction &tx, const sql::CreateGraph &graph) {
+    if (!valid_catalog_name(graph.name.text)) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid name of a property graph");
+    const auto exists = [&](std::string_view what) {
+        return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, std::string(what) + " already exists: " + graph.name.text);
+    };
+    framework::TableSchema table;
+    if (catalog_->get_table(tx, graph.name.text, &table).ok()) return exists("Table");
+    bool found = false;
+    std::vector<std::uint8_t> ignored;
+    auto status = store_->get(tx, sql_meta::view_key(graph.name.text), &found, &ignored);
+    if (status.ok() && found) return exists("View");
+    const auto key = graphs::key_of(graph.name.text);
+    if (status.ok()) status = store_->get(tx, key, &found, &ignored);
+    if (!status.ok()) return status;
+    if (found && !graph.replace) return exists("Property graph");
+    auto stored = graph;
+    status = graphs::complete(*store_, tx, *catalog_, stored);
+    if (!status.ok()) return status;
+    const auto text = graphs::to_text(stored);
+    sql::Statement again; // Each query reads this text.
+    status = sql::parse(text, again);
+    if (!status.ok()) return Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, StatusDetail::NONE, "The property graph is too large: " + status.message);
+    return store_->put(tx, key, std::vector<std::uint8_t>(text.begin(), text.end()));
+}
+
+Status Database::stage_drop_graph(framework::MvccTransaction &tx, const sql::DropGraph &graph) {
+    const auto key = graphs::key_of(graph.name.text);
+    bool found = false;
+    std::vector<std::uint8_t> ignored;
+    const auto status = store_->get(tx, key, &found, &ignored);
+    if (!status.ok()) return status;
+    if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Property graph not found: " + graph.name.text);
     return store_->del(tx, key);
 }
 
@@ -1051,6 +1096,11 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
     if (std::find(meta.composite_pk.begin(), meta.composite_pk.end(), alter.column.text) != meta.composite_pk.end()) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Cannot drop PRIMARY KEY column");
     }
+
+    std::string graph;
+    st = graphs::find_reader(*store_, tx, old_schema.name, alter.column.text, graph);
+    if (!st.ok()) return st;
+    if (!graph.empty()) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Cannot drop the column that property graph " + graph + " uses");
 
     // Check if another table's FK references this column
     std::vector<framework::MvccRow> metas;
@@ -1533,10 +1583,11 @@ Status Database::stage_drop_schema(framework::MvccTransaction &tx, const sql::Dr
     if (!st.ok()) return st;
     std::vector<framework::MvccRow> views;
     st = store_->scan_prefix_page(tx, sql_meta::view_key(prefix), {}, 1U, &views);
+    if (st.ok() && views.empty()) st = store_->scan_prefix_page(tx, graphs::key_of(prefix), {}, 1U, &views);
     if (!st.ok()) return st;
     if (!views.empty() || std::any_of(tables.begin(), tables.end(), [&](const auto &table) { return table.name.starts_with(prefix); })) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE,
-                             "Schema " + schema.name.text + " still has tables or views");
+                             "Schema " + schema.name.text + " still has tables, views or graphs");
     }
     return store_->del(tx, key);
 }

@@ -246,6 +246,26 @@ XPath 1.0:
 A path with prefixes begins with `declare namespace p = "address";`, and `XMLTABLE` takes `XMLNAMESPACES('address' AS p)`. XML
 never loads files or addresses: a document with a `DOCTYPE` is refused, and so are its entities.
 
+A property graph shows stored tables as vertices and edges. It keeps no data of its own, so each query sees the rows of the moment:
+
+```sql
+CREATE PROPERTY GRAPH staff
+  VERTEX TABLES (hr.employees LABEL employee PROPERTIES (id, name))
+  EDGE TABLES (hr.employees AS reports_to
+    SOURCE KEY (id) REFERENCES employees (id) DESTINATION KEY (manager_id) REFERENCES employees (id));
+
+SELECT * FROM GRAPH_TABLE (staff
+  MATCH p = ANY SHORTEST (boss WHERE boss.id = 1)<-[r IS reports_to]-+(e IS employee)
+  COLUMNS (e.name, PATH_LENGTH(p) AS level, LISTAGG(r.name, ' > ') AS way));
+```
+
+Keys come from the primary keys and properties from the columns, and an edge table with foreign keys needs only
+`SOURCE a DESTINATION b`. A pattern has edges `-[e]->`, `<-[e]-` and `-[e]-`, labels with `IS a|b`, conditions with `WHERE`, and the
+quantifiers `{2}`, `{1,3}`, `+` and `*`. Paths of any length need `ANY SHORTEST`, `TRAIL` (no edge twice), `ACYCLIC` (no vertex
+twice) or `SIMPLE` (only the first vertex can come again, at the end) before them. Along the edges of a path `COUNT`, `SUM`, `AVG`,
+`MIN`, `MAX` and `LISTAGG` work. The rights, policies and labels of the tables hold here too.
+`information_schema.property_graphs` lists the graphs.
+
 Rows that come one after the other in time are grouped and compared with:
 
 | Function | Result |

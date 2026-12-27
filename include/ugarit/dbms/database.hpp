@@ -390,6 +390,8 @@ private:
     framework::Status stage_alter_drop_column(framework::MvccTransaction &tx, const sql::AlterTableDropColumn &alter);
     framework::Status stage_create_view(framework::MvccTransaction &tx, const sql::CreateView &view);
     framework::Status stage_drop_view(framework::MvccTransaction &tx, const sql::DropView &view);
+    framework::Status stage_create_graph(framework::MvccTransaction &tx, const sql::CreateGraph &graph);
+    framework::Status stage_drop_graph(framework::MvccTransaction &tx, const sql::DropGraph &graph);
     framework::Status stage_create_trigger(framework::MvccTransaction &tx, const sql::CreateTrigger &trig);
     framework::Status stage_drop_trigger(framework::MvccTransaction &tx, const sql::DropTrigger &trig);
     framework::Status execute_copy_locked(framework::MvccTransaction &tx,

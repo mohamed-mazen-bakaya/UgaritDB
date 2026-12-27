@@ -1302,8 +1302,8 @@ std::vector<std::pair<std::string, std::string>> describe(const LogicalPlan &pla
     if (!plan.filters.empty()) over("FILTER", join_text(plan.filters));
     const auto source = [&](const sql::Name &table, const std::optional<sql::Name> &alias, const std::shared_ptr<sql::Select> &query) {
         const std::string name = alias && alias->text != table.text ? table.text + " AS " + alias->text : table.text;
-        add(query ? (query->function ? "FUNCTION" : "SUBQUERY") : "SCAN", name);
-        if (query && !query->function) nested(*query);
+        add(query ? (query->graph ? "GRAPH" : query->function ? "FUNCTION" : "SUBQUERY") : "SCAN", name);
+        if (query && !query->function && !query->graph) nested(*query);
     };
     static constexpr const char *kinds[] = {"JOIN_INNER", "JOIN_LEFT", "JOIN_RIGHT", "JOIN_FULL", "JOIN_CROSS"};
     for (std::size_t j = plan.joins.size(); j-- > 0U;) over(kinds[static_cast<std::size_t>(plan.joins[j].kind)], join_text(plan.joins[j].conditions));

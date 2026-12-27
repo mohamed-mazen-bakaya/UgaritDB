@@ -34,6 +34,7 @@ inline void collect_sources(const sql::Expr *expr, const NameSet &ctes, NameSet 
 }
 
 inline void collect_sources(const sql::Select &select, NameSet ctes, NameSet &out) {
+    if (select.graph) out.insert(select.graph->graph.text);
     for (const auto &cte : select.ctes) {
         if (cte.query && cte.recursive) {
             // The first term runs before the recursive name exists, so there
@@ -75,6 +76,10 @@ inline NameSet query_sources(std::string_view query_sql) {
     sql::Statement statement;
     if (sql::parse(query_sql, statement).ok()) {
         if (const auto *select = std::get_if<sql::Select>(&statement)) collect_sources(*select, {}, out);
+        if (const auto *graph = std::get_if<sql::CreateGraph>(&statement)) {
+            for (const auto &element : graph->vertices) out.insert(element.table.text);
+            for (const auto &element : graph->edges) out.insert(element.table.text);
+        }
     }
     return out;
 }

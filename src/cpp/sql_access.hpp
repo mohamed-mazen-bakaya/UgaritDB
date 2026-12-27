@@ -22,6 +22,7 @@ struct SqlAccess {
 
     struct Visible {
         NameSet tables; // Tables and views
+        NameSet graphs;
         NameSet routines;
         NameSet sequences;
         NameSet hidden_columns; // table.column, by their labels

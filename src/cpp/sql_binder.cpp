@@ -1,5 +1,6 @@
 #include "ugarit/dbms/sql_binder.hpp"
 #include "geometry.hpp"
+#include "graphs.hpp"
 #include "time_series.hpp"
 #include "xml.hpp"
 #include "recursion_guard.hpp"
@@ -214,6 +215,11 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"view_definition", ColumnType::TEXT, false, false}};
         return true;
     }
+    if (t == "information_schema.property_graphs") {
+        cols = {{"graph_name", ColumnType::TEXT, false, false},
+                {"graph_definition", ColumnType::TEXT, false, false}};
+        return true;
+    }
     if (t == "information_schema.triggers") {
         cols = {{"trigger_name", ColumnType::TEXT, false, false},
                 {"event_object_table", ColumnType::TEXT, false, false},
@@ -411,6 +417,11 @@ Status bind_source_spec(const Name &table_name,
             if (!st.ok()) return st;
         }
         if (arguments.has_aggregates || arguments.has_windows) return at(table_name.offset, "A function in FROM takes no aggregates");
+        for (const auto &edges : subq->function->edges) {
+            BoundQuery bound;
+            const auto st = bind_query(*edges.query, store, catalog, tx, bound, outer_sources, nullptr);
+            if (!st.ok()) return st;
+        }
         out_source.kind = BoundSource::Kind::DerivedSubquery;
         out_source.name = out_source.alias = table_name.text;
         out_source.columns = subq->function->columns;
@@ -418,7 +429,14 @@ Status bind_source_spec(const Name &table_name,
     }
     if (subq) {
         BoundQuery sub_bound;
-        auto st = bind_query(*subq, store, catalog, tx, sub_bound, outer_sources, &ctes);
+        Status st;
+        if (subq->graph) {
+            Select expanded;
+            st = graphs::expand(store, tx, catalog, *subq->graph, expanded);
+            if (st.ok()) st = bind_query(expanded, store, catalog, tx, sub_bound, outer_sources, nullptr);
+        } else {
+            st = bind_query(*subq, store, catalog, tx, sub_bound, outer_sources, &ctes);
+        }
         if (!st.ok()) return st;
         out_source.kind = BoundSource::Kind::DerivedSubquery;
         out_source.name = alias ? alias->text : "subquery";
@@ -461,7 +479,7 @@ Status bind_source_spec(const Name &table_name,
             const auto *vsel = std::get_if<Select>(&vstmt);
             if (!vsel) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "View is not a SELECT");
             BoundQuery vbound;
-            st = bind_query(*vsel, store, catalog, tx, vbound, nullptr, &ctes);
+            st = bind_query(*vsel, store, catalog, tx, vbound, nullptr, nullptr); // Never the names of the query around it
             if (!st.ok()) return st;
             out_source.kind = BoundSource::Kind::View;
             out_source.name = table_name.text;

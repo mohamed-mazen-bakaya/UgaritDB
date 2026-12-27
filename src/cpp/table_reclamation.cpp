@@ -1,4 +1,5 @@
 #include "ugarit/dbms/database.hpp"
+#include "graphs.hpp"
 #include "sql_dependencies.hpp"
 #include "storage_reclamation.hpp"
 #include "sql_table_meta.hpp"
@@ -156,20 +157,27 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
             if (!status.ok()) return status;
             readers.emplace_back(v.key, sql_deps::query_sources(sv.select_sql));
         }
-        // CASCADE also removes the views that read a removed view.
+        std::vector<framework::MvccRow> graph_rows;
+        status = store_->scan_prefix(tx, std::string(graphs::root), &graph_rows);
+        if (!status.ok()) return status;
+        for (const auto &row : graph_rows) {
+            readers.emplace_back(row.key, sql_deps::query_sources(std::string_view(reinterpret_cast<const char *>(row.value.data()), row.value.size())));
+        }
+        // CASCADE also removes the views that read a removed view or graph.
         std::vector<std::string> removed{drop.table.text};
         for (std::size_t next = 0; next < removed.size(); ++next) {
             for (auto &[key, sources] : readers) {
                 if (!sources.contains(removed[next])) continue;
-                const std::string vname = key.substr(std::string_view("__sys/views/").size());
+                const bool graph = key.starts_with(graphs::root);
+                const std::string reader = key.substr(graph ? graphs::root.size() : std::string_view("__sys/views/").size());
                 if (!drop.cascade) {
                     return Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE,
-                                         "Cannot drop table referenced by VIEW " + vname);
+                                         "Cannot drop table referenced by " + std::string(graph ? "PROPERTY GRAPH " : "VIEW ") + reader);
                 }
                 status = store_->del(tx, key);
                 if (!status.ok()) return status;
                 sources.clear();
-                removed.push_back(vname);
+                removed.push_back(reader);
             }
         }
     }

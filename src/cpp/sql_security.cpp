@@ -3,6 +3,7 @@
 #include "ugarit/dbms/ugaritscript.hpp"
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
+#include "graphs.hpp"
 #include "recursion_guard.hpp"
 #include "text_functions.hpp"
 #include "sql_access.hpp"
@@ -544,9 +545,26 @@ public:
             ctes.insert(cte.name.text);
         }
 
+        if (query.function) {
+            for (const auto &edges : query.function->edges) {
+                const auto status = select(*edges.query, {});
+                if (!status.ok()) return status;
+            }
+        }
+
         Scope scope;
         const auto add = [&](const sql::Name &table, const std::optional<sql::Name> &alias,
                              const sql::Select *derived) -> Status {
+            if (derived && derived->graph) {
+                sql::Select expanded;
+                auto status = graphs::expand(store_, tx_, catalog_, *derived->graph, expanded);
+                if (status.ok()) {
+                    // Its conditions can use the query around it.
+                    status = select(expanded, {});
+                }
+                scope.push_back({{}, alias ? alias->text : std::string{}});
+                return status;
+            }
             if (derived) {
                 // The arguments of a function can read the tables before it.
                 if (derived->function) scopes_.push_back(scope);
@@ -990,6 +1008,8 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::DropIndex>) return on("DROP_INDEX", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreateView>) return on("CREATE_VIEW", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropView>) return on("DROP_VIEW", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::CreateGraph>) return on("CREATE_PROPERTY_GRAPH", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropGraph>) return on("DROP_PROPERTY_GRAPH", s.name.text);
         else if constexpr (std::is_same_v<S, sql::CreateMaterializedView>) return on("CREATE_MATERIALIZED_VIEW", s.name.text);
         else if constexpr (std::is_same_v<S, sql::RefreshMaterializedView>) return on("REFRESH_MATERIALIZED_VIEW", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropMaterializedView>) return on("DROP_MATERIALIZED_VIEW", s.name.text);
@@ -1076,6 +1096,17 @@ Status SqlAccess::visible_objects(Database &db, const MvccTransaction &tx, std::
         if (status.ok()) status = authorize_rows(store, tx, *db.catalog_, roles, accesses);
         if (status.ok()) out.tables.insert(select.table.text);
         else if (status.code == UGARIT_ERR_IO || status.code == UGARIT_ERR_CORRUPTION) return status;
+    }
+    // A graph is visible to those who can see all of its tables.
+    rows.clear();
+    status = store.scan_prefix(tx, std::string(graphs::root), &rows);
+    for (const auto &row : rows) {
+        sql::CreateGraph graph;
+        const sql::Name name{row.key.substr(graphs::root.size()), 0};
+        if (status.ok()) status = graphs::load(store, tx, name, graph);
+        if (!status.ok()) return status;
+        const auto seen = [&](const auto &element) { return out.tables.contains(element.table.text); };
+        if (std::ranges::all_of(graph.vertices, seen) && std::ranges::all_of(graph.edges, seen)) out.graphs.insert(name.text);
     }
     const auto granted = [&](std::string_view root, std::size_t skip, NameSet &names) {
         std::vector<framework::MvccRow> grants;
@@ -1491,7 +1522,7 @@ Status Database::apply_search_path_locked(const MvccTransaction &tx, const std::
                 status = catalog_->get_table(tx, name, &ignored);
                 found = status.ok();
                 if (!found && status.code != UGARIT_ERR_NOT_FOUND) return status;
-                for (const auto &key : {sql_meta::view_key(name), sql_meta::matview_key(name)}) {
+                for (const auto &key : {sql_meta::view_key(name), sql_meta::matview_key(name), graphs::key_of(name)}) {
                     if (found) break;
                     status = has(key, found);
                     if (!status.ok()) return status;

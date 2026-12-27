@@ -150,6 +150,40 @@ struct DropView {
     Name name;
 };
 
+// A table of vertices or edges in a property graph
+struct GraphElement {
+    struct Label {
+        std::string name;
+        bool all_columns = true;
+        std::vector<std::string> except{};
+        std::vector<std::pair<std::string, std::string>> properties{}; // Name and column
+    };
+    struct End { // Of an edge
+        std::string vertex{};
+        std::vector<std::string> columns{};    // Of the edge
+        std::vector<std::string> references{}; // Of the vertex
+    };
+    Name table;
+    std::string alias{};
+    std::vector<std::string> key{};
+    std::vector<Label> labels{};
+    End source{}, destination{};
+};
+
+struct CreateGraph {
+    Name name;
+    std::vector<GraphElement> vertices{};
+    std::vector<GraphElement> edges{};
+    bool replace = false;
+};
+
+struct DropGraph {
+    Name name;
+};
+
+// Which vertices and edges a path can use more than once
+enum class PathMode { Walk, Trail, Acyclic, Simple };
+
 enum class TriggerTiming : std::uint8_t { Before = 0, After = 1 };
 enum class TriggerEvent : std::uint8_t { Insert = 0, Update = 1, Delete = 2 };
 
@@ -428,8 +462,48 @@ struct RowLocks {
 };
 
 // A function in FROM. It is a query without FROM of its own, whose items are the arguments.
+// GRAPH_TABLE as it is written
+struct GraphPattern {
+    enum class Direction { Right, Left, Any };
+    struct Element {
+        bool edge = false;
+        std::string variable{}; // Empty without a name
+        std::vector<std::string> labels{};
+        std::shared_ptr<Expr> where{};
+        Direction direction = Direction::Right;
+        bool repeated = false; // An edge with a quantifier such as {1,3} or +
+        std::uint32_t least = 1;
+        std::optional<std::uint32_t> most = 1U;
+        std::size_t offset = 0;
+    };
+    std::string name{}; // Of the path
+    PathMode mode = PathMode::Walk;
+    bool shortest = false;
+    std::vector<Element> elements{}; // Vertex, edge, vertex and so on
+};
+
+struct GraphTable {
+    Name graph;
+    std::vector<GraphPattern> patterns{};
+    std::shared_ptr<Expr> where{};
+    std::vector<SelectItem> columns{};
+};
+
+// Edges of one table, for paths
+struct PathEdges {
+    std::shared_ptr<Select> query{}; // The key of the vertex where it begins, that where it ends, and the values
+    std::size_t source = 0, destination = 0; // Numbers of the tables of vertices
+    std::size_t source_columns = 0, destination_columns = 0;
+    bool forward = true, backward = false;   // Ways in which a path can use them
+};
+
 struct TableFunction {
-    enum class Kind { Series, XmlTable };
+    enum class Kind { Series, XmlTable, Paths };
+    struct PathValue {
+        enum class Kind { Count, Sum, Avg, Min, Max, List };
+        Kind kind = Kind::Count;
+        std::string separator{}; // List
+    };
     struct XmlColumn {
         std::string path;
         bool number = false;          // FOR ORDINALITY
@@ -441,6 +515,15 @@ struct TableFunction {
     std::vector<ColumnExtDef> types{};         // Of the columns, when they have others than those of columns
     std::vector<XmlColumn> xml{};
     std::string spaces{};                      // The namespaces, for the beginning of each path
+    // Paths: the arguments are the key of the first vertex. The rows have the key of the last one, the length and the values.
+    std::vector<PathEdges> edges{};
+    std::vector<PathValue> values{};
+    std::size_t first_table = 0, last_table = 0;
+    PathMode mode = PathMode::Walk;
+    bool shortest = false;
+    bool reversed = false; // The query is written from the last vertex to the first one.
+    std::uint32_t least = 1;
+    std::optional<std::uint32_t> most{};
     bool of_times = false;                     // Series: times, else numbers
     bool lateral = false; // An argument can depend on the tables before it. Then it runs for each of their rows.
 };
@@ -469,6 +552,7 @@ struct Select {
     std::vector<SetOp> unions{};
     std::optional<RowLocks> locks = std::nullopt;
     std::shared_ptr<const TableFunction> function{};
+    std::shared_ptr<const GraphTable> graph{}; // Then all the rest is empty.
 };
 
 struct Insert {
@@ -639,7 +723,8 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
                                ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase, ChangeKey,
-                               SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, LockTable, Reindex>;
+                               SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, LockTable, Reindex,
+                               CreateGraph, DropGraph>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {

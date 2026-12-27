@@ -114,6 +114,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/geometry.cpp
     src/cpp/time_series.cpp
     src/cpp/xml.cpp
+    src/cpp/graphs.cpp
     src/cpp/sql_executor.cpp
     src/cpp/sql_monitor.cpp
     src/cpp/sql_catalog.cpp
@@ -492,7 +493,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_geometry_cases same_as_geos functions rules same_as_plain_1 same_as_plain_2)
     set(audit_series_cases functions series by_hour rules retention windows_1 windows_2)
     set(audit_xml_cases same_as_libxml functions table_function attacks)
-    set(UGARIT_AUDIT_TESTS xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_graphs_cases dbtest random_graphs rules large)
+    set(UGARIT_AUDIT_TESTS graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

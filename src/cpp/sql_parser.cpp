@@ -40,7 +40,12 @@ enum class Kind {
     Percent,
     Concat,
     Semicolon,
-    Dot
+    Dot,
+    LeftBracket,
+    RightBracket,
+    LeftBrace,
+    RightBrace,
+    Bar
 };
 
 struct Token {
@@ -127,6 +132,10 @@ public:
         case '/': return {Kind::Slash, start, {}};
         case '%': return {Kind::Percent, start, {}};
         case ';': return {Kind::Semicolon, start, {}};
+        case '[': return {Kind::LeftBracket, start, {}};
+        case ']': return {Kind::RightBracket, start, {}};
+        case '{': return {Kind::LeftBrace, start, {}};
+        case '}': return {Kind::RightBrace, start, {}};
         case '<':
             if (peek() == '>') { ++pos_; return {Kind::NotEqual, start, {}}; }
             if (peek() == '=') { ++pos_; return {Kind::LessEqual, start, {}}; }
@@ -139,7 +148,7 @@ public:
             throw ParseError{start, "Unexpected character"};
         case '|':
             if (peek() == '|') { ++pos_; return {Kind::Concat, start, {}}; }
-            throw ParseError{start, "Unexpected character"};
+            return {Kind::Bar, start, {}};
         case '.':
             if (!digit(peek())) return {Kind::Dot, start, {}};
             break;
@@ -661,6 +670,10 @@ private:
             if (accept("procedure")) return DropRoutine{RoutineKind::Procedure, name()};
             if (accept("function")) return DropRoutine{RoutineKind::Function, name()};
             if (accept("view")) return DropView{object_name()};
+            if (accept("property")) {
+                expect("graph");
+                return DropGraph{object_name()};
+            }
             if (accept("materialized")) {
                 expect("view");
                 auto mvname = object_name();
@@ -712,6 +725,10 @@ private:
             if (accept("procedure")) return routine(RoutineKind::Procedure, replace);
             if (accept("function")) return routine(RoutineKind::Function, replace);
             if (accept("view")) return create_view(replace);
+            if (accept("property")) {
+                expect("graph");
+                return create_graph(replace);
+            }
             if (accept("materialized")) {
                 expect("view");
                 auto mvname = object_name(true);
@@ -1187,6 +1204,89 @@ private:
                                         ? current_.offset
                                         : lexer_.input().size();
         return CreateView{std::move(vname), std::string(lexer_.input().substr(sel_start, sel_end - sel_start)), replace};
+    }
+
+    std::vector<std::string> name_list() {
+        std::vector<std::string> names;
+        expect(Kind::Left, "'('");
+        do {
+            names.push_back(name().text);
+        } while (accept(Kind::Comma));
+        expect(Kind::Right, "')'");
+        return names;
+    }
+
+    // What follows PROPERTIES, or NO PROPERTIES
+    void graph_properties(GraphElement::Label &label) {
+        if (accept("no")) {
+            expect("properties");
+            label.all_columns = false;
+            return;
+        }
+        if (!accept("properties")) return;
+        (void)accept("are");
+        if (accept("all")) {
+            expect("columns");
+            if (accept("except")) label.except = name_list();
+            return;
+        }
+        label.all_columns = false;
+        expect(Kind::Left, "'('");
+        do {
+            auto column = name().text;
+            auto property = accept("as") ? declared_name().text : column;
+            label.properties.emplace_back(std::move(property), std::move(column));
+        } while (accept(Kind::Comma));
+        expect(Kind::Right, "')'");
+    }
+
+    GraphElement::End graph_end(std::string_view word) {
+        expect(word);
+        GraphElement::End end;
+        if (accept("key")) {
+            end.columns = name_list();
+            expect("references");
+        }
+        end.vertex = name().text;
+        if (!end.columns.empty() && current_.kind == Kind::Left) end.references = name_list();
+        return end;
+    }
+
+    std::vector<GraphElement> graph_elements(bool edges) {
+        std::vector<GraphElement> elements;
+        expect("tables");
+        expect(Kind::Left, "'('");
+        do {
+            GraphElement element;
+            element.table = object_name();
+            element.alias = accept("as") ? declared_name().text : element.table.text.substr(element.table.text.find('.') + 1U);
+            if (accept("key")) element.key = name_list();
+            if (edges) {
+                element.source = graph_end("source");
+                element.destination = graph_end("destination");
+            }
+            while (current_.kind == Kind::Word) {
+                GraphElement::Label label{element.alias};
+                if (accept("label")) label.name = declared_name().text;
+                else if (accept("default")) expect("label");
+                else if (!element.labels.empty() || (current_.text != "properties" && current_.text != "no")) expected("LABEL or ')'");
+                graph_properties(label);
+                element.labels.push_back(std::move(label));
+            }
+            elements.push_back(std::move(element));
+            if (elements.size() > 1000U) throw ParseError{current_.offset, "Too many tables in the graph"};
+        } while (accept(Kind::Comma));
+        expect(Kind::Right, "')'");
+        return elements;
+    }
+
+    CreateGraph create_graph(bool replace) {
+        CreateGraph graph{object_name(true)};
+        graph.replace = replace;
+        if (!accept("vertex")) expect("node");
+        graph.vertices = graph_elements(false);
+        if (accept("edge") || accept("relationship")) graph.edges = graph_elements(true);
+        return graph;
     }
 
     CreateTrigger create_trigger(bool replace) {
@@ -1888,6 +1988,139 @@ private:
     }
 
     // XMLTABLE([XMLNAMESPACES(...),] rows PASSING document COLUMNS name type PATH '...', ...)
+    // What is inside ( ) or [ ]
+    void graph_element(GraphPattern::Element &element, Kind end) {
+        element.offset = current_.offset;
+        if (current_.kind == Kind::Identifier || (current_.kind == Kind::Word && current_.text != "is" && current_.text != "where")) {
+            element.variable = declared_name().text;
+        }
+        if (accept("is")) {
+            do {
+                element.labels.push_back(name().text);
+            } while (accept(Kind::Bar));
+        }
+        if (accept("where")) element.where = parse_expr();
+        expect(end, end == Kind::Right ? "')'" : "']'");
+    }
+
+    std::uint32_t graph_number() {
+        const auto offset = current_.offset;
+        const auto number = row_count("A quantifier");
+        if (number > 1000U) throw ParseError{offset, "A quantifier takes numbers up to 1000. Use * or + for paths of any length"};
+        return static_cast<std::uint32_t>(number);
+    }
+
+    GraphPattern::Element graph_edge() {
+        using Direction = GraphPattern::Direction;
+        GraphPattern::Element edge;
+        edge.edge = true;
+        edge.offset = current_.offset;
+        const bool left = accept(Kind::Less);
+        expect(Kind::Minus, "'-'");
+        const bool body = accept(Kind::LeftBracket);
+        if (body) {
+            graph_element(edge, Kind::RightBracket);
+            expect(Kind::Minus, "'-'");
+        }
+        const bool right = (body || !left) && accept(Kind::Greater);
+        edge.direction = left == right ? Direction::Any : left ? Direction::Left : Direction::Right;
+        if (accept(Kind::Star)) {
+            edge.repeated = true;
+            edge.least = 0;
+            edge.most.reset();
+        } else if (accept(Kind::Plus)) {
+            edge.repeated = true;
+            edge.most.reset();
+        } else if (accept(Kind::LeftBrace)) {
+            const auto offset = current_.offset;
+            edge.repeated = true;
+            edge.least = current_.kind == Kind::Number ? graph_number() : 0U;
+            edge.most = edge.least;
+            if (accept(Kind::Comma)) {
+                edge.most.reset();
+                if (current_.kind == Kind::Number) edge.most = graph_number();
+            } else if (edge.least == 0U) {
+                throw ParseError{offset, "Expected a quantifier such as {1,3}"};
+            }
+            expect(Kind::RightBrace, "'}'");
+            if (edge.most && *edge.most < edge.least) throw ParseError{offset, "The second number of a quantifier is less than the first one"};
+        }
+        return edge;
+    }
+
+    GraphPattern graph_pattern() {
+        GraphPattern pattern;
+        const auto offset = current_.offset;
+        const auto prefix = [&] {
+            if (accept("any")) {
+                expect("shortest");
+                pattern.shortest = true;
+            }
+            if (accept("walk")) pattern.mode = PathMode::Walk;
+            else if (accept("trail")) pattern.mode = PathMode::Trail;
+            else if (accept("acyclic")) pattern.mode = PathMode::Acyclic;
+            else if (accept("simple")) pattern.mode = PathMode::Simple;
+            if (accept("path")) return;
+            (void)accept("paths");
+        };
+        if (current_.kind != Kind::Left) {
+            if (current_.kind == Kind::Word && (current_.text == "any" || current_.text == "walk" || current_.text == "trail" ||
+                                                current_.text == "acyclic" || current_.text == "simple")) {
+                prefix();
+            } else {
+                pattern.name = declared_name().text;
+                expect(Kind::Equal, "'='");
+                prefix();
+            }
+        }
+        const auto vertex = [&] {
+            expect(Kind::Left, "'('");
+            graph_element(pattern.elements.emplace_back(), Kind::Right);
+        };
+        vertex();
+        while (current_.kind == Kind::Minus || current_.kind == Kind::Less) {
+            if (pattern.elements.size() > 100U) throw ParseError{current_.offset, "The path is too long"};
+            pattern.elements.push_back(graph_edge());
+            vertex();
+        }
+        const bool single = pattern.elements.size() == 3U && pattern.elements[1].repeated;
+        if ((pattern.shortest || pattern.mode != PathMode::Walk) && !single) {
+            throw ParseError{offset, "ANY SHORTEST, TRAIL, ACYCLIC and SIMPLE take a path of two vertices and one edge with a quantifier"};
+        }
+        if (pattern.shortest && pattern.mode != PathMode::Walk) throw ParseError{offset, "ANY SHORTEST takes no TRAIL, ACYCLIC or SIMPLE"};
+        for (const auto &element : pattern.elements) {
+            if (element.edge && !element.most && !pattern.shortest && pattern.mode == PathMode::Walk) {
+                throw ParseError{element.offset, "Paths of any length need ANY SHORTEST, TRAIL, ACYCLIC or SIMPLE before them"};
+            }
+        }
+        return pattern;
+    }
+
+    GraphTable graph_table() {
+        GraphTable result;
+        expect(Kind::Left, "'('");
+        result.graph = object_name();
+        expect("match");
+        do {
+            result.patterns.push_back(graph_pattern());
+            if (result.patterns.size() > 100U) throw ParseError{current_.offset, "Too many patterns"};
+        } while (accept(Kind::Comma));
+        if (accept("where")) result.where = parse_expr();
+        expect("columns");
+        expect(Kind::Left, "'('");
+        do {
+            auto &item = result.columns.emplace_back();
+            const auto offset = current_.offset;
+            item.expr = parse_expr();
+            if (accept("as")) item.alias = declared_name();
+            else if (item.expr->kind == Expr::Kind::ColumnRef) item.alias = item.expr->column;
+            else throw ParseError{offset, "This column needs a name, as in expression AS name"};
+        } while (accept(Kind::Comma));
+        expect(Kind::Right, "')'");
+        expect(Kind::Right, "')'");
+        return result;
+    }
+
     template <typename Argument>
     void xml_table(TableFunction &function, const Argument &argument) {
         function.kind = TableFunction::Kind::XmlTable;
@@ -2017,6 +2250,15 @@ private:
         }
         const auto function_name = table;
         if (bare_names_) bare_names_->erase(table.offset); // No table to look for
+        if (table.text == "graph_table") {
+            derived = std::make_shared<Select>();
+            derived->has_from = false;
+            derived->graph = std::make_shared<const GraphTable>(graph_table());
+            alias = optional_alias(true);
+            table = alias ? *alias : function_name;
+            if (!alias) alias = table;
+            return;
+        }
         TableFunction function;
         derived = std::make_shared<Select>();
         derived->has_from = false;
