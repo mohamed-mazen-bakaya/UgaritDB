@@ -121,7 +121,14 @@ void rules(Fixture &) {
 
 struct Load {
     explicit Load(Servers &servers, int count = 4) : s(servers) {
-        s.ok(s.main(), "CREATE ROW TABLE load (id BIGINT PRIMARY KEY, word TEXT)");
+        // A busy computer can stop the main server for longer than the short election time of the tests.
+        sql::QueryResult result;
+        fw::Status status;
+        s.until("the table is created", [&] {
+            status = s.run(s.main(), "CREATE ROW TABLE load (id BIGINT PRIMARY KEY, word TEXT)", result);
+            return status.code != UGARIT_ERR_READ_ONLY;
+        });
+        s.good(status);
         for (int t = 0; t < count; ++t) threads.emplace_back([this, t](std::stop_token stop) { run(t, stop); });
     }
     void run(int t, std::stop_token stop) {
