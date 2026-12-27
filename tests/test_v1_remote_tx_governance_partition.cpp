@@ -114,7 +114,12 @@ void test_governance_rls_colgrant_masking_labels_audit(Database &db, const SqlSe
     // Masking: ssn masked unless hr_exempt
     exec_ok(db, admin, "CREATE MASKING POLICY m_ssn ON hr_records (ssn) AS '***-**' EXEMPT hr_exempt");
     // Sensitivity label
-    exec_ok(db, admin, "LABEL ON COLUMN hr_records.ssn IS 'CONFIDENTIAL_PII'");
+    exec_ok(db, admin, "LABEL ON COLUMN hr_records.ssn IS 'confidential'");
+    SqlSession before;
+    CHECK(db.authenticate("alice", "AlicePass-2026!", before).ok());
+    exec_err(db, before, "SELECT id, owner, ssn FROM hr_records", UGARIT_ERR_PERMISSION_DENIED);
+    exec_ok(db, admin, "LABEL ON ROLE emp_role IS 'confidential'");
+    exec_ok(db, admin, "LABEL ON ROLE hr_exempt IS 'secret'");
     // Audit policy
     exec_ok(db, admin, "CREATE AUDIT POLICY audit_hr ON hr_records");
 
@@ -141,7 +146,7 @@ void test_governance_rls_colgrant_masking_labels_audit(Database &db, const SqlSe
     // Sensitivity label visible in information_schema.columns
     auto r_lbl = exec_ok(db, alice,
         "SELECT sensitivity_label FROM information_schema.columns WHERE table_name = 'hr_records' AND column_name = 'ssn'");
-    CHECK(r_lbl.rows.size() == 1 && std::get<std::string>(r_lbl.rows[0][0]) == "CONFIDENTIAL_PII");
+    CHECK(r_lbl.rows.size() == 1 && std::get<std::string>(r_lbl.rows[0][0]) == "confidential");
 
     // Audit log recorded both ALLOW and DENY
     auto r_log = exec_ok(db, admin, "SELECT username, action, status FROM information_schema.audit_log ORDER BY seq ASC");
