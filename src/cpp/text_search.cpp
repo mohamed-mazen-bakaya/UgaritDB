@@ -50,7 +50,7 @@ bool between(Point c, Point first, Point last) { return c >= first && c <= last;
 // Marks that belong to the letter before them, and characters without a width
 bool is_ignored(Point c) {
     return c == 0xADU || between(c, 0x300U, 0x36FU) || between(c, 0x610U, 0x61AU) || c == 0x640U || between(c, 0x64BU, 0x65FU) ||
-           c == 0x670U || between(c, 0x6D6U, 0x6DCU) || between(c, 0x6DFU, 0x6E8U) || between(c, 0x6EAU, 0x6EDU) ||
+           c == 0x670U || c == 0x93CU || c == 0x9BCU || between(c, 0x6D6U, 0x6DCU) || between(c, 0x6DFU, 0x6E8U) || between(c, 0x6EAU, 0x6EDU) ||
            between(c, 0x200BU, 0x200FU) || between(c, 0x202AU, 0x202EU) || between(c, 0x2060U, 0x2069U) || between(c, 0xFE00U, 0xFE0FU) || c == 0xFEFFU;
 }
 
@@ -59,6 +59,7 @@ bool is_letter(Point c) {
     if (c < 0xC0U) return c == 0xAAU || c == 0xB5U || c == 0xBAU;
     if (c == 0xD7U || c == 0xF7U || c == invalid) return false;
     if (between(c, 0x600U, 0x61FU) || between(c, 0x66AU, 0x66DU) || c == 0x6D4U) return false;
+    if (c == 0x964U || c == 0x965U || c == 0x970U) return false; // Full stops of Hindi and Bengali
     if (between(c, 0x2000U, 0x2BFFU) || between(c, 0x2E00U, 0x2E7FU) || between(c, 0x3000U, 0x3004U) || between(c, 0x3008U, 0x3020U) || c == 0x30FBU) return false;
     if (between(c, 0xE000U, 0xF8FFU) || between(c, 0xFE10U, 0xFE6FU) || between(c, 0xFF00U, 0xFF0FU) || between(c, 0xFF1AU, 0xFF20U) ||
         between(c, 0xFF3BU, 0xFF40U) || between(c, 0xFF5BU, 0xFF65U) || between(c, 0xFFE0U, 0xFFFFU)) return false;
@@ -132,9 +133,15 @@ void fold(Point c, Language language, std::string &out) {
         else if (between(c, 0x6F0U, 0x6F9U)) c = '0' + (c - 0x6F0U);
         else if (between(c, 0x622U, 0x623U) || c == 0x625U || c == 0x671U) c = 0x627U; // Forms of alef
         else if (c == 0x649U || c == 0x6CCU) c = 0x64AU;                               // Yeh
-        else if (c == 0x629U) c = 0x647U;                                              // Teh marbuta
+        else if (c == 0x629U || between(c, 0x6C1U, 0x6C3U)) c = 0x647U;                // Teh marbuta, and heh in Urdu
         else if (c == 0x6A9U) c = 0x643U;                                              // Kaf
     }
+    // Hindi and Bengali: digits, and letters with a dot, which can also be written as two characters
+    if (between(c, 0x966U, 0x96FU)) c = '0' + (c - 0x966U);
+    else if (between(c, 0x9E6U, 0x9EFU)) c = '0' + (c - 0x9E6U);
+    else if (between(c, 0x958U, 0x95FU)) c = std::array<Point, 8>{0x915U, 0x916U, 0x917U, 0x91CU, 0x921U, 0x922U, 0x92BU, 0x92FU}[c - 0x958U];
+    else if (c == 0x9DCU || c == 0x9DDU) c -= 0x3BU;
+    else if (c == 0x9DFU) c = 0x9AFU;
     if (c == 0x451U) c = 0x435U;
     append(out, c);
 }

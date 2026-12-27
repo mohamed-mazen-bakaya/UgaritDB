@@ -847,7 +847,9 @@ pin, pass the versions.json from the published commit to the verifier with
 ## DBTEST, the sample database
 Every version contains DBTEST, a small made-up company to try and test UgaritDB with: 7 departments, 60 employees,
 200 customers, 120 products and 1,000 orders in the schemas `hr` and `sales`, with foreign keys, views, a
-materialized view, a sequence, a trigger, a function, a procedure and the role `dbtest_reader`. A version always
+materialized view, a sequence, a trigger, a function, a procedure and the role `dbtest_reader`. The products have names in
+the ten languages with the most speakers (`sales.product_names`): English, Chinese, Hindi, Spanish, Arabic, French, Bengali,
+Portuguese, Indonesian and Urdu. The names of the customers are in these languages and in German. A version always
 creates the same rows. DBTEST is a database of its own, so it needs a new folder and does not touch other data:
 
 ```bash

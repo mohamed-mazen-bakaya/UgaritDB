@@ -16,7 +16,7 @@ namespace {
 
 using sql::Value;
 
-// Names in German, French and Arabic, as people type them
+// Names in the ten languages of DBTEST and in German, as people type them
 void dbtest(Fixture &) {
     Server s;
     std::string_view script = kDbtestSql;
@@ -28,7 +28,9 @@ void dbtest(Fixture &) {
     }
     const std::vector<std::pair<std::string, std::string>> searches{
         {"strasse", "Straßen"}, {"Söhne", "Straßen"}, {"soehne", "Straßen"}, {"cafe etoile", "Café"}, {"CAFÉ", "Café"},
-        {"النور", "شركة"}, {"\"شركة النور\"", "شركة"}, {"harbor OR nordlicht", "Blue|Nordlicht"}, {"olive -golden", "none"}, {"phoe*", "Phoenix"}};
+        {"النور", "شركة"}, {"\"شركة النور\"", "شركة"}, {"harbor OR nordlicht", "Blue|Nordlicht"}, {"olive -golden", "none"}, {"phoe*", "Phoenix"},
+        {"明月", "明月"}, {"\"月明\"", "none"}, {"商店", "明月"}, {"कमल", "कमल"}, {"भंडार", "कमल"}, {"compania pena", "Comp"}, {"পদ্মা", "পদ্মা"}, {"ট্রেডা*", "পদ্মা"},
+        {"irmaos conceicao", "Irm"}, {"MELATI", "Toko"}, {"کتب", "گلستان"}, {"كتب خانه", "گلستان"}};
     const auto check = [&](const std::string &where) {
         for (const auto &[text, starts] : searches) {
             Rows expected;
@@ -57,7 +59,13 @@ void dbtest(Fixture &) {
     s.ok("INSERT INTO sales.customers VALUES (900, 'Das kleine Café an der Straße', NULL, 'Germany', 'Berlin', '2026-01-01 00:00:00')");
     CHECK(s.ok("SELECT id FROM sales.customers WHERE text_match(name, 'cafe strassen')") == Rows{{std::int64_t{900}}});
     const auto best = s.ok("SELECT id, text_rank(name, 'cafe') FROM sales.customers WHERE text_match(name, 'cafe') ORDER BY text_rank(name, 'cafe') DESC, id");
-    CHECK(best.size() == 18U && std::get<double>(best.front()[1]) > std::get<double>(best.back()[1]) && best.back()[0] == Value{std::int64_t{900}});
+    CHECK(best.size() == 12U && std::get<double>(best.front()[1]) > std::get<double>(best.back()[1]) && best.back()[0] == Value{std::int64_t{900}});
+    // The full stop of Hindi and Bengali is not a letter, a letter with a dot has two spellings, and each script has its digits.
+    s.ok("INSERT INTO sales.customers VALUES (901, 'यह कमल की मेज़ है। दाम ४५', NULL, 'Germany', 'Berlin', '2026-01-01 00:00:00'), "
+         "(902, 'এটি একটি বড় বাতি। দাম ৪৫', NULL, 'Germany', 'Berlin', '2026-01-01 00:00:00')");
+    for (const auto &[text, id] : std::vector<std::pair<std::string, std::int64_t>>{
+             {"है", 901}, {"मेज", 901}, {"मे\u095B", 901}, {"कमल 45", 901}, {"বাতি", 902}, {"ব\u09DC", 902}, {"ব\u09A1\u09BC", 902}, {"এটি 45", 902}})
+        CHECK(s.ok("SELECT id FROM sales.customers WHERE text_match(name, '" + text + "')") == Rows{{id}});
     s.good("sales.customers");
     CHECK(s.db->close().ok());
 }

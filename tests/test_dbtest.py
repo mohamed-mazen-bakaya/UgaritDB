@@ -21,7 +21,7 @@ def check(server):
         return [line.split("\t") for line in server.run(sql, **options).stdout.splitlines()[1:]]
 
     for table, count in (("hr.departments", 7), ("hr.employees", 60), ("sales.customers", 200), ("sales.products", 120),
-                         ("sales.orders", 1000), ("sales.order_items", 2000), ("hr.staff", 56), ("sales.order_totals", 1000)):
+                         ("sales.languages", 10), ("sales.product_names", 1200), ("sales.orders", 1000), ("sales.order_items", 2000), ("hr.staff", 56), ("sales.order_totals", 1000)):
         assert rows(f"SELECT COUNT(*) FROM {table}") == [[str(count)]], (table, rows(f"SELECT COUNT(*) FROM {table}"))
     # The same rows in every build and on every system.
     assert rows("SELECT SUM(quantity * unit_price) FROM sales.order_items") == [[REVENUE]], \
@@ -36,6 +36,13 @@ def check(server):
     for refused in ("INSERT INTO sales.orders VALUES (2000, 9999, 10, '2026-01-01', 'new')",
                     "UPDATE sales.orders SET status = 'lost' WHERE id = 1", "DELETE FROM hr.departments WHERE id = 2"):
         assert server.run(refused, check=False).returncode == 1, refused
+
+    # The ten languages with the most speakers, in the names of products and customers
+    assert rows("SELECT n.name FROM sales.product_names n JOIN sales.languages l ON l.code = n.language WHERE n.product_id = 3 ORDER BY l.place") == \
+        [[f"{name} 3"] for name in ("Notebook", "笔记本", "नोटबुक", "Cuaderno", "دفتر", "Cahier", "নোটবুক", "Caderno", "Buku catatan", "نوٹ بک")]
+    for name in ("Blue Harbor 1", "明月商店 12", "कमल भंडार 13", "Compañía Peña 14", "شركة النور 7", "Café Étoile 4", "পদ্মা ট্রেডার্স 15",
+                 "Irmãos Conceição 16", "Toko Melati 17", "گلستان کتب خانہ 18"):
+        assert rows(f"SELECT id FROM sales.customers WHERE name = '{name}'") == [[name.split()[-1]]], name
 
     server.run(READER, options=("--create-user", "reader"))
     server.run("GRANT dbtest_reader TO reader")
