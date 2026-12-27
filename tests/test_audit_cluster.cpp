@@ -357,7 +357,8 @@ void check(Fixture &) {
 }
 
 void dbtest(Fixture &) {
-    Servers s(3);
+    // The changes go to server a, which stays the main server on a busy computer too.
+    Servers s(3, [](DatabaseConfig &cfg) { cfg.cluster->election_time = 3s; });
     std::istringstream script(kDbtestSql);
     std::size_t statements = 0;
     for (std::string line; std::getline(script, line);) {
