@@ -68,6 +68,11 @@ elseif(UGARIT_ENABLE_TSAN)
     set(UGARIT_SANITIZER_FLAGS -fsanitize=thread -fno-omit-frame-pointer)
 endif()
 
+set(UGARIT_TEST_TIMEOUT 300)
+if(UGARIT_SANITIZER_FLAGS)
+    set(UGARIT_TEST_TIMEOUT 1200) # The checkers make programs up to ten times slower.
+endif()
+
 if(WIN32)
     # As much stack for every thread as on Linux. Windows gives 1 MiB otherwise.
     add_link_options(-Wl,--stack,8388608)
@@ -106,6 +111,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_reindex.cpp
     src/cpp/scheduler.cpp
     src/cpp/text_search.cpp
+    src/cpp/geometry.cpp
     src/cpp/sql_executor.cpp
     src/cpp/sql_monitor.cpp
     src/cpp/sql_catalog.cpp
@@ -305,7 +311,7 @@ if(UGARIT_BUILD_TESTS)
         add_test(NAME dbtest_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dbtest.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:old_format_dbtest>)
-        set_tests_properties(dbtest_${_case} PROPERTIES TIMEOUT 300)
+        set_tests_properties(dbtest_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT})
     endforeach()
     foreach(_case IN ITEMS cancel pool)
         add_executable(${_case}_client tests/${_case}_client.cpp)
@@ -315,7 +321,7 @@ if(UGARIT_BUILD_TESTS)
         add_test(NAME audit_server_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_server.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:${_case}_client>)
-        set_tests_properties(audit_server_${_case} PROPERTIES TIMEOUT 300 RUN_SERIAL ON)
+        set_tests_properties(audit_server_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} RUN_SERIAL ON)
     endforeach()
     if(UGARIT_EDITION STREQUAL "Lite")
         set_tests_properties(audit_server_pool PROPERTIES ENVIRONMENT "UGARIT_LITE=1")
@@ -323,12 +329,12 @@ if(UGARIT_BUILD_TESTS)
     add_test(NAME audit_alerts_delivery
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_alerts.py
                 $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
-    set_tests_properties(audit_alerts_delivery PROPERTIES TIMEOUT 300)
+    set_tests_properties(audit_alerts_delivery PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT})
     foreach(_case IN ITEMS requests sessions hostile)
         add_test(NAME audit_rest_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_rest.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
-        set_tests_properties(audit_rest_${_case} PROPERTIES TIMEOUT 300 RUN_SERIAL ON)
+        set_tests_properties(audit_rest_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} RUN_SERIAL ON)
     endforeach()
     foreach(_case IN ITEMS quick_replies idle_connections statement_limits memory create_users edition_limit_${UGARIT_EDITION})
         add_test(NAME audit_server_${_case}
@@ -481,7 +487,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_indexes_cases dbtest transactions reindex reindex_stopped damaged definitions same_as_plain_1 same_as_plain_2 same_as_plain_3 same_as_plain_4)
     set(audit_parallel_cases rows columns partitions little_memory stops settings scheduler many_sessions)
     set(audit_alerts_cases full_disk full_log failed_backup restart rules channels)
-    set(UGARIT_AUDIT_TESTS alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_geometry_cases same_as_geos functions rules same_as_plain_1 same_as_plain_2)
+    set(UGARIT_AUDIT_TESTS geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES
@@ -491,14 +498,15 @@ if(UGARIT_BUILD_TESTS)
         )
         target_link_libraries(audit_${_test}_test PRIVATE ugarit::dbms)
         target_include_directories(audit_${_test}_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+        target_compile_definitions(audit_${_test}_test PRIVATE UGARIT_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
         target_compile_options(audit_${_test}_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
         foreach(_case IN LISTS audit_${_test}_cases)
             add_test(NAME audit_${_test}_${_case} COMMAND audit_${_test}_test ${_case})
-            set_tests_properties(audit_${_test}_${_case} PROPERTIES TIMEOUT 300)
+            set_tests_properties(audit_${_test}_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT})
             if(_test STREQUAL "access")
                 # The same rules for the REST interface
                 add_test(NAME audit_rest_access_${_case} COMMAND audit_access_test ${_case})
-                set_tests_properties(audit_rest_access_${_case} PROPERTIES TIMEOUT 300 ENVIRONMENT "UGARIT_TEST_REST=1")
+                set_tests_properties(audit_rest_access_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} ENVIRONMENT "UGARIT_TEST_REST=1")
             endif()
         endforeach()
     endforeach()

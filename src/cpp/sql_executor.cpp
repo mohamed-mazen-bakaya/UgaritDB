@@ -97,6 +97,8 @@ void describe_plan(const OptimizedQuery &query, const sql_planner::Trace &trace,
             add("BITMAP_LOOKUP", describe(describe, *scan.index->bitmaps));
         } else if (scan.index && scan.index->index.kind == sql_planner::Index::Kind::FullText) {
             add("FULLTEXT_LOOKUP", columns(scan.index->index, 1U));
+        } else if (scan.index && scan.index->index.kind == sql_planner::Index::Kind::Spatial) {
+            add("SPATIAL_LOOKUP", columns(scan.index->index, 1U));
         } else if (scan.index) {
             const auto &use = *scan.index;
             const std::size_t used = use.equal.size() + (use.low || use.high || use.equal.empty() ? 1U : 0U);

@@ -46,7 +46,7 @@ struct Predicate {
     std::optional<Name> qualifier = std::nullopt;
 };
 
-enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3 };
+enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3, Geometry = 4 };
 enum class OnDeleteAction : std::uint8_t { Restrict = 0, Cascade = 1 };
 
 struct ColumnExtDef {
@@ -122,7 +122,7 @@ struct AlterTableDropColumn {
     Name column;
 };
 
-enum class IndexKind : std::uint8_t { BTree, Hash, Bitmap, FullText };
+enum class IndexKind : std::uint8_t { BTree, Hash, Bitmap, FullText, Spatial };
 
 struct CreateIndex {
     Name name;

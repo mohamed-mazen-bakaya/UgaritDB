@@ -201,7 +201,7 @@ reading the whole table, see [How a query runs](#how-a-query-runs).
 Indexes on several columns from 1.0.0 stay correct for uniqueness, but queries
 use them only after `REINDEX TABLE`.
 
-Four kinds of indexes are stored with the table, so a restart does not build them again:
+Five kinds of indexes are stored with the table, so a restart does not build them again:
 
 | `CREATE INDEX i ON t USING ...` | For |
 |---|---|
@@ -209,6 +209,7 @@ Four kinds of indexes are stored with the table, so a restart does not build the
 | `HASH (a, b)` | `=` on all of its columns, also with long texts |
 | `BITMAP (a)` | Columns with few different values. `AND`, `OR` and `IN` over several bitmap indexes read only the rows that match. |
 | `FULLTEXT (a) LANGUAGE german` | Words in a text. Languages: `simple` (the default), `english`, `german`, `arabic` |
+| `SPATIAL (a)` | Where a column of type `GEOMETRY` meets another geometry or is near it |
 
 `TEXT_MATCH(column, 'query')` finds texts, with and without an index, and `TEXT_RANK(column, 'query')` sorts them
 from 0 to 1. A query has words that must all be there, `"words in this order"`, `one OR other`, `-without` and
@@ -216,6 +217,21 @@ from 0 to 1. A query has words that must all be there, `"words in this order"`, 
 words: `cafe` finds `Café`, and `strasse` finds `Straßen`. A column with a full-text index is searched in the
 language of the index. A third argument chooses another one. Rows that a transaction adds, changes or removes
 appear in its own searches at once.
+
+A column of type `GEOMETRY` keeps points, lines and areas as text: `POINT(1 2)`, `LINESTRING(0 0,3 4)`,
+`POLYGON((0 0,4 0,4 4,0 0))` with holes as further rings, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON` and
+`GEOMETRYCOLLECTION`. Coordinates are those of a plane, without a coordinate system. The functions are:
+
+| Functions | For |
+|---|---|
+| `ST_POINT(x, y)`, `ST_MAKEENVELOPE(x1, y1, x2, y2)`, `ST_MAKELINE`, `ST_GEOMFROMTEXT`, `ST_GEOMFROMGEOJSON` | Making a geometry |
+| `ST_INTERSECTS`, `ST_DISJOINT`, `ST_CONTAINS`, `ST_WITHIN`, `ST_COVERS`, `ST_DWITHIN(a, b, distance)` | Comparing two |
+| `ST_DISTANCE`, `ST_AREA`, `ST_LENGTH`, `ST_PERIMETER`, `ST_X`, `ST_Y`, `ST_NPOINTS` | Measuring |
+| `ST_DISTANCESPHERE` | Metres between two points of longitude and latitude, on a sphere |
+| `ST_CENTROID`, `ST_ENVELOPE`, `ST_ASTEXT`, `ST_ASGEOJSON`, `ST_GEOMETRYTYPE`, `ST_ISEMPTY`, `ST_ISVALID` | The rest |
+
+A spatial index serves `ST_INTERSECTS`, `ST_CONTAINS`, `ST_WITHIN`, `ST_COVERS`, `ST_DWITHIN` and
+`ST_DISTANCE(a, b) < number` when one side is the column and the other a constant geometry.
 
 `CHECK TABLE t` and `CHECK INDEX i ON t` compare the indexes with the rows and show missing and extra entries.
 `REINDEX TABLE t` and `REINDEX INDEX i ON t` build them again while other sessions read and write. All bitmap

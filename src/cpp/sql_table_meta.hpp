@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ugarit/dbms/sql.hpp"
+#include "geometry.hpp"
 #include "ugarit/framework/catalog.hpp"
 #include "ugarit/framework/mvcc.hpp"
 #include "ugarit/framework/status.hpp"
@@ -301,7 +302,7 @@ inline Status decode_table_meta(const Bytes &b, TableExtendedMeta &meta) {
             }
         }
         if (b[4] == 1U) continue;
-        if (pos >= b.size() || b[pos] > static_cast<std::uint8_t>(sql::IndexKind::FullText)) {
+        if (pos >= b.size() || b[pos] > static_cast<std::uint8_t>(sql::IndexKind::Spatial)) {
             return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM index kind");
         }
         idx.kind = static_cast<sql::IndexKind>(b[pos++]);
@@ -568,6 +569,14 @@ inline Status normalize_logical_value(const sql::ColumnExtDef &ext, const sql::V
         return normalize_date(in, out);
     case sql::LogicalType::Timestamp:
         return normalize_timestamp(in, out);
+    case sql::LogicalType::Geometry: {
+        const auto *text = std::get_if<std::string>(&in);
+        if (!text) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "GEOMETRY takes a text such as POINT(1 2)");
+        std::string shape;
+        const auto status = geometry::normalize(*text, shape);
+        if (status.ok()) out = std::move(shape);
+        return status;
+    }
     }
     out = in;
     return Status::Ok();

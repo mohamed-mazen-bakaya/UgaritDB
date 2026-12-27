@@ -104,8 +104,77 @@ bool is_text_match(const Expr &expr) {
     return true;
 }
 
+// Whether it has the values in their order
+bool is_sorted(Index::Kind kind) { return kind == Index::Kind::PrimaryKey || kind == Index::Kind::OneColumn || kind == Index::Kind::Composite; }
+
+// The value of ST_POINT(1, 2) and the like
+std::optional<Value> constant(const Expr &expr) {
+    if (expr.kind == Expr::Kind::Literal) return expr.literal.value;
+    if (expr.kind == Expr::Kind::Unary && expr.unary_op == UnaryOp::Neg && expr.lhs && expr.lhs->kind == Expr::Kind::Literal) {
+        if (const auto *d = std::get_if<double>(&expr.lhs->literal.value)) return -*d;
+        if (const auto *i = std::get_if<std::int64_t>(&expr.lhs->literal.value); i && *i >= 0) return -*i;
+    }
+    if (expr.kind != Expr::Kind::FuncCall || !geometry::find_function(expr.func_name)) return std::nullopt;
+    std::vector<Value> args;
+    for (const auto &arg : expr.args) {
+        auto value = constant(*arg);
+        if (!value) return std::nullopt;
+        args.push_back(std::move(*value));
+    }
+    Value out;
+    if (!geometry::call(expr.func_name, args, out).ok()) return std::nullopt;
+    return out;
+}
+
+std::optional<double> number_in(const Expr &expr) {
+    const auto value = constant(expr);
+    if (!value) return std::nullopt;
+    if (const auto *d = std::get_if<double>(&*value)) return *d;
+    if (const auto *i = std::get_if<std::int64_t>(&*value)) return static_cast<double>(*i);
+    return std::nullopt;
+}
+
+// A function of a column and a constant geometry that is true, or 0 for ST_DISTANCE, only where they meet
+struct SpatialCall {
+    const Expr *column = nullptr;
+    geometry::Box box;
+};
+
+std::optional<SpatialCall> as_spatial(const Expr &expr) {
+    if (expr.kind != Expr::Kind::FuncCall) return std::nullopt;
+    const auto &fn = expr.func_name;
+    const bool within = fn == "st_dwithin";
+    if (!within && fn != "st_intersects" && fn != "st_contains" && fn != "st_covers" && fn != "st_within" && fn != "st_distance") return std::nullopt;
+    if (expr.args.size() != (within ? 3U : 2U)) return std::nullopt;
+    const std::size_t side = expr.args[0]->kind == Expr::Kind::ColumnRef ? 0U : 1U;
+    if (expr.args[side]->kind != Expr::Kind::ColumnRef) return std::nullopt;
+    const auto value = constant(*expr.args[1U - side]);
+    const auto *text = value ? std::get_if<std::string>(&*value) : nullptr;
+    geometry::Geometry shape;
+    if (!text || !geometry::parse(*text, shape).ok()) return std::nullopt;
+    const auto box = geometry::box_of(shape);
+    const auto far = within ? number_in(*expr.args[2]) : std::optional{0.0};
+    if (!box || !far) return std::nullopt;
+    return SpatialCall{expr.args[side].get(), within ? geometry::around(*box, *far) : *box};
+}
+
+// Also ST_DISTANCE(column, geometry) < number
+std::optional<SpatialCall> spatial_search(const Expr &expr) {
+    if (expr.kind == Expr::Kind::FuncCall) return expr.func_name == "st_distance" ? std::nullopt : as_spatial(expr);
+    if (expr.kind != Expr::Kind::Binary || !expr.lhs || !expr.rhs) return std::nullopt;
+    const bool less = expr.binary_op == BinaryOp::Lt || expr.binary_op == BinaryOp::Le;
+    if (!less && expr.binary_op != BinaryOp::Gt && expr.binary_op != BinaryOp::Ge) return std::nullopt;
+    const auto &call = less ? *expr.lhs : *expr.rhs;
+    if (call.kind != Expr::Kind::FuncCall || call.func_name != "st_distance") return std::nullopt;
+    auto out = as_spatial(call);
+    const auto far = number_in(less ? *expr.rhs : *expr.lhs);
+    if (!out || !far) return std::nullopt;
+    out->box = geometry::around(out->box, *far);
+    return out;
+}
+
 // Cannot fail on a row that another condition would have removed.
-bool is_harmless(const Expr &expr) {
+bool is_harmless(const Expr &expr, const std::function<bool(const Expr &)> &is_geometry) {
     bool good = !expr.subquery;
     switch (expr.kind) {
     case Expr::Kind::Literal:
@@ -117,10 +186,14 @@ bool is_harmless(const Expr &expr) {
     case Expr::Kind::Binary:
         good = good && (is_comparison(expr.binary_op) || expr.binary_op == BinaryOp::And || expr.binary_op == BinaryOp::Or);
         break;
-    case Expr::Kind::FuncCall: return is_text_match(expr);
+    case Expr::Kind::FuncCall: {
+        if (is_text_match(expr)) return true;
+        const auto call = as_spatial(expr); // A column of type GEOMETRY has nothing else.
+        return call && is_geometry(*call->column);
+    }
     default: return false;
     }
-    children(expr, [&](const Expr &child) { good = good && is_harmless(child); });
+    children(expr, [&](const Expr &child) { good = good && is_harmless(child, is_geometry); });
     return good;
 }
 
@@ -264,6 +337,7 @@ private:
 
     // Part of the rows for which the condition holds.
     double selectivity(const Expr &expr, std::size_t until) const {
+        if (spatial_search(expr)) return stat::default_text;
         const auto self = [&](const std::shared_ptr<Expr> &child) { return child ? selectivity(*child, until) : 1.0; };
         const auto literal = [&](const Expr *value, std::size_t col) -> std::optional<Value> {
             if (!value || value->kind != Expr::Kind::Literal) return std::nullopt;
@@ -446,6 +520,10 @@ private:
     void sort_conditions() {
         conditions_.resize(sources_.size());
         const auto end_of = [&](std::size_t s) { return sources_[s].first_column + sources_[s].columns; };
+        const auto is_geometry = [&](const Expr &expr) {
+            const auto col = column(expr, cols_.size());
+            return col && cols_[*col].ext_def.logical_type == LogicalType::Geometry;
+        };
         for (std::size_t j = 1; j < sources_.size(); ++j) {
             const auto &join = logical_.joins[j - 1U];
             const bool inner = join.kind == JoinKind::Inner || join.kind == JoinKind::Cross;
@@ -459,7 +537,7 @@ private:
                     continue;
                 }
                 const bool complete = needs(*expr, end_of(j), condition.needs);
-                if (complete && condition.needs.count() == 1U && is_harmless(*expr)) {
+                if (complete && condition.needs.count() == 1U && is_harmless(*expr, is_geometry)) {
                     for (s = 0; !condition.needs.test(s);) ++s;
                     if (j < group_ || (s == j && (inner || join.kind == JoinKind::Left))) {
                         plan_.scans[s].conditions.push_back(expr);
@@ -485,7 +563,7 @@ private:
             where_pushed_ = false;
             Condition condition{expr, {}, as_key(*expr, cols_.size()), selectivity(*expr, cols_.size())};
             const bool complete = needs(*expr, cols_.size(), condition.needs);
-            if (complete && condition.needs.count() == 1U && group_kept_ && is_harmless(*expr)) {
+            if (complete && condition.needs.count() == 1U && group_kept_ && is_harmless(*expr, is_geometry)) {
                 for (s = 0; !condition.needs.test(s);) ++s;
                 if (s < group_) {
                     plan_.scans[s].conditions.push_back(expr);
@@ -618,7 +696,7 @@ private:
         if (!status.ok()) return status;
         const double skipped = columnar ? scan.table_rows * column_skip_cost : 0.0;
         for (const auto &index : indexes) {
-            if (index.kind == Index::Kind::Bitmap || index.kind == Index::Kind::FullText) continue;
+            if (!is_sorted(index.kind) && index.kind != Index::Kind::Hash) continue;
             IndexScan use{index, {}, {}, {}};
             std::vector<Filter> covered;
             while (use.equal.size() < index.columns.size()) {
@@ -733,6 +811,18 @@ private:
             use.text = text;
             consider(std::move(use), stat::default_text);
         }
+        for (const auto &condition : scan.conditions) {
+            const auto search = spatial_search(*condition);
+            const auto col = search ? column(*search->column, source.first_column + source.columns) : std::nullopt;
+            if (!col || is_masked(source, *col - source.first_column)) continue;
+            const auto index = std::find_if(indexes.begin(), indexes.end(), [&](const Index &i) {
+                return i.kind == Index::Kind::Spatial && i.columns.front() == *col - source.first_column;
+            });
+            if (index == indexes.end()) continue;
+            IndexScan use{*index, {}, {}, {}};
+            use.area = search->box;
+            consider(std::move(use), stat::default_text);
+        }
         if (scan.index && scan.index->one_row()) scan.rows = std::min(scan.rows, 1.0);
         return Status::Ok();
     }
@@ -799,7 +889,7 @@ private:
                 const double skipped = source.stored->kind == TableStorageKind::Column ? all * column_skip_cost : 0.0;
                 const double cost = index_start_cost * keys + skipped + index_row_cost * loaded + hash_build_cost * std::min(loaded, r) + hash_probe_cost * l + pairs;
                 for (const auto &index : indexes(j)) {
-                    if (index.columns.front() != local || index.kind == Index::Kind::Bitmap || index.kind == Index::Kind::FullText ||
+                    if (index.columns.front() != local || (!is_sorted(index.kind) && index.kind != Index::Kind::Hash) ||
                         (index.kind == Index::Kind::Hash && index.columns.size() > 1U)) continue;
                     const bool filled = std::all_of(index.columns.begin() + 1, index.columns.end(), [&](std::size_t c) {
                         return !source.stored->schema->columns[c].nullable || source.stored->schema->columns[c].primary_key;
@@ -1277,6 +1367,7 @@ Status usable_indexes(const MvccStore &store, const MvccTransaction &tx, const T
         case sql::IndexKind::Hash: out.back().kind = Index::Kind::Hash; break;
         case sql::IndexKind::Bitmap: out.back().kind = Index::Kind::Bitmap; break;
         case sql::IndexKind::FullText: out.back().kind = Index::Kind::FullText; out.back().language = index.language; break;
+        case sql::IndexKind::Spatial: out.back().kind = Index::Kind::Spatial; break;
         }
     }
     for (const auto &index : schema.indexes) {
@@ -1312,7 +1403,7 @@ Status read_bitmaps(const MvccStore &store, const MvccTransaction &tx, const Bit
 Status visit_index(const MvccStore &store, const MvccTransaction &tx, const TableAccess &table, const IndexScan &scan,
                    const std::function<Status(std::string &&row_id, bool &done)> &visit) {
     const auto &index = scan.index;
-    if (scan.bitmaps || index.kind == Index::Kind::FullText) {
+    if (scan.bitmaps || index.kind == Index::Kind::FullText || index.kind == Index::Kind::Spatial) {
         std::vector<std::string> found;
         auto status = Status::Ok();
         if (scan.bitmaps) {
@@ -1321,6 +1412,10 @@ Status visit_index(const MvccStore &store, const MvccTransaction &tx, const Tabl
             status = numbers.open();
             if (status.ok()) status = read_bitmaps(store, tx, *scan.bitmaps, numbers, selected);
             if (status.ok()) status = sql_indexes::rows_of(selected, numbers, found);
+        } else if (index.kind == Index::Kind::Spatial) {
+            std::set<std::string> selected;
+            if (scan.area) status = sql_indexes::find_geometry(store, tx, index.root, geometry::search_of(*scan.area), selected);
+            found.assign(selected.begin(), selected.end());
         } else {
             std::set<std::string> selected;
             const auto language = text_search::find_language(index.language).value_or(text_search::Language::Simple);
@@ -1384,7 +1479,8 @@ Status visit_index(const MvccStore &store, const MvccTransaction &tx, const Tabl
         until = sql_indexes::behind(from);
         break;
     case Index::Kind::Bitmap:
-    case Index::Kind::FullText: break;
+    case Index::Kind::FullText:
+    case Index::Kind::Spatial: break;
     case Index::Kind::Composite: {
         const auto equal = index.root + sql_meta::encode_composite_tuple(scan.equal);
         if (scan.one_row()) {

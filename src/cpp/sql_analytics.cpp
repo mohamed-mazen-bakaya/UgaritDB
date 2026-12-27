@@ -6,6 +6,7 @@
 #include "recursion_guard.hpp"
 #include "batch.hpp"
 #include "exact_sum.hpp"
+#include "geometry.hpp"
 #include "json.hpp"
 #include "parallel.hpp"
 #include "row_set.hpp"
@@ -390,6 +391,7 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
         if (!e->args.empty()) return infer_expr_type(e->args[0].get(), cols);
         return ColumnType::INT64;
     case Expr::Kind::FuncCall:
+        if (const auto *spatial = geometry::find_function(e->func_name)) return spatial->type;
         if (e->func_name == "unhex") return ColumnType::BLOB;
         if (e->func_name == "text_match") return ColumnType::BOOL;
         if (e->func_name == "count" || e->func_name == "length" || e->func_name == "octet_length" || e->func_name == "char_length" ||
@@ -751,6 +753,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
         if (st.ok()) out = std::move(res);
         return st;
     }
+    if (geometry::find_function(fn) != nullptr) return geometry::call(fn, args, out);
     if (fn == "text_match" || fn == "text_rank") {
         if (args.size() < 2U || args.size() > 3U) return error(UGARIT_ERR_INVALID_ARG, fn + " requires a text, what to look for, and optionally a language");
         if (is_null_val(args[0]) || is_null_val(args[1]) || (args.size() == 3U && is_null_val(args[2]))) { out = std::monostate{}; return Status::Ok(); }
@@ -1936,6 +1939,8 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
                         dt = "DATE";
                     } else if (ce.logical_type == sql::LogicalType::Timestamp) {
                         dt = "TIMESTAMP";
+                    } else if (ce.logical_type == sql::LogicalType::Geometry) {
+                        dt = "GEOMETRY";
                     }
                     if (ce.default_value) def_v = to_sql_string(ce.default_value->value);
                 }

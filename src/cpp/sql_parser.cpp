@@ -376,6 +376,10 @@ private:
             ext.logical_type = LogicalType::Timestamp;
             return ColumnType::TEXT;
         }
+        if (accept("geometry")) {
+            ext.logical_type = LogicalType::Geometry;
+            return ColumnType::TEXT;
+        }
         ext.logical_type = LogicalType::Native;
         return type();
     }
@@ -778,7 +782,8 @@ private:
                     else if (accept("hash")) create.kind = IndexKind::Hash;
                     else if (accept("bitmap")) create.kind = IndexKind::Bitmap;
                     else if (accept("fulltext")) create.kind = IndexKind::FullText;
-                    else expected("BTREE, HASH, BITMAP or FULLTEXT");
+                    else if (accept("spatial")) create.kind = IndexKind::Spatial;
+                    else expected("BTREE, HASH, BITMAP, FULLTEXT or SPATIAL");
                     if (unique && create.kind != IndexKind::BTree) throw ParseError{offset, "Only a BTREE index can be UNIQUE"};
                     return true;
                 };
@@ -792,8 +797,8 @@ private:
                 if (create.kind == IndexKind::FullText) {
                     create.language = accept("language") ? (current_.kind == Kind::String ? take().text : name().text) : "simple";
                 }
-                if (create.columns.size() > 1U && (create.kind == IndexKind::Bitmap || create.kind == IndexKind::FullText)) {
-                    throw ParseError{create.columns[1].offset, "A BITMAP or FULLTEXT index has one column"};
+                if (create.columns.size() > 1U && create.kind != IndexKind::BTree && create.kind != IndexKind::Hash) {
+                    throw ParseError{create.columns[1].offset, "A BITMAP, FULLTEXT or SPATIAL index has one column"};
                 }
                 create.column = create.columns.front();
                 return create;

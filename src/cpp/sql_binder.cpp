@@ -1,4 +1,5 @@
 #include "ugarit/dbms/sql_binder.hpp"
+#include "geometry.hpp"
 #include "recursion_guard.hpp"
 #include "sql_table_meta.hpp"
 
@@ -671,7 +672,9 @@ Status bind_expr_node(const Expr &expr,
                 if (!st.ok()) return st;
             }
         }
-        if (fn == "count" || fn == "row_number" || fn == "rank" || fn == "dense_rank" ||
+        if (const auto *spatial = geometry::find_function(fn)) {
+            out_type = spatial->type;
+        } else if (fn == "count" || fn == "row_number" || fn == "rank" || fn == "dense_rank" ||
             fn == "length" || fn == "char_length" || fn == "ascii" || fn == "strpos" ||
             fn == "instr" || fn == "epoch_seconds" || fn == "unix_timestamp" ||
             fn == "octet_length" || fn == "nextval" || fn == "currval" || fn == "json_array_length") {
@@ -715,7 +718,8 @@ bool is_builtin_scalar_function(std::string_view fn) {
         "strpos", "substr", "substring", "text_match", "text_rank", "trim", "trunc", "truncate", "ucase", "unhex", "unix_timestamp",
         "upper", "version"
     };
-    return kScalarFns.contains(lower_fn(fn));
+    const auto name = lower_fn(fn);
+    return kScalarFns.contains(name) || geometry::find_function(name) != nullptr;
 }
 
 bool is_aggregate_function(std::string_view fn) {

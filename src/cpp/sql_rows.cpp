@@ -346,6 +346,11 @@ Status Database::stage_create_index(MvccTransaction &tx, const sql::CreateIndex 
             if (create.kind == sql::IndexKind::FullText && it->type != ColumnType::TEXT) {
                 return error(UGARIT_ERR_INVALID_ARG, "A FULLTEXT index needs a column of type TEXT, and " + cn.text + " is not");
             }
+            const auto number = static_cast<std::size_t>(it - table.columns.begin());
+            if (create.kind == sql::IndexKind::Spatial &&
+                (number >= meta.columns.size() || meta.columns[number].logical_type != sql::LogicalType::Geometry)) {
+                return error(UGARIT_ERR_INVALID_ARG, "A SPATIAL index needs a column of type GEOMETRY, and " + cn.text + " is not");
+            }
             col_names.push_back(cn.text);
         }
         sql_meta::CompositeIndexMeta added{create.name.text, std::move(col_names), create.unique, create.kind, {}, {}};

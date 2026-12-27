@@ -1,6 +1,6 @@
 // Hash, bitmap and full-text indexes, REINDEX and CHECK: the same results as without
 // an index, also in the same transaction, after a crash and while others write
-#include "audit_fixture.hpp"
+#include "audit_server.hpp"
 #include "dbtest_sql.hpp"
 #include "../src/cpp/statement_context.hpp"
 
@@ -15,84 +15,6 @@
 namespace {
 
 using sql::Value;
-using Rows = std::vector<std::vector<Value>>;
-
-constexpr const char *kUser = "operator";
-constexpr const char *kPassword = "OperatorPass-2026!";
-
-std::string show(const Value &value) {
-    if (const auto *text = std::get_if<std::string>(&value)) return *text;
-    if (const auto *number = std::get_if<std::int64_t>(&value)) return std::to_string(*number);
-    return "NULL";
-}
-
-struct Server {
-    fw::FaultFileSystem fs;
-    DatabaseConfig cfg;
-    std::unique_ptr<Database> db;
-    SqlSession admin;
-
-    Server() {
-        cfg.data_dir = "/indexes";
-        cfg.filesystem = &fs;
-        cfg.keystore_protection = fw::KeyStoreProtection::FILE_0600;
-        CHECK(Database::init_fresh(cfg).ok());
-        db = std::make_unique<Database>();
-        CHECK(db->open(cfg).ok() && db->bootstrap_admin(kUser, kPassword).ok());
-        CHECK(db->authenticate(kUser, kPassword, admin).ok());
-    }
-    fw::Status run(std::string_view statement, sql::QueryResult &out) { return db->execute_sql(admin, statement, out); }
-    Rows ok(std::string_view statement) {
-        sql::QueryResult result;
-        const auto status = run(statement, result);
-        if (!status.ok()) std::cerr << statement.substr(0, 200) << "\n  -> " << status.format() << '\n';
-        CHECK(status.ok());
-        return std::move(result.rows);
-    }
-    Rows sorted(std::string_view statement) {
-        auto rows = ok(statement);
-        std::sort(rows.begin(), rows.end());
-        return rows;
-    }
-    void refused(std::string_view statement, ugarit_status_t code) {
-        sql::QueryResult result;
-        const auto status = run(statement, result);
-        if (status.code != code) std::cerr << statement.substr(0, 200) << "\n  -> " << status.format() << '\n';
-        CHECK(status.code == code);
-    }
-    std::string plan(const std::string &query) {
-        std::string out;
-        for (const auto &row : ok("EXPLAIN " + query)) {
-            for (const auto &value : row) {
-                if (const auto *text = std::get_if<std::string>(&value)) out += *text + " ";
-            }
-            out += "\n";
-        }
-        return out;
-    }
-    void uses(const std::string &query, const std::string &what) {
-        const auto text = plan(query);
-        if (text.find(what) == std::string::npos) std::cerr << query << "\n" << text;
-        CHECK(text.find(what) != std::string::npos);
-    }
-    // Every index has exactly the entries of the rows.
-    void good(const std::string &table) {
-        for (const auto &row : ok("CHECK TABLE " + table)) {
-            if (row[2] == Value{std::string("OK")}) continue;
-            for (const auto &value : row) std::cerr << show(value) << " ";
-            std::cerr << "\n";
-            CHECK(false);
-        }
-    }
-    void restart(bool clean) {
-        if (clean) CHECK(db->close().ok());
-        admin = {};
-        db.reset();
-        if (!clean) fs.simulate_power_loss();
-        db = std::make_unique<Database>();
-        CHECK(db->open(cfg).ok() && db->authenticate(kUser, kPassword, admin).ok());
-    }
-};
 
 // Names in German, French and Arabic, as people type them
 void dbtest(Fixture &) {

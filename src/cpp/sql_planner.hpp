@@ -88,7 +88,7 @@ struct Filter {
 };
 
 struct Index {
-    enum class Kind { PrimaryKey, OneColumn, Composite, Hash, Bitmap, FullText };
+    enum class Kind { PrimaryKey, OneColumn, Composite, Hash, Bitmap, FullText, Spatial };
     Kind kind = Kind::PrimaryKey;
     std::string name;
     std::vector<std::size_t> columns;
@@ -115,6 +115,7 @@ struct IndexScan {
     bool ordered = false; // In the order of the index, else in that of the table
     bool descending = false;
     std::string text{}; // What a full-text index looks for
+    std::optional<geometry::Box> area{}; // Where a spatial index looks
     std::shared_ptr<const Bitmaps> bitmaps{};
 
     [[nodiscard]] bool one_row() const { return index.unique && equal.size() == index.columns.size(); }

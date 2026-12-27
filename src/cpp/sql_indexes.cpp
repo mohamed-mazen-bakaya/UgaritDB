@@ -132,6 +132,7 @@ std::string_view name_of(sql::IndexKind kind) {
     case sql::IndexKind::Hash: return "HASH";
     case sql::IndexKind::Bitmap: return "BITMAP";
     case sql::IndexKind::FullText: return "FULLTEXT";
+    case sql::IndexKind::Spatial: return "SPATIAL";
     }
     return "BTREE";
 }
@@ -209,6 +210,18 @@ Status entries(const Target &index, std::string_view row, const std::vector<Valu
             if (!status.ok()) return status;
         }
         return Status::Ok();
+    }
+    case sql::IndexKind::Spatial: {
+        const auto *text = std::get_if<std::string>(&values.front());
+        if (!text) return Status::Ok();
+        geometry::Geometry shape;
+        auto status = geometry::parse(*text, shape);
+        if (!status.ok()) return status;
+        for (const auto &square : geometry::squares_of(shape)) {
+            status = put(index.root + square + "/" + std::string(row), bytes(row));
+            if (!status.ok()) return status;
+        }
+        return status;
     }
     case sql::IndexKind::Bitmap: break;
     }
@@ -359,6 +372,30 @@ Status count_changes(const MvccStore &store, const MvccTransaction &tx, const st
 }
 
 // ---- Full text ----
+
+Status find_geometry(const MvccStore &store, const MvccTransaction &tx, const std::string &root, const geometry::Search &search,
+                     std::set<std::string> &out) {
+    out.clear();
+    const auto read = [&](const std::string &start) {
+        bool done = false;
+        return sql_storage::visit_prefix(store, tx, start, done, [&](MvccRow &&entry, bool &) -> Status {
+            if (entry.key == root) return Status::Ok(); // The mark of a complete index
+            std::string row(entry.value.begin(), entry.value.end());
+            const auto status = statement_limits.charge(64U + row.size());
+            out.insert(std::move(row));
+            return status;
+        });
+    };
+    for (const auto &square : search.within) {
+        const auto status = read(root + square);
+        if (!status.ok()) return status;
+    }
+    for (const auto &square : search.around) {
+        const auto status = read(root + square + "/");
+        if (!status.ok()) return status;
+    }
+    return Status::Ok();
+}
 
 Status find_text(const MvccStore &store, const MvccTransaction &tx, const std::string &root, const text_search::Query &query,
                  std::set<std::string> &out) {

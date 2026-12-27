@@ -5,12 +5,14 @@
 //   B-tree:    <values>[/<row>] -> row
 //   Hash:      <hash of the values><row> -> row
 //   Full text: w<word>\0<row> -> the numbers of the word in the text
+//   Spatial:   <square>/<row> -> row, for the squares that cover a geometry
 //   Bitmap:    v<value><block> -> one bit for each row, by its number
 //              d<row> -> the value of a row that changed since the bitmaps were built
 // All bitmap indexes of a table share the numbers of its rows, which have a storage of
 // their own: <block> -> rows. Only building an index again gives new numbers, so
 // writers of different rows never write the same key.
 
+#include "geometry.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_table_meta.hpp"
 #include "text_search.hpp"
@@ -111,6 +113,12 @@ Status count_changes(const MvccStore &store, const MvccTransaction &tx, const st
 // Rows that can match. A row whose text has one word very often can be too many.
 Status find_text(const MvccStore &store, const MvccTransaction &tx, const std::string &root, const text_search::Query &query,
                  std::set<std::string> &out);
+
+// ---- Geometry ----
+
+// Rows whose geometry can meet what is searched.
+Status find_geometry(const MvccStore &store, const MvccTransaction &tx, const std::string &root, const geometry::Search &search,
+                     std::set<std::string> &out);
 
 // ---- Building and checking ----
 
