@@ -167,6 +167,15 @@ def check_drivers(s):
     assert extended(s, "SELECT * FROM typed WHERE id = $1 AND name = $2", (b"2", b"5")) == ("12TDCZ", [text])
     tags, rows = extended(s, "SELECT id, rate, ok, name FROM typed WHERE id = $1", (struct.pack("!i", 2),), (23,), (1,), (1,))
     assert rows == [[struct.pack("!q", 2), struct.pack("!d", 0.1), b"\x01", b"5"]], rows
+    # Calculated numbers and dates in binary form
+    assert pg_simple_query(s, "CREATE TABLE moments (id BIGINT PRIMARY KEY, n DECIMAL(18,6), d DATE, t TIMESTAMP)")[2] is None
+    cases = [("0", (0, 0, 0, 6), "2000-01-01", 0, "2000-01-01 00:00:00", 0),
+             ("-0.000100", (1, -1, 0x4000, 6, 1), "1999-12-31", -1, "1999-12-31 23:59:59.5", -500000),
+             ("120000.5", (3, 1, 0, 6, 12, 0, 5000), "2024-02-29", 8825, "2024-03-01 01:02:03.000004", 8826 * 86400000000 + 3723000004)]
+    for i, (n, _, d, _, t, _) in enumerate(cases):
+        assert pg_simple_query(s, f"INSERT INTO moments VALUES ({i}, '{n}', '{d}', '{t}')")[2] is None
+    _, rows = extended(s, "SELECT n, d, t FROM moments ORDER BY id", result_formats=(1,))
+    assert rows == [[numeric(*n), struct.pack("!i", d), struct.pack("!q", t)] for _, n, _, d, _, t in cases], rows
     tags, rows = extended(s, "SELECT id FROM typed ORDER BY id", limit=2)
     assert tags == "12TDDsZ" and len(rows) == 2, tags
     assert extended(s, "SELECT id FROM typed WHERE id = $1", (b"xx",), (600,), (1,))[0] == "1EZ"
@@ -224,7 +233,8 @@ def check_catalog(s):
         ["sales.item", "item_foreign_key_1", "FOREIGN KEY (child) REFERENCES sales.child(id) ON DELETE RESTRICT"]]
     assert query("SELECT pg_get_viewdef('sales.costs'::regclass)")[0][0]
     assert query('SELECT "child"."id" FROM "sales"."child"') == [["3"]]
-    for sql, value in (("SELECT id * price FROM sales.child", b"13.50"), ("SELECT SUM(cost) FROM sales.costs", b"13.50"),
+    numeric = lambda *parts: struct.pack(f"!{len(parts)}h", *parts)
+    for sql, value in (("SELECT id * price FROM sales.child", numeric(2, 0, 0, 2, 13, 5000)), ("SELECT SUM(cost) FROM sales.costs", numeric(2, 0, 0, 2, 13, 5000)),
                        ("SELECT CASE WHEN id = 1 THEN 0 ELSE price END FROM sales.child", b"4.50")):
         answer = extended(s, sql, result_formats=(1,))
         assert answer[1] == [[value]], (sql, answer)

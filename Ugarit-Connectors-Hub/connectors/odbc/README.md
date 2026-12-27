@@ -37,9 +37,18 @@ DRIVER={UgaritDB};Server=127.0.0.1;Port=5433;UID=operator;PWD=...;CAFile=C:\ugar
 When the server stops, or another one becomes the main server, `SQL_ATTR_CONNECTION_DEAD` is true, so a connection pool opens a
 new connection to the next main server. A change on a standby gives the state `25006`.
 
+## Excel
+
+Data > Get Data > From Other Sources > From Microsoft Query or From ODBC, then the DSN. Numbers and dates arrive as such, so
+sums, date formats and pivot tables work.
+
+Tested on 27 December 2026 with Excel 16.0 (build 20821) and the sample database DBTEST: tables of 1,000 and 2,000 rows, the
+sum of a `DECIMAL` column, dates, texts in three scripts, `NULL`, and a pivot table over three joined tables. To repeat the test on
+a computer with Excel, configure the hub with `-DUGARIT_TEST_EXCEL=ON` and run `ctest -R excel`. Power BI was not tested.
+
 ## Limits
 - Results are read only, and are read completely before the first row is returned.
-- `DECIMAL`, `DATE` and `TIMESTAMP` columns of a query are described as text, because the server sends them as text.
+- With a server from before December 2026, `DECIMAL`, `DATE` and `TIMESTAMP` columns of a query are described as text.
   Programs can read them as numbers and dates. `SQLColumns` gives their real types.
 - Parameters are input only. The driver writes them into the statement as checked and quoted literals.
 - `BLOB` columns are `SQL_LONGVARBINARY`. Read as text, they give hexadecimal digits.

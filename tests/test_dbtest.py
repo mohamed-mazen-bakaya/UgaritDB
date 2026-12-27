@@ -107,6 +107,20 @@ def files_with(folder, text):
     return [str(path) for path in folder.rglob("*") if path.is_file() and text in path.read_bytes()]
 
 
+def letters(programs, root):
+    """Names of files and folders can have letters of all languages, on Windows too."""
+    folder = root / "D\u00e4t\u00e4 \u0633\u0648\u0642 \u20ac"
+    folder.mkdir()
+    restore(programs, folder)
+    table = folder / "Stra\u00dfe.csv"
+    with Server(programs, folder, "restored", fresh=False) as server:
+        server.run(f"COPY hr.departments TO '{table}' WITH (FORMAT csv, HEADER true)", "CREATE TABLE copied (id BIGINT PRIMARY KEY, name TEXT, city TEXT)",
+                   f"COPY copied FROM '{table}' WITH (FORMAT csv, HEADER true)")
+        assert server.run("SELECT COUNT(*) FROM copied").stdout.split()[-1] == "7"
+    assert sorted(path.name for path in root.iterdir()) == [folder.name]
+    assert {"dbtest", "restored", "backup", "archive", table.name} <= {path.name for path in folder.iterdir()}
+
+
 def convert(programs, root, old):
     """A database of an older version opens as it is. ugarit-admin convert makes a backup and moves it to pages."""
     admin = programs[0]
@@ -168,7 +182,7 @@ def keys(programs, root):
 REVENUE = "1232754.00"
 
 if __name__ == "__main__":
-    case = {"create": create, "load": load, "restore": restore, "convert": convert, "keys": keys}[sys.argv[1]]
+    case = {"create": create, "load": load, "restore": restore, "letters": letters, "convert": convert, "keys": keys}[sys.argv[1]]
     with tempfile.TemporaryDirectory() as folder:
         case(sys.argv[2:5], Path(folder), *(sys.argv[5:6] if case is convert else ()))
     print(f"dbtest {sys.argv[1]} PASSED")

@@ -339,6 +339,7 @@ struct Block {
     std::uint64_t number = 0;
     std::uint32_t rows = 0;
     bool whole_ids = false; // The IDs are the keys of whole numbers, after the number of the partition if there is one.
+    bool placed = false;    // Its keys begin with its partition, which other servers can have.
     std::string first, last;
     std::uint32_t id_bytes = 0;
     std::vector<ChunkInfo> columns;
@@ -352,8 +353,9 @@ struct Directory {
 };
 
 // The row IDs of a block follow its columns.
-std::string chunk_key(std::uint64_t table_id, std::uint64_t block, std::size_t column) {
-    return segment_root(table_id) + "b" + std::to_string(block) + "/" + std::to_string(column);
+std::string chunk_key(std::uint64_t table_id, const Block &block, std::size_t column) {
+    const auto place = block.placed ? "p" + block.first.substr(0U, sql_partitions::number_bytes) + "/" : std::string{};
+    return segment_root(table_id) + place + "b" + std::to_string(block.number) + "/" + std::to_string(column);
 }
 
 Bytes encode_directory(const Directory &directory, std::size_t columns) {
@@ -365,7 +367,7 @@ Bytes encode_directory(const Directory &directory, std::size_t columns) {
     for (const auto &block : directory.blocks) {
         append_u64(out, block.number);
         column_blocks::append_u32(out, block.rows);
-        out.push_back(block.whole_ids ? 1 : 0);
+        out.push_back(static_cast<std::uint8_t>((block.whole_ids ? 1U : 0U) | (block.placed ? 2U : 0U)));
         for (const auto *id : {&block.first, &block.last}) {
             append_u64(out, id->size());
             out.insert(out.end(), id->begin(), id->end());
@@ -391,7 +393,9 @@ bool decode_directory(const Bytes &data, const framework::TableSchema &table, Di
         if (!in.u64(block.number) || !in.u32(block.rows) || block.rows == 0U || !in.u8(whole) || !in.text(block.first) || !in.text(block.last) ||
             !in.u32(block.id_bytes) || block.first > block.last || (before != nullptr && *before >= block.first)) return false;
         before = &block.last;
-        block.whole_ids = whole != 0U;
+        block.whole_ids = (whole & 1U) != 0U;
+        block.placed = (whole & 2U) != 0U;
+        if (whole > 3U || (block.placed && block.first.size() < sql_partitions::number_bytes)) return false;
         if (block.whole_ids && (block.first.size() < 8U || block.first.size() != block.last.size())) return false;
         block.columns.resize(table.columns.size());
         for (std::size_t c = 0; c < block.columns.size(); ++c) {
@@ -446,7 +450,7 @@ public:
         const bool ids = column == table_.columns.size();
         bool found = false;
         Bytes data;
-        auto status = store_.get(tx_, chunk_key(table_.table_id, block_.number, column), &found, &data);
+        auto status = store_.get(tx_, chunk_key(table_.table_id, block_, column), &found, &data);
         if (status.ok()) status = held_.add(data.size());
         if (!status.ok()) return status;
         const auto type = !ids ? table_.columns[column].type : block_.whole_ids ? ColumnType::INT64 : ColumnType::BLOB;
@@ -594,10 +598,12 @@ Status wanted_partitions(const MvccStore &store, const MvccTransaction &tx, cons
         out.emplace().push_back(*scan.partition);
         return Status::Ok();
     }
-    if (scan.filters == nullptr || scan.filters->empty()) return Status::Ok();
+    const bool filtered = scan.filters != nullptr && !scan.filters->empty();
+    if (!filtered && scan.among == nullptr) return Status::Ok();
     Partitioning partitions;
-    const auto status = sql_partitions::load(store, tx, table, partitions);
-    if (status.ok()) out = partitions.prefixes(*scan.filters);
+    const auto status = filtered ? sql_partitions::load(store, tx, table, partitions) : Status::Ok();
+    if (status.ok() && filtered) out = partitions.prefixes(*scan.filters);
+    if (scan.among != nullptr) out = sql_partitions::only_among(std::move(out), scan.among);
     return status;
 }
 
@@ -1437,6 +1443,7 @@ private:
         block.number = directory_.next_block++;
         block.rows = static_cast<std::uint32_t>(count);
         block.whole_ids = whole_ids;
+        block.placed = number_bytes_ != 0U;
         block.first = rows_.front().first;
         block.last = rows_[count - 1U].first;
         block.columns.resize(table_.columns.size());
@@ -1451,7 +1458,7 @@ private:
             }
             ChunkInfo info;
             const auto type = !ids ? table_.columns[c].type : whole_ids ? ColumnType::INT64 : ColumnType::BLOB;
-            const auto status = store_.put(tx_, chunk_key(table_.table_id, block.number, c), column_blocks::encode(values, type, info));
+            const auto status = store_.put(tx_, chunk_key(table_.table_id, block, c), column_blocks::encode(values, type, info));
             if (!status.ok()) return status;
             if (ids) block.id_bytes = info.bytes;
             else block.columns[c] = std::move(info);
@@ -1544,7 +1551,7 @@ Status ColumnStore::merge_table(framework::MvccTransaction &tx,
                 if (!last) return before(old.blocks[b + 1U].first);
                 return delta != deltas.end() && std::string_view(delta->key).substr(prefix.size()).starts_with(number);
             };
-            if (writer.empty() && !here()) {
+            if (writer.empty() && !here() && block.placed == (number_bytes != 0U)) {
                 next.blocks.push_back(block);
                 continue;
             }
@@ -1567,7 +1574,7 @@ Status ColumnStore::merge_table(framework::MvccTransaction &tx,
                 if (!status.ok()) return status;
             }
             for (std::size_t c = 0; c <= table.columns.size(); ++c) {
-                status = store_.del(tx, chunk_key(table.table_id, block.number, c));
+                status = store_.del(tx, chunk_key(table.table_id, block, c));
                 if (!status.ok()) return status;
             }
             if (!writer.small()) {
@@ -1628,6 +1635,13 @@ Status ColumnStore::merge_table(framework::MvccTransaction &tx,
     return publish(store_, tx, table, old.generation, next, merged);
 }
 
+Status ColumnStore::place_blocks(framework::MvccTransaction &tx, const framework::TableSchema &table) {
+    Directory directory;
+    const auto status = load_directory(store_, tx, table, directory);
+    if (!status.ok() || (directory.has_blocks && std::all_of(directory.blocks.begin(), directory.blocks.end(), [](const auto &block) { return block.placed; }))) return status;
+    return merge_table(tx, table);
+}
+
 Status ColumnStore::drop_partition(framework::MvccTransaction &tx, const framework::TableSchema &table, const std::string &partition,
                                    const Visitor &visit) {
     auto status = guard_table(tx, table);
@@ -1659,7 +1673,7 @@ Status ColumnStore::drop_partition(framework::MvccTransaction &tx, const framewo
         for (const auto &block : old.blocks) {
             if (!block.first.starts_with(partition)) continue;
             for (std::size_t c = 0; c <= table.columns.size(); ++c) {
-                status = store_.del(tx, chunk_key(table.table_id, block.number, c));
+                status = store_.del(tx, chunk_key(table.table_id, block, c));
                 if (!status.ok()) return status;
             }
         }

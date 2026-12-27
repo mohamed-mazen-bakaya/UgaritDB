@@ -14,6 +14,15 @@ UgaritDB is a durable relational engine for transactions and analytics. Its data
 - **D5 — TLS 1.3 Server & Pool:** Wire Protocol v1, SCRAM-SHA-256 (`600,000` default / `100,000` floor), `PLUS` no-downgrade, bounded queues.
 - **D6 — C17-Safe Client SDK & CLIs:** `include/ugarit/libugarit.h` (`-std=c17` + `cffi`, TLS 1.3 + SCRAM-SHA-256-PLUS), `ugarit-cli`, `ugarit-admin`, and `ugarit-server`.
 
+## Supported systems
+
+- **Windows** 10 version 1903 or newer on x86-64. The tests run on Windows 11. Names of files and folders can have letters of all
+  languages.
+- **Linux** on x86-64. The tests run on Debian 13.
+- **ARM processors** are not tested.
+- **macOS** is not supported. The files in `packaging/macos` are only a preparation: the Framework uses functions for files and key
+  devices that macOS does not have.
+
 ## Embedded transaction lifecycle
 
 Use Database::begin_transaction(), commit_transaction(), and
@@ -770,17 +779,51 @@ new main server. A statement whose answer did not arrive may have been done, so 
   or models are for one server alone.
 - Start several servers on different machines. With all of them on one disk they are lost together.
 
+## Tables divided over several servers
+
+In a cluster, all servers have all rows of a table, unless it has `COPIES`. Then each of its partitions is on that many servers
+only, so large tables need less disk on each server, and more servers hold more data.
+
+```sql
+CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT, total DECIMAL(12,2))
+    PARTITION BY HASH (id) PARTITIONS 12 COPIES 2;
+
+ALTER TABLE orders SET COPIES 3;                           -- Two of three servers can be lost
+ALTER TABLE orders SET COPIES 2 ON SERVERS (one, two, four);
+ALTER TABLE orders PARTITION orders_2025 ON SERVERS (berlin);  -- This partition stays there
+ALTER TABLE orders PARTITION orders_2025 ON ANY SERVER;
+ALTER TABLE orders SET COPIES ALL;                         -- All rows on all servers again
+```
+
+All statements stay the same, on every server. A server that does not have a row gets it from one that does.
+A new server takes over its share by itself, and partitions move while others read and write.
+`SELECT * FROM information_schema.cluster_partitions` shows administrators where each partition is, and which are being copied.
+
+**Queries** run where the rows are: each server reads its partitions, joins them and forms the groups, and the server
+with the query puts the results together. `EXPLAIN` shows the servers. The rows travel instead when the transaction has already
+written, when the table has row policies or masks, and with `FOR UPDATE`, subqueries, or functions such as `NOW()` in the query.
+
+**Transactions** change any number of partitions, and all of it is done or nothing. All changes still go through the log of the main server, so
+more servers make room for more data and faster queries, but not for more changes in a second.
+
+**When a server is lost,** its partitions are read from the other copies. With `COPIES 1` there is none, so its rows cannot be read until
+it is back. `cluster remove` waits until the others have everything that only this server had. If it never comes back,
+`cluster remove --lose-rows` removes it, and the rows without another copy are lost.
+
+**Backups** of any server have all rows. A server that keeps only some of them first collects the others in its data folder, so it needs
+free space for the whole database. `cluster leave` asks for `SET COPIES ALL` first, so that nothing is missing afterwards.
+
 ## Framework Consumption
 - **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
-- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v14`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
+- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v16`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
 - **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
 - **CMake integration:** `CMakeLists.txt` builds the Framework with `add_subdirectory(... EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
 - **Installed SDK scope:** Prebuilt installed `find_package()` SDK distribution is deferred to the C17-stable `libugarit.h` package in Release v4.
 
 ## Quick Build
 ```bash
-git clone --branch v14 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
+git clone --branch v16 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
 git clone https://git.intelligent-business-solutions.com/ibs/ugaritdb.git
 cd ugaritdb
 cmake --preset windows-clang-debug

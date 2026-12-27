@@ -15,6 +15,7 @@ const STATUS = [
   'STALE_SNAPSHOT', 'POISONED', 'LIMIT_EXCEEDED', 'TLS', 'STALE_GENERATION', 'KEY_MISMATCH', 'READ_ONLY',
 ];
 const TYPES = [null, 'BIGINT', 'DOUBLE', 'TEXT', 'BLOB', 'BOOLEAN'];
+const KINDS = [null, 'DATE', 'TIMESTAMP', 'GEOMETRY', 'XML']; // Of a text. From 32 on it is a DECIMAL.
 
 class UgaritError extends Error {
   constructor(message, code = 'IO') {
@@ -53,9 +54,10 @@ function decodeResult(payload) {
   for (let i = 0; i < columnCount; i++) {
     const size = payload.readUInt32BE(take(4));
     const start = take(size);
-    const dataType = TYPES[payload[take(1)]];
-    take(1); // Flags
-    if (!dataType) throw damaged();
+    const type = TYPES[payload[take(1)]];
+    if (!type) throw damaged();
+    const kind = payload[take(1)] >> 2;
+    const dataType = kind >= 32 ? 'DECIMAL' : KINDS[kind] || type;
     columns.push({ name: payload.toString('utf8', start, start + size), dataType });
   }
   if (columnCount > 0 && rowCount > (payload.length - at) / columnCount) throw damaged();

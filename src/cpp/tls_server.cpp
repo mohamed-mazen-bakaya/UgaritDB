@@ -104,7 +104,7 @@ bool private_key_acl(HANDLE file) {
 
 bool load_private_key(SSL_CTX *context, const std::string &path) {
 #ifdef _WIN32
-    HANDLE handle = CreateFileW(std::filesystem::path(path).c_str(), GENERIC_READ | READ_CONTROL,
+    HANDLE handle = CreateFileW(framework::path_of(path).c_str(), GENERIC_READ | READ_CONTROL,
                                 FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return false;
     std::unique_ptr<void, decltype(&CloseHandle)> guard(handle, CloseHandle);
@@ -559,6 +559,19 @@ struct Connection {
     std::jthread thread; // Joins before the socket closes
 };
 
+// The six upper bits of the flags of a column, for the texts that are something else
+unsigned wire_kind(const sql::ColumnKind &kind) {
+    switch (kind.type) {
+    case sql::LogicalType::Decimal: return wire_kind_decimal + std::min<unsigned>(kind.scale, 31U);
+    case sql::LogicalType::Date: return 1U;
+    case sql::LogicalType::Timestamp: return 2U;
+    case sql::LogicalType::Geometry: return 3U;
+    case sql::LogicalType::Xml: return 4U;
+    case sql::LogicalType::Native: break;
+    }
+    return 0U;
+}
+
 class ResultPacket {
 public:
     explicit ResultPacket(std::size_t limit = packet_limit) : limit_(limit) {}
@@ -568,10 +581,12 @@ public:
         number(result.affected_rows, 8);
         number(result.columns.size(), 4);
         number(result.rows.size(), 4);
-        for (const auto &column : result.columns) {
+        for (std::size_t i = 0; i < result.columns.size(); ++i) {
+            const auto &column = result.columns[i];
             if (!text(column.name) || bytes.size() > limit_ - 2U) return false;
             number(static_cast<std::uint8_t>(column.type), 1);
-            number((column.nullable ? 1U : 0U) | (column.primary_key ? 2U : 0U), 1);
+            const auto kind = i < result.kinds.size() ? wire_kind(result.kinds[i]) : 0U;
+            number((column.nullable ? 1U : 0U) | (column.primary_key ? 2U : 0U) | (kind << 2U), 1);
         }
         for (const auto &row : result.rows) {
             for (const auto &value : row) {
@@ -796,6 +811,10 @@ public:
                        reinterpret_cast<const char *>(&exclusive), sizeof(exclusive)) != 0) {
             return error(UGARIT_ERR_IO, "Could not reserve listener address");
         }
+#else
+        // Or a server that starts again waits a minute for the connections from before.
+        const int again = 1;
+        if (setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &again, sizeof(again)) != 0) return error(UGARIT_ERR_IO, "Could not reserve listener address");
 #endif
         if (bind(listener.get(), reinterpret_cast<const sockaddr *>(&address), length) != 0 ||
             listen(listener.get(), listen_backlog) != 0) {

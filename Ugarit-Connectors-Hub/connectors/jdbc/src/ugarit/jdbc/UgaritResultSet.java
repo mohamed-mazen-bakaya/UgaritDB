@@ -178,11 +178,17 @@ final class UgaritResultSet implements Proxies.Fallback {
     }
 
     Object getObject(int column) throws SQLException {
-        return cell(column);
+        Object value = cell(column);
+        return value == null ? null : switch (result.types()[column - 1]) {
+            case Wire.DECIMAL -> getBigDecimal(column);
+            case Wire.DATE -> getDate(column);
+            case Wire.TIMESTAMP -> getTimestamp(column);
+            default -> value;
+        };
     }
 
     Object getObject(int column, Map<String, Class<?>> types) throws SQLException {
-        return cell(column);
+        return getObject(column);
     }
 
     String getString(int column) throws SQLException {
@@ -410,7 +416,7 @@ final class UgaritResultSet implements Proxies.Fallback {
         return Proxies.wrap(ResultSetMetaData.class, new Columns(result));
     }
 
-    /** DECIMAL, DATE and TIMESTAMP columns are text here, because the server sends them as text. */
+    /** An older server does not say which texts are DECIMAL, DATE and TIMESTAMP values. */
     private record Columns(Wire.Result result) {
         private int type(int column) throws SQLException {
             if (column < 1 || column > result.types().length) throw new SQLException("There is no column " + column, "07009");
@@ -436,6 +442,9 @@ final class UgaritResultSet implements Proxies.Fallback {
                 case Wire.DOUBLE -> Types.DOUBLE;
                 case Wire.BOOL -> Types.BOOLEAN;
                 case Wire.BLOB -> Types.BLOB;
+                case Wire.DECIMAL -> Types.DECIMAL;
+                case Wire.DATE -> Types.DATE;
+                case Wire.TIMESTAMP -> Types.TIMESTAMP;
                 default -> Types.VARCHAR;
             };
         }
@@ -446,6 +455,9 @@ final class UgaritResultSet implements Proxies.Fallback {
                 case Wire.DOUBLE -> "DOUBLE";
                 case Wire.BOOL -> "BOOLEAN";
                 case Wire.BLOB -> "BLOB";
+                case Wire.DECIMAL -> "DECIMAL";
+                case Wire.DATE -> "DATE";
+                case Wire.TIMESTAMP -> "TIMESTAMP";
                 default -> "TEXT";
             };
         }
@@ -456,6 +468,9 @@ final class UgaritResultSet implements Proxies.Fallback {
                 case Wire.DOUBLE -> "java.lang.Double";
                 case Wire.BOOL -> "java.lang.Boolean";
                 case Wire.BLOB -> "[B";
+                case Wire.DECIMAL -> "java.math.BigDecimal";
+                case Wire.DATE -> "java.sql.Date";
+                case Wire.TIMESTAMP -> "java.sql.Timestamp";
                 default -> "java.lang.String";
             };
         }
@@ -465,6 +480,9 @@ final class UgaritResultSet implements Proxies.Fallback {
                 case Wire.INT64 -> 20;
                 case Wire.DOUBLE -> 24;
                 case Wire.BOOL -> 5;
+                case Wire.DECIMAL -> 40;
+                case Wire.DATE -> 10;
+                case Wire.TIMESTAMP -> 26;
                 default -> Integer.MAX_VALUE;
             };
         }
@@ -474,16 +492,19 @@ final class UgaritResultSet implements Proxies.Fallback {
                 case Wire.INT64 -> 19;
                 case Wire.DOUBLE -> 17;
                 case Wire.BOOL -> 1;
+                case Wire.DECIMAL -> 38;
+                case Wire.DATE -> 10;
+                case Wire.TIMESTAMP -> 26;
                 default -> 0;
             };
         }
 
-        int getScale(int column) {
-            return 0;
+        int getScale(int column) throws SQLException {
+            return type(column) == Wire.TIMESTAMP ? 6 : result.scales()[column - 1];
         }
 
         boolean isSigned(int column) throws SQLException {
-            return type(column) == Wire.INT64 || type(column) == Wire.DOUBLE;
+            return type(column) == Wire.INT64 || type(column) == Wire.DOUBLE || type(column) == Wire.DECIMAL;
         }
 
         boolean isCaseSensitive(int column) throws SQLException {

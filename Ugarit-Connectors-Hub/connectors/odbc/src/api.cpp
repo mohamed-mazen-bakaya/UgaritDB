@@ -238,20 +238,26 @@ const char *type_name(SQLSMALLINT type) {
     case SQL_INTEGER: return "INTEGER";
     case SQL_DOUBLE: return "DOUBLE";
     case SQL_LONGVARBINARY: return "BLOB";
+    case SQL_DECIMAL: return "DECIMAL";
+    case SQL_TYPE_DATE: return "DATE";
+    case SQL_TYPE_TIMESTAMP: return "TIMESTAMP";
     default: return "TEXT";
     }
 }
 
-const char *quote_of(SQLSMALLINT type) { return is_text(type) || type == SQL_LONGVARBINARY ? "'" : ""; }
+bool is_time(SQLSMALLINT type) { return type == SQL_TYPE_DATE || type == SQL_TYPE_TIMESTAMP; }
+const char *quote_of(SQLSMALLINT type) { return is_text(type) || is_time(type) || type == SQL_DECIMAL || type == SQL_LONGVARBINARY ? "'" : ""; }
 
 SQLLEN display_size(const Column &column) {
     return column.type == SQL_BIT ? 1 : column.type == SQL_BIGINT ? 20 : column.type == SQL_INTEGER ? 11 : column.type == SQL_DOUBLE ? 24
+         : column.type == SQL_DECIMAL ? static_cast<SQLLEN>(column.size) + 2 // With the sign and the point
          : static_cast<SQLLEN>(column.size) * (column.type == SQL_LONGVARBINARY ? 2 : 1); // As hexadecimal digits
 }
 
 SQLLEN octet_length(const Column &column) {
     return column.type == SQL_BIT ? 1 : column.type == SQL_INTEGER ? 4 : is_text(column.type) ? static_cast<SQLLEN>(column.size) * 2
-         : column.type == SQL_LONGVARBINARY ? static_cast<SQLLEN>(column.size) : 8;
+         : column.type == SQL_LONGVARBINARY ? static_cast<SQLLEN>(column.size) : column.type == SQL_DECIMAL ? static_cast<SQLLEN>(column.size) + 2
+         : column.type == SQL_TYPE_DATE ? 6 : column.type == SQL_TYPE_TIMESTAMP ? 16 : 8;
 }
 
 // A field of a column: a text, or a number.
@@ -269,14 +275,16 @@ std::variant<std::string, SQLLEN> column_field(const Column &column, SQLUSMALLIN
     case SQL_DESC_LOCAL_TYPE_NAME: return std::string(type_name(column.type));
     case SQL_DESC_LITERAL_PREFIX: return std::string(column.type == SQL_LONGVARBINARY ? "X" : "") + quote_of(column.type);
     case SQL_DESC_LITERAL_SUFFIX: return std::string(quote_of(column.type));
-    case SQL_DESC_CONCISE_TYPE:
-    case SQL_DESC_TYPE: return SQLLEN{column.type};
+    case SQL_DESC_CONCISE_TYPE: return SQLLEN{column.type};
+    case SQL_DESC_TYPE: return SQLLEN{is_time(column.type) ? SQLSMALLINT{SQL_DATETIME} : column.type};
+    case SQL_DESC_DATETIME_INTERVAL_CODE:
+        return SQLLEN{column.type == SQL_TYPE_DATE ? SQL_CODE_DATE : column.type == SQL_TYPE_TIMESTAMP ? SQL_CODE_TIMESTAMP : 0};
     case SQL_DESC_LENGTH:
     case SQL_COLUMN_LENGTH: return field == SQL_COLUMN_LENGTH ? octet_length(column) : static_cast<SQLLEN>(column.size);
     case SQL_DESC_OCTET_LENGTH: return octet_length(column);
     case SQL_DESC_DISPLAY_SIZE: return display_size(column);
     case SQL_DESC_PRECISION:
-    case SQL_COLUMN_PRECISION: return static_cast<SQLLEN>(column.size);
+    case SQL_COLUMN_PRECISION: return field == SQL_DESC_PRECISION && is_time(column.type) ? SQLLEN{column.digits} : static_cast<SQLLEN>(column.size);
     case SQL_DESC_SCALE:
     case SQL_COLUMN_SCALE: return SQLLEN{column.digits};
     case SQL_DESC_NULLABLE:

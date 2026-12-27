@@ -2,6 +2,7 @@
 #include "change_streams.hpp"
 #include "foreign.hpp"
 #include "graphs.hpp"
+#include "placement.hpp"
 #include "sql_dependencies.hpp"
 #include "storage_reclamation.hpp"
 #include "sql_table_meta.hpp"
@@ -246,6 +247,8 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
     status = store_->del(tx, sql_meta::partition_key(drop.table.text));
     if (!status.ok()) return status;
     status = store_->del(tx, sql_meta::stats_key(drop.table.text));
+    if (!status.ok()) return status;
+    status = cluster::remove_table(*store_, tx, table.table_id);
     if (!status.ok()) return status;
     // The marker and metadata removal commit together. Recovery can therefore
     // find orphaned data without ever mistaking a live table for a dropped one.

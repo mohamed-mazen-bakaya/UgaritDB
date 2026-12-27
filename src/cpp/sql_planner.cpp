@@ -29,6 +29,7 @@ Status error(ugarit_status_t code, std::string message) {
 constexpr double column_row_cost = 0.6;
 constexpr double index_start_cost = 2.0;
 constexpr double index_row_cost = 2.2;
+constexpr double away_row_cost = 25.0;   // Of one that another server is asked for by its key
 constexpr double column_skip_cost = 0.15; // Of a row that an index leaves out, but the segment has
 constexpr double hash_build_cost = 0.6;
 constexpr double hash_probe_cost = 0.3;
@@ -889,7 +890,7 @@ private:
                 const double each = all / distinct(theirs);
                 const double loaded = std::min(all, keys * each);
                 const double skipped = source.stored->kind == TableStorageKind::Column ? all * column_skip_cost : 0.0;
-                const double cost = index_start_cost * keys + skipped + index_row_cost * loaded + hash_build_cost * std::min(loaded, r) + hash_probe_cost * l + pairs;
+                const double cost = index_start_cost * keys + skipped + (index_row_cost + away_row_cost * source.away) * loaded + hash_build_cost * std::min(loaded, r) + hash_probe_cost * l + pairs;
                 for (const auto &index : indexes(j)) {
                     if (index.columns.front() != local || (!is_sorted(index.kind) && index.kind != Index::Kind::Hash) ||
                         (index.kind == Index::Kind::Hash && index.columns.size() > 1U)) continue;

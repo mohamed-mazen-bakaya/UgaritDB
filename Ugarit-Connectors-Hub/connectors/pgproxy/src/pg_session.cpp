@@ -287,6 +287,44 @@ std::optional<std::string> from_binary(std::uint32_t oid, std::string_view b) {
     return std::nullopt;
 }
 
+std::int64_t days_from_2000(std::int64_t year, std::int64_t month, std::int64_t day) {
+    if (month <= 2) --year;
+    const std::int64_t era = year / 400;
+    const std::int64_t yoe = year - era * 400;
+    const std::int64_t doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468 - 10957;
+}
+
+// The binary form of a numeric: groups of four decimal digits.
+std::string numeric_bytes(std::string text) {
+    if (text.find_first_of("eE") != std::string::npos) {
+        std::array<char, 800> fixed{};
+        const auto end = std::to_chars(fixed.data(), fixed.data() + fixed.size(), std::strtod(text.c_str(), nullptr), std::chars_format::fixed);
+        text.assign(fixed.data(), end.ptr);
+    }
+    const bool minus = text.starts_with('-');
+    if (minus || text.starts_with('+')) text.erase(0, 1);
+    const std::size_t point = std::min(text.find('.'), text.size());
+    const std::size_t scale = text.size() - point - (point < text.size() ? 1 : 0);
+    std::string digits((4 - point % 4) % 4, '0');
+    digits += text.substr(0, point);
+    int weight = static_cast<int>(digits.size() / 4) - 1;
+    if (scale != 0) digits += text.substr(point + 1);
+    digits.append((4 - digits.size() % 4) % 4, '0');
+    while (digits.starts_with("0000")) {
+        digits.erase(0, 4);
+        --weight;
+    }
+    while (digits.ends_with("0000")) digits.resize(digits.size() - 4);
+    std::string out;
+    append_big_endian(out, digits.size() / 4, 2);
+    append_big_endian(out, static_cast<std::uint64_t>(digits.empty() ? 0 : weight), 2);
+    append_big_endian(out, minus && !digits.empty() ? 0x4000U : 0U, 2);
+    append_big_endian(out, scale, 2);
+    for (std::size_t i = 0; i < digits.size(); i += 4) append_big_endian(out, static_cast<std::uint64_t>(std::stoi(digits.substr(i, 4))), 2);
+    return out;
+}
+
 // A value of a result in binary form. Empty when the type has none here.
 std::optional<std::string> to_binary(std::uint32_t oid, const std::string &text) {
     std::string out;
@@ -329,6 +367,21 @@ std::optional<std::string> to_binary(std::uint32_t oid, const std::string &text)
         for (std::size_t i = 2; i + 1 < text.size(); i += 2) out += static_cast<char>((digit(text[i]) << 4U) | digit(text[i + 1]));
         return out;
     }
+    case kDate:
+    case kTimestamp: {
+        const auto part = [&](std::size_t at) { return at + 2 <= text.size() ? (text[at] - '0') * 10 + (text[at + 1] - '0') : 0; };
+        const std::int64_t days = days_from_2000(part(0) * 100 + part(2), part(5), part(8));
+        if (oid == kDate) {
+            append_big_endian(out, static_cast<std::uint64_t>(days), 4);
+            return out;
+        }
+        std::int64_t us = ((days * 24 + part(11)) * 60 + part(14)) * 60 + part(17);
+        for (std::size_t i = 20; i < 26; ++i) us = us * 10 + (i < text.size() ? text[i] - '0' : 0);
+        append_big_endian(out, static_cast<std::uint64_t>(us), 8);
+        return out;
+    }
+    case kNumeric:
+        return numeric_bytes(text);
     case kInt2Array:
     case kTextArray:
     case kOidArray: {
@@ -800,7 +853,7 @@ PgResult run_upstream(ugarit_client_t *client, const std::string &sql) {
     out.tag = std::to_string(ugarit_result_affected_rows(res));
     for (std::size_t c = 0; c < ncols; ++c) {
         const char *name = ugarit_result_column_name(res, c);
-        const PgOidInfo type = map_ugarit_col_to_pg(ugarit_result_column_type(res, c));
+        const PgOidInfo type = map_ugarit_col_to_pg(ugarit_result_column_type(res, c), ugarit_result_column_logical_type(res, c));
         out.cols.push_back({name != nullptr ? name : "col_" + std::to_string(c), type.oid, type.size});
     }
     for (std::size_t r = 0; r < nrows; ++r) {

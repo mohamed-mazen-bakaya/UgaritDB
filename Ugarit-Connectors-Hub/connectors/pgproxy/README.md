@@ -9,7 +9,7 @@
 - **Cluster:** `--upstream-host db1,db2:5434` connects each client to the main server, and `--target standby`, `prefer-standby` or `any` to others. The client sees which one it got in `in_hot_standby`, `transaction_read_only` and `pg_is_in_recovery()`, so `target_session_attrs` of libpq and `targetServerType` of the Java driver work with one proxy beside each server. When the main server stops, the connections end, and new ones reach the next main server. A change on a standby gives the SQLSTATE `25006`.
 - **COPY:** `COPY table TO STDOUT` and `COPY (SELECT ...) TO STDOUT` send text or CSV, with the options `HEADER`, `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE`. `COPY ... FROM STDIN` is not supported.
 - **Checked with:** DBeaver 26.3, HeidiSQL 12.23, `psql` 17, the PostgreSQL drivers of Java (42.7) and Python (psycopg 3.2)
-- **Values:** `DECIMAL`, `DATE` and `TIMESTAMP` arrive as text, as in the protocol of the server. `BLOB` is `bytea`, also for parameters
+- **Values:** `DECIMAL`, `DATE` and `TIMESTAMP` arrive as `numeric`, `date` and `timestamp`, as text or in binary form. A server from before December 2026 gives them as text. `BLOB` is `bytea`, also for parameters
 - **Build:** needs the header and library of SQLite 3.44 or later (`libsqlite3-dev`, or `sqlite3` of MSYS2)
 - **Status:** Implemented & verified on Windows + Linux
 

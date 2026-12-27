@@ -1,4 +1,4 @@
-#include "cluster.hpp"
+#include "cluster_parts.hpp"
 
 #include "ugarit/framework/crypto_openssl.h"
 
@@ -24,64 +24,11 @@ constexpr std::uint64_t protocol = 1U;
 constexpr std::size_t part_bytes = std::size_t{1} << 20U;
 constexpr std::uint64_t most_bytes = std::uint64_t{1} << 40U; // Of a message, which holds at least one whole transaction
 constexpr std::uint64_t most_hello = 65536U;
-constexpr std::size_t most_visitors = 256U;
+constexpr std::size_t most_visitors = 1024U;
 constexpr auto handshake_limit = 5s;
-
-enum class Kind : std::uint8_t { Hello = 1, Vote, Beat, Entries, CopyBegin, CopyPart, CopyEnd, TakeOver, Command, Ping };
 
 Status error(ugarit_status_t code, std::string text) { return Status::Error(code, StatusDetail::NONE, std::move(text)); }
 Status wrong_message() { return error(UGARIT_ERR_IO, "Another server of the cluster has sent a message that cannot be read"); }
-
-struct Writer {
-    std::string out;
-
-    Writer &number(std::uint64_t v) {
-        for (unsigned i = 0; i < 8U; ++i) out.push_back(static_cast<char>((v >> (8U * i)) & 0xFFU));
-        return *this;
-    }
-    Writer &yes(bool v) {
-        out.push_back(v ? '\1' : '\0');
-        return *this;
-    }
-    Writer &text(std::string_view v) {
-        number(v.size());
-        out.append(v);
-        return *this;
-    }
-    Writer &bytes(const std::vector<std::uint8_t> &v) { return text({reinterpret_cast<const char *>(v.data()), v.size()}); }
-};
-
-struct Reader {
-    std::string_view in;
-    bool good = true;
-
-    std::uint64_t number() {
-        if (!has(8U)) return 0U;
-        std::uint64_t v = 0;
-        for (unsigned i = 0; i < 8U; ++i) v |= static_cast<std::uint64_t>(static_cast<unsigned char>(in[i])) << (8U * i);
-        in.remove_prefix(8U);
-        return v;
-    }
-    bool yes() {
-        if (!has(1U)) return false;
-        const bool v = in.front() != '\0';
-        in.remove_prefix(1U);
-        return v;
-    }
-    std::string_view view() {
-        const auto size = number();
-        if (!has(size)) return {};
-        const auto v = in.substr(0, static_cast<std::size_t>(size));
-        in.remove_prefix(v.size());
-        return v;
-    }
-    std::string text() { return std::string(view()); }
-    bool has(std::uint64_t count) {
-        good = good && in.size() >= count;
-        return good;
-    }
-    [[nodiscard]] bool ended() const { return good && in.empty(); }
-};
 
 // Slow lines get enough time for large messages.
 std::chrono::milliseconds time_for(std::uint64_t bytes) { return 10s + std::chrono::milliseconds(bytes / 256U); }
@@ -106,6 +53,8 @@ Status receive(net::Connection &connection, Kind &kind, std::string &body, std::
     return connection.receive(static_cast<std::size_t>(size - 1U), body);
 }
 
+} // namespace
+
 Status call(net::Connection &connection, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer) {
     connection.extend(limit);
     auto status = send(connection, kind, body);
@@ -114,6 +63,8 @@ Status call(net::Connection &connection, Kind kind, std::string_view body, std::
     if (status.ok() && got != kind) status = wrong_message();
     return status;
 }
+
+namespace {
 
 std::string hex(const std::uint8_t *data, std::size_t size) {
     constexpr char digits[] = "0123456789abcdef";
@@ -225,7 +176,7 @@ Status greet(net::Connection &connection, const net::SharedKey &key, const std::
 std::vector<std::uint8_t> encode_members(const std::vector<Member> &members) {
     Writer out;
     out.number(1U).number(members.size());
-    for (const auto &m : members) out.text(m.name).text(m.address).text(m.client_address).text(m.id).yes(m.votes).yes(m.wants_vote);
+    for (const auto &m : members) out.text(m.name).text(m.address).text(m.client_address).text(m.id).yes(m.votes).yes(m.wants_vote).yes(m.leaving);
     return {out.out.begin(), out.out.end()};
 }
 
@@ -241,6 +192,7 @@ bool decode_members(const std::vector<std::uint8_t> &bytes, std::vector<Member> 
         m.id = in.text();
         m.votes = in.yes();
         m.wants_vote = in.yes();
+        m.leaving = in.yes();
         out.push_back(std::move(m));
     }
     return in.ended();
@@ -310,39 +262,6 @@ Status load_key(const std::string &file, const std::string &data_dir, net::Share
 
 // ---- The cluster ---------------------------------------------------------------
 
-struct Cluster::Snapshot {
-    explicit Snapshot(Cluster &c) : cluster(c) { ++cluster.own_snapshots_; }
-    ~Snapshot() {
-        if (tx.is_active()) cluster.host_.store->abort(tx);
-        --cluster.own_snapshots_;
-    }
-    Snapshot(const Snapshot &) = delete;
-    Snapshot &operator=(const Snapshot &) = delete;
-
-    Cluster &cluster;
-    framework::MvccTransaction tx;
-};
-
-struct Cluster::Peer {
-    explicit Peer(Member m) : member(std::move(m)), raft_name(member.raft_name()) {}
-
-    const Member member;
-    const std::string raft_name;
-    std::atomic<bool> stop{false};
-    // The rest is protected by mu_.
-    std::string problem;
-    std::optional<Member> found; // Who has answered there
-    Clock::time_point contact{};
-    Clock::time_point caught_up = Clock::now(); // When it had everything for the last time
-    std::uint64_t applied = 0;
-    std::uint64_t check_index = 0;
-    std::string check_sum;
-    bool copying = false;
-    bool needs_copy = false;
-    std::uint64_t copy_index = 0;
-    std::jthread beats, entries; // Last, so that they end first
-};
-
 Cluster::Cluster(ClusterConfig config, net::SharedKey key, State state, Host host)
     : config_(std::move(config)), key_(key), host_(std::move(host)), state_(std::move(state)) {
     log_.store = host_.store;
@@ -386,6 +305,7 @@ Status Cluster::start() {
         threads_.emplace_back([this] { work(); });
         threads_.emplace_back([this] { after_change(); });
         threads_.emplace_back([this](std::stop_token stop) { check_rows(stop); });
+        threads_.emplace_back([this] { balance(); });
     } catch (const std::system_error &) {
         return error(UGARIT_ERR_IO, "Could not start the threads of the cluster");
     }
@@ -408,6 +328,10 @@ void Cluster::stop() {
     }
     changed_.notify_all();
     peers.clear();
+    {
+        const std::lock_guard lock(pool_mu_);
+        pool_.clear();
+    }
     {
         const std::lock_guard lock(check_mu_);
         check_tx_.reset();
@@ -442,6 +366,8 @@ void Cluster::keep_time() {
         raft_->tick(now);
         publish_locked(now);
         if (raft_->role() == RaftRole::Main) {
+            hold_locked(oldest_locked(now));
+            needed_ = needed_by_holders_locked();
             const auto commit = raft_->commit();
             if (!commits_.empty() && commits_.back().second == commit) commits_.back().first = now;
             else commits_.emplace_back(now, commit);
@@ -531,6 +457,7 @@ void Cluster::begin_term(std::uint64_t term) {
     successor_.clear();
     problem_.clear();
     for (auto &peer : peers_) {
+        peer->oldest = 0U;
         peer->caught_up = now;
         peer->check_index = 0U;
         peer->needs_copy = false;
@@ -557,6 +484,7 @@ void Cluster::after_change() {
             host_.became_main([this, term] { return stop_ || writable_term() != term; });
             done = term;
         }
+        if (clean_wanted_.exchange(false) && host_.write_checkpoint) host_.write_checkpoint();
         std::unique_lock lock(mu_);
         (void)changed_.wait_for(lock, 200ms, [&] { return stop_.load(); });
         if (const auto next = std::exchange(successor_, {}); !next.empty()) {
@@ -638,7 +566,7 @@ void Cluster::beats(Peer &peer) {
             body.number(vote->term).number(vote->last_index).number(vote->last_term).yes(vote->only_asks).yes(vote->planned);
         } else if (beat) {
             kind = Kind::Beat;
-            body.number(beat->term).number(beat->commit);
+            body.number(beat->term).number(beat->commit).number(hold_).number(needed_).number(peer.check_index);
             write_servers(body, list_locked(now));
         } else if (raft_->role() == RaftRole::Main && now >= next_try && !connection) {
             kind = Kind::Hello; // Not in the cluster yet, or with a new data folder
@@ -683,18 +611,27 @@ void Cluster::beats(Peer &peer) {
             framework::RaftBeatAnswer got;
             got.term = in.number();
             got.accepted = in.yes();
+            got.common = in.number();
             const auto applied = in.number();
             const auto check_index = in.number();
             const auto check_sum = in.text();
+            const auto oldest = in.number();
+            std::map<std::string, std::string> parts;
+            for (auto count = in.number(); count > 0U && in.good; --count) {
+                auto name = in.text();
+                parts[std::move(name)] = in.text();
+            }
             if (in.ended()) {
                 raft_->beat_answered(peer.raft_name, *beat, got, sent, end);
                 peer.contact = end;
                 peer.problem.clear();
                 peer.applied = applied;
+                peer.oldest = oldest;
                 peer.caught_up = std::max(peer.caught_up, applied >= commit ? sent : complete_until_locked(applied));
                 if (check_index != peer.check_index) {
                     peer.check_index = check_index;
                     peer.check_sum = check_sum;
+                    peer.check_parts = std::move(parts);
                     compare_checks_locked(end);
                 }
             }
@@ -813,6 +750,15 @@ Status Cluster::send_copy(Peer &peer, net::Connection &connection, std::uint64_t
     const auto index = tx.snapshot_ts();
     const auto of = host_.store->term_at(index);
     if (!of) return error(UGARIT_ERR_WRITE_BUSY, "The log has gone on");
+    // The server gets what it keeps, wherever that is now.
+    const auto placed = host_.places->at(index);
+    for (const auto &[_, table] : placed->tables) {
+        for (const auto &[number, place] : table.partitions) {
+            if (place.complete.size() == 1U && place.has(peer.raft_name)) return error(UGARIT_ERR_IO, "The server " + peer.member.name + " needs a copy of the data, and has rows itself that no other server has");
+        }
+    }
+    auto absent = placed->absent(peer.raft_name);
+    absent.push_back({}); // After the last one
     struct Mark {
         Cluster &cluster;
         Peer &peer;
@@ -839,7 +785,6 @@ Status Cluster::send_copy(Peer &peer, net::Connection &connection, std::uint64_t
     status = call(connection, Kind::CopyBegin, begin.out, 60s, answer);
     if (status.ok()) status = refused(answer);
     RowSum sum;
-    std::string after;
     Writer part;
     std::uint64_t count = 0;
     const auto send_part = [&] {
@@ -851,20 +796,24 @@ Status Cluster::send_copy(Peer &peer, net::Connection &connection, std::uint64_t
         count = 0;
         return send(connection, Kind::CopyPart, head.out);
     };
-    while (status.ok()) {
-        std::vector<framework::MvccRow> rows;
-        status = host_.store->scan_prefix_page(tx, {}, after, 256U, &rows);
-        if (!status.ok() || rows.empty()) break;
-        for (const auto &row : rows) {
-            sum.add(row.key, row.value.data(), row.value.size());
-            part.text(row.key).bytes(row.value);
-            ++count;
-            if (part.out.size() >= part_bytes) status = send_part();
-            if (!status.ok()) break;
+    std::string at;
+    for (const auto &range : absent) {
+        for (bool after = false; status.ok(); after = true) {
+            std::vector<framework::MvccRow> rows;
+            status = host_.store->scan_page(tx, at, after, range.begin, 256U, &rows);
+            if (!status.ok() || rows.empty()) break;
+            for (const auto &row : rows) {
+                sum.add(row.key, row.value.data(), row.value.size());
+                part.text(row.key).bytes(row.value);
+                ++count;
+                if (part.out.size() >= part_bytes) status = send_part();
+                if (!status.ok()) break;
+            }
+            at = rows.back().key;
+            if (peer.stop) status = error(UGARIT_ERR_IO, "The server was removed");
+            if (status.ok() && !reaches(peer.member.name)) status = connection.failed("cannot be reached");
         }
-        after = rows.back().key;
-        if (peer.stop) status = error(UGARIT_ERR_IO, "The server was removed");
-        if (status.ok() && !reaches(peer.member.name)) status = connection.failed("cannot be reached");
+        at = range.end;
     }
     if (status.ok() && count != 0U) status = send_part();
     if (!status.ok()) return status;
@@ -890,6 +839,7 @@ std::uint64_t Cluster::needed_position() const {
     std::uint64_t index = 0;
     {
         const std::lock_guard lock(mu_);
+        index = needed_;
         for (const auto &peer : peers_) {
             if (peer->copying && (index == 0U || peer->copy_index < index)) index = std::max<std::uint64_t>(peer->copy_index, 1U);
         }
@@ -960,6 +910,7 @@ void Cluster::serve(net::Connection &connection) {
     }
     const auto other = from.substr(0, from.find('#'));
     const bool admin = from.empty();
+    std::unique_ptr<Running> running;
     auto last = Clock::now();
     while (!stop_) {
         if (!connection.wait_for_bytes(200ms)) {
@@ -994,6 +945,7 @@ void Cluster::serve(net::Connection &connection) {
             framework::RaftBeat asked;
             asked.term = in.number();
             asked.commit = in.number();
+            const auto hold = in.number(), needed = in.number(), known_check = in.number();
             auto list = read_servers(in);
             if (!in.ended()) return;
             const std::lock_guard lock(mu_);
@@ -1001,8 +953,16 @@ void Cluster::serve(net::Connection &connection) {
             if (got.accepted) {
                 list_ = std::move(list);
                 list_time_ = last;
+                hold_locked(hold);
+                needed_ = needed;
             }
-            answer.number(got.term).yes(got.accepted).number(host_.store->committed_ts()).number(check_index_).text(check_sum_);
+            answer.number(got.term).yes(got.accepted).number(got.common).number(host_.store->committed_ts()).number(check_index_).text(check_sum_).number(host_.store->oldest_snapshot());
+            if (known_check == check_index_) {
+                answer.number(0U);
+            } else {
+                answer.number(check_parts_.size());
+                for (const auto &[name, sum] : check_parts_) answer.text(name).text(sum);
+            }
             publish_locked(last);
             changed_.notify_all();
             break;
@@ -1034,6 +994,25 @@ void Cluster::serve(net::Connection &connection) {
             answer.number(static_cast<std::uint64_t>(status.code)).text(status.ok() ? text : status.message);
             break;
         }
+        case Kind::Read:
+            answer.out = serve_read(body);
+            if (answer.out.empty()) return;
+            break;
+        case Kind::Clean: {
+            const auto table = in.number(), partition = in.number();
+            const bool hurry = in.yes();
+            if (!in.ended()) return;
+            answer.yes(is_clean(table, partition == ~std::uint64_t{0} ? std::nullopt : std::optional(static_cast<std::uint32_t>(partition)), hurry));
+            break;
+        }
+        case Kind::Run:
+            running.reset();
+            running = start_fragment(std::move(body));
+            break;
+        case Kind::Fetch:
+            if (!running) return;
+            fetch_part(*running, answer);
+            break;
         case Kind::Ping:
             break;
         default:
@@ -1160,12 +1139,15 @@ Status Cluster::receive_copy(net::Connection &connection, const std::string &fro
     };
     {
         const std::lock_guard applying(applying_mu_);
+        ++copies_;
         status = host_.take_copy(source, index, index_term, [this] { return stop_.load(); });
+        ++copies_;
         if (status.ok()) {
             const std::lock_guard lock(mu_);
             raft_->copied(index);
             check_index_ = compared_ = 0U;
             check_sum_.clear();
+            check_parts_.clear();
         }
     }
     if (status.ok()) read_members();
@@ -1183,24 +1165,44 @@ void Cluster::check_rows(std::stop_token stop) {
             if (!check_ready_.wait(lock, stop, [&] { return check_tx_ != nullptr; })) return;
             tx = std::move(check_tx_);
         }
-        RowSum sum;
-        std::string after;
+        const auto placed = host_.places->at(tx->tx.snapshot_ts());
         auto status = Status::Ok();
-        while (status.ok() && !stop.stop_requested()) {
-            const auto begin = Clock::now();
-            std::vector<framework::MvccRow> rows;
-            status = host_.store->scan_prefix_page(tx->tx, {}, after, 1024U, &rows);
-            if (!status.ok() || rows.empty()) break;
-            for (const auto &row : rows) sum.add(row.key, row.value.data(), row.value.size());
-            after = rows.back().key;
-            std::this_thread::sleep_for((Clock::now() - begin) / 4); // Others need the disk too.
+        const auto add = [&](RowSum &sum, const std::string &start, const std::string &end) {
+            std::string at = start;
+            for (bool after = false; status.ok() && !stop.stop_requested(); after = true) {
+                const auto begin = Clock::now();
+                std::vector<framework::MvccRow> rows;
+                status = host_.store->scan_page(tx->tx, at, after, end, 1024U, &rows);
+                if (!status.ok() || rows.empty()) return;
+                for (const auto &row : rows) sum.add(row.key, row.value.data(), row.value.size());
+                at = rows.back().key;
+                std::this_thread::sleep_for((Clock::now() - begin) / 4); // Others need the disk too.
+            }
+        };
+        // What all servers have, and then each partition that is on this one and another
+        RowSum common;
+        std::string start;
+        for (const auto &range : placed->divided()) {
+            add(common, start, range.begin);
+            start = range.end;
+        }
+        add(common, start, {});
+        std::map<std::string, std::string> parts;
+        for (const auto &[id, table] : placed->tables) {
+            for (const auto &[number, place] : table.partitions) {
+                if (place.complete.size() < 2U || !place.has(host_.places->self())) continue;
+                RowSum sum;
+                for (const auto &range : key_ranges(id, number)) add(sum, range.begin, range.end);
+                parts[std::to_string(id) + "/" + std::to_string(number)] = sum.finish();
+            }
         }
         const auto index = tx->tx.snapshot_ts();
         tx.reset();
         if (!status.ok() || stop.stop_requested()) continue;
         const std::lock_guard lock(mu_);
         check_index_ = index;
-        check_sum_ = sum.finish();
+        check_sum_ = common.finish();
+        check_parts_ = std::move(parts);
         compare_checks_locked(Clock::now());
     }
 }
@@ -1214,6 +1216,9 @@ void Cluster::compare_checks_locked(Clock::time_point now) {
         else if (!peer->copying && !peer->needs_copy && now - peer->contact < 2 * config_.election_time) return; // It still reads.
     }
     compared_ = check_index_;
+    const auto at = " at entry " + std::to_string(check_index_);
+    const bool bad_parts = compare_parts_locked(at);
+    if (servers.size() == 1U && bad_parts) return;
     if (servers.size() == 1U) {
         problem_.clear();
         return;
@@ -1223,7 +1228,6 @@ void Cluster::compare_checks_locked(Clock::time_point now) {
     for (auto it = servers.begin(); it != servers.end(); ++it) {
         if (it->second > right->second) right = it;
     }
-    const auto at = " at entry " + std::to_string(check_index_);
     for (const auto &peer : peers_) {
         if (peer->stop || peer->check_index != check_index_ || peer->needs_copy) continue;
         const bool same = peer->check_sum == right->first;
@@ -1238,6 +1242,34 @@ void Cluster::compare_checks_locked(Clock::time_point now) {
         problem_ = "The server " + peer->member.name + " had other data than the main server" + at + ", so it gets a new copy";
     }
     changed_.notify_all();
+}
+
+// Whether servers have different rows of the same partition. Those that are wrong lose it, and get it again.
+bool Cluster::compare_parts_locked(const std::string &at) {
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> all; // Server and sum for each partition
+    for (const auto &[part, sum] : check_parts_) all[part].emplace_back(host_.places->self(), sum);
+    for (const auto &peer : peers_) {
+        if (peer->stop || peer->check_index != check_index_) continue;
+        for (const auto &[part, sum] : peer->check_parts) all[part].emplace_back(peer->raft_name, sum);
+    }
+    bool found = false;
+    for (const auto &[part, sums] : all) {
+        std::map<std::string, std::size_t> count;
+        for (const auto &[_, sum] : sums) ++count[sum];
+        if (count.size() < 2U) continue;
+        auto right = sums.front().second; // The one of the main server when there is no majority
+        for (const auto &[sum, servers] : count) {
+            if (servers > count[right]) right = sum;
+        }
+        const auto slash = part.find('/');
+        for (const auto &[server, sum] : sums) {
+            if (sum == right) continue;
+            spoiled_.push_back({std::stoull(part.substr(0U, slash)), static_cast<std::uint32_t>(std::stoul(part.substr(slash + 1U))), server});
+            problem_ = "The server " + server.substr(0U, server.find('#')) + " had other rows of a partition than the others" + at + ", so it gets them again";
+            found = true;
+        }
+    }
+    return found;
 }
 
 Status Cluster::order_check(std::uint64_t *index) {
@@ -1326,6 +1358,7 @@ std::vector<ServerInfo> Cluster::list_locked(Clock::time_point now) const {
             s.delay_ms = 0;
             if (!raft_->is_main(now)) s.state = "without a majority";
             else if (handing_over_ == raft_->term()) s.state = "gives its role away";
+            else if (m.leaving) s.state = "gives its rows to the others";
             out.push_back(std::move(s));
             continue;
         }
@@ -1336,6 +1369,7 @@ std::vector<ServerInfo> Cluster::list_locked(Clock::time_point now) const {
         const bool heard = peer.contact != Clock::time_point{} && now - peer.contact < 2 * config_.election_time;
         if (peer.contact != Clock::time_point{}) s.delay_ms = peer.applied >= commit && heard ? 0 : milliseconds(now - peer.caught_up);
         if (peer.copying || peer.needs_copy) s.state = "gets a copy";
+        else if (m.leaving) s.state = "gives its rows to the others";
         else if (!heard) s.state = peer.problem.empty() ? "not reached yet" : peer.problem;
         else if (m.id.empty() || peer.applied == 0U || (m.wants_vote && !m.votes)) s.state = "joins";
         else if (s.delay_ms > 1000) s.state = "catches up";
@@ -1369,7 +1403,7 @@ std::string Cluster::problem() const {
     for (const auto &peer : peers_) {
         if (!peer->stop && now - peer->contact >= 2 * config_.election_time) return peer->problem.empty() ? "The server " + peer->member.name + " was not reached yet" : peer->problem;
     }
-    return problem_;
+    return problem_.empty() ? balance_problem_ : problem_;
 }
 
 // ---- Commands ----------------------------------------------------------------------
@@ -1470,6 +1504,7 @@ Status Cluster::run_command(const std::vector<std::string> &words, std::string &
         return changed_.wait_for(lock, 10s, [&] { return stop_ || done(); }) && !stop_;
     };
     const auto name = words.size() > 1U ? words[1] : std::string();
+    std::string after = "OK";
     auto status = Status::Ok();
     if (verb == "add" && words.size() > 3U) {
         const auto &address = words[2];
@@ -1484,9 +1519,16 @@ Status Cluster::run_command(const std::vector<std::string> &words, std::string &
         });
     } else if (verb == "remove" && words.size() > 1U) {
         if (name == config_.name) return error(UGARIT_ERR_INVALID_ARG, "Choose another main server first, with ugarit-admin cluster promote");
-        status = change_members([&](std::vector<Member> &members) {
-            return std::erase_if(members, [&](const auto &m) { return m.name == name; }) != 0U ? Status::Ok() : error(UGARIT_ERR_NOT_FOUND, "The cluster has no server " + name);
+        bool at_once = true;
+        status = prepare_to_leave(name, words.size() > 2U && words[2] == "lose-rows", at_once);
+        if (status.ok()) status = change_members([&](std::vector<Member> &members) {
+            const auto it = std::find_if(members.begin(), members.end(), [&](const auto &m) { return m.name == name; });
+            if (it == members.end()) return error(UGARIT_ERR_NOT_FOUND, "The cluster has no server " + name);
+            if (at_once) members.erase(it);
+            else it->leaving = true;
+            return Status::Ok();
         });
+        if (status.ok() && !at_once) after = "The server " + name + " gives its rows to the others first, and is removed then. ugarit-admin cluster status shows it until that is done";
     } else if (verb == "promote" && words.size() > 1U) {
         return promote(name);
     } else if (verb == "check") {
@@ -1517,7 +1559,7 @@ Status Cluster::run_command(const std::vector<std::string> &words, std::string &
     if (!status.ok()) return status;
     // The answer comes when a majority knows the new list.
     if (!wait_for([&] { return raft_->commit() >= members_change_; })) return error(UGARIT_ERR_WRITE_BUSY, "The change has not reached the majority of the servers yet. It may still do so");
-    answer = "OK";
+    answer = after;
     return status;
 }
 

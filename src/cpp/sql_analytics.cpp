@@ -14,7 +14,9 @@
 #include "json.hpp"
 #include "parallel.hpp"
 #include "row_set.hpp"
+#include "cluster.hpp"
 #include "sql_access.hpp"
+#include "sql_codec.hpp"
 #include "sql_access_path.hpp"
 #include "sql_dependencies.hpp"
 #include "sql_indexes.hpp"
@@ -616,6 +618,9 @@ struct QueryContext {
     const EvalScope *fixed = nullptr; // Of the queries around this one, whose rows do not change while it runs
     std::function<std::optional<ColumnType>(const Expr &)> type_of_call{}; // Of a function that is stored in the database
     std::shared_ptr<OpenModels> models = std::make_shared<OpenModels>();
+    // The outermost query is a part of one of another server, which gets the groups or the rows.
+    const sql_codec::Fragment *fragment = nullptr;
+    const std::function<Status(std::string &&part)> *send = nullptr;
 };
 
 // A result, which can be larger than memory.
@@ -1192,6 +1197,10 @@ sql::ColumnExtDef result_ext(const Expr &expr, const std::vector<CombinedCol> &c
         ext.scale = scale;
     } else if (const EvalScope scope{&cols, nullptr, nullptr, nullptr, nullptr}; is_xml(scope, expr)) {
         ext.logical_type = sql::LogicalType::Xml;
+    } else if (std::size_t column = 0; keeps && expr.func_name != "sum" && expr.args.front()->kind == Expr::Kind::ColumnRef &&
+               resolve_combined_column(cols, expr.args.front()->qualifier, expr.args.front()->column, column).ok()) {
+        const auto type = cols[column].ext_def.logical_type;
+        if (type == sql::LogicalType::Date || type == sql::LogicalType::Timestamp) ext.logical_type = type;
     }
     return ext;
 }
@@ -2186,7 +2195,7 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
         for (const auto &key : *keys) {
             sql_planner::IndexScan lookup{*index, {key}, {}, {}};
             st = sql_planner::visit_index(qctx.store, qctx.tx, table, lookup, [&](std::string &&id, bool &) {
-                ids.push_back(std::move(id));
+                if (sql_partitions::is_among(id, scan.among.get())) ids.push_back(std::move(id));
                 return Status::Ok();
             });
             if (!st.ok()) return st;
@@ -2195,6 +2204,7 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
     } else if (scan.index) {
         const bool columnar = src.kind == TableStorageKind::Column;
         st = sql_planner::visit_index(qctx.store, qctx.tx, table, *scan.index, [&](std::string &&id, bool &stop) -> Status {
+            if (!sql_partitions::is_among(id, scan.among.get())) return Status::Ok();
             if (columnar) {
                 ids.push_back(std::move(id));
                 stop = scan.filters.empty() && scan.stop_after == ids.size();
@@ -2228,6 +2238,7 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
             }
         } else if (!some || !only.empty()) {
             wanted.filters = &scan.filters;
+            wanted.among = scan.among.get();
             wanted.columns = src.wanted.empty() ? nullptr : &src.wanted;
             wanted.ids = src.with_key;
             st = col_store.scan(qctx.tx, src.schema, wanted, add_row);
@@ -2248,7 +2259,7 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
         sql_partitions::Partitioning partitions;
         st = sql_partitions::load(qctx.store, qctx.tx, src.schema, partitions);
         if (!st.ok()) return st;
-        for (const auto &part : partitions.prefixes(scan.filters).value_or(std::vector<std::string>{std::string{}})) {
+        for (const auto &part : sql_partitions::only_among(partitions.prefixes(scan.filters), scan.among.get())) {
             st = sql_storage::visit_prefix(qctx.store, qctx.tx, prefix + part, done,
                                            [&](MvccRow &&row, bool &stop) { return decode(row.key.substr(prefix.size()), row.value, stop); });
             if (!st.ok()) return st;
@@ -2262,7 +2273,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
     if (!qctx.caller_is_admin &&
         (tname.text == "information_schema.audit_log" || tname.text == "information_schema.slow_queries" ||
          tname.text == "information_schema.metrics" || tname.text == "information_schema.locks" || tname.text == "information_schema.health" ||
-         tname.text == "information_schema.cluster_servers" ||
+         tname.text == "information_schema.cluster_servers" || tname.text == "information_schema.cluster_partitions" ||
          tname.text == "information_schema.roles")) {
         return error(UGARIT_ERR_PERMISSION_DENIED, tname.text + " requires administrator permission");
     }
@@ -2813,6 +2824,15 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         }
         return Status::Ok();
     }
+    if (tname.text == "information_schema.cluster_partitions") {
+        src.schema.columns = {
+            {"table_name", ColumnType::TEXT, false, false},
+            {"partition_name", ColumnType::TEXT, false, false},
+            {"server_name", ColumnType::TEXT, false, false},
+            {"state", ColumnType::TEXT, false, false},
+        };
+        return SqlAccess::cluster_partitions(qctx.db, qctx.tx, src.rows);
+    }
     if (tname.text == "information_schema.cluster_servers") {
         src.schema.columns = {
             {"server_name", ColumnType::TEXT, false, false},
@@ -3115,6 +3135,12 @@ std::size_t part_of(std::string_view key, std::size_t level, std::size_t parts) 
     return part_of(std::uint64_t{std::hash<std::string_view>{}(key)}, level, parts);
 }
 
+// A function with another result each time
+bool changes_by_itself(const Expr &call) {
+    static const std::unordered_set<std::string_view> names{"now", "current_date", "current_time", "current_timestamp"};
+    return names.contains(call.func_name) || (call.args.empty() && (call.func_name == "unix_timestamp" || call.func_name == "epoch_seconds"));
+}
+
 std::vector<RowSet> new_parts(std::size_t count) {
     std::vector<RowSet> parts;
     for (std::size_t i = 0; i < count; ++i) parts.emplace_back(RowSet::Place::Disk);
@@ -3134,6 +3160,13 @@ public:
 
     // Opens the tables and makes the plan.
     Status open(const sql_planner::LogicalPlan &logical);
+    // Lets other servers read the partitions that only they have, when that saves something. Null: this one reads
+    // everything. here: whether there is something left to read. groups: they send groups, else rows
+    Status send_parts(bool grouped, bool windows, std::unique_ptr<cluster::RemoteParts> &parts, bool &here);
+    // Reads only these partitions of a table.
+    void read_only(std::size_t source, const std::vector<std::string> &partitions) {
+        if (source < plan.scans.size()) plan.scans[source].among = std::make_shared<const std::vector<std::string>>(partitions);
+    }
     // Reads the sides of the joins that must be complete before the first row.
     Status prepare();
     // Whether the rows come in the order that the plan promises. Known after prepare.
@@ -3266,6 +3299,8 @@ private:
     bool in_order_ = true;
     bool collects_ = false; // All rows are read before the first one is used
     bool plain_ = false;    // No expression needs the thread of the session
+    bool divisible_ = false; // Several threads can read parts of the rows.
+    bool fixed_ = true;     // All expressions have the same value on every server.
     std::unique_ptr<Parallel> parallel_;
     std::vector<Lane> lanes_;
     std::uint64_t next_part_ = 0;
@@ -3313,6 +3348,14 @@ Status FromRows::open(const sql_planner::LogicalPlan &logical) {
             source.stored = sql_planner::TableAccess{&table.schema, &stored_[s].meta, table.kind};
             source.hides_rows = stored_[s].security.filters();
             for (const auto &[column, value] : stored_[s].security.masks) source.masked.push_back(column);
+            if (const auto *places = SqlAccess::places(qctx_.db); places != nullptr && places->divides()) {
+                const auto placed = places->at(qctx_.tx.snapshot_ts());
+                if (const auto found = placed->tables.find(table.schema.table_id); found != placed->tables.end() && !found->second.partitions.empty()) {
+                    const auto &all = found->second.partitions;
+                    source.away = static_cast<double>(std::count_if(all.begin(), all.end(), [&](const auto &p) { return !p.second.has(places->self()); })) /
+                                  static_cast<double>(all.size());
+                }
+            }
             // Estimates would tell something about the rows that the caller does not see.
             if (!source.hides_rows) {
                 status = SqlAccess::table_statistics(qctx_.db, qctx_.tx, table.table_name, source.stats);
@@ -3341,7 +3384,10 @@ Status FromRows::open(const sql_planner::LogicalPlan &logical) {
     }
     if (plan_only()) {
         trace->rows = plan.rows;
-        return Status::Ok();
+        if (!traced) return Status::Ok();
+        status = may_write(collects_);
+        divisible_ = plain_ && !collects_ && outer_ == nullptr && !select_.locks && statement_limits.shared == nullptr;
+        return status;
     }
 
     if (!select_.all_columns && std::none_of(select_.items.begin(), select_.items.end(), [](const auto &item) { return item.is_star; })) {
@@ -3372,10 +3418,99 @@ Status FromRows::open(const sql_planner::LogicalPlan &logical) {
     }
     status = may_write(collects_);
     if (!status.ok()) return status;
-    if (plain_ && !collects_ && outer_ == nullptr && !select_.locks && statement_limits.shared == nullptr) {
+    divisible_ = plain_ && !collects_ && outer_ == nullptr && !select_.locks && statement_limits.shared == nullptr;
+    if (divisible_) {
         parallel_ = std::make_unique<Parallel>(statement_limits.scheduler != nullptr ? std::max<std::size_t>(plan.workers, 1U) : 1U);
     }
     return status;
+}
+
+Status FromRows::send_parts(bool grouped, bool windows, std::unique_ptr<cluster::RemoteParts> &parts, bool &here) {
+    here = true;
+    const auto *places = SqlAccess::places(qctx_.db);
+    if (places == nullptr || !places->divides() || !divisible_ || !fixed_ || !select_.has_from || qctx_.tx.has_writes()) return Status::Ok();
+    for (const auto &table : stored_) {
+        if (!table.used || table.foreign || table.security.filters() || !table.security.masks.empty()) return Status::Ok();
+    }
+    // Each row of the result has one row of such a table, so its partitions can be read apart from each other.
+    std::vector<std::size_t> sources{plan.first};
+    for (const auto &step : plan.steps) {
+        if (step.kind != JoinKind::Inner && step.kind != JoinKind::Cross && step.kind != JoinKind::Left) return Status::Ok();
+        if (step.kind != JoinKind::Left) sources.push_back(step.source);
+    }
+    const auto placed = places->at(qctx_.tx.snapshot_ts());
+    std::optional<std::size_t> best;
+    double most = 0.0;
+    std::vector<std::string> own;
+    std::vector<cluster::Piece> pieces;
+    for (const auto s : sources) {
+        const auto &scan = plan.scans[s];
+        const auto &schema = tables_[s].schema;
+        // One or two rows that an index finds are read as fast as a query is sent.
+        if ((scan.index && scan.rows <= 2.0) || scan.stop_after || (best && scan.read_rows <= most) || !placed->tables.contains(schema.table_id)) continue;
+        sql_partitions::Partitioning partitions;
+        const auto status = sql_partitions::load(qctx_.store, qctx_.tx, schema, partitions);
+        if (!status.ok()) return status;
+        if (!partitions.split()) continue;
+        std::vector<std::string> all;
+        for (const auto number : sql_partitions::numbers_of(*partitions.meta)) all.push_back(sql_partitions::prefix_of(number));
+        std::sort(all.begin(), all.end());
+        std::vector<std::string> stay;
+        std::vector<cluster::Piece> go;
+        for (auto &prefix : sql_partitions::only_among(partitions.prefixes(scan.filters), &all)) {
+            std::uint32_t number = 0;
+            for (const char c : prefix) number = number << 8U | static_cast<std::uint8_t>(c);
+            const auto *place = placed->find(schema.table_id, number);
+            if (place == nullptr || place->nowhere() || place->has(places->self())) stay.push_back(std::move(prefix));
+            else go.push_back({std::move(prefix), place->complete});
+        }
+        if (go.empty()) continue;
+        best = s;
+        most = scan.read_rows;
+        own = std::move(stay);
+        pieces = std::move(go);
+    }
+    if (!best) return Status::Ok();
+    if (plan.traced) {
+        std::set<std::string> names;
+        for (const auto &piece : pieces) {
+            for (const auto &name : piece.holders) names.insert(name.substr(0U, name.find('#')));
+        }
+        std::string text = std::to_string(pieces.size()) + (pieces.size() == 1U ? " partition" : " partitions") + " read by other servers:";
+        for (const auto &name : names) text += (text.ends_with(':') ? " " : ", ") + name;
+        auto &shown = statement_context.trace->plan.scans[*best].partitions;
+        shown += (shown.empty() ? "" : ". ") + text;
+    }
+    if (plan_only()) return Status::Ok();
+    auto fragment = std::make_shared<sql_codec::Fragment>();
+    fragment->snapshot = qctx_.tx.snapshot_ts();
+    fragment->user = std::string(qctx_.caller_user);
+    fragment->admin = qctx_.caller_is_admin;
+    fragment->source = *best;
+    if (const auto deadline = statement_limits.deadline; deadline != StatementLimits::Clock::time_point::max()) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - StatementLimits::Clock::now()).count();
+        fragment->time_ms = static_cast<std::uint64_t>(std::max<std::int64_t>(left, 1));
+    }
+    auto &select = fragment->select;
+    select = select_;
+    const bool plain = select.unions.empty() && !select.distinct;
+    select.ctes.clear(); // No table of FROM is one.
+    select.unions.clear();
+    if (!grouped && !windows && plain && !select.order_by.empty()) {
+        if (select.limit) select.limit = *select.limit + std::min(select.offset, std::numeric_limits<std::size_t>::max() - *select.limit);
+    } else {
+        if (!grouped) select.order_by.clear();
+        select.limit.reset();
+    }
+    select.offset = 0U;
+    here = !own.empty();
+    read_only(*best, own);
+    parts = SqlAccess::cluster(qctx_.db)->run_elsewhere(fragment->snapshot, std::move(pieces), [fragment](const std::vector<std::string> &prefixes) {
+        auto copy = *fragment;
+        copy.partitions = prefixes;
+        return sql_codec::encode(copy);
+    });
+    return Status::Ok();
 }
 
 // A function of the user can change the tables that this query reads. Then all rows
@@ -3397,6 +3532,7 @@ Status FromRows::may_write(bool &out) {
             bool found = false;
             Bytes data;
             if (expr->func_name == "nextval" || expr->func_name == "currval") plain_ = false;
+            if (changes_by_itself(*expr) || expr->func_name == "predict") fixed_ = false;
             if (!functions.empty() && !is_agg_name(expr->func_name, aggregate) &&
                 (!qctx_.store.get(qctx_.tx, "__sys/routines/functions/" + expr->func_name, &found, &data).ok() || found)) return true;
         }
@@ -3759,6 +3895,7 @@ Status FromRows::share(std::size_t source, const LaneVisitor &visit, const LaneB
         const ColumnStore columns(qctx_.store, qctx_.catalog);
         ColumnScan wanted;
         wanted.filters = &scan.filters;
+        wanted.among = scan.among.get();
         wanted.columns = table.wanted.empty() ? nullptr : &table.wanted;
         wanted.ids = false;
         std::unique_ptr<ColumnParts> divided;
@@ -3778,7 +3915,7 @@ Status FromRows::share(std::size_t source, const LaneVisitor &visit, const LaneB
         status = sql_partitions::load(qctx_.store, qctx_.tx, table.schema, partitions);
         if (!status.ok()) return status;
         const std::string prefix = "__row/" + std::to_string(table.schema.table_id) + "/r/";
-        RowPages pages(qctx_, prefix, partitions.prefixes(scan.filters).value_or(std::vector<std::string>{std::string{}}));
+        RowPages pages(qctx_, prefix, sql_partitions::only_among(partitions.prefixes(scan.filters), scan.among.get()));
         bool enough = false;
         if (parallel_->lanes() > 1U) status = pages.prepare(least, enough);
         if (!status.ok()) return status;
@@ -4726,10 +4863,11 @@ public:
             all.states.resize(calls_.size());
         }
         auto status = put_out(done);
-        for (auto &part : parts_) {
+        for (std::size_t p = 0; p < parts_.size(); ++p) {
             if (!status.ok() || done) return status;
             Aggregation next(qctx_, group_by_, calls_, cols_, outer_, depth_, false, output_, level_ + 1U);
-            status = part.drain([&](Row &&row, bool &stop) { return next.add(std::move(row), stop); });
+            status = parts_[p].drain([&](Row &&row, bool &stop) { return next.add(std::move(row), stop); });
+            if (status.ok() && !apart_.empty()) status = next.put(apart_[p]);
             if (status.ok() && !next.groups_.empty()) status = next.finish(done);
         }
         return status;
@@ -4961,6 +5099,70 @@ private:
         return Status::Ok();
     }
 
+    static void write(cluster::Writer &out, sql_meta::i128 number) {
+        out.number(static_cast<std::uint64_t>(static_cast<unsigned __int128>(number))).number(static_cast<std::uint64_t>(static_cast<unsigned __int128>(number) >> 64U));
+    }
+    static sql_meta::i128 read_whole(cluster::Reader &in) {
+        const auto low = in.number(), high = in.number();
+        return static_cast<sql_meta::i128>(static_cast<unsigned __int128>(high) << 64U | low);
+    }
+    static void write(cluster::Writer &out, const Group &group) {
+        out.number(group.position);
+        sql_codec::write(out, group.key);
+        sql_codec::write(out, group.first);
+        for (const auto &state : group.states) {
+            out.number(static_cast<std::uint64_t>(state.count));
+            if (state.count == 0) continue;
+            write(out, state.sum);
+            out.number(state.real_sum.parts().size());
+            for (const double part : state.real_sum.parts()) out.number(std::bit_cast<std::uint64_t>(part));
+            out.number(std::bit_cast<std::uint64_t>(state.real_sum.special())).yes(state.any_double);
+            sql_codec::write(out, state.best);
+            write(out, state.best_decimal);
+            out.number(state.best_position).yes(state.seen != nullptr);
+            if (state.seen) {
+                out.number(state.seen->size());
+                for (const auto &value : *state.seen) out.text(value);
+            }
+            out.number(state.pieces.size());
+            for (const auto &piece : state.pieces) {
+                sql_codec::write(out, piece.keys);
+                out.number(piece.position).text(piece.text);
+            }
+        }
+    }
+    bool read(cluster::Reader &in, Group &group) const {
+        group.has_row = true;
+        group.position = in.number();
+        group.key = sql_codec::read_row(in);
+        group.first = sql_codec::read_row(in);
+        group.states.resize(calls_.size());
+        for (auto &state : group.states) {
+            state.count = static_cast<std::int64_t>(in.number());
+            if (state.count == 0 || !in.good) continue;
+            state.sum = read_whole(in);
+            std::vector<double> parts;
+            for (auto count = in.number(); count > 0U && in.good; --count) parts.push_back(std::bit_cast<double>(in.number()));
+            const auto special = std::bit_cast<double>(in.number());
+            state.real_sum = ExactSum(std::move(parts), special);
+            state.any_double = in.yes();
+            state.best = sql_codec::read_value(in);
+            state.best_decimal = read_whole(in);
+            state.best_position = in.number();
+            if (in.yes()) {
+                state.seen = std::make_unique<std::unordered_set<std::string>>();
+                for (auto count = in.number(); count > 0U && in.good; --count) state.seen->insert(in.text());
+            }
+            for (auto count = in.number(); count > 0U && in.good; --count) {
+                auto &piece = state.pieces.emplace_back();
+                piece.keys = sql_codec::read_row(in);
+                piece.position = in.number();
+                piece.text = in.text();
+            }
+        }
+        return in.good && group.key.size() == group_by_.size() && group.first.size() == cols_.size();
+    }
+
     // Adds what another thread found for the same group.
     Status merge(const Kind &kind, State &state, State &&other) const {
         if (other.count == 0) return Status::Ok();
@@ -4988,6 +5190,37 @@ private:
         state.best_decimal = other.best_decimal;
         state.best_position = other.best_position;
         return status;
+    }
+
+    // Like merge, and groups that find no room wait like rows.
+    Status put(Group &&group) {
+        group.hash = 0U;
+        for (const auto &value : group.key) group.hash = batches::join_hashes(group.hash, batches::hash_of(value));
+        std::size_t bytes = 0;
+        for (const auto &state : group.states) {
+            if (state.seen) bytes += 64U * state.seen->size();
+            for (const auto &piece : state.pieces) bytes += sizeof(piece) + piece.text.size() + row_bytes(piece.keys);
+        }
+        if (find(group.hash, group.key) == batches::HashTable::none) {
+            if (!parts_.empty() || full(group.key)) {
+                if (apart_.empty()) apart_ = new_parts(parts_.size());
+                cluster::Writer out;
+                write(out, group);
+                Row row;
+                row.emplace_back(std::move(out.out));
+                return apart_[part_of(group.hash, level_, parts_.size())].add(std::move(row));
+            }
+            bytes += group_bytes(group.key) + row_bytes(group.first);
+        }
+        const auto status = held_.add(bytes);
+        return status.ok() ? merge(std::move(group)) : status;
+    }
+    Status put(RowSet &groups) {
+        return groups.drain([&](Row &&row, bool &) {
+            cluster::Reader in{std::get<std::string>(row.front())};
+            Group group;
+            return read(in, group) ? put(std::move(group)) : error(UGARIT_ERR_CORRUPTION, "A temporary file is damaged");
+        });
     }
 
     Status merge(Group &&other) {
@@ -5077,16 +5310,61 @@ public:
         });
     }
 
+    // The groups in parts of a message, for another server
+    Status send(const std::function<Status(std::string &&part)> &sink) {
+        constexpr std::size_t part_bytes = 1U << 20U;
+        cluster::Writer part;
+        for (auto &group : groups_) {
+            write(part, group);
+            group = {};
+            if (part.out.size() < part_bytes) continue;
+            const auto status = sink(std::exchange(part.out, {}));
+            if (!status.ok()) return status;
+        }
+        index_.clear();
+        groups_.clear();
+        held_.release();
+        auto status = part.out.empty() ? Status::Ok() : sink(std::move(part.out));
+        for (auto &rows : parts_) {
+            if (!status.ok()) return status;
+            Aggregation next(qctx_, group_by_, calls_, cols_, outer_, depth_, false, output_, level_ + 1U);
+            bool done = false;
+            status = rows.drain([&](Row &&row, bool &) { return next.add(std::move(row), done); });
+            if (status.ok()) status = next.send(sink);
+        }
+        parts_.clear();
+        return status;
+    }
+
+    // Adds groups that another server has sent. base: comes before their positions
+    Status receive(std::string_view part, std::uint64_t base) {
+        cluster::Reader in{part};
+        while (in.good && !in.in.empty()) {
+            Group group;
+            if (!read(in, group)) break;
+            group.position += base;
+            for (auto &state : group.states) {
+                state.best_position += base;
+                for (auto &piece : state.pieces) piece.position += base;
+            }
+            const auto status = put(std::move(group));
+            if (!status.ok()) return status;
+        }
+        return in.ended() ? Status::Ok() : error(UGARIT_ERR_IO, "Another server has sent groups that cannot be read");
+    }
+
     // Takes over the groups of other threads.
     Status take(std::vector<std::unique_ptr<Aggregation>> &others, Parallel &parallel, bool &done) {
         merged_ = true;
         std::vector<Aggregation *> all{this};
         for (auto &other : others) all.push_back(other.get());
-        std::vector<RowSet> waiting; // Rows of groups that found no room
+        std::vector<RowSet> waiting, apart; // Rows of groups that found no room, and such groups of other servers
         std::size_t count = 0;
         for (auto *one : all) {
             std::move(one->parts_.begin(), one->parts_.end(), std::back_inserter(waiting));
             one->parts_.clear();
+            std::move(one->apart_.begin(), one->apart_.end(), std::back_inserter(apart));
+            one->apart_.clear();
             count += one->groups_.size();
         }
         constexpr std::size_t many = 20000U;
@@ -5118,7 +5396,7 @@ public:
             for (auto &piece : merged) {
                 std::move(piece->groups_.begin(), piece->groups_.end(), std::back_inserter(groups_));
             }
-            for (std::size_t i = 0; i < groups_.size() && !waiting.empty(); ++i) index_.add(groups_[i].hash, static_cast<std::uint32_t>(i));
+            for (std::size_t i = 0; i < groups_.size() && !(waiting.empty() && apart.empty()); ++i) index_.add(groups_[i].hash, static_cast<std::uint32_t>(i));
         } else {
             for (auto &other : others) {
                 for (auto &group : other->groups_) {
@@ -5130,6 +5408,10 @@ public:
         for (auto &other : others) held_.take(other->held_);
         for (auto &rows : waiting) {
             const auto status = rows.drain([&](Row &&row, bool &) { return add(std::move(row), done, std::numeric_limits<std::uint64_t>::max()); });
+            if (!status.ok()) return status;
+        }
+        for (auto &groups : apart) {
+            const auto status = put(groups);
             if (!status.ok()) return status;
         }
         return Status::Ok();
@@ -5156,6 +5438,7 @@ private:
     bool for_batches_ = true;
     MemoryHold held_;
     std::vector<RowSet> parts_;
+    std::vector<RowSet> apart_; // Groups of other servers for the same parts
 };
 
 // cap: more rows are not needed.
@@ -5458,13 +5741,54 @@ Status execute_select_single(QueryContext &qctx,
         return error(UGARIT_ERR_INVALID_ARG, "SELECT * cannot be combined with GROUP BY");
     }
 
-    status = plan_only() ? Status::Ok() : from.prepare();
+    const auto *fragment = qctx.fragment;
+    std::unique_ptr<cluster::RemoteParts> elsewhere;
+    bool here = true;
+    if (fragment != nullptr) from.read_only(fragment->source, fragment->partitions);
+    else if (!cap && !(select.limit && select.order_by.empty()) && (!is_grouped || Aggregation::divisible(agg_exprs))) {
+        status = from.send_parts(is_grouped, !win_exprs.empty(), elsewhere, here);
+        if (!status.ok()) return status;
+    }
+    const bool in_parts_elsewhere = fragment != nullptr || elsewhere;
+    status = plan_only() || !here ? Status::Ok() : from.prepare();
     if (!status.ok()) return status;
+    // Each server has a range of positions of its own, behind those of this one.
+    std::uint64_t remote_part = 0;
+    const auto receive = [&](const std::function<Status(std::string_view part, std::uint64_t base)> &use) -> Status {
+        while (elsewhere) {
+            std::string part;
+            bool end = false;
+            auto got = elsewhere->next(part, end);
+            if (!got.ok() || end) return got;
+            got = use(part, ++remote_part << 40U | std::uint64_t{1} << 61U);
+            if (!got.ok()) return got;
+        }
+        return Status::Ok();
+    };
+    const auto receive_rows = [&](const std::function<Status(Row &&row, std::uint64_t position)> &use) {
+        return receive([&](std::string_view part, std::uint64_t base) -> Status {
+            cluster::Reader in{part};
+            while (in.good && !in.in.empty()) {
+                auto row = sql_codec::read_row(in);
+                if (!in.good) break;
+                const auto used = use(std::move(row), ++base);
+                if (!used.ok()) return used;
+            }
+            return in.ended() ? Status::Ok() : error(UGARIT_ERR_IO, "Another server has sent rows that cannot be read");
+        });
+    };
+    // The same on the other side
+    cluster::Writer sent;
+    const auto send_row = [&](const Row &row) {
+        sql_codec::write(sent, row);
+        return sent.out.size() < (std::size_t{1} << 20U) ? Status::Ok() : (*qctx.send)(std::exchange(sent.out, {}));
+    };
+    const auto send_rest = [&] { return sent.out.empty() ? Status::Ok() : (*qctx.send)(std::exchange(sent.out, {})); };
 
     // What happens to each row of the result
     const bool plain = select.unions.empty() && !select.distinct;
     const bool sort_here = plain && !select.order_by.empty();
-    const bool by_index = sort_here && !is_grouped && win_exprs.empty() && from.plan.sort == sql_planner::SortMethod::Index && from.in_order();
+    const bool by_index = sort_here && !is_grouped && win_exprs.empty() && !in_parts_elsewhere && from.plan.sort == sql_planner::SortMethod::Index && from.in_order();
     const std::size_t width = out_items.size();
     std::optional<std::size_t> top; // As many rows of the sorted result are needed
     if (select.limit && plain) {
@@ -5479,7 +5803,7 @@ Status execute_select_single(QueryContext &qctx,
     if (cap) from.stops_early();
     bool done = cap == 0U;
     Aggregation::Output output;
-    const bool in_order = from.plan.group == sql_planner::GroupMethod::Sorted && from.in_order();
+    const bool in_order = !in_parts_elsewhere && from.plan.group == sql_planner::GroupMethod::Sorted && from.in_order();
     const std::size_t lanes = from.parallel() == nullptr || cap || (is_grouped && (in_order || !Aggregation::divisible(agg_exprs))) ? 1U : from.parallel()->lanes();
     // Rows that threads sort have their position in the unsorted result at the end, which decides when the keys are equal.
     const bool in_parts = lanes > 1U && !is_grouped;
@@ -5665,19 +5989,24 @@ Status execute_select_single(QueryContext &qctx,
         }
         auto &all = *groups.front();
         if (from.plan.traced) all.count_groups();
-        status = read([&](std::size_t lane, Row &&row, bool &stop) {
+        if (here) status = read([&](std::size_t lane, Row &&row, bool &stop) {
             if (lanes > 1U) return groups[lane]->add(std::move(row), stop, from.position(lane));
             const auto added = all.add(std::move(row), done, from.position(lane));
             stop = done;
             return added;
         }, [&](std::size_t lane, Batch &batch, bool &handled) { return groups[lane]->add(batch, from.position(lane), handled); });
-        if (status.ok() && lanes > 1U) {
+        if (status.ok() && elsewhere) {
+            auto &others = *groups.emplace_back(std::make_unique<Aggregation>(local_ctx, group_keys, agg_exprs, combined_cols, outer, depth, false, output));
+            status = receive([&](std::string_view part, std::uint64_t base) { return others.receive(part, base); });
+        }
+        if (status.ok() && groups.size() > 1U) {
             std::vector<std::unique_ptr<Aggregation>> others(std::move_iterator(groups.begin() + 1), std::move_iterator(groups.end()));
             status = all.take(others, *from.parallel(), done);
         }
+        if (fragment != nullptr) return status.ok() ? all.send(*qctx.send) : status;
         if (status.ok() && !done) status = all.finish(done);
     } else if (win_exprs.empty()) {
-        status = read([&](std::size_t lane, Row &&row, bool &stop) {
+        if (here) status = read([&](std::size_t lane, Row &&row, bool &stop) {
             const EvalScope scope{&combined_cols, &row, outer, nullptr, nullptr};
             if (lanes > 1U) return put(scope, stop, lane);
             const auto added = put(scope, done);
@@ -5701,10 +6030,20 @@ Status execute_select_single(QueryContext &qctx,
         } else if (numbered) {
             out.rows = std::move(ordered.rows());
         }
+        if (status.ok()) status = receive_rows([&](Row &&row, std::uint64_t position) {
+            if (!sort_here) return select.distinct ? distinct.add(std::move(row), keep, done) : keep(std::move(row), done);
+            if (numbered) row.emplace_back(static_cast<std::int64_t>(position));
+            return sorters.front().add(std::move(row));
+        });
     } else {
         RowSet all;
-        status = read([&](std::size_t lane, Row &&row, bool &) { return in_parts ? found[lane].add(std::move(row)) : all.add(std::move(row)); }, {});
+        if (here) status = read([&](std::size_t lane, Row &&row, bool &) { return in_parts ? found[lane].add(std::move(row)) : all.add(std::move(row)); }, {});
         if (in_parts) all = std::move(ordered.rows());
+        if (fragment != nullptr) {
+            if (status.ok()) status = all.drain([&](Row &&row, bool &) { return send_row(row); });
+            return status.ok() ? send_rest() : status;
+        }
+        if (status.ok()) status = receive_rows([&](Row &&row, std::uint64_t) { return all.add(std::move(row)); });
         const auto calculate = [&](RowSet &set) -> Status {
             auto status = set.load();
             if (!status.ok()) return status;
@@ -5991,11 +6330,15 @@ Status execute_select_single(QueryContext &qctx,
     if (status.ok() && select.distinct && !done) status = distinct.finish(keep, done);
     if (status.ok() && sort_here && !by_index) {
         status = sorters.front().finish([&](Row &&row, bool &) {
-            row.resize(width);
-            return out.rows.add(std::move(row));
+            row.resize(fragment != nullptr ? width + select.order_by.size() : width); // The server with the query sorts them again.
+            return fragment != nullptr ? send_row(row) : out.rows.add(std::move(row));
         });
     }
     if (!status.ok()) return status;
+    if (fragment != nullptr) {
+        status = out.rows.drain([&](Row &&row, bool &) { return send_row(row); });
+        return status.ok() ? send_rest() : status;
+    }
     out.sorted = sort_here;
 
     if (select.distinct && order_by) {
@@ -6176,6 +6519,7 @@ Status execute_select_internal(QueryContext &qctx, const Select &select, const E
         return statement_limits.charge(held);
     });
     if (!status.ok()) return status;
+    for (const auto &ext : result.exts) final_result.kinds.push_back({ext.logical_type, ext.scale});
     if (out_exts) *out_exts = std::move(result.exts);
     out = std::move(final_result);
     return Status::Ok();
@@ -6260,6 +6604,7 @@ Status Database::execute_analytics_select_locked(MvccTransaction &tx,
     std::size_t columns = out.columns.size();
     while (columns > 0U && out.columns[columns - 1U].name == lock_key_column) --columns;
     out.columns.resize(columns);
+    if (out.kinds.size() > columns) out.kinds.resize(columns);
     if (out_exts && out_exts->size() > columns) out_exts->resize(columns);
     const auto mode = select.locks->exclusive ? framework::LockMode::EXCLUSIVE : framework::LockMode::GUARD;
     for (auto &row : out.rows) {
@@ -6272,6 +6617,19 @@ Status Database::execute_analytics_select_locked(MvccTransaction &tx,
         row.resize(columns);
     }
     return Status::Ok();
+}
+
+Status Database::execute_fragment_locked(MvccTransaction &tx, const sql_codec::Fragment &fragment, const std::function<Status(std::string &&part)> &send) {
+    CteEnv no_ctes;
+    QueryContext qctx{
+        *this, *store_, *catalog_, tx, fragment.user, fragment.admin, std::numeric_limits<std::size_t>::max(), no_ctes,
+        [&](std::string_view name, TableStorageKind &kind) { return get_table_storage_kind_locked(tx, name, kind); },
+        [](std::string_view name, const std::vector<Value> &, QueryResult &) { return error(UGARIT_ERR_INVALID_ARG, "Another server cannot run the function " + std::string(name)); }};
+    qctx.type_of_call = [&](const Expr &call) { return type_of_call_locked(tx, call); };
+    qctx.fragment = &fragment;
+    qctx.send = &send;
+    ResultRows none;
+    return execute_select_single(qctx, fragment.select, nullptr, 0U, none);
 }
 
 Status Database::eval_row_check_locked(MvccTransaction &tx,
@@ -6424,14 +6782,14 @@ struct ContinuousQuery {
             if (expr.kind == Expr::Kind::ScalarSubquery || expr.kind == Expr::Kind::InSubquery || expr.kind == Expr::Kind::Exists || expr.kind == Expr::Kind::WindowCall) {
                 status = refuse("has no subqueries and no window functions");
             } else if (expr.kind == Expr::Kind::FuncCall) {
-                static const std::unordered_set<std::string_view> changing{"now", "current_date", "current_time", "current_timestamp", "current_user", "nextval", "currval", "predict"};
+                static const std::unordered_set<std::string_view> changing{"current_user", "nextval", "currval", "predict"};
                 const auto &name = expr.func_name;
                 AggregateFunc function = AggregateFunc::None;
                 if (is_agg_name(name, function)) {
                     if (expr.distinct || function == AggregateFunc::XmlAgg) status = refuse("takes COUNT, SUM, AVG, MIN and MAX without DISTINCT");
                 } else if (!sql::is_builtin_scalar_function(name)) {
                     status = refuse("takes no functions of users, because they can change: " + name);
-                } else if (changing.contains(name) || (expr.args.empty() && (name == "unix_timestamp" || name == "epoch_seconds"))) {
+                } else if (changing.contains(name) || changes_by_itself(expr)) {
                     status = refuse("takes no functions with another result each time: " + name);
                 }
             }

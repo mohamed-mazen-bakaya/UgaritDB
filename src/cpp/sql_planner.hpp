@@ -146,6 +146,7 @@ struct Source {
     bool hides_rows = false;           // Row policies apply
     std::vector<std::size_t> masked;   // Columns whose values the user does not see
     bool lateral = false;              // A function that runs for each row of the sources before it
+    double away = 0.0;                 // The share of the rows that only other servers have
 };
 
 struct Scan {
@@ -154,6 +155,7 @@ struct Scan {
     std::optional<IndexScan> index;
     std::optional<std::size_t> stop_after; // Rows, for LIMIT
     std::string partitions;                // Those that are read, when others are not
+    std::shared_ptr<const std::vector<std::string>> among{}; // Only the rows of these partitions, in order. Other servers read the rest.
     double table_rows = 0.0;
     double read_rows = 0.0; // From storage
     double rows = 0.0;

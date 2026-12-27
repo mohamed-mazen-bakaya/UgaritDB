@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #define UGARIT_CLIENT_ABI_VERSION_MAJOR 1U
-#define UGARIT_CLIENT_ABI_VERSION_MINOR 3U
+#define UGARIT_CLIENT_ABI_VERSION_MINOR 4U
 #define UGARIT_CLIENT_ABI_VERSION_PATCH 0U
 
 /* The detail of ugarit_client_last_error for a statement that was cancelled. */
@@ -39,6 +39,16 @@ typedef enum ugarit_column_type {
     UGARIT_COL_BLOB = 4,
     UGARIT_COL_BOOL = 5
 } ugarit_column_type_t;
+
+/* What the texts of a column are. */
+typedef enum ugarit_logical_type {
+    UGARIT_LOGICAL_NONE = 0,
+    UGARIT_LOGICAL_DECIMAL = 1,   /* 12.50 */
+    UGARIT_LOGICAL_DATE = 2,      /* 2026-01-31 */
+    UGARIT_LOGICAL_TIMESTAMP = 3, /* 2026-01-31 23:59:59.123456 */
+    UGARIT_LOGICAL_GEOMETRY = 4,  /* POINT (1 2) */
+    UGARIT_LOGICAL_XML = 5
+} ugarit_logical_type_t;
 
 typedef enum ugarit_value_type {
     UGARIT_VAL_NULL = 0,
@@ -151,6 +161,10 @@ UGARIT_API uint64_t ugarit_result_affected_rows(const ugarit_result_t *res);
 UGARIT_API size_t ugarit_result_column_count(const ugarit_result_t *res);
 UGARIT_API const char *ugarit_result_column_name(const ugarit_result_t *res, size_t col_idx);
 UGARIT_API uint8_t ugarit_result_column_type(const ugarit_result_t *res, size_t col_idx);
+/* An ugarit_logical_type_t. An older server always gives UGARIT_LOGICAL_NONE. Since client ABI 1.4. */
+UGARIT_API uint8_t ugarit_result_column_logical_type(const ugarit_result_t *res, size_t col_idx);
+/* Digits after the point of a DECIMAL column. Calculated values can have more. Since client ABI 1.4. */
+UGARIT_API uint8_t ugarit_result_column_scale(const ugarit_result_t *res, size_t col_idx);
 UGARIT_API size_t ugarit_result_row_count(const ugarit_result_t *res);
 UGARIT_API uint8_t ugarit_result_value_type(const ugarit_result_t *res, size_t row_idx, size_t col_idx);
 

@@ -150,6 +150,15 @@ void values(SQLHDBC connection) {
     CHECK(columns == 7);
     OK(SQL_HANDLE_STMT, s.handle, SQLDescribeCol(s.handle, 1, name, sizeof(name), &size, &type, &width, &digits, &nullable));
     CHECK(std::string(reinterpret_cast<char *>(name)) == "id" && size == 2 && type == SQL_BIGINT);
+    const auto described = [&](SQLUSMALLINT number, SQLSMALLINT want_type, SQLULEN want_width, SQLSMALLINT want_digits, SQLLEN want_verbose) {
+        OK(SQL_HANDLE_STMT, s.handle, SQLDescribeCol(s.handle, number, name, sizeof(name), &size, &type, &width, &digits, &nullable));
+        SQLLEN verbose = 0;
+        OK(SQL_HANDLE_STMT, s.handle, SQLColAttribute(s.handle, number, SQL_DESC_TYPE, nullptr, 0, nullptr, &verbose));
+        CHECK(type == want_type && width == want_width && digits == want_digits && verbose == want_verbose);
+    };
+    described(5, SQL_DECIMAL, 38, 2, SQL_DECIMAL);
+    described(6, SQL_TYPE_DATE, 10, 0, SQL_DATETIME);
+    described(7, SQL_TYPE_TIMESTAMP, 26, 6, SQL_DATETIME);
     CHECK(s.next());
     std::int32_t small = 0;
     SQLLEN length = 0;

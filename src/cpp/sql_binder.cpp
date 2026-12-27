@@ -363,6 +363,13 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"delay_ms", ColumnType::INT64, true, false}};
         return true;
     }
+    if (t == "information_schema.cluster_partitions") {
+        cols = {{"table_name", ColumnType::TEXT, false, false},
+                {"partition_name", ColumnType::TEXT, false, false},
+                {"server_name", ColumnType::TEXT, false, false},
+                {"state", ColumnType::TEXT, false, false}};
+        return true;
+    }
     if (t == "information_schema.health") {
         cols = {{"component", ColumnType::TEXT, false, false},
                 {"status", ColumnType::TEXT, false, false},

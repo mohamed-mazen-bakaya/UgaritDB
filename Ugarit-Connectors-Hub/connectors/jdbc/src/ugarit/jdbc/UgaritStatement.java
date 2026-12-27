@@ -90,7 +90,7 @@ final class UgaritStatement {
             return false;
         }
         if (maxRows > 0 && result.rows().length > maxRows) {
-            result = new Wire.Result(result.affected(), result.names(), result.types(), Arrays.copyOf(result.rows(), (int) maxRows));
+            result = new Wire.Result(result.affected(), result.names(), result.types(), result.scales(), Arrays.copyOf(result.rows(), (int) maxRows));
         }
         rows = new UgaritResultSet(result, this);
         rowsProxy = Proxies.wrap(ResultSet.class, rows);

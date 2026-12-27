@@ -7,6 +7,8 @@ option(UGARIT_CONNECTORS_BUILD_TESTS "Build and register Ugarit Connectors Hub t
 set(UGARIT_BOUNCYCASTLE_DIR "" CACHE PATH "Folder with the jars bcprov, bcutil and bctls. Turns on the JDBC tests")
 set(UGARIT_DBGATE_TOOLS_DIR "" CACHE PATH "Folder of the npm package dbgate-tools. Turns on the test of the DbGate plugin")
 
+option(UGARIT_TEST_EXCEL "Test the ODBC driver with the Microsoft Excel of this computer" OFF)
+
 set(UGARIT_COMMON_WARNING_FLAGS -Wall -Wextra -Wpedantic)
 if(UGARIT_WERROR)
     list(APPEND UGARIT_COMMON_WARNING_FLAGS -Werror)
@@ -94,7 +96,9 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
     if(GO_PROGRAM AND NOT WIN32)
         add_test(NAME k4_go_driver_test COMMAND ${WITH_SERVER} ${GO_PROGRAM} test -count=1 .
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/connectors/go)
-        add_test(NAME k4_go_cluster_test COMMAND ${WITH_CLUSTER} ${GO_PROGRAM} test -count=1 -v -run "TestCluster|TestAddresses" .
+        # go test gives a test no input, so this one is started by itself.
+        add_test(NAME k4_go_cluster_test COMMAND ${WITH_CLUSTER} sh -c
+            "${GO_PROGRAM} test -c -o '${CMAKE_CURRENT_BINARY_DIR}/go_cluster_test' . && exec '${CMAKE_CURRENT_BINARY_DIR}/go_cluster_test' -test.v -test.run 'TestCluster|TestAddresses'"
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/connectors/go)
         set_tests_properties(k4_go_driver_test k4_go_cluster_test PROPERTIES TIMEOUT 300
             ENVIRONMENT "CGO_LDFLAGS=-L$<TARGET_FILE_DIR:ugarit_client>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:ugarit_client>")
@@ -136,6 +140,12 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
             COMMAND ${WITH_CLUSTER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/odbc/tests/run_odbc_test.py
                 $<TARGET_FILE:ugaritodbc> $<TARGET_FILE:ugarit-odbc-test>)
         set_tests_properties(k3_odbc_driver_test k3_odbc_cluster_test PROPERTIES TIMEOUT 180)
+        if(WIN32 AND UGARIT_TEST_EXCEL) # Excel reads the sample database DBTEST.
+            add_test(NAME k3_odbc_excel_test
+                COMMAND ${WITH_SERVER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/odbc/tests/run_odbc_test.py $<TARGET_FILE:ugaritodbc>
+                    powershell -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/connectors/odbc/tests/test_excel.ps1)
+            set_tests_properties(k3_odbc_excel_test PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE ENVIRONMENT "UGARIT_TEST_DATABASE=dbtest;PYTHONUTF8=1")
+        endif()
     endif()
 endif()
 

@@ -78,7 +78,7 @@ constexpr Type types[] = {
     {"DOUBLE", SQL_DOUBLE, 15, nullptr, nullptr, 0, 10},
     {"VARCHAR", SQL_WVARCHAR, 16777216, "'", nullptr, 0, 0},
     {"DATE", SQL_TYPE_DATE, 10, "'", nullptr, 0, 0},
-    {"TIMESTAMP", SQL_TYPE_TIMESTAMP, 19, "'", nullptr, 0, 0},
+    {"TIMESTAMP", SQL_TYPE_TIMESTAMP, 26, "'", nullptr, 6, 0},
 };
 
 // The entry for a type of information_schema.columns, with the size of DECIMAL(p,s).

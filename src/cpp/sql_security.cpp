@@ -1067,6 +1067,7 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::CreatePartition>) return on("CREATE_PARTITION", s.parent_table.text);
         else if constexpr (std::is_same_v<S, sql::AlterPartition>) return on(s.detach ? "DETACH_PARTITION" : "DROP_PARTITION", s.table.text);
         else if constexpr (std::is_same_v<S, sql::AlterRetention>) return on("SET_RETENTION", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::AlterCopies>) return on("SET_COPIES", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CopyTable>) return on(s.from_file ? "COPY_FROM" : "COPY_TO", s.table.text);
         else if constexpr (std::is_same_v<S, sql::BackupDatabase>) return on("BACKUP_DATABASE", s.path);
         else if constexpr (std::is_same_v<S, sql::ChangeKey>) return on("CHANGE_KEY", std::string());
@@ -1799,7 +1800,7 @@ Status Database::backup_statement(const SqlSession &session, const sql::BackupDa
             return error(UGARIT_ERR_INVALID_ARG, "The server has no backup key. Create one with ugarit-admin backup create-key and "
                                                  "set backup_key_file in the configuration of the server");
         }
-        if (!std::filesystem::path(backup.path).is_absolute() && !backup.path.starts_with('/')) {
+        if (!framework::path_of(backup.path).is_absolute() && !backup.path.starts_with('/')) {
             return error(UGARIT_ERR_INVALID_ARG, "Give the whole path of a folder on the server");
         }
         return create_backup(backup.path, keys.get(), key_id, {}, &manifest);

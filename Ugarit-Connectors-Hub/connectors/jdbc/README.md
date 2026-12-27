@@ -27,8 +27,8 @@ Set `ca` in the driver properties of the connection.
 
 ## Limits
 
-- DECIMAL, DATE and TIMESTAMP columns of a result have the type VARCHAR, because the
-  server sends them as text. `getBigDecimal`, `getDate` and `getTimestamp` work.
+- With a server from before December 2026, DECIMAL, DATE and TIMESTAMP columns of a
+  result have the type VARCHAR. `getBigDecimal`, `getDate` and `getTimestamp` work.
 - Changing rows through a result and `createBlob` are not supported. `getBytes`,
   `getBlob`, `setBytes` and `setBinaryStream` work with BLOB columns.
 - All rows of a result are in memory.

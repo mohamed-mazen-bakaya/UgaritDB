@@ -379,7 +379,7 @@ Status RowSorter::merge(const RowVisitor &visit) {
 
 Status RowSorter::prepare() {
     if (rows_.empty()) return Status::Ok();
-    if (!runs_.empty()) return end_run();
+    if (!runs_.empty() && statement_limits.tight(0U)) return end_run();
     sort_rows();
     auto &run = runs_.emplace_back();
     run.hold(std::move(rows_), held_);
@@ -391,11 +391,8 @@ void RowSorter::take(RowSorter &&other) { std::move(other.runs_.begin(), other.r
 
 Status RowSorter::finish(const RowVisitor &visit) {
     if (!runs_.empty()) {
-        if (!rows_.empty()) {
-            const auto status = end_run();
-            if (!status.ok()) return status;
-        }
-        return merge(visit);
+        const auto status = prepare();
+        return status.ok() ? merge(visit) : status;
     }
     sort_rows();
     bool done = false;

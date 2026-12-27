@@ -31,10 +31,19 @@ struct Literal {
     bool binary = false; // X'00FF': the text holds bytes, for a BLOB column
 };
 
+enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3, Geometry = 4, Xml = 5 };
+
+// What the text of a result column is
+struct ColumnKind {
+    LogicalType type = LogicalType::Native;
+    std::uint8_t scale = 0; // Of a DECIMAL. The result of a calculation can have more digits.
+};
+
 struct QueryResult {
     std::vector<framework::ColumnDef> columns;
     std::vector<std::vector<Value>> rows;
     std::size_t affected_rows = 0;
+    std::vector<ColumnKind> kinds{}; // Of the first columns. The others are what their type says.
 };
 
 enum class PredicateOp { Equal, IsNull, IsNotNull };
@@ -46,7 +55,6 @@ struct Predicate {
     std::optional<Name> qualifier = std::nullopt;
 };
 
-enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3, Geometry = 4, Xml = 5 };
 enum class OnDeleteAction : std::uint8_t { Restrict = 0, Cascade = 1 };
 
 struct ColumnExtDef {
@@ -69,10 +77,17 @@ struct ForeignKeyDef {
 
 enum class PartitionKind : std::uint8_t { None = 0, Range = 1, Hash = 2 };
 
+// On which servers of a cluster the rows of a partition are
+struct Copies {
+    std::uint32_t count = 0;          // 0: on all of them
+    std::vector<std::string> servers; // Only on these. Empty: on any
+};
+
 struct PartitionSpec {
     PartitionKind kind = PartitionKind::None;
     std::string column;
     std::uint32_t hash_buckets = 4;
+    std::optional<Copies> copies{};
 };
 
 struct CreateTable {
@@ -104,6 +119,13 @@ struct AlterPartition {
 struct AlterRetention {
     Name table;
     std::string interval; // Empty: they stay
+};
+
+// Divides the partitions of a table over the servers of a cluster.
+struct AlterCopies {
+    Name table;
+    std::optional<Name> partition; // Only this one, which has no number of copies of its own
+    Copies copies;
 };
 
 struct DropTable {
@@ -785,7 +807,7 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                Explain, AlterTableAddColumn, AlterTableDropColumn, CreateView, DropView,
                                CreateTrigger, DropTrigger, CopyTable, ShowTables,
                                TxControl, CreatePolicy, DropPolicy, CreateMaskingPolicy, DropMaskingPolicy,
-                               LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition, AlterPartition, AlterRetention,
+                               LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition, AlterPartition, AlterRetention, AlterCopies,
                                PrepareStmt, ExecuteStmt, DeallocateStmt, AnalyzeTable, VacuumStmt, ShowHealth,
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,

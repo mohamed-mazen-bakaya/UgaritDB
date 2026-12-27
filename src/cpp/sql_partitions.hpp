@@ -36,6 +36,27 @@ inline std::string prefix_of(std::uint32_t number) {
 
 inline std::string keys_root(std::uint64_t table_id) { return "__partkey/" + std::to_string(table_id) + "/"; }
 
+// As information_schema.partitions shows it
+inline std::string name_of(const std::string &table, const sql_meta::PartitionMeta &meta, std::uint32_t number) {
+    if (meta.kind == sql::PartitionKind::Hash) return table + "_h" + std::to_string(number);
+    for (const auto &range : meta.ranges) {
+        if (range.id == number) return range.name;
+    }
+    return "(default)";
+}
+
+// All that the table has, also the one for rows from before the first partition
+inline std::vector<std::uint32_t> numbers_of(const sql_meta::PartitionMeta &meta) {
+    std::vector<std::uint32_t> out;
+    if (meta.kind == sql::PartitionKind::Hash) {
+        for (std::uint32_t i = 0; i < meta.hash_buckets; ++i) out.push_back(i);
+        return out;
+    }
+    out.push_back(no_partition);
+    for (const auto &range : meta.ranges) out.push_back(range.id);
+    return out;
+}
+
 inline Status invalid(std::string message) {
     return Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, std::move(message));
 }
@@ -170,6 +191,17 @@ struct Partitioning {
         return Status::Ok();
     }
 };
+
+// What the IDs of the rows that are read start with. among: only those of these partitions. An empty text: all
+inline std::vector<std::string> only_among(std::optional<std::vector<std::string>> chosen, const std::vector<std::string> *among) {
+    if (among == nullptr) return chosen ? std::move(*chosen) : std::vector<std::string>{std::string{}};
+    if (!chosen) return *among;
+    std::erase_if(*chosen, [&](const auto &prefix) { return !std::binary_search(among->begin(), among->end(), prefix); });
+    return std::move(*chosen);
+}
+inline bool is_among(std::string_view row_id, const std::vector<std::string> *among) {
+    return among == nullptr || std::binary_search(among->begin(), among->end(), row_id.substr(0U, number_bytes));
+}
 
 inline Status load(const MvccStore &store, const MvccTransaction &tx, const framework::TableSchema &table, Partitioning &out) {
     out = {};

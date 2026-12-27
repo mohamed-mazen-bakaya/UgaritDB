@@ -2,6 +2,8 @@
 
 #include "cluster.hpp"
 #include "sql_access.hpp"
+#include "sql_codec.hpp"
+#include "sql_partitions.hpp"
 
 #include "ugarit/framework/crypto_openssl.h"
 
@@ -49,7 +51,8 @@ bool Database::main_locked() const { return !cluster_ || cluster_->is_main(); }
 Status Database::standby_error_locked(const std::string &what) const {
     std::string main;
     for (const auto &server : cluster_->servers()) {
-        if (server.role == "main") main = server.name + (server.client_address.empty() ? "" : " at " + server.client_address);
+        // A main server that hears no majority any more knows of no other one.
+        if (server.role == "main" && server.name != cluster_->name()) main = server.name + (server.client_address.empty() ? "" : " at " + server.client_address);
     }
     return error(UGARIT_ERR_READ_ONLY, what + " needs the main server of the cluster" + (main.empty() ? ", and there is none at this moment" : ", which is " + main));
 }
@@ -127,10 +130,11 @@ Status Database::join_cluster_locked(const DatabaseConfig &cfg, bool has_data, b
     cluster::State state;
     auto status = cluster::load_state(*fs_, data_dir_, found, state);
     if (!status.ok()) return status;
+    left_cluster_as_.clear();
     if (cfg.leave_cluster) {
         if (!found) return error(UGARIT_ERR_NOT_FOUND, "This database is in no cluster");
-        status = fs_->remove_file(data_dir_ + "/" + std::string(cluster::state_file));
-        return status.ok() ? fs_->sync_dir(data_dir_) : status;
+        left_cluster_as_ = state.id;
+        return status;
     }
     if (!cfg.cluster) {
         return found ? error(UGARIT_ERR_INVALID_ARG, "This database is one of a cluster, so it needs the settings of the cluster. "
@@ -161,6 +165,18 @@ Status Database::join_cluster_locked(const DatabaseConfig &cfg, bool has_data, b
     host.wal = wal_.get();
     host.fs = fs_;
     host.data_dir = data_dir_;
+    places_ = std::make_unique<cluster::Places>(cluster::Member{cfg.cluster->name, {}, {}, state.id}.raft_name());
+    places_->connect([this](const auto &servers, std::uint64_t snapshot, std::string_view start, bool after, std::string_view end, std::size_t limit, auto *rows, bool *done) {
+        return cluster_->read_rows(servers, snapshot, start, after, end, limit, rows, done);
+    });
+    store_->set_placement(places_.get());
+    host.places = places_.get();
+    host.divided_tables = [this](const MvccTransaction &tx, std::vector<cluster::DividedTable> &out) { return divided_tables(tx, out); };
+    host.run_fragment = [this](std::string_view body, const std::function<Status(std::string &&)> &send, const std::function<bool()> &stopped) { return run_fragment(body, send, stopped); };
+    host.write_checkpoint = [this] {
+        const std::unique_lock backup(backup_mu_, std::try_to_lock); // Close holds it, and waits for this thread.
+        if (backup.owns_lock()) (void)checkpoint_pages(nullptr, 0U, true);
+    };
     host.applying = [this](const framework::LogEntry &entry) {
         if (changes_schema(entry)) schema_index_.store(entry.index, std::memory_order_release);
     };
@@ -168,6 +184,224 @@ Status Database::join_cluster_locked(const DatabaseConfig &cfg, bool has_data, b
     host.take_copy = [this](const auto &rows, std::uint64_t index, std::uint64_t term, const auto &stopped) { return take_copy(rows, index, term, stopped); };
     cluster_ = std::make_unique<cluster::Cluster>(*cfg.cluster, key, std::move(state), std::move(host));
     ugarit_crypto_cleanse(key.data(), key.size());
+    return status;
+}
+
+Status Database::divided_tables(const MvccTransaction &tx, std::vector<cluster::DividedTable> &out) const {
+    std::vector<framework::MvccRow> rules;
+    auto status = store_->scan_prefix(tx, cluster::rules_root, &rules);
+    if (!status.ok() || rules.empty()) return status;
+    std::vector<framework::TableSchema> tables;
+    status = catalog_->list_tables(tx, &tables);
+    for (const auto &table : tables) {
+        const auto key = cluster::rule_key(table.table_id);
+        const auto rule = std::find_if(rules.begin(), rules.end(), [&](const auto &row) { return row.key == key; });
+        if (!status.ok() || rule == rules.end()) continue;
+        cluster::DividedTable divided{table.table_id, table.name, {}, {}};
+        if (!cluster::decode_rule(rule->value, divided.rule)) return error(UGARIT_ERR_CORRUPTION, "The rule for the copies of " + table.name + " is damaged");
+        sql_partitions::Partitioning partitions;
+        status = sql_partitions::load(*store_, tx, table, partitions);
+        if (!partitions.split()) continue;
+        divided.partitions = sql_partitions::numbers_of(*partitions.meta);
+        out.push_back(std::move(divided));
+    }
+    return status;
+}
+
+Status SqlAccess::cluster_partitions(Database &db, const MvccTransaction &tx, std::vector<std::vector<sql::Value>> &out) {
+    if (!db.cluster_) return Status::Ok();
+    std::vector<cluster::DividedTable> tables;
+    auto status = db.divided_tables(tx, tables);
+    const auto placed = db.places_->at(tx.snapshot_ts());
+    const auto servers = db.cluster_->servers();
+    for (const auto &table : tables) {
+        framework::TableSchema schema;
+        sql_partitions::Partitioning partitions;
+        if (status.ok()) status = db.catalog_->get_table(tx, table.name, &schema);
+        if (status.ok()) status = sql_partitions::load(*db.store_, tx, schema, partitions);
+        if (!status.ok()) return status;
+        for (const auto number : table.partitions) {
+            const auto name = sql_partitions::name_of(table.name, *partitions.meta, number);
+            const auto add = [&](const std::string &server, const char *state) { out.push_back({table.name, name, server.substr(0U, server.find('#')), std::string(state)}); };
+            const auto *place = placed->find(table.id, number);
+            if (place == nullptr) {
+                for (const auto &server : servers) add(server.name, "complete");
+                continue;
+            }
+            for (const auto &server : place->complete) add(server, "complete");
+            if (!place->coming.empty()) add(place->coming, "copying");
+        }
+    }
+    return status;
+}
+
+Status Database::back_up_divided(const std::string &backup_dir, framework::KeyProvider *kek_provider, const std::string &kek_id, const framework::BackupOptions &opts,
+                                 framework::BackupManifest *out_manifest) {
+    const std::lock_guard one(divided_backup_mu_);
+    MvccTransaction tx;
+    DatabaseConfig cfg;
+    const auto closed = [] { return error(UGARIT_ERR_INVALID_ARG, "Database is not open"); };
+    {
+        const std::shared_lock lock(lifecycle_mu_);
+        if (!open_) return closed();
+        cfg.data_dir = data_dir_ + "/backup-copy";
+        cfg.filesystem = fs_;
+        cfg.keystore_protection = keystore_protection_;
+        const auto status = store_->begin(&tx);
+        if (!status.ok()) return status;
+    }
+    cfg.automatic_reclamation = cfg.automatic_checkpoints = cfg.automatic_vacuum = cfg.automatic_retention = cfg.automatic_views = false;
+    const auto clear = [&] {
+        std::vector<std::string> names;
+        (void)fs_->list_dir(cfg.data_dir, &names);
+        for (const auto &name : names) (void)fs_->remove_file(cfg.data_dir + "/" + name);
+    };
+    clear(); // Of one that did not end
+    const auto work = [&]() -> Status {
+        Database copy;
+        auto status = init_fresh(cfg);
+        if (status.ok()) status = copy.open(cfg);
+        if (!status.ok()) return status;
+        std::vector<framework::MvccRow> rows;
+        std::size_t at = 0;
+        std::string after;
+        const framework::PageStore::ChangeSource all = [&](framework::PageStore::Change *change, bool *end) -> Status {
+            for (;; ++at) {
+                if (at == rows.size()) {
+                    if (!rows.empty()) after = std::move(rows.back().key);
+                    rows.clear();
+                    at = 0;
+                    // Closing the database ends the transaction, and does not wait for the whole copy.
+                    const std::shared_lock lock(lifecycle_mu_);
+                    if (!open_ || !tx.is_active()) return closed();
+                    const auto got = store_->scan_prefix_page(tx, {}, after, 256U, &rows);
+                    *end = rows.empty();
+                    if (!got.ok() || *end) return got;
+                }
+                auto &row = rows[at];
+                if (row.key.starts_with(cluster::placement_root) || row.key.starts_with(cluster::moving_root)) continue; // The copy has everything.
+                *change = {row.key, std::make_shared<const std::vector<std::uint8_t>>(std::move(row.value))};
+                ++at;
+                return Status::Ok();
+            }
+        };
+        framework::PageCheckpoint made;
+        framework::CheckpointMeta meta{};
+        status = copy.store_->write_copy(all, &made);
+        if (status.ok()) status = copy.store_->place_copy(tx.snapshot_ts(), 1U, &made);
+        if (status.ok()) status = framework::CheckpointStore::create_checkpoint(*fs_, cfg.data_dir, made.wal_lsn, made.encode(), &meta, copy.wal_.get());
+        if (status.ok()) {
+            copy.store_->install_copy(made);
+            status = copy.write_backup(backup_dir, kek_provider, kek_id, opts, out_manifest);
+        }
+        const auto ended = copy.close();
+        return status.ok() ? ended : status;
+    };
+    auto status = work();
+    clear();
+    const std::shared_lock lock(lifecycle_mu_);
+    if (open_ && tx.is_active()) store_->abort(tx);
+    return status;
+}
+
+// Part of a query of another server. It ends early when that one does not want it any more.
+Status Database::run_fragment(std::string_view body, const std::function<Status(std::string &&)> &send, const std::function<bool()> &stopped) {
+    using namespace std::chrono_literals;
+    sql_codec::Fragment fragment;
+    if (!sql_codec::decode(body, fragment)) return error(UGARIT_ERR_IO, "A part of a query from another server cannot be read");
+    struct Stopped final : CancelRequest {
+        explicit Stopped(const std::function<bool()> &ask) : asks(ask) {}
+        [[nodiscard]] bool cancelled() override { return asks(); }
+        const std::function<bool()> &asks;
+    } request(stopped);
+    const CancelRequestScope cancels(request);
+    const auto begin = std::chrono::steady_clock::now();
+    StatementLimits limits;
+    limits.max_memory = max_statement_memory_bytes_;
+    limits.budget = memory_budget_.get();
+    limits.spill = spill_.get();
+    limits.scheduler = scheduler_.get();
+    limits.parallel_rows = parallel_min_rows_;
+    if (fragment.time_ms != 0U) limits.deadline = begin + std::chrono::milliseconds(fragment.time_ms);
+    const StatementLimitsScope limits_scope(limits);
+    // Closing the database waits for this thread.
+    std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
+    while (!lock.owns_lock()) {
+        if (const auto status = statement_limits.check_now(); !status.ok()) return status;
+        std::this_thread::sleep_for(1ms);
+        (void)lock.try_lock();
+    }
+    while (store_->committed_ts() < fragment.snapshot) {
+        if (const auto status = statement_limits.check_now(); !status.ok()) return status;
+        if (std::chrono::steady_clock::now() > begin + 10s) return error(UGARIT_ERR_WRITE_BUSY, "This server does not have the newest transactions yet");
+        std::this_thread::sleep_for(1ms);
+    }
+    MvccTransaction tx;
+    auto status = store_->begin_at(&tx, fragment.snapshot);
+    if (status.ok()) status = execute_fragment_locked(tx, fragment, send);
+    if (tx.is_active()) store_->abort(tx);
+    return status;
+}
+
+Status Database::remove_range(const std::string &start, const std::string &end) {
+    std::vector<framework::MvccRow> rows;
+    auto status = Status::Ok();
+    do {
+        MvccTransaction tx;
+        status = store_->begin(&tx);
+        if (status.ok()) status = store_->scan_page(tx, start, false, end, 1000U, &rows);
+        for (const auto &row : rows) {
+            if (status.ok()) status = store_->del(tx, row.key);
+        }
+        if (status.ok() && !rows.empty()) status = store_->commit(tx);
+        if (tx.is_active()) store_->abort(tx);
+    } while (status.ok() && !rows.empty());
+    return status;
+}
+
+Status Database::check_complete_locked(const std::string &server) {
+    MvccTransaction tx;
+    std::vector<framework::MvccRow> places, moving;
+    auto status = store_->begin(&tx);
+    if (status.ok()) status = store_->scan_prefix(tx, cluster::placement_root, &places);
+    if (status.ok()) status = store_->scan_prefix(tx, cluster::moving_root, &moving);
+    for (const auto &row : places) {
+        cluster::Place place;
+        // The name of a table that was dropped is not the one of a partition.
+        if (!status.ok() || row.key.ends_with("/-") || !cluster::decode_place(row.value, place) || place.nowhere()) continue;
+        const bool here = !server.empty() && std::any_of(place.complete.begin(), place.complete.end(), [&](const auto &name) { return name.ends_with("#" + server); });
+        if (!here) {
+            status = error(UGARIT_ERR_INVALID_ARG, "Some rows of this database are only on other servers of its cluster, so it cannot be used alone. "
+                                                   "In the cluster, run ALTER TABLE ... SET COPIES ALL for the tables in information_schema.cluster_partitions, or remove the other servers");
+        }
+    }
+    if (status.ok() && !server.empty()) {
+        // What it still has of rows that are nowhere must not come back.
+        for (const auto &row : places) {
+            const auto name = std::string_view(row.key).substr(cluster::placement_root.size());
+            const auto slash = name.find('/');
+            const auto table = std::strtoull(std::string(name.substr(0U, slash)).c_str(), nullptr, 10);
+            cluster::Place place;
+            std::vector<framework::Placement::Range> ranges;
+            if (name.substr(slash) == "/-") {
+                ranges = cluster::key_ranges(table);
+            } else if (cluster::decode_place(row.value, place) && place.nowhere()) {
+                std::uint32_t partition = 0;
+                for (const char c : name.substr(slash + 1U)) partition = partition << 8U | static_cast<std::uint8_t>(c);
+                ranges = cluster::key_ranges(table, partition);
+            }
+            for (const auto &range : ranges) status = status.ok() ? remove_range(range.begin, range.end) : status;
+        }
+        // It has everything now. A cluster of later divides it anew.
+        places.insert(places.end(), moving.begin(), moving.end());
+        for (const auto &row : places) {
+            if (status.ok()) status = store_->del(tx, row.key);
+        }
+        if (status.ok()) status = store_->commit(tx);
+        if (status.ok()) status = fs_->remove_file(data_dir_ + "/" + std::string(cluster::state_file));
+        if (status.ok()) status = fs_->sync_dir(data_dir_);
+    }
+    if (tx.is_active()) store_->abort(tx);
     return status;
 }
 
@@ -203,7 +437,13 @@ Status Database::take_copy(const framework::PageStore::ChangeSource &rows, std::
     std::unique_lock backup(backup_mu_, std::defer_lock);
     if (!lock_unless_stopped(backup)) return stops();
     framework::PageCheckpoint copy;
-    auto status = store_->write_copy(rows, &copy); // Statements go on with the data from before.
+    std::vector<framework::MvccRow> places;
+    const framework::PageStore::ChangeSource watched = [&](framework::PageStore::Change *change, bool *end) {
+        const auto got = rows(change, end);
+        if (got.ok() && !*end && change->value && change->key.starts_with(cluster::placement_root)) places.push_back({change->key, *change->value});
+        return got;
+    };
+    auto status = store_->write_copy(watched, &copy); // Statements go on with the data from before.
     if (!status.ok()) return status;
     std::unique_lock gate(gate_, std::defer_lock);
     std::unique_lock lock(lifecycle_mu_, std::defer_lock);
@@ -211,6 +451,7 @@ Status Database::take_copy(const framework::PageStore::ChangeSource &rows, std::
     status = store_->place_copy(index, term, &copy);
     framework::CheckpointMeta meta{};
     if (status.ok()) status = framework::CheckpointStore::create_checkpoint(*fs_, data_dir_, copy.wal_lsn, copy.encode(), &meta, wal_.get());
+    if (status.ok()) status = places_->replace(index, places);
     if (!status.ok()) return status;
     store_->install_copy(copy);
     schema_index_.store(index, std::memory_order_release);

@@ -1142,7 +1142,7 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
         if (to_client) {
             lines.columns.push_back({"copy", ColumnType::TEXT, false, false});
         } else {
-            file.open(copy.path, std::ios::binary | std::ios::trunc);
+            file.open(framework::path_of(copy.path), std::ios::binary | std::ios::trunc);
             if (!file) return error(UGARIT_ERR_IO, "Cannot open COPY TO file: " + copy.path);
         }
         const auto write = [&](std::string line) -> Status {
@@ -1185,7 +1185,7 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
     if (!st.ok()) return st;
 
     // COPY FROM
-    std::ifstream ifs(copy.path, std::ios::binary);
+    std::ifstream ifs(framework::path_of(copy.path), std::ios::binary);
     if (!ifs) return error(UGARIT_ERR_IO, "Cannot open COPY FROM file: " + copy.path);
     const auto reader = std::make_unique<csv::Reader>(ifs);
     std::vector<std::vector<csv::Field>> records;

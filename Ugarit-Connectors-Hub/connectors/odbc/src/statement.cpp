@@ -47,6 +47,16 @@ Rows read_result(const ugarit_result_t *result) {
         case UGARIT_COL_BLOB: column.type = SQL_LONGVARBINARY; column.size = long_text; break;
         default: break;
         }
+        switch (ugarit_result_column_logical_type(result, c)) {
+        case UGARIT_LOGICAL_DECIMAL:
+            column.type = SQL_DECIMAL;
+            column.size = 38;
+            column.digits = ugarit_result_column_scale(result, c);
+            break;
+        case UGARIT_LOGICAL_DATE: column.type = SQL_TYPE_DATE; column.size = 10; break;
+        case UGARIT_LOGICAL_TIMESTAMP: column.type = SQL_TYPE_TIMESTAMP; column.size = 26; column.digits = 6; break;
+        default: break;
+        }
         out.columns.push_back(std::move(column));
     }
     out.rows.reserve(rows);
@@ -81,8 +91,13 @@ Rows read_result(const ugarit_result_t *result) {
                     out.columns[c].type = SQL_WLONGVARCHAR;
                     out.columns[c].size = long_text;
                 }
-                out.columns[c].size = std::max<SQLULEN>(out.columns[c].size, size);
                 row[c] = std::string(text, size);
+                if (out.columns[c].type == SQL_DECIMAL) { // Calculated values can have more digits.
+                    const auto point = std::string_view(text, size).find('.');
+                    if (point != std::string_view::npos) out.columns[c].digits = std::max(out.columns[c].digits, static_cast<SQLSMALLINT>(size - point - 1U));
+                } else {
+                    out.columns[c].size = std::max<SQLULEN>(out.columns[c].size, size);
+                }
                 break;
             }
             default: break;

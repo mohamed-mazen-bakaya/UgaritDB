@@ -4,6 +4,7 @@
 #include <wincrypt.h>
 #else
 #include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -15,6 +16,7 @@
 
 #include "network.hpp"
 
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
@@ -46,6 +48,38 @@ void close_socket(Socket socket) { ::close(socket); }
 bool would_block() { return errno == EINPROGRESS || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
 struct Sockets {};
 #endif
+
+// Around writes. When the other side has closed the connection, other systems than Windows send a signal that would end
+// the program. OpenSSL also needs a queue without errors of earlier work to tell what has happened.
+struct Quiet {
+#ifdef _WIN32
+    Quiet() { ERR_clear_error(); }
+#else
+    Quiet() {
+        ERR_clear_error();
+        sigemptyset(&pipe);
+        sigaddset(&pipe, SIGPIPE);
+        (void)pthread_sigmask(SIG_BLOCK, &pipe, &before);
+        waited = waits();
+    }
+    ~Quiet() {
+        const int code = errno;
+        int ignored = 0;
+        if (!waited && waits()) (void)sigwait(&pipe, &ignored);
+        (void)pthread_sigmask(SIG_SETMASK, &before, nullptr);
+        errno = code;
+    }
+    static bool waits() {
+        sigset_t now;
+        sigemptyset(&now);
+        return sigpending(&now) == 0 && sigismember(&now, SIGPIPE) == 1;
+    }
+    sigset_t pipe{}, before{};
+    bool waited = false;
+#endif
+    Quiet(const Quiet &) = delete;
+    Quiet &operator=(const Quiet &) = delete;
+};
 
 // Waiting never blocks, and small messages leave at once.
 bool prepare(Socket socket) {
@@ -157,7 +191,10 @@ struct Connection::State {
         std::size_t count = 0;
         while (count == 0U) {
             if (ssl != nullptr) {
-                const auto result = SSL_read_ex(ssl, part.data(), part.size(), &count);
+                const auto result = [&] {
+                    const Quiet quiet;
+                    return SSL_read_ex(ssl, part.data(), part.size(), &count);
+                }();
                 if (result != 1 && !again(result)) return Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, "");
             } else {
                 const auto result = ::recv(socket, part.data(), part.size(), 0);
@@ -245,7 +282,10 @@ Status Connection::secure(const std::string &host, const std::string &ca_file) {
     if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s.ssl), host.c_str()) != 1 &&
         (X509_VERIFY_PARAM_set1_host(SSL_get0_param(s.ssl), host.c_str(), 0) != 1 || SSL_set_tlsext_host_name(s.ssl, host.c_str()) != 1)) return failed("TLS cannot start");
     while (true) {
-        const auto result = SSL_connect(s.ssl);
+        const auto result = [&] {
+            const Quiet quiet;
+            return SSL_connect(s.ssl);
+        }();
         if (result == 1) return Status::Ok();
         if (s.again(result)) continue;
         const auto reason = SSL_get_verify_result(s.ssl);
@@ -270,6 +310,7 @@ Status Connection::secure_with_key(const SharedKey &key, bool server) {
     SSL_set_app_data(s.ssl, &secret);
     int result = 0;
     do {
+        const Quiet quiet;
         result = server ? SSL_accept(s.ssl) : SSL_connect(s.ssl);
     } while (result != 1 && s.again(result));
     SSL_set_app_data(s.ssl, nullptr);
@@ -288,17 +329,19 @@ Status Connection::send(std::string_view text) {
     while (!text.empty()) {
         std::size_t count = 0;
         if (s.ssl != nullptr) {
-            const auto result = SSL_write_ex(s.ssl, text.data(), text.size(), &count);
+            const auto result = [&] {
+                const Quiet quiet;
+                return SSL_write_ex(s.ssl, text.data(), text.size(), &count);
+            }();
             if (result != 1 && !s.again(result)) return failed("does not take the message");
         } else {
 #ifdef _WIN32
             const auto result = ::send(s.socket, text.data(), static_cast<int>(text.size()), 0);
 #else
-#ifdef MSG_NOSIGNAL
-            const auto result = ::send(s.socket, text.data(), text.size(), MSG_NOSIGNAL);
-#else
-            const auto result = ::send(s.socket, text.data(), text.size(), 0);
-#endif
+            const auto result = [&] {
+                const Quiet quiet;
+                return ::send(s.socket, text.data(), text.size(), 0);
+            }();
 #endif
             if (result < 0 && (!would_block() || !s.wait(true))) return failed("does not take the message");
             count = result > 0 ? static_cast<std::size_t>(result) : 0U;

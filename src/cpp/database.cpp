@@ -42,9 +42,9 @@ std::uint64_t resolve_epoch_s(std::uint64_t now_epoch_s) noexcept {
 // A backup or an archive in the data folder would mix with the files of the database.
 bool is_inside(const std::string &path, const std::string &folder) {
     std::error_code failed;
-    const auto a = std::filesystem::weakly_canonical(std::filesystem::path(path), failed);
+    const auto a = std::filesystem::weakly_canonical(framework::path_of(path), failed);
     if (failed) return false;
-    const auto b = std::filesystem::weakly_canonical(std::filesystem::path(folder), failed);
+    const auto b = std::filesystem::weakly_canonical(framework::path_of(folder), failed);
     if (failed) return false;
     const auto relative = a.lexically_relative(b);
     return !relative.empty() && *relative.begin() != "..";
@@ -99,6 +99,7 @@ void Database::reset_components_locked() noexcept {
     }
     catalog_.reset();
     store_.reset();
+    places_.reset();
     wal_.reset();
     ks_.reset();
     fs_ = nullptr;
@@ -255,6 +256,7 @@ framework::Status Database::open(
     // Construct LocalKeyStore unloaded and let wal_->open() promote any staged .new
     // restore files and load/verify keys under the exclusive data_dir/.ugarit.lock.
     ks_ = std::make_unique<framework::LocalKeyStore>(fs_, data_dir_, cfg.keystore_protection);
+    keystore_protection_ = cfg.keystore_protection;
     ks_->set_protector(cfg.keystore_protector, cfg.keystore_protector_id);
     wal_ = std::make_unique<framework::WalEngine>();
     framework::WalRecoveryResult wrec{};
@@ -310,6 +312,7 @@ framework::Status Database::open(
     }
 
     if (on_pages) st = attach_pages(wrec.manifest, wrec.manifest.checkpoint_lsn > 0U ? &page_checkpoint : nullptr);
+    if (st.ok() && places_) st = places_->load(*store_);
     if (st.ok()) st = store_->replay_wal_records(wrec.records, joins);
     if (!st.ok()) {
         reset_components_locked();
@@ -362,13 +365,15 @@ framework::Status Database::open(
     if (cfg.wal_config.max_total_wal_bytes != wal_config_.max_total_wal_bytes && max_log_bytes_ == 0U) {
         max_log_bytes_ = framework::WalConfig{}.max_total_wal_bytes;
         std::error_code failed;
-        const auto disk = std::filesystem::space(data_dir_, failed);
+        const auto disk = std::filesystem::space(framework::path_of(data_dir_), failed);
         if (cfg.filesystem == nullptr && !failed) {
             max_log_bytes_ = std::min<std::uint64_t>(
                 max_log_bytes_, std::max<std::uint64_t>(disk.capacity / 4U, 4U * wal_config_.wal_segment_size_bytes));
         }
     }
-    if (const auto status = joins ? start_cluster_locked() : forget_rebuilds_locked(); !status.ok()) {
+    if (!joins) st = check_complete_locked(left_cluster_as_);
+    if (st.ok()) st = joins ? start_cluster_locked() : forget_rebuilds_locked();
+    if (const auto status = st; !status.ok()) {
         reset_components_locked();
         return status;
     }
@@ -1140,6 +1145,13 @@ framework::Status Database::write_backup(
     const std::string &kek_id,
     const framework::BackupOptions &opts,
     framework::BackupManifest *out_manifest) {
+    {
+        std::shared_lock here(lifecycle_mu_);
+        const bool divided = open_ && places_ && places_->divides();
+        const bool inside = is_inside(backup_dir, data_dir_);
+        here.unlock();
+        if (divided && !inside) return back_up_divided(backup_dir, kek_provider, kek_id, opts, out_manifest);
+    }
     // Keeps the files in place. Statements go on, and only wait while a file of the log is closed.
     const std::lock_guard backup(backup_mu_);
     std::shared_lock lk(lifecycle_mu_);

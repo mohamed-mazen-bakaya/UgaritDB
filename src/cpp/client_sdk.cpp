@@ -18,6 +18,7 @@
 #include "ugarit/libugarit.h"
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
+#include "ugarit/framework/filesystem.hpp"
 #include "ugarit/framework/wire_frame.h"
 
 #include "scram_verifier.hpp"
@@ -158,7 +159,7 @@ bool load_private_key_bio(SSL_CTX *ctx, const char *path) {
         }
     } buf;
 #ifdef _WIN32
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::ifstream in(ugarit::framework::path_of(path), std::ios::binary | std::ios::ate);
     if (!in) return false;
     const auto sz = in.tellg();
     if (sz <= 0 || sz > 65536) return false;
@@ -990,6 +991,19 @@ const char *ugarit_result_column_name(const ugarit_result_t *res, size_t col_idx
 uint8_t ugarit_result_column_type(const ugarit_result_t *res, size_t col_idx) {
     if (!res || col_idx >= res->columns.size()) return 0U;
     return res->columns[col_idx].type;
+}
+
+uint8_t ugarit_result_column_logical_type(const ugarit_result_t *res, size_t col_idx) {
+    if (!res || col_idx >= res->columns.size()) return UGARIT_LOGICAL_NONE;
+    const unsigned kind = res->columns[col_idx].flags >> 2U;
+    if (kind >= ugarit::dbms::wire_kind_decimal) return UGARIT_LOGICAL_DECIMAL;
+    return kind == 1U ? UGARIT_LOGICAL_DATE : kind == 2U ? UGARIT_LOGICAL_TIMESTAMP : kind == 3U ? UGARIT_LOGICAL_GEOMETRY : kind == 4U ? UGARIT_LOGICAL_XML : UGARIT_LOGICAL_NONE;
+}
+
+uint8_t ugarit_result_column_scale(const ugarit_result_t *res, size_t col_idx) {
+    if (!res || col_idx >= res->columns.size()) return 0U;
+    const unsigned kind = res->columns[col_idx].flags >> 2U;
+    return static_cast<uint8_t>(kind >= ugarit::dbms::wire_kind_decimal ? kind - ugarit::dbms::wire_kind_decimal : 0U);
 }
 
 size_t ugarit_result_row_count(const ugarit_result_t *res) {

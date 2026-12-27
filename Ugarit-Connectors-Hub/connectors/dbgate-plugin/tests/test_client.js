@@ -25,7 +25,7 @@ async function main() {
     [2, null, '', false, null],
     [9223372036854775807n, 1e-7, text, true, '-12.30'],
   ]);
-  assert.deepStrictEqual(result.columns.map(column => column.dataType), ['BIGINT', 'DOUBLE', 'TEXT', 'BOOLEAN', 'TEXT']);
+  assert.deepStrictEqual(result.columns.map(column => column.dataType), ['BIGINT', 'DOUBLE', 'TEXT', 'BOOLEAN', 'DECIMAL']);
 
   await client.query("CREATE TABLE js_blob (id BIGINT PRIMARY KEY, b BLOB)");
   await client.query("INSERT INTO js_blob VALUES (1, X'00ff27'), (2, X''), (3, NULL)");

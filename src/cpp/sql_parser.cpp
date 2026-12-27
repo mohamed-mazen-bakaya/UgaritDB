@@ -906,10 +906,19 @@ private:
                     return AlterTableAddColumn{std::move(table), std::move(def), std::move(ext), std::move(fk)};
                 }
                 if (accept("set")) {
+                    if (accept("copies")) return AlterCopies{std::move(table), std::nullopt, copies()};
                     expect("retention");
                     if (accept("null")) return AlterRetention{std::move(table), {}};
                     if (current_.kind != Kind::String || current_.text.empty()) expected("an interval such as '30 days', or NULL");
                     return AlterRetention{std::move(table), take().text};
+                }
+                if (accept("partition")) {
+                    auto partition = object_name();
+                    expect("on");
+                    Copies where;
+                    if (accept("any")) expect("server");
+                    else where.servers = server_names();
+                    return AlterCopies{std::move(table), std::move(partition), std::move(where)};
                 }
                 if (accept("detach")) {
                     expect("partition");
@@ -924,7 +933,7 @@ private:
                 expect("to");
                 if (accept("row")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Row};
                 if (accept("column")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Column};
-                expected("ROW, COLUMN, ADD, DROP, DETACH, or SET RETENTION");
+                expected("ROW, COLUMN, ADD, DROP, DETACH, PARTITION, SET COPIES, or SET RETENTION");
             }
             if (accept("database")) {
                 expect("change");
@@ -1214,9 +1223,34 @@ private:
                 if (nb < 1U || nb > 1024U) throw ParseError{current_.offset, "PARTITIONS must be 1..1024"};
                 ps.hash_buckets = static_cast<std::uint32_t>(nb);
             }
+            if (accept("copies")) ps.copies = copies();
             result.partition_by = std::move(ps);
         }
         return result;
+    }
+
+    std::vector<std::string> server_names() {
+        expect("servers");
+        expect(Kind::Left, "'('");
+        std::vector<std::string> names;
+        do {
+            if (current_.kind != Kind::Word && current_.kind != Kind::Identifier) expected("the name of a server");
+            names.push_back(take().text);
+        } while (accept(Kind::Comma));
+        expect(Kind::Right, "')'");
+        return names;
+    }
+
+    // What follows COPIES
+    Copies copies() {
+        Copies out;
+        if (!accept("all")) {
+            const auto count = row_count("COPIES");
+            if (count < 1U || count > 1000U) throw ParseError{current_.offset, "COPIES must be 1..1000, or ALL"};
+            out.count = static_cast<std::uint32_t>(count);
+        }
+        if (accept("on")) out.servers = server_names();
+        return out;
     }
 
     ForeignOptions foreign_options() {
@@ -1483,15 +1517,22 @@ private:
             do {
                 if (accept("format")) expect("csv");
                 else if (accept("csv")) {}
-                else if (accept("header")) cp.header = true;
+                else if (accept("header")) cp.header = header_value();
                 else expected("FORMAT CSV or HEADER");
             } while (accept(Kind::Comma));
             expect(Kind::Right, "')'");
         } else {
             (void)accept("csv");
-            if (accept("header")) cp.header = true;
+            if (accept("header")) cp.header = header_value();
         }
         return cp;
+    }
+
+    // HEADER alone, or with a value behind it as in PostgreSQL
+    bool header_value() {
+        if (accept("false") || accept("off")) return false;
+        if (!accept("true")) (void)accept("on");
+        return true;
     }
 
     std::pair<std::optional<Name>, Name> qualified_name() {

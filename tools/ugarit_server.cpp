@@ -180,7 +180,7 @@ std::string_view trim_sv(std::string_view sv) noexcept {
 }
 
 bool load_config_file(const std::string &path, ServerOptions &opts) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::ifstream in(ugarit::framework::path_of(path), std::ios::binary | std::ios::ate);
     if (!in) {
         std::cerr << "ERROR: cannot open config file: " << path << '\n';
         return false;
@@ -415,7 +415,7 @@ bool verify_owner_only_acl(HANDLE file) {
 }
 
 bool read_dpapi_password_file(const std::string &path, SecretString &out_secret) {
-    const std::wstring wpath = std::filesystem::path(path).wstring();
+    const std::wstring wpath = ugarit::framework::path_of(path).wstring();
     HANDLE handle = CreateFileW(wpath.c_str(), GENERIC_READ | READ_CONTROL,
                                 FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return false;

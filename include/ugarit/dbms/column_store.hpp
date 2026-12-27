@@ -25,7 +25,8 @@ struct Filter;
 // - __colmeta/<table>/active -> the number and the version of the merged part
 // - __colmain/<table>/<number> -> a list of its blocks, with the bounds of every column (version 2),
 //   or all rows (version 1, in databases without pages)
-// - __colmain/<table>/b<block>/<column> -> the values of one column in some thousand rows, compressed
+// - __colmain/<table>/b<block>/<column> -> the values of one column in some thousand rows, compressed.
+//   In a table with partitions, p<partition>/ comes before the block.
 // - __coldelta/<table>/<row_id> -> a new or changed row, or a mark that it was deleted
 // - __colexist/<table>/<row_id>, __colpk/<table>/<row_id> -> for locks and unique keys
 // - A row ID in a table with partitions starts with the number of its partition, see sql_partitions.hpp
@@ -43,6 +44,7 @@ struct ColumnScan {
     const std::vector<sql_planner::Filter> *filters = nullptr; // Blocks that cannot match are not read.
     const std::set<std::string> *only = nullptr;               // Row IDs
     const std::string *partition = nullptr;                    // What the row IDs start with
+    const std::vector<std::string> *among = nullptr;           // The same, for some partitions
     const std::vector<bool> *columns = nullptr;                // Those that visit gets, the others are NULL
     bool ids = true;                                           // Whether visit gets the row IDs
     std::uint64_t rows_read = 0;
@@ -156,6 +158,8 @@ public:
     [[nodiscard]] framework::Status reclaim_table(framework::MvccTransaction &tx,
                                                   std::uint64_t table_id);
 
+    // Stores the blocks of a table with partitions so that each partition can be on other servers.
+    [[nodiscard]] framework::Status place_blocks(framework::MvccTransaction &tx, const framework::TableSchema &table);
     // Whether merge_table has something to do
     [[nodiscard]] framework::Status has_changes(const framework::MvccTransaction &tx, const framework::TableSchema &table,
                                                 bool &out_changed) const;

@@ -8,6 +8,7 @@
 #include "models.hpp"
 #include "sql_access.hpp"
 #include "sql_partitions.hpp"
+#include "cluster.hpp"
 #include "sql_statistics.hpp"
 #include "sql_table_meta.hpp"
 #include "time_series.hpp"
@@ -404,8 +405,12 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
             pm.column = create->partition_by->column;
             pm.hash_buckets = create->partition_by->hash_buckets;
             pm.split = store.pages() != nullptr; // An older version can still open a database without pages.
-            return store.put(tx, sql_meta::partition_key(create->table.text),
+            status = store.put(tx, sql_meta::partition_key(create->table.text),
                              sql_meta::encode_partition_meta(pm));
+            if (!status.ok() || !create->partition_by->copies) return status;
+            if (!pm.split) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "COPIES needs storage format 2. Run ugarit-admin convert first");
+            const auto &copies = *create->partition_by->copies;
+            return store.put(tx, cluster::rule_key(created.table_id), cluster::encode_rule({copies.count, copies.servers, {}}));
         }
         return Status::Ok();
     }
@@ -428,7 +433,7 @@ Status refuse_foreign(const framework::MvccStore &store, const framework::MvccTr
         } else if constexpr (std::is_same_v<S, sql::CreatePartition>) {
             tables.push_back(change.parent_table.text);
         } else if constexpr (std::is_same_v<S, sql::AlterTableStorage> || std::is_same_v<S, sql::AlterTableDropColumn> || std::is_same_v<S, sql::CreateIndex> ||
-                             std::is_same_v<S, sql::AlterPartition> || std::is_same_v<S, sql::AlterRetention> || std::is_same_v<S, sql::CreateTrigger> ||
+                             std::is_same_v<S, sql::AlterPartition> || std::is_same_v<S, sql::AlterRetention> || std::is_same_v<S, sql::AlterCopies> || std::is_same_v<S, sql::CreateTrigger> ||
                              std::is_same_v<S, sql::AnalyzeTable>) {
             tables.push_back(change.table.text);
         }
@@ -602,6 +607,7 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::CreatePartition>(statement) &&
         !std::holds_alternative<sql::AlterPartition>(statement) &&
         !std::holds_alternative<sql::AlterRetention>(statement) &&
+        !std::holds_alternative<sql::AlterCopies>(statement) &&
         !std::holds_alternative<sql::AnalyzeTable>(statement) &&
         !std::holds_alternative<sql::CreateSchema>(statement) &&
         !std::holds_alternative<sql::DropSchema>(statement) &&
@@ -681,6 +687,8 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_alter_partition(tx, *apart);
     } else if (const auto *retention = std::get_if<sql::AlterRetention>(&statement)) {
         status = stage_alter_retention(tx, *retention);
+    } else if (const auto *copies = std::get_if<sql::AlterCopies>(&statement)) {
+        status = stage_alter_copies(tx, *copies);
     } else if (const auto *an = std::get_if<sql::AnalyzeTable>(&statement)) {
         status = stage_analyze_table(tx, *an);
     } else if (const auto *csch = std::get_if<sql::CreateSchema>(&statement)) {
@@ -1119,6 +1127,7 @@ Status Database::rebuild_table_locked(framework::MvccTransaction &tx, const fram
     st = store_->put(tx, std::string(storage::retired_tables) + std::to_string(old_table.table_id), {1});
     if (!st.ok()) return st;
     st = catalog_->create_table(tx, old_table.name, columns, &table);
+    if (st.ok()) st = cluster::move_table(*store_, tx, old_table.table_id, table.table_id);
     if (!st.ok()) return st;
     st = write_table_storage_kind_locked(tx, table.name, kind);
     if (!st.ok()) return st;
@@ -1572,6 +1581,53 @@ Status Database::stage_alter_retention(framework::MvccTransaction &tx, const sql
     return st.ok() ? store_->put(tx, sql_meta::partition_key(table.name), sql_meta::encode_partition_meta(pm)) : st;
 }
 
+Status Database::stage_alter_copies(framework::MvccTransaction &tx, const sql::AlterCopies &change) {
+    framework::TableSchema table;
+    auto st = catalog_->get_table(tx, change.table.text, &table);
+    if (!st.ok()) return st;
+    sql_partitions::Partitioning partitions;
+    st = sql_partitions::load(*store_, tx, table, partitions);
+    if (!st.ok()) return st;
+    if (!partitions.meta) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Only a table with partitions can be divided over servers, and " + table.name + " has none");
+    if (!partitions.split()) {
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "The partitions of " + table.name + " have no storage of their own yet. Run VACUUM " + table.name + " first");
+    }
+    if (cluster_) {
+        const auto known = cluster_->servers();
+        for (const auto &name : change.copies.servers) {
+            if (std::any_of(known.begin(), known.end(), [&](const auto &server) { return server.name == name; })) continue;
+            return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "The cluster has no server " + name);
+        }
+    }
+    cluster::Rule rule;
+    const auto key = cluster::rule_key(table.table_id);
+    bool found = false;
+    std::vector<std::uint8_t> bytes;
+    st = store_->get(tx, key, &found, &bytes);
+    if (!st.ok()) return st;
+    if (found && !cluster::decode_rule(bytes, rule)) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "The rule for the copies of " + table.name + " is damaged");
+    if (!change.partition) {
+        rule.copies = change.copies.count;
+        rule.servers = change.copies.servers;
+    } else {
+        std::optional<std::uint32_t> number;
+        for (std::uint32_t i = 0; i < partitions.meta->hash_buckets && partitions.meta->kind == sql::PartitionKind::Hash; ++i) {
+            if (sql_partitions::name_of(table.name, *partitions.meta, i) == change.partition->text) number = i;
+        }
+        for (const auto &range : partitions.meta->ranges) {
+            if (range.name == change.partition->text) number = range.id;
+        }
+        if (!number) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Partition does not exist: " + change.partition->text);
+        if (change.copies.servers.empty()) rule.fixed.erase(*number);
+        else rule.fixed[*number] = change.copies.servers;
+    }
+    TableStorageKind kind = TableStorageKind::Row;
+    st = get_table_storage_kind_locked(tx, table.name, kind);
+    if (st.ok() && kind == TableStorageKind::Column) st = ColumnStore(*store_, *catalog_).place_blocks(tx, table);
+    if (st.ok()) st = lock_table_definition(*store_, tx, table.name);
+    return st.ok() ? store_->put(tx, key, cluster::encode_rule(rule)) : st;
+}
+
 Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql::AlterPartition &change) {
     framework::TableSchema table;
     auto st = catalog_->get_table(tx, change.table.text, &table);
@@ -1650,8 +1706,9 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
         });
     }
     if (!st.ok()) return st;
+    st = cluster::remove_partition(*store_, tx, table.table_id, found->id);
     pm.ranges.erase(found);
-    st = store_->put(tx, sql_meta::partition_key(table.name), sql_meta::encode_partition_meta(pm));
+    if (st.ok()) st = store_->put(tx, sql_meta::partition_key(table.name), sql_meta::encode_partition_meta(pm));
     if (!st.ok() || !change.detach) return st;
 
     // The new table has the same columns, rules and indexes, but nobody has rights on it yet.

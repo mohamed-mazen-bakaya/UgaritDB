@@ -192,7 +192,9 @@ int usage() {
         << "    (makes this database the first server of a cluster. The server must be stopped, and its data stay)\n"
         << "  cluster add --server <host:port> --cluster-key-file <path> --name <name> --address <host:port> [--no-vote]\n"
         << "    (another server, which begins with the empty database of init without a user. Without a vote it only gets the data)\n"
-        << "  cluster remove|promote --server <host:port> --cluster-key-file <path> --name <name>\n"
+        << "  cluster promote --server <host:port> --cluster-key-file <path> --name <name>\n"
+        << "  cluster remove --server <host:port> --cluster-key-file <path> --name <name> [--lose-rows]\n"
+        << "    (a server with rows of divided tables gives them to the others first. --lose-rows: it never comes back)\n"
         << "  cluster status|check --server <host:port> --cluster-key-file <path>\n"
         << "    (--server is the cluster address of any server that runs. check compares the data of all servers)\n"
         << "  cluster leave --data-dir <dir>   (a stopped server goes on alone with its data)\n"
@@ -275,8 +277,8 @@ bool write_dpapi_secret_file(const std::string &out_path, const std::string &sec
         }
     } bg{out_blob};
 
-    const std::filesystem::path dst(out_path);
-    const std::filesystem::path tmp(out_path + ".tmp");
+    const auto dst = fw::path_of(out_path);
+    const auto tmp = fw::path_of(out_path + ".tmp");
     const std::wstring wtmp = tmp.wstring();
     const std::wstring wdst = dst.wstring();
 
@@ -305,7 +307,7 @@ bool write_key_file(const std::string &path) {
     if (ugarit_crypto_random_bytes(key.data(), key.size()) != UGARIT_OK) return false;
     bool good = false;
 #ifdef _WIN32
-    const std::wstring name = std::filesystem::path(path).wstring();
+    const std::wstring name = fw::path_of(path).wstring();
     const HANDLE file = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
@@ -357,7 +359,7 @@ int main(int argc, char **argv) {
     bool as_admin = false;
     std::string out_file;
     std::string server_address, cluster_key_file, server_name, address, client_address;
-    bool no_vote = false;
+    bool no_vote = false, lose_rows = false;
     bool admin_pw_stdin = false;
     bool no_sweep = false;
     bool discard_previous = false;
@@ -398,6 +400,7 @@ int main(int argc, char **argv) {
         else if (arg == "--address") { if (!need_val(address)) return usage(); }
         else if (arg == "--client-address") { if (!need_val(client_address)) return usage(); }
         else if (arg == "--no-vote") { no_vote = true; }
+        else if (arg == "--lose-rows") { lose_rows = true; }
         else if (arg == "--segment") { if (!need_val(segment)) return usage(); }
         else if (arg == "--out") { if (!need_val(out_file)) return usage(); }
         else if (arg == "--admin-password-stdin") { admin_pw_stdin = true; }
@@ -547,7 +550,7 @@ int main(int argc, char **argv) {
             kek_id = "convert";
             std::error_code failed;
             // The key of a conversion that was stopped is used again.
-            if (!std::filesystem::exists(kek_file, failed) && !write_key_file(kek_file)) {
+            if (!std::filesystem::exists(fw::path_of(kek_file), failed) && !write_key_file(kek_file)) {
                 (void)db.close();
                 std::cerr << "ERROR: cannot create the key file " << kek_file << '\n';
                 return 1;
@@ -674,6 +677,7 @@ int main(int argc, char **argv) {
         std::vector<std::string> words{verb};
         if (named) words.push_back(server_name);
         if (verb == "add") words.insert(words.end(), {address, no_vote ? "no-vote" : "vote"});
+        if (verb == "remove" && lose_rows) words.push_back("lose-rows");
         std::string answer;
         std::vector<ugarit::dbms::ClusterServer> servers;
         const auto st = Database::ask_cluster(server_address, cluster_key_file, words, answer, verb == "status" ? &servers : nullptr);
@@ -684,6 +688,7 @@ int main(int argc, char **argv) {
                       << " client_address=" << (s.client_address.empty() ? "unknown" : s.client_address) << " state=" << s.state << '\n';
         }
         if (verb == "check") std::cout << answer;
+        if (verb == "remove" && answer != "OK") std::cout << answer << '\n';
         if (named) std::cout << "CLUSTER_" << (verb == "add" ? "ADD" : verb == "remove" ? "REMOVE" : "PROMOTE") << " OK\n";
         return 0;
     }

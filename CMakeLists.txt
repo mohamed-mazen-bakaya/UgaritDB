@@ -117,7 +117,11 @@ add_library(ugarit_dbms STATIC
     src/cpp/graphs.cpp
     src/cpp/network.cpp
     src/cpp/cluster.cpp
+    src/cpp/cluster_balance.cpp
     src/cpp/cluster_database.cpp
+    src/cpp/cluster_fragments.cpp
+    src/cpp/sql_codec.cpp
+    src/cpp/placement.cpp
     src/cpp/parquet.cpp
     src/cpp/change_streams.cpp
     src/cpp/models.cpp
@@ -183,6 +187,15 @@ set_target_properties(ugarit-admin ugarit-cli ugarit-server PROPERTIES
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF
 )
+if(WIN32)
+    # Arguments and paths are UTF-8, as inside the database, and not in the code page of the system.
+    enable_language(RC)
+    add_library(ugarit_utf8 OBJECT packaging/windows/utf8.rc)
+    foreach(program ugarit-admin ugarit-cli ugarit-server)
+        target_sources(${program} PRIVATE $<TARGET_OBJECTS:ugarit_utf8>)
+        set_property(TARGET ${program} APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/utf8.manifest)
+    endforeach()
+endif()
 target_link_libraries(ugarit-admin PRIVATE ugarit::dbms)
 target_link_libraries(ugarit-cli PRIVATE ugarit::client)
 target_link_libraries(ugarit-server PRIVATE ugarit::dbms)
@@ -320,11 +333,11 @@ if(UGARIT_BUILD_TESTS)
     target_link_libraries(old_format_dbtest PRIVATE ugarit::dbms)
     target_include_directories(old_format_dbtest PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
     target_compile_options(old_format_dbtest PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
-    foreach(_case IN ITEMS create load restore convert keys)
+    foreach(_case IN ITEMS create load restore letters convert keys)
         add_test(NAME dbtest_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dbtest.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:old_format_dbtest>)
-        set_tests_properties(dbtest_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT})
+        set_tests_properties(dbtest_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} ENVIRONMENT PYTHONUTF8=1)
     endforeach()
     foreach(_case IN ITEMS cancel pool)
         add_executable(${_case}_client tests/${_case}_client.cpp)
@@ -503,7 +516,7 @@ if(UGARIT_BUILD_TESTS)
         savepoints catalog_visibility verifier_users)
     set(audit_limits_cases text_size statement_time statement_memory unicode_text self_joins)
     set(audit_log_cases checkpoint_by_size checkpoint_by_time log_limit idle_proof)
-    set(audit_sql_cases distinct_order insert_calculations binary_values copy_to_client drop_cascade union_and_division search_path deep_cascades)
+    set(audit_sql_cases distinct_order insert_calculations binary_values copy_to_client drop_cascade union_and_division search_path result_kinds deep_cascades)
     set(audit_backup_cases online archive archive_away rights)
     set(audit_planner_cases estimates join_order many_joins statistics methods index_scans hidden logical)
     set(audit_locks_cases waiting deadlock for_update lock_table rights stops stress)
@@ -523,7 +536,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_continuous_cases same_rows same_columns worker numbers rules dbtest)
     set(audit_models_cases same_as_onnxruntime dbtest rules limits)
     set(audit_cluster_cases join rules lost_main promote majority check dbtest away away_copy stress_1 stress_2)
-    set(UGARIT_AUDIT_TESTS cluster models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_divided_cases dbtest new_server joins queries stopped rules space backup stress_1 stress_2)
+    set(UGARIT_AUDIT_TESTS cluster divided models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

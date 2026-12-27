@@ -16,7 +16,7 @@ standby when the connection is read only.
 
 ## Limits
 - Write `BEGIN TRANSACTION;` in a script. After `BEGIN` alone, DbGate takes the next statements for one block.
-- `DECIMAL`, `DATE` and `TIMESTAMP` values are shown as text.
+- The data grid shows `DECIMAL`, `DATE` and `TIMESTAMP` values as the server writes them. Results of queries name their types.
 - `BLOB` values are bytes in the data grid and in imports and exports.
 
 ## Build

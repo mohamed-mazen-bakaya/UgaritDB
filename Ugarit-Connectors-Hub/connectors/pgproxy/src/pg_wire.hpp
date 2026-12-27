@@ -48,7 +48,7 @@ struct PgOidInfo {
     std::int16_t size;
 };
 
-PgOidInfo map_ugarit_col_to_pg(std::uint8_t col_type) noexcept;
+PgOidInfo map_ugarit_col_to_pg(std::uint8_t col_type, std::uint8_t logical_type) noexcept;
 const char *map_ugarit_status_to_sqlstate(ugarit_status_t st) noexcept;
 
 bool send_pg_message(SocketHandle sock, char tag, const std::vector<std::uint8_t> &payload);

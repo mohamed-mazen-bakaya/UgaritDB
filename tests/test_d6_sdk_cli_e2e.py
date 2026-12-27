@@ -55,10 +55,11 @@ def generate_self_signed_tls(cert_dir: Path) -> tuple[Path, Path, Path, Path, Pa
     subprocess.run(
         [
             openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", str(ca_key), "-out", str(ca_cert),
-            "-days", "7", "-config", str(ca_cnf),
+            "-keyout", ca_key.name, "-out", ca_cert.name,
+            "-days", "7", "-config", ca_cnf.name,
         ],
         check=True,
+        cwd=cert_dir, # OpenSSL on Windows opens no names with other letters.
         capture_output=True,
         text=True,
     )
@@ -77,20 +78,22 @@ def generate_self_signed_tls(cert_dir: Path) -> tuple[Path, Path, Path, Path, Pa
     subprocess.run(
         [
             openssl, "req", "-new", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", str(key_path), "-out", str(srv_csr),
+            "-keyout", key_path.name, "-out", srv_csr.name,
             "-subj", "/CN=127.0.0.1",
         ],
         check=True,
+        cwd=cert_dir, # OpenSSL on Windows opens no names with other letters.
         capture_output=True,
         text=True,
     )
     subprocess.run(
         [
-            openssl, "x509", "-req", "-in", str(srv_csr),
-            "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial",
-            "-out", str(cert_path), "-days", "7", "-extfile", str(srv_ext),
+            openssl, "x509", "-req", "-in", srv_csr.name,
+            "-CA", ca_cert.name, "-CAkey", ca_key.name, "-CAcreateserial",
+            "-out", cert_path.name, "-days", "7", "-extfile", srv_ext.name,
         ],
         check=True,
+        cwd=cert_dir, # OpenSSL on Windows opens no names with other letters.
         capture_output=True,
         text=True,
     )
@@ -109,20 +112,22 @@ def generate_self_signed_tls(cert_dir: Path) -> tuple[Path, Path, Path, Path, Pa
     subprocess.run(
         [
             openssl, "req", "-new", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", str(client_key), "-out", str(cli_csr),
+            "-keyout", client_key.name, "-out", cli_csr.name,
             "-subj", "/CN=ugarit-client",
         ],
         check=True,
+        cwd=cert_dir, # OpenSSL on Windows opens no names with other letters.
         capture_output=True,
         text=True,
     )
     subprocess.run(
         [
-            openssl, "x509", "-req", "-in", str(cli_csr),
-            "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial",
-            "-out", str(client_cert), "-days", "7", "-extfile", str(cli_ext),
+            openssl, "x509", "-req", "-in", cli_csr.name,
+            "-CA", ca_cert.name, "-CAkey", ca_key.name, "-CAcreateserial",
+            "-out", client_cert.name, "-days", "7", "-extfile", cli_ext.name,
         ],
         check=True,
+        cwd=cert_dir, # OpenSSL on Windows opens no names with other letters.
         capture_output=True,
         text=True,
     )

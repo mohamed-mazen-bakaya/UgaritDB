@@ -86,7 +86,17 @@ void append_cstr(std::vector<std::uint8_t> &out, std::string_view s) {
     out.push_back(0);
 }
 
-PgOidInfo map_ugarit_col_to_pg(std::uint8_t col_type) noexcept {
+PgOidInfo map_ugarit_col_to_pg(std::uint8_t col_type, std::uint8_t logical_type) noexcept {
+    switch (logical_type) {
+    case UGARIT_LOGICAL_DECIMAL:
+        return {1700, -1};
+    case UGARIT_LOGICAL_DATE:
+        return {1082, 4};
+    case UGARIT_LOGICAL_TIMESTAMP:
+        return {1114, 8};
+    default:
+        break;
+    }
     switch (col_type) {
     case UGARIT_COL_INT64:
         return {20, 8};

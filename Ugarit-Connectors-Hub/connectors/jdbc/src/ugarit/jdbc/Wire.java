@@ -41,8 +41,17 @@ final class Wire {
     static final int BLOB = 4;
     static final int BOOL = 5;
 
+    /** Texts that the server names as numbers and dates */
+    static final int DECIMAL = 6;
+    static final int DATE = 7;
+    static final int TIMESTAMP = 8;
+
     /** Cells are Long, Double, Boolean, String, byte[] or null. */
-    record Result(long affected, String[] names, int[] types, Object[][] rows) {}
+    record Result(long affected, String[] names, int[] types, int[] scales, Object[][] rows) {
+        Result(long affected, String[] names, int[] types, Object[][] rows) {
+            this(affected, names, types, new int[types.length], rows);
+        }
+    }
 
     record Address(String host, int port) {}
 
@@ -352,11 +361,18 @@ final class Wire {
         if (columns < 0 || rows < 0 || columns > data.remaining() / 6 || (columns == 0 && rows != 0)) throw damaged();
         String[] names = new String[columns];
         int[] types = new int[columns];
+        int[] scales = new int[columns];
         for (int c = 0; c < columns; c++) {
             names[c] = text(data);
             types[c] = data.get();
-            data.get(); // Flags
             if (types[c] < INT64 || types[c] > BOOL) throw damaged();
+            int kind = (data.get() & 0xFF) >> 2;
+            if (kind >= 32) {
+                types[c] = DECIMAL;
+                scales[c] = kind - 32;
+            } else if (kind == 1 || kind == 2) {
+                types[c] = kind == 1 ? DATE : TIMESTAMP;
+            }
         }
         if (columns != 0 && rows > data.remaining() / columns) throw damaged();
         Object[][] cells = new Object[rows][columns];
@@ -373,7 +389,7 @@ final class Wire {
             }
         }
         if (data.hasRemaining()) throw damaged();
-        return new Result(affected, names, types, cells);
+        return new Result(affected, names, types, scales, cells);
     }
 
     private static byte[] bytes(ByteBuffer data) throws IOException {

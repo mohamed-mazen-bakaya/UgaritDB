@@ -5,7 +5,7 @@ Usage: with_server.py <ugarit-admin> <ugarit-server> <command> [arguments]
 The command reads UGARIT_TEST_HOST, _PORT, _CA, _USER, _PASSWORD and
 _OTHER_CA, a certificate that is not the one of the server. With
 UGARIT_TEST_CLIENT_CERT=1 the server wants a client certificate: _CERT, with the key
-_KEY.
+_KEY. With UGARIT_TEST_DATABASE=dbtest it has the sample database DBTEST.
 """
 import contextlib
 import os
@@ -40,7 +40,7 @@ def server(admin, server_program):
         owner_only(key)
         keystore = ["--keystore-mode", "dpapi" if os.name == "nt" else "file0600"]
         account = ["--data-dir", str(data), "--admin-user", "operator", "--admin-password-stdin", *keystore]
-        subprocess.run([admin, "init", *account], input=password + "\n", text=True, check=True, capture_output=True)
+        subprocess.run([admin, "create-dbtest" if os.environ.get("UGARIT_TEST_DATABASE") == "dbtest" else "init", *account], input=password + "\n", text=True, check=True, capture_output=True)
         wants_certificate = os.environ.get("UGARIT_TEST_CLIENT_CERT") == "1"
         client = ["--client-ca", str(root / "client.crt"), "--client-cert-mode", "required"] if wants_certificate else []
         with open(root / "server.log", "w+", encoding="utf-8") as log:

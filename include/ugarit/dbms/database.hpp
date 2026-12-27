@@ -47,9 +47,14 @@ struct SqlAccess;
 class MemoryBudget;
 namespace cluster {
 class Cluster;
+class Places;
+struct DividedTable;
 }
 namespace models {
 class Cache;
+}
+namespace sql_codec {
+struct Fragment;
 }
 class Scheduler;
 class SpillSpace;
@@ -532,6 +537,7 @@ private:
     framework::Status stage_create_partition(framework::MvccTransaction &tx, const sql::CreatePartition &part);
     framework::Status stage_alter_partition(framework::MvccTransaction &tx, const sql::AlterPartition &change);
     framework::Status stage_alter_retention(framework::MvccTransaction &tx, const sql::AlterRetention &change);
+    framework::Status stage_alter_copies(framework::MvccTransaction &tx, const sql::AlterCopies &change);
     // The rows of a table by row ID, and storing them in a table without rows
     framework::Status read_rows_locked(const framework::MvccTransaction &tx, const framework::TableSchema &table,
                                        std::map<std::string, std::vector<sql::Value>> &rows) const;
@@ -631,6 +637,14 @@ private:
     [[nodiscard]] framework::Status take_copy(const framework::PageStore::ChangeSource &rows, std::uint64_t index, std::uint64_t term,
                                               const std::function<bool()> &stopped);
     void become_main(const std::function<bool()> &stopped);
+    [[nodiscard]] framework::Status run_fragment(std::string_view body, const std::function<framework::Status(std::string &&part)> &send, const std::function<bool()> &stopped);
+    [[nodiscard]] framework::Status execute_fragment_locked(framework::MvccTransaction &tx, const sql_codec::Fragment &fragment,
+                                                            const std::function<framework::Status(std::string &&part)> &send);
+    // Tables with a rule about the servers for their partitions
+    [[nodiscard]] framework::Status divided_tables(const framework::MvccTransaction &tx, std::vector<cluster::DividedTable> &out) const;
+    // A database that is opened alone needs all rows. server: who it was in the cluster that it leaves
+    [[nodiscard]] framework::Status check_complete_locked(const std::string &server);
+    [[nodiscard]] framework::Status remove_range(const std::string &start, const std::string &end);
     [[nodiscard]] bool main_locked() const;
     [[nodiscard]] framework::Status standby_error_locked(const std::string &what) const;
     [[nodiscard]] DatabaseStats stats_locked() const;
@@ -654,6 +668,15 @@ private:
         const std::string &kek_id,
         const framework::BackupOptions &opts,
         framework::BackupManifest *out_manifest);
+    // The backup of a server with only some of the rows: it gets the others first, into a database beside its own.
+    [[nodiscard]] framework::Status back_up_divided(
+        const std::string &backup_dir,
+        framework::KeyProvider *kek_provider,
+        const std::string &kek_id,
+        const framework::BackupOptions &opts,
+        framework::BackupManifest *out_manifest);
+    std::mutex divided_backup_mu_; // One after the other
+    framework::KeyStoreProtection keystore_protection_ = framework::KeyStoreProtection::AUTO;
     void note_backup(const framework::Status &status);
     // Of the last backup since the database was opened
     std::atomic<ugarit_status_t> backup_status_{UGARIT_OK};
@@ -674,9 +697,11 @@ private:
     framework::FileSystem *fs_ = nullptr;
     std::unique_ptr<framework::LocalKeyStore> ks_;
     std::unique_ptr<framework::WalEngine> wal_;
+    std::unique_ptr<cluster::Places> places_; // Null without other servers
     std::unique_ptr<framework::MvccStore> store_;
     std::unique_ptr<framework::Catalog> catalog_;
     std::unique_ptr<cluster::Cluster> cluster_; // Null without other servers
+    std::string left_cluster_as_; // While the database is opened to leave its cluster
     // The last commit that changed a schema, by which the plans of all servers know that they are old
     std::atomic<std::uint64_t> schema_index_{0};
     ugarit_status_t reclamation_status_ = UGARIT_OK;

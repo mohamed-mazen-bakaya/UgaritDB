@@ -65,6 +65,11 @@ struct SqlAccess {
 
     static sql::QueryResult health(const Database &db) { return db.health_locked(); }
     static std::vector<ClusterServer> cluster_servers(const Database &db);
+    // Null without other servers
+    static cluster::Cluster *cluster(const Database &db) { return db.cluster_.get(); }
+    static const cluster::Places *places(const Database &db) { return db.places_.get(); }
+    // Of divided tables: table, partition, server, and whether its rows are complete there
+    static framework::Status cluster_partitions(Database &db, const framework::MvccTransaction &tx, std::vector<std::vector<sql::Value>> &out);
 };
 
 } // namespace ugarit::dbms

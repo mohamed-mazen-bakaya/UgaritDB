@@ -136,6 +136,8 @@ void copy_to_client(Fixture &f) {
         SAME("COPY " + t + " (id, s) TO STDOUT", "1,\"a,\"\"b\"\"\";2,;3,\"\"");
         SAME("COPY (SELECT id * 2 AS twice, d FROM " + t + " WHERE id < 3 ORDER BY id DESC) TO STDOUT WITH (FORMAT csv, HEADER)",
              "twice,d;4,1e+300;2,0.1");
+        for (const auto *with : {"HEADER true", "HEADER ON"}) SAME("COPY " + t + " (id) TO STDOUT WITH (FORMAT csv, " + with + ")", "id;1;2;3");
+        SAME("COPY " + t + " (id) TO STDOUT WITH (HEADER false)", "1;2;3");
         f.refused("COPY " + t + " (missing) TO STDOUT");
         f.refused("COPY " + t + " FROM STDOUT");
 
@@ -200,6 +202,26 @@ void union_and_division(Fixture &f) {
     SAME("SELECT i FROM n WHERE i / 2 = 7 / 2", "7");
     CHECK(f.ok("SELECT 7 / 2").columns[0].type == fw::ColumnType::INT64);
     f.refused("SELECT 1 / 0");
+}
+
+// A client learns which texts are numbers and dates.
+void result_kinds(Fixture &f) {
+    f.ok("CREATE TABLE things (id BIGINT PRIMARY KEY, price DECIMAL(12,3), day DATE, at TIMESTAMP, place GEOMETRY, doc XML, word TEXT)");
+    f.ok("INSERT INTO things VALUES (1, '2.500', '2026-01-31', '2026-01-31 10:11:12', 'POINT (1 2)', '<a/>', 'w')");
+    const auto kinds = [&](const std::string &sql) {
+        const auto result = f.ok(sql);
+        CHECK(result.kinds.size() == result.columns.size());
+        std::string out;
+        for (const auto &kind : result.kinds) out += "-D/TGX"[static_cast<std::size_t>(kind.type)] + (kind.scale != 0U ? std::to_string(kind.scale) : std::string());
+        return out;
+    };
+    CHECK(kinds("SELECT * FROM things") == "-D3/TGX-");
+    CHECK(kinds("SELECT SUM(price), MIN(price), MAX(day), MIN(at), MAX(word), COUNT(day), AVG(id) FROM things") == "D3D3/T---");
+    CHECK(kinds("SELECT price * 2, day AS d, concat(day, '') FROM things ORDER BY d LIMIT 1") == "D3/-");
+    CHECK(kinds("SELECT t.d FROM (SELECT day AS d FROM things) t UNION ALL SELECT day FROM things") == "/");
+    CHECK(kinds("SELECT day FROM things UNION ALL SELECT word FROM things") == "-");
+    CHECK(kinds("WITH w AS (SELECT price, at FROM things WHERE id = 7) SELECT * FROM w") == "D3T");
+    CHECK(kinds("SELECT price, id FROM things WHERE id = 1 FOR UPDATE") == "D3-");
 }
 
 void deep_cascades(Fixture &f) {
@@ -337,5 +359,6 @@ int main(int argc, char **argv) {
                                  {"drop_cascade", drop_cascade},
                                  {"union_and_division", union_and_division},
                                  {"search_path", search_path},
+                                 {"result_kinds", result_kinds},
                                  {"deep_cascades", deep_cascades}});
 }

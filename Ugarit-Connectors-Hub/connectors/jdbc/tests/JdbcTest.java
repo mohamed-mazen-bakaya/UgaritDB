@@ -111,6 +111,9 @@ public final class JdbcTest {
                 same(rows.getString(3), odd);
                 same(rows.getBoolean(4), true);
                 same(rows.getBigDecimal("m"), new BigDecimal("-12.30"));
+                same(rows.getObject(5), new BigDecimal("-12.30"));
+                same(rows.getObject(6), java.sql.Date.valueOf("2026-01-02"));
+                same(rows.getObject(7), Timestamp.valueOf("2026-01-02 03:04:05"));
                 same(rows.getObject(6, LocalDate.class), LocalDate.of(2026, 1, 2));
                 same(rows.getDate(6).toString(), "2026-01-02");
                 same(rows.getObject("ts", LocalDateTime.class), LocalDateTime.of(2026, 1, 2, 3, 4, 5));
@@ -130,6 +133,8 @@ public final class JdbcTest {
                 same(about.getColumnCount(), 7);
                 same(about.getColumnType(1) + " " + about.getColumnType(2) + " " + about.getColumnType(4),
                     Types.BIGINT + " " + Types.DOUBLE + " " + Types.BOOLEAN);
+                same(about.getColumnType(5) + " " + about.getScale(5) + " " + about.getColumnTypeName(6) + " " + about.getColumnClassName(7),
+                    Types.DECIMAL + " 2 DATE java.sql.Timestamp");
             }
         }
         fails(SQLException.class, () -> {
