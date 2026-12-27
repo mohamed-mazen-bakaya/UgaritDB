@@ -511,6 +511,11 @@ inline Status normalize_date(const sql::Value &val, sql::Value &out) {
 
 inline Status normalize_timestamp(const sql::Value &val, sql::Value &out) {
     const auto *s = std::get_if<std::string>(&val);
+    if (s && s->size() == 10U) { // The beginning of the day
+        auto status = normalize_date(val, out);
+        if (status.ok()) std::get<std::string>(out) += " 00:00:00";
+        return status;
+    }
     if (!s || s->size() < 19U || ((*s)[10] != ' ' && (*s)[10] != 'T')) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE,
                              "TIMESTAMP must be ISO-8601 YYYY-MM-DD HH:MM:SS[.ffffff]");
@@ -662,6 +667,7 @@ struct PartitionMeta {
     std::vector<RangePartitionDef> ranges;
     bool split = false; // Each partition has its own storage; not in tables of version 1.0.0
     std::uint32_t next_id = 1;
+    std::string retention{}; // An interval, after which partitions are removed
 };
 
 inline constexpr std::string_view col_grants_root = "__sys/gov/colgrants/";
@@ -832,7 +838,7 @@ inline Status decode_audit_entry(const Bytes &b, StoredAuditEntry &out) {
 }
 
 inline Bytes encode_partition_meta(const PartitionMeta &pm) {
-    Bytes b{'U', 'G', 'P', 'T', pm.split ? std::uint8_t{2} : std::uint8_t{1}};
+    Bytes b{'U', 'G', 'P', 'T', !pm.split ? std::uint8_t{1} : pm.retention.empty() ? std::uint8_t{2} : std::uint8_t{3}};
     b.push_back(static_cast<std::uint8_t>(pm.kind));
     write_str(b, pm.column);
     write_u32(b, pm.hash_buckets);
@@ -844,16 +850,17 @@ inline Bytes encode_partition_meta(const PartitionMeta &pm) {
         if (pm.split) write_u32(b, r.id);
     }
     if (pm.split) write_u32(b, pm.next_id);
+    if (b[4] == 3U) write_str(b, pm.retention);
     return b;
 }
 
 inline Status decode_partition_meta(const Bytes &b, PartitionMeta &pm) {
-    if (b.size() < 14U || b[0] != 'U' || b[1] != 'G' || b[2] != 'P' || b[3] != 'T' || b[4] == 0U || b[4] > 2U) {
+    if (b.size() < 14U || b[0] != 'U' || b[1] != 'G' || b[2] != 'P' || b[3] != 'T' || b[4] == 0U || b[4] > 3U) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid partition metadata");
     }
     std::size_t pos = 5U;
     pm = {};
-    pm.split = b[4] == 2U;
+    pm.split = b[4] >= 2U;
     pm.kind = static_cast<sql::PartitionKind>(b[pos++]);
     std::uint32_t cnt = 0;
     if (!read_str(b, pos, pm.column) || !read_u32(b, pos, pm.hash_buckets) || !read_u32(b, pos, cnt) || cnt > b.size() ||
@@ -870,7 +877,7 @@ inline Status decode_partition_meta(const Bytes &b, PartitionMeta &pm) {
         pm.ranges[i].from_val = *fv;
         pm.ranges[i].to_val = *tv;
     }
-    if ((pm.split && !read_u32(b, pos, pm.next_id)) || pos != b.size()) {
+    if ((pm.split && !read_u32(b, pos, pm.next_id)) || (b[4] == 3U && !read_str(b, pos, pm.retention)) || pos != b.size()) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid end of UGPT");
     }
     return Status::Ok();

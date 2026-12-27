@@ -92,6 +92,9 @@ struct DatabaseConfig {
     std::optional<bool> automatic_vacuum;
     std::chrono::milliseconds vacuum_interval{std::chrono::minutes{1}};
     std::uint64_t vacuum_free_bytes = 64ULL * 1024ULL * 1024ULL;
+    // Removes partitions that are older than the RETENTION of their table. On or off like automatic_reclamation.
+    std::optional<bool> automatic_retention;
+    std::chrono::milliseconds retention_interval{std::chrono::minutes{1}};
     // Statements that write fail while the log is larger. 0 = the smaller of 32 GiB
     // and a quarter of the disk. Used unless wal_config sets a limit of its own.
     std::uint64_t max_log_bytes = 0U;
@@ -155,6 +158,8 @@ struct DatabaseStats {
     ugarit_status_t vacuum_status = UGARIT_OK; // Of the last automatic one
     std::uint64_t automatic_merges = 0;        // Of the changes of one table
     std::uint64_t automatic_shrinks = 0;
+    ugarit_status_t retention_status = UGARIT_OK; // Of the last search for old partitions
+    std::uint64_t removed_partitions = 0;
     bool archives_log = false;
     ugarit_status_t archive_status = UGARIT_OK; // Of the last copy to the archive
     std::uint64_t archived_lsn = 0;             // All log up to here is in the archive
@@ -462,6 +467,7 @@ private:
     framework::Status stage_drop_audit_policy(framework::MvccTransaction &tx, const sql::DropAuditPolicy &pol);
     framework::Status stage_create_partition(framework::MvccTransaction &tx, const sql::CreatePartition &part);
     framework::Status stage_alter_partition(framework::MvccTransaction &tx, const sql::AlterPartition &change);
+    framework::Status stage_alter_retention(framework::MvccTransaction &tx, const sql::AlterRetention &change);
     // The rows of a table by row ID, and storing them in a table without rows
     framework::Status read_rows_locked(const framework::MvccTransaction &tx, const framework::TableSchema &table,
                                        std::map<std::string, std::vector<sql::Value>> &rows) const;
@@ -548,6 +554,7 @@ private:
 
     struct Maintenance;
     void run_maintenance(std::stop_token stop);
+    void remove_old_partitions(std::stop_token stop);
     void maintain_log(Maintenance &state, std::stop_token stop);
     void vacuum_by_itself(Maintenance &state, std::stop_token stop);
     [[nodiscard]] framework::Status merge_column_table_locked(std::string_view table_name);
@@ -588,6 +595,10 @@ private:
     std::atomic<ugarit_status_t> checkpoint_status_{UGARIT_OK};
     std::atomic<std::uint64_t> automatic_checkpoints_{0};
     bool vacuums_ = false;
+    bool retains_ = false; // Removes old partitions
+    std::chrono::milliseconds retention_interval_{};
+    std::atomic<ugarit_status_t> retention_status_{UGARIT_OK};
+    std::atomic<std::uint64_t> removed_partitions_{0};
     std::chrono::milliseconds vacuum_interval_{};
     std::uint64_t vacuum_free_bytes_ = 0;
     std::atomic<ugarit_status_t> vacuum_status_{UGARIT_OK};

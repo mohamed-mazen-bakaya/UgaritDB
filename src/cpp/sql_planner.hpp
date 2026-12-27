@@ -145,6 +145,7 @@ struct Source {
     std::shared_ptr<const sql_meta::StoredTableStats> stats;
     bool hides_rows = false;           // Row policies apply
     std::vector<std::size_t> masked;   // Columns whose values the user does not see
+    bool lateral = false;              // A function that runs for each row of the sources before it
 };
 
 struct Scan {
@@ -165,7 +166,8 @@ enum class JoinMethod {
     Merge,     // Both in the order of the key
     IndexLoop, // Only the new rows with a key of the rows so far are read
     NestedLoop,
-    Cross
+    Cross,
+    Lateral // The new source has rows of its own for each row so far
 };
 
 struct Step {

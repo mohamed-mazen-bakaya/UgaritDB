@@ -1,5 +1,6 @@
 #include "ugarit/dbms/sql_binder.hpp"
 #include "geometry.hpp"
+#include "time_series.hpp"
 #include "recursion_guard.hpp"
 #include "sql_table_meta.hpp"
 
@@ -259,8 +260,9 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
         cols = {{"table_name", ColumnType::TEXT, false, false},
                 {"partition_name", ColumnType::TEXT, false, false},
                 {"strategy", ColumnType::TEXT, false, false},
-                {"partition_key", ColumnType::TEXT, false, false},
-                {"bound_detail", ColumnType::TEXT, false, false}};
+                {"partition_column", ColumnType::TEXT, false, false},
+                {"bound_detail", ColumnType::TEXT, false, false},
+                {"retention", ColumnType::TEXT, true, false}};
         return true;
     }
     if (t == "information_schema.column_storage") {
@@ -384,6 +386,11 @@ Status resolve_source_column(const std::vector<BoundSource> &local_sources,
               UGARIT_ERR_NOT_FOUND);
 }
 
+Status bind_expr_node(const Expr &expr, const std::vector<BoundSource> &local_sources, const std::vector<BoundSource> *outer_sources,
+                      const std::vector<framework::ColumnDef> *output_aliases, const framework::MvccStore &store, const framework::Catalog &catalog,
+                      const framework::MvccTransaction &tx, const std::unordered_map<std::string, std::vector<framework::ColumnDef>> &ctes,
+                      BoundQuery &bound, ColumnType &out_type);
+
 Status bind_source_spec(const Name &table_name,
                         const std::optional<Name> &alias,
                         const std::shared_ptr<Select> &subq,
@@ -392,7 +399,22 @@ Status bind_source_spec(const Name &table_name,
                         const framework::MvccTransaction &tx,
                         const std::vector<BoundSource> *outer_sources,
                         const std::unordered_map<std::string, std::vector<framework::ColumnDef>> &ctes,
+                        const std::vector<BoundSource> &before,
                         BoundSource &out_source) {
+    if (subq && subq->function) {
+        // Its arguments see the tables before it.
+        BoundQuery arguments;
+        for (const auto &item : subq->items) {
+            ColumnType type = ColumnType::TEXT;
+            const auto st = bind_expr_node(*item.expr, before, outer_sources, nullptr, store, catalog, tx, ctes, arguments, type);
+            if (!st.ok()) return st;
+        }
+        if (arguments.has_aggregates || arguments.has_windows) return at(table_name.offset, "A function in FROM takes no aggregates");
+        out_source.kind = BoundSource::Kind::DerivedSubquery;
+        out_source.name = out_source.alias = table_name.text;
+        out_source.columns = subq->function->columns;
+        return Status::Ok();
+    }
     if (subq) {
         BoundQuery sub_bound;
         auto st = bind_query(*subq, store, catalog, tx, sub_bound, outer_sources, &ctes);
@@ -655,10 +677,12 @@ Status bind_expr_node(const Expr &expr,
                 return at(expr.offset, "Unknown function " + expr.func_name, UGARIT_ERR_NOT_FOUND);
             }
         }
+        ColumnType first = ColumnType::TEXT;
         for (const auto &a : expr.args) {
             ColumnType aty = ColumnType::TEXT;
             auto st = bind_expr_node(*a, local_sources, outer_sources, output_aliases, store, catalog, tx, ctes, bound, aty);
             if (!st.ok()) return st;
+            if (a == expr.args.front()) first = aty;
         }
         if (expr.window) {
             for (const auto &pb : expr.window->partition_by) {
@@ -674,13 +698,17 @@ Status bind_expr_node(const Expr &expr,
         }
         if (const auto *spatial = geometry::find_function(fn)) {
             out_type = spatial->type;
+        } else if (times::is_function(fn)) {
+            out_type = times::type_of(fn, first);
+        } else if (fn == "first_value" || fn == "last_value") {
+            out_type = first;
         } else if (fn == "count" || fn == "row_number" || fn == "rank" || fn == "dense_rank" ||
             fn == "length" || fn == "char_length" || fn == "ascii" || fn == "strpos" ||
             fn == "instr" || fn == "epoch_seconds" || fn == "unix_timestamp" ||
             fn == "octet_length" || fn == "nextval" || fn == "currval" || fn == "json_array_length") {
             out_type = ColumnType::INT64;
         } else if (fn == "avg" || fn == "sqrt" || fn == "pow" || fn == "power" || fn == "exp" ||
-                   fn == "ln" || fn == "log" || fn == "log10" || fn == "pi" || fn == "text_rank") {
+                   fn == "ln" || fn == "log" || fn == "log10" || fn == "pi" || fn == "text_rank" || fn == "interpolate") {
             out_type = ColumnType::DOUBLE;
         } else if (fn == "unhex") {
             out_type = ColumnType::BLOB;
@@ -719,7 +747,7 @@ bool is_builtin_scalar_function(std::string_view fn) {
         "upper", "version"
     };
     const auto name = lower_fn(fn);
-    return kScalarFns.contains(name) || geometry::find_function(name) != nullptr;
+    return kScalarFns.contains(name) || geometry::find_function(name) != nullptr || times::is_function(name);
 }
 
 bool is_aggregate_function(std::string_view fn) {
@@ -731,7 +759,7 @@ bool is_aggregate_function(std::string_view fn) {
 
 bool is_window_function(std::string_view fn) {
     static const std::unordered_set<std::string_view> kWinFns{
-        "row_number", "rank", "dense_rank", "lag", "lead", "count", "sum", "min", "max", "avg"
+        "row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value", "interpolate", "count", "sum", "min", "max", "avg"
     };
     return kWinFns.contains(lower_fn(fn));
 }
@@ -793,7 +821,7 @@ Status bind_query(const Select &select,
     if (select.has_from) {
         BoundSource base;
         auto st = bind_source_spec(select.table, select.table_alias, select.from_subquery,
-                                   store, catalog, tx, outer_sources, local_ctes, base);
+                                   store, catalog, tx, outer_sources, local_ctes, local_sources, base);
         if (!st.ok()) return st;
         local_sources.push_back(base);
         result.from = std::move(base);
@@ -801,7 +829,7 @@ Status bind_query(const Select &select,
         auto bind_join_clause = [&](const JoinClause &jc) -> Status {
             BoundSource jsrc;
             auto jst = bind_source_spec(jc.table, jc.alias, jc.derived_subquery,
-                                        store, catalog, tx, outer_sources, local_ctes, jsrc);
+                                        store, catalog, tx, outer_sources, local_ctes, local_sources, jsrc);
             if (!jst.ok()) return jst;
             local_sources.push_back(jsrc);
             result.joins.push_back({jc.kind, std::move(jsrc)});
@@ -899,12 +927,6 @@ Status bind_query(const Select &select,
         ColumnType gt = ColumnType::TEXT;
         auto st = bind_expr_node(*gb, local_sources, outer_sources, &result.output_columns, store, catalog, tx, local_ctes, result, gt);
         if (!st.ok()) return st;
-    }
-    for (const auto &gb : select.group_by) {
-        BoundColumnRef ref;
-        auto st = resolve_source_column(local_sources, outer_sources, gb.qualifier, gb.column, ref);
-        if (!st.ok()) return st;
-        result.resolved_columns.push_back(std::move(ref));
     }
     if (select.having_expr) {
         ColumnType ht = ColumnType::BOOL;

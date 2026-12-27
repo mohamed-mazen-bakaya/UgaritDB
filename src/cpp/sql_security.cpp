@@ -548,8 +548,15 @@ public:
         const auto add = [&](const sql::Name &table, const std::optional<sql::Name> &alias,
                              const sql::Select *derived) -> Status {
             if (derived) {
+                // The arguments of a function can read the tables before it.
+                if (derived->function) scopes_.push_back(scope);
+                const auto status = select(*derived, ctes);
+                if (derived->function) {
+                    scope = std::move(scopes_.back());
+                    scopes_.pop_back();
+                }
                 scope.push_back({{}, alias ? alias->text : std::string{}});
-                return select(*derived, ctes);
+                return status;
             }
             scope.push_back({table.text, alias ? alias->text : table.text});
             return ctes.contains(table.text) ? Status::Ok() : source(scope.back());
@@ -972,6 +979,7 @@ AuditEvent describe(const sql::Statement &statement) {
                            std::is_same_v<S, sql::AlterTableDropColumn>) return on("ALTER_TABLE", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreatePartition>) return on("CREATE_PARTITION", s.parent_table.text);
         else if constexpr (std::is_same_v<S, sql::AlterPartition>) return on(s.detach ? "DETACH_PARTITION" : "DROP_PARTITION", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::AlterRetention>) return on("SET_RETENTION", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CopyTable>) return on(s.from_file ? "COPY_FROM" : "COPY_TO", s.table.text);
         else if constexpr (std::is_same_v<S, sql::BackupDatabase>) return on("BACKUP_DATABASE", s.path);
         else if constexpr (std::is_same_v<S, sql::ChangeKey>) return on("CHANGE_KEY", std::string());
@@ -1378,8 +1386,8 @@ Status Database::append_audit_events_locked(MvccTransaction &tx, std::string_vie
     std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_utc);
     for (const auto &event : events) {
         if (event.target == "information_schema.audit_log") continue;
-        // A backup reads every table.
-        const bool always = event.action.ends_with("_AUDIT_POLICY") || event.action == "BACKUP_DATABASE";
+        // A backup reads every table, and nobody asked for a removal at this time.
+        const bool always = event.action.ends_with("_AUDIT_POLICY") || event.action == "BACKUP_DATABASE" || event.action == "REMOVE_OLD_PARTITION";
         if (!always && !watched.contains("") && !watched.contains(event.target)) continue;
         std::uint64_t seq = 0;
         {

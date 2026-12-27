@@ -830,6 +830,12 @@ private:
                     parse_column_modifiers(def, ext, fk, table.text);
                     return AlterTableAddColumn{std::move(table), std::move(def), std::move(ext), std::move(fk)};
                 }
+                if (accept("set")) {
+                    expect("retention");
+                    if (accept("null")) return AlterRetention{std::move(table), {}};
+                    if (current_.kind != Kind::String || current_.text.empty()) expected("an interval such as '30 days', or NULL");
+                    return AlterRetention{std::move(table), take().text};
+                }
                 if (accept("detach")) {
                     expect("partition");
                     return AlterPartition{std::move(table), object_name(), true};
@@ -843,7 +849,7 @@ private:
                 expect("to");
                 if (accept("row")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Row};
                 if (accept("column")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Column};
-                expected("ROW, COLUMN, ADD, DROP, or DETACH");
+                expected("ROW, COLUMN, ADD, DROP, DETACH, or SET RETENTION");
             }
             if (accept("database")) {
                 expect("change");
@@ -1722,6 +1728,13 @@ private:
                 do {
                     node->args.push_back(parse_expr());
                 } while (accept(Kind::Comma));
+                const bool picks = c.text == "first_value" || c.text == "last_value";
+                if (picks && accept("ignore")) {
+                    expect("nulls");
+                    node->ignore_nulls = true;
+                } else if (picks && accept("respect")) {
+                    expect("nulls");
+                }
                 expect(Kind::Right, "')'");
                 goto parsed_func_args;
             } else {
@@ -1746,6 +1759,7 @@ private:
                     expect("by");
                     parse_order_by_list(ws.order_by);
                 }
+                ws.frame = window_frame();
                 expect(Kind::Right, "')'");
                 node->kind = Expr::Kind::WindowCall;
                 node->window = std::move(ws);
@@ -1759,6 +1773,111 @@ private:
         node->qualifier = std::move(q);
         node->column = std::move(c);
         return measured(std::move(node));
+    }
+
+    // ROWS or RANGE BETWEEN ... AND ..., or only the start
+    std::optional<WindowFrame> window_frame() {
+        WindowFrame frame;
+        frame.rows = accept("rows");
+        if (!frame.rows && !accept("range")) return std::nullopt;
+        const auto offset = current_.offset;
+        const auto bound = [&](FrameBound::Kind unbounded) {
+            FrameBound out;
+            if (accept("current")) {
+                expect("row");
+                return out;
+            }
+            if (accept("unbounded")) {
+                expect(unbounded == FrameBound::Kind::UnboundedPreceding ? "preceding" : "following");
+                out.kind = unbounded;
+                return out;
+            }
+            const auto at = current_.offset;
+            (void)accept("interval");
+            out.distance = literal().value;
+            const auto *steps = std::get_if<std::int64_t>(&out.distance);
+            if (frame.rows && (!steps || *steps < 0)) throw ParseError{at, "The distance of ROWS is a number of 0 or more"};
+            if (!accept("preceding")) {
+                expect("following");
+                out.kind = FrameBound::Kind::Following;
+            } else {
+                out.kind = FrameBound::Kind::Preceding;
+            }
+            return out;
+        };
+        const bool between = accept("between");
+        frame.start = bound(FrameBound::Kind::UnboundedPreceding);
+        if (between) {
+            expect("and");
+            frame.end = bound(FrameBound::Kind::UnboundedFollowing);
+        }
+        if (frame.end.kind < frame.start.kind) throw ParseError{offset, "The frame of a window ends before it starts"};
+        return frame;
+    }
+
+    static bool depends_on_columns(const Expr *expr) {
+        if (expr == nullptr) return false;
+        if (expr->kind == Expr::Kind::ColumnRef || expr->subquery) return true;
+        const auto any = [](const auto &list) { return std::any_of(list.begin(), list.end(), [](const auto &one) { return depends_on_columns(one.get()); }); };
+        return depends_on_columns(expr->lhs.get()) || depends_on_columns(expr->rhs.get()) || depends_on_columns(expr->third.get()) || any(expr->args) ||
+               std::any_of(expr->when_clauses.begin(), expr->when_clauses.end(), [](const auto &branch) {
+                   return depends_on_columns(branch.when_expr.get()) || depends_on_columns(branch.then_expr.get());
+               });
+    }
+
+    // What a FROM or JOIN reads
+    void from_source(Name &table, std::optional<Name> &alias, std::shared_ptr<Select> &derived) {
+        if (accept(Kind::Left)) {
+            derived = parse_subquery_body();
+            expect(Kind::Right, "')'");
+            alias = optional_alias(true);
+            table = alias ? *alias : Name{"__subquery", current_.offset};
+            return;
+        }
+        table = object_name();
+        if (current_.kind != Kind::Left) {
+            alias = source_alias(table);
+            return;
+        }
+        const auto function_name = table;
+        if (bare_names_) bare_names_->erase(table.offset); // No table to look for
+        TableFunction function;
+        derived = std::make_shared<Select>();
+        derived->has_from = false;
+        const auto argument = [&](std::shared_ptr<Expr> expr) {
+            function.lateral = function.lateral || depends_on_columns(expr.get());
+            derived->items.emplace_back().expr = std::move(expr);
+        };
+        expect(Kind::Left, "'('");
+        if (table.text == "generate_series") {
+            do {
+                argument(parse_expr());
+            } while (accept(Kind::Comma));
+            const auto count = derived->items.size();
+            if (count != 2U && count != 3U) throw ParseError{table.offset, "GENERATE_SERIES takes a start, an end and optionally a step"};
+            function.of_times = std::any_of(derived->items.begin(), derived->items.end(), [](const auto &item) {
+                return item.expr->kind == Expr::Kind::Literal && std::holds_alternative<std::string>(item.expr->literal.value);
+            });
+            function.columns = {{table.text, function.of_times ? ColumnType::TEXT : ColumnType::INT64, false, false}};
+        } else {
+            throw ParseError{table.offset, "Not a function for FROM: " + table.text};
+        }
+        expect(Kind::Right, "')'");
+        alias = optional_alias(true);
+        if (!alias) alias = function_name;
+        if (alias && accept(Kind::Left)) {
+            std::size_t number = 0;
+            do {
+                const auto column = declared_name();
+                if (number == function.columns.size()) throw ParseError{column.offset, "More names than columns"};
+                function.columns[number++].name = column.text;
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        } else if (function.kind == TableFunction::Kind::Series) {
+            function.columns.front().name = alias->text;
+        }
+        table = *alias;
+        derived->function = std::make_shared<const TableFunction>(std::move(function));
     }
 
     void parse_order_by_list(std::vector<OrderByItem> &out) {
@@ -1941,27 +2060,22 @@ private:
         }
         if (accept("from")) {
             result.has_from = true;
-            if (accept(Kind::Left)) {
-                result.from_subquery = parse_subquery_body();
-                expect(Kind::Right, "')'");
-                result.table_alias = optional_alias(true);
-                if (result.table_alias) result.table = *result.table_alias;
-                else result.table = Name{"__subquery", current_.offset};
-            } else {
-                result.table = object_name();
-                result.table_alias = source_alias(result.table);
-            }
+            from_source(result.table, result.table_alias, result.from_subquery);
 
             constexpr std::size_t kMaxJoinedTables = 73U;
-            while (current_.kind == Kind::Word &&
-                   (current_.text == "inner" || current_.text == "left" || current_.text == "right" ||
-                    current_.text == "full" || current_.text == "cross" || current_.text == "join")) {
+            while (current_.kind == Kind::Comma ||
+                   (current_.kind == Kind::Word &&
+                    (current_.text == "inner" || current_.text == "left" || current_.text == "right" ||
+                    current_.text == "full" || current_.text == "cross" || current_.text == "join"))) {
                 if (result.joins.size() >= kMaxJoinedTables - 1U) {
                     throw ParseError{current_.offset,
                                      "Query exceeds maximum of " + std::to_string(kMaxJoinedTables) + " joined tables"};
                 }
                 JoinClause jc;
-                if (accept("inner")) {
+                const bool comma = accept(Kind::Comma);
+                if (comma) {
+                    jc.kind = JoinKind::Cross;
+                } else if (accept("inner")) {
                     jc.kind = JoinKind::Inner;
                 } else if (accept("left")) {
                     jc.kind = JoinKind::Left;
@@ -1975,15 +2089,12 @@ private:
                 } else if (accept("cross")) {
                     jc.kind = JoinKind::Cross;
                 }
-                expect("join");
-                if (accept(Kind::Left)) {
-                    jc.derived_subquery = parse_subquery_body();
-                    expect(Kind::Right, "')'");
-                    jc.alias = optional_alias(true);
-                    jc.table = jc.alias ? *jc.alias : Name{"__subquery", current_.offset};
-                } else {
-                    jc.table = object_name();
-                    jc.alias = source_alias(jc.table);
+                if (!comma) expect("join");
+                const auto offset = current_.offset;
+                from_source(jc.table, jc.alias, jc.derived_subquery);
+                if (jc.derived_subquery && jc.derived_subquery->function && jc.derived_subquery->function->lateral &&
+                    (jc.kind == JoinKind::Right || jc.kind == JoinKind::Full)) {
+                    throw ParseError{offset, "A function with values of other tables cannot be on the side of RIGHT or FULL JOIN that keeps all rows"};
                 }
                 if (jc.kind != JoinKind::Cross) {
                     expect("on");
@@ -2013,6 +2124,14 @@ private:
                 expect("by");
                 do {
                     auto gex = parse_expr();
+                    const auto *number = gex->kind == Expr::Kind::Literal ? std::get_if<std::int64_t>(&gex->literal.value) : nullptr;
+                    if (number != nullptr) { // The number of an output column
+                        const auto offset = gex->offset;
+                        if (*number < 1 || static_cast<std::uint64_t>(*number) > result.items.size() || !result.items[static_cast<std::size_t>(*number) - 1U].expr) {
+                            throw ParseError{offset, "GROUP BY has no such output column"};
+                        }
+                        gex = result.items[static_cast<std::size_t>(*number) - 1U].expr;
+                    }
                     if (gex->kind == Expr::Kind::ColumnRef) {
                         SelectItem gi;
                         gi.qualifier = gex->qualifier;

@@ -19,6 +19,7 @@
 #include "sql_table_meta.hpp"
 #include "statement_context.hpp"
 #include "text_functions.hpp"
+#include "time_series.hpp"
 #include "text_search.hpp"
 
 #include <algorithm>
@@ -387,11 +388,12 @@ ColumnType infer_expr_type(const Expr *e, const std::vector<CombinedCol> &cols) 
             e->func_name == "count") {
             return ColumnType::INT64;
         }
-        if (e->func_name == "avg") return ColumnType::DOUBLE;
+        if (e->func_name == "avg" || e->func_name == "interpolate") return ColumnType::DOUBLE;
         if (!e->args.empty()) return infer_expr_type(e->args[0].get(), cols);
         return ColumnType::INT64;
     case Expr::Kind::FuncCall:
         if (const auto *spatial = geometry::find_function(e->func_name)) return spatial->type;
+        if (times::is_function(e->func_name)) return times::type_of(e->func_name, e->args.empty() ? ColumnType::TEXT : infer_expr_type(e->args[0].get(), cols));
         if (e->func_name == "unhex") return ColumnType::BLOB;
         if (e->func_name == "text_match") return ColumnType::BOOL;
         if (e->func_name == "count" || e->func_name == "length" || e->func_name == "octet_length" || e->func_name == "char_length" ||
@@ -754,6 +756,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
         return st;
     }
     if (geometry::find_function(fn) != nullptr) return geometry::call(fn, args, out);
+    if (times::is_function(fn)) return times::call(fn, args, out);
     if (fn == "text_match" || fn == "text_rank") {
         if (args.size() < 2U || args.size() > 3U) return error(UGARIT_ERR_INVALID_ARG, fn + " requires a text, what to look for, and optionally a language");
         if (is_null_val(args[0]) || is_null_val(args[1]) || (args.size() == 3U && is_null_val(args[2]))) { out = std::monostate{}; return Status::Ok(); }
@@ -963,7 +966,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
         out = std::string(buf.data());
         return Status::Ok();
     }
-    if (fn == "unix_timestamp" || fn == "epoch_seconds") {
+    if (fn == "unix_timestamp") {
         out = static_cast<std::int64_t>(std::time(nullptr));
         return Status::Ok();
     }
@@ -1095,7 +1098,8 @@ sql::ColumnExtDef result_ext(const Expr &expr, const std::vector<CombinedCol> &c
     sql::ColumnExtDef ext;
     std::uint8_t scale = 0;
     const bool keeps = (expr.kind == Expr::Kind::FuncCall || expr.kind == Expr::Kind::WindowCall) && expr.args.size() == 1U &&
-                       (expr.func_name == "sum" || expr.func_name == "min" || expr.func_name == "max");
+                       (expr.func_name == "sum" || expr.func_name == "min" || expr.func_name == "max" ||
+                        expr.func_name == "first_value" || expr.func_name == "last_value");
     if (decimal_result(keeps ? *expr.args.front() : expr, cols, scale)) {
         ext.logical_type = sql::LogicalType::Decimal;
         ext.precision = 18U;
@@ -1680,14 +1684,44 @@ struct StoredTable {
     RowSecurity security;
 };
 
+// The rows of a function in FROM. scope has the tables that its arguments can use.
+Status function_rows(QueryContext &qctx, const Select &call, const EvalScope &scope, std::size_t depth, const RowVisitor &visit) {
+    std::vector<Value> args(call.items.size());
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto status = eval_expr(qctx, scope, *call.items[i].expr, depth, args[i]);
+        if (!status.ok()) return status;
+    }
+    const auto each = [&](Row &&row, bool &done) {
+        const auto status = statement_limits.check();
+        return status.ok() ? visit(std::move(row), done) : status;
+    };
+    switch (call.function->kind) {
+    case sql::TableFunction::Kind::Series: return times::series(args, call.function->of_times, each);
+    }
+    return Status::Ok();
+}
+
 Status open_table_source(QueryContext &qctx,
                          const sql::Name &tname,
                          const std::optional<sql::Name> &alias_opt,
                          const std::shared_ptr<Select> &derived,
                          const EvalScope *outer,
                          std::size_t depth,
+                         bool after_others,
                          TableSource &src,
                          StoredTable &stored) {
+    if (derived && derived->function) {
+        src.table_name = src.alias = src.schema.name = tname.text;
+        src.schema.columns = derived->function->columns;
+        src.is_derived = true;
+        src.estimated_rows = 100.0;
+        if (after_others && derived->function->lateral) return Status::Ok();
+        src.data = std::make_shared<RowSet>();
+        const std::vector<CombinedCol> no_columns;
+        const Row no_row;
+        const EvalScope scope{&no_columns, &no_row, outer, nullptr, nullptr};
+        return plan_only() ? Status::Ok() : function_rows(qctx, *derived, scope, depth + 1U, [&](Row &&row, bool &) { return src.data->add(std::move(row)); });
+    }
     if (derived) {
         ResultRows sub_res;
         const auto st = select_rows(qctx, *derived, outer, depth + 1U, std::nullopt, sub_res);
@@ -2001,6 +2035,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             {"strategy", ColumnType::TEXT, false, false},
             {"partition_column", ColumnType::TEXT, false, false},
             {"bound_detail", ColumnType::TEXT, false, false},
+            {"retention", ColumnType::TEXT, true, false},
         };
         std::vector<MvccRow> rows;
         auto st = qctx.store.scan_prefix(qctx.tx, "__sys/gov/partitions/", &rows);
@@ -2014,10 +2049,11 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             if (pm.kind == sql::PartitionKind::Hash) {
                 for (std::uint32_t b = 0; b < pm.hash_buckets; ++b) {
                     src.rows.push_back({tbl, tbl + "_h" + std::to_string(b), strat, pm.column,
-                                        "MODULUS " + std::to_string(pm.hash_buckets) + " REMAINDER " + std::to_string(b)});
+                                        "MODULUS " + std::to_string(pm.hash_buckets) + " REMAINDER " + std::to_string(b), std::monostate{}});
                 }
             } else if (pm.ranges.empty()) {
-                src.rows.push_back({tbl, std::string("(default)"), strat, pm.column, std::string("UNBOUNDED")});
+                src.rows.push_back({tbl, std::string("(default)"), strat, pm.column, std::string("UNBOUNDED"),
+                                    pm.retention.empty() ? Value{std::monostate{}} : Value{pm.retention}});
             } else {
                 for (const auto &rp : pm.ranges) {
                     const auto bound = [](const Value &value, const char *open) {
@@ -2025,6 +2061,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
                     };
                     src.rows.push_back({tbl, rp.name, strat, pm.column,
                                         "FROM " + bound(rp.from_val.value, "MINVALUE") + " TO " + bound(rp.to_val.value, "MAXVALUE")});
+                    src.rows.back().push_back(pm.retention.empty() ? Value{std::monostate{}} : Value{pm.retention});
                 }
             }
         }
@@ -2652,13 +2689,15 @@ private:
         std::optional<KeyIndex> index;
         MemoryHold held;
     };
-    enum class Way { Probe, Merge, CollectLeft, ByIndex, Parts, Blocks };
+    enum class Way { Probe, Merge, CollectLeft, ByIndex, Parts, Blocks, Lateral };
     struct Join {
         const sql_planner::Step *step = nullptr;
         std::vector<CombinedCol> cols; // Of the rows so far and the new ones
         std::size_t left_width = 0, left_key = 0, right_key = 0;
         std::vector<const Expr *> conditions;
         bool keyed = false, only_bigint = true, as_double = false;
+        std::vector<CombinedCol> left_cols; // For Lateral
+        const Select *call = nullptr;
         Way way = Way::Probe;
         Side right;
         std::size_t right_count = 0; // When rows without a partner are part of the result
@@ -2709,6 +2748,7 @@ private:
     Status match(Lane &lane, std::size_t number, const Side &right, std::vector<bool> &right_matched, Row &a, bool &matched, bool &done);
     Status probe(Lane &lane, std::size_t number, const Side &right, std::vector<bool> &right_matched, Row &&a, bool &done);
     Status unmatched(Lane &lane, std::size_t number, const Side &right, const std::vector<bool> &right_matched, bool &done);
+    Status lateral(Lane &lane, std::size_t number, Row &&a, bool &done);
     Status probe_left(Lane &lane, std::size_t number, const Side &left, const Row &b, bool &done);
     Status look_up_batch(Lane &lane, std::size_t number, bool &done);
     Status join_sets(Lane &lane, std::size_t number, RowSet &left, RowSet &right, std::size_t level, bool &done);
@@ -2764,9 +2804,9 @@ Status FromRows::open(const sql_planner::LogicalPlan &logical) {
     };
     for (std::size_t s = 0; s < count; ++s) {
         auto &table = tables_[s];
-        auto status = s == 0U ? open_table_source(qctx_, select_.table, select_.table_alias, select_.from_subquery, outer_, depth_, table, stored_[s])
+        auto status = s == 0U ? open_table_source(qctx_, select_.table, select_.table_alias, select_.from_subquery, outer_, depth_, false, table, stored_[s])
                               : open_table_source(qctx_, select_.joins[s - 1U].table, select_.joins[s - 1U].alias,
-                                                  select_.joins[s - 1U].derived_subquery, outer_, depth_, table, stored_[s]);
+                                                  select_.joins[s - 1U].derived_subquery, outer_, depth_, true, table, stored_[s]);
         if (!status.ok()) return status;
         auto &source = sources_[s];
         source.alias = table.alias;
@@ -2774,6 +2814,7 @@ Status FromRows::open(const sql_planner::LogicalPlan &logical) {
         source.first_column = cols.size();
         source.columns = table.schema.columns.size();
         source.rows = table.row_count();
+        source.lateral = table.is_derived && !table.data;
         if (stored_[s].used) {
             source.stored = sql_planner::TableAccess{&table.schema, &stored_[s].meta, table.kind};
             source.hides_rows = stored_[s].security.filters();
@@ -3278,7 +3319,7 @@ Status FromRows::prepare() {
     for (std::size_t s = 0; s < sources_.size(); ++s) {
         for (std::size_t c = 0; c < sources_[s].columns; ++c) {
             auto &kind = kinds[sources_[s].first_column + c];
-            if (!stored_[s].used) {
+            if (!stored_[s].used && !sources_[s].lateral) {
                 if (tables_[s].data) kind = tables_[s].data->kinds(c);
                 continue;
             }
@@ -3289,6 +3330,7 @@ Status FromRows::prepare() {
             case ColumnType::TEXT:
             case ColumnType::BLOB: kind = bit(std::string{}); break;
             }
+            if (sources_[s].lateral) kind |= bit(std::monostate{});
             for (const auto &[column, value] : stored_[s].security.masks) {
                 if (column == c) kind |= bit(value);
             }
@@ -3329,8 +3371,16 @@ Status FromRows::prepare() {
             if (!join.keyed) join.conditions.push_back(step.key_condition.get());
         }
         for (const auto &condition : step.conditions) join.conditions.push_back(condition.get());
+        if (step.method == JoinMethod::Lateral) {
+            join.left_cols = now;
+            join.call = select_.joins[step.source - 1U].derived_subquery.get();
+        }
         append(step.source);
         join.cols = now;
+        if (step.method == JoinMethod::Lateral) {
+            join.way = Way::Lateral;
+            continue;
+        }
         if (join.keyed && step.method == JoinMethod::HashLeft) {
             join.way = Way::CollectLeft;
             in_order_ = false; // Whether the left rows fit is known too late.
@@ -3545,6 +3595,7 @@ Status FromRows::push(Lane &lane, std::size_t number, Row &&row, bool &done) {
     }
     case Way::CollectLeft:
     case Way::Blocks: return join.left.add(std::move(row));
+    case Way::Lateral: return lateral(lane, number, std::move(row), done);
     }
     return Status::Ok();
 }
@@ -3668,6 +3719,7 @@ Status FromRows::complete(Lane &lane, std::size_t number, bool &done) {
         }
         return status;
     case Way::Blocks: return join_blocks(lane, number, join.left, join.right_rows, done);
+    case Way::Lateral: return status;
     case Way::CollectLeft: break;
     }
     // It did not fit in memory.
@@ -3740,6 +3792,33 @@ Status FromRows::probe(Lane &lane, std::size_t number, const Side &right, std::v
     const auto status = match(lane, number, right, right_matched, a, matched, done);
     if (!status.ok() || matched || done || !joins_[number].keeps_left()) return status;
     a.resize(joins_[number].cols.size());
+    return add(lane, number, std::move(a), done);
+}
+
+// Runs a function for one row, and adds the rows that it gives.
+Status FromRows::lateral(Lane &lane, std::size_t number, Row &&a, bool &done) {
+    const auto &join = joins_[number];
+    const auto source = join.step->source;
+    const auto names = names_of(source);
+    const EvalScope scope{&join.left_cols, &a, outer_, nullptr, nullptr};
+    bool matched = false;
+    std::uint64_t read = 0, kept = 0;
+    const auto status = function_rows(qctx_, *join.call, scope, depth_ + 1U, [&](Row &&b, bool &stop) -> Status {
+        ++read;
+        bool good = false;
+        auto checked = check(source, names, b, good);
+        if (!checked.ok() || !good) return checked;
+        ++kept;
+        checked = pair(lane, number, a, b, matched, done);
+        stop = done;
+        return checked;
+    });
+    if (plan.traced) {
+        statement_context.trace->rows_read[source] += read;
+        statement_context.trace->rows_kept[source] += kept;
+    }
+    if (!status.ok() || matched || done || !join.keeps_left()) return status;
+    a.resize(join.cols.size());
     return add(lane, number, std::move(a), done);
 }
 
@@ -4672,6 +4751,21 @@ Status execute_select_single(QueryContext &qctx,
     if (!status.ok()) return status;
     const auto &combined_cols = from.cols;
 
+    // GROUP BY can name an output column. A column of the tables with that name comes first.
+    auto group_keys = select.group_by_exprs;
+    for (auto &key : group_keys) {
+        std::size_t column = 0;
+        if (key->kind != Expr::Kind::ColumnRef || key->qualifier || resolve_combined_column(combined_cols, key->qualifier, key->column, column).code != UGARIT_ERR_NOT_FOUND) continue;
+        const auto named = std::find_if(select.items.begin(), select.items.end(), [&](const auto &item) { return item.expr && item.alias && item.alias->text == key->column.text; });
+        if (named != select.items.end()) key = named->expr;
+    }
+    for (const auto &key : group_keys) {
+        std::vector<const Expr *> calls;
+        collect_aggregates(key.get(), calls);
+        collect_windows(key.get(), calls);
+        if (!calls.empty()) return error(UGARIT_ERR_INVALID_ARG, "GROUP BY takes no aggregate functions and no windows");
+    }
+
     // The condition of WHERE. One comparison with a value needs no evaluation.
     std::size_t wcol = 0;
     bool simple = select.has_from && select.where;
@@ -4999,7 +5093,7 @@ Status execute_select_single(QueryContext &qctx,
         };
         std::vector<std::unique_ptr<Aggregation>> groups;
         for (std::size_t lane = 0; lane < lanes; ++lane) {
-            groups.push_back(std::make_unique<Aggregation>(local_ctx, select.group_by_exprs, agg_exprs, combined_cols, outer, depth, in_order, output));
+            groups.push_back(std::make_unique<Aggregation>(local_ctx, group_keys, agg_exprs, combined_cols, outer, depth, in_order, output));
         }
         auto &all = *groups.front();
         if (from.plan.traced) all.count_groups();
@@ -5093,11 +5187,7 @@ Status execute_select_single(QueryContext &qctx,
                         std::vector<std::size_t> perm(p_indices.size());
                         for (std::size_t i = 0; i < perm.size(); ++i) perm[i] = i;
                         std::stable_sort(perm.begin(), perm.end(), [&](std::size_t a, std::size_t b) {
-                            for (std::size_t k = 0; k < ws.order_by.size(); ++k) {
-                                const int cmp = compare_values_order(order_keys[a][k], order_keys[b][k]);
-                                if (cmp != 0) return ws.order_by[k].desc ? (cmp > 0) : (cmp < 0);
-                            }
-                            return false;
+                            return compare_keys(order_keys[a], order_keys[b], 0U, ws.order_by) < 0;
                         });
                         std::vector<std::size_t> sorted_idx;
                         std::vector<std::vector<Value>> sorted_keys;
@@ -5162,6 +5252,52 @@ Status execute_select_single(QueryContext &qctx,
                             if (!status.ok()) return status;
                             win_maps[p_indices[i]][we] = std::move(value);
                         }
+                    } else if (we->func_name == "first_value" || we->func_name == "last_value" || we->func_name == "interpolate" || ws.frame) {
+                        AggregateFunc afn = AggregateFunc::None;
+                        const bool aggregates = is_agg_name(we->func_name, afn);
+                        const bool all_rows = afn == AggregateFunc::Count && we->star_arg;
+                        if (!all_rows && we->args.size() != 1U) return error(UGARIT_ERR_INVALID_ARG, we->func_name + " in a window takes 1 argument");
+                        std::vector<Value> values(p_indices.size(), std::monostate{}), results;
+                        for (std::size_t i = 0; i < values.size() && !all_rows; ++i) {
+                            EvalScope sc{&combined_cols, &filtered_rows[p_indices[i]], outer, nullptr, nullptr};
+                            status = eval_expr(local_ctx, sc, *we->args[0], depth, values[i]);
+                            if (!status.ok()) return status;
+                        }
+                        const auto scale_of = [&](const Expr &expr) {
+                            std::uint8_t scale = 0;
+                            return decimal_result(expr, combined_cols, scale) ? std::optional{scale} : std::nullopt;
+                        };
+                        if (we->func_name == "interpolate") {
+                            if (ws.order_by.size() != 1U || ws.frame) return error(UGARIT_ERR_INVALID_ARG, "INTERPOLATE needs one key in ORDER BY, and no frame");
+                            status = times::interpolate(values, order_keys, results);
+                        } else {
+                            times::Frames frames;
+                            status = times::frames_of(ws, order_keys, ws.order_by.empty() ? std::nullopt : scale_of(*ws.order_by.front().expr), frames);
+                            if (!status.ok()) return status;
+                            if (aggregates) {
+                                auto compared = Status::Ok();
+                                const auto compare = [&](const Value &a, const Value &b) { return compare_values(a, b, compared); };
+                                status = times::aggregate(afn, all_rows, values, we->args.empty() ? std::nullopt : scale_of(*we->args[0]), frames, compare, results);
+                                if (status.ok()) status = compared;
+                            } else {
+                                // The nearest row with a value, from each row on and back to it
+                                const bool first = we->func_name == "first_value";
+                                std::vector<std::size_t> nearest(values.size());
+                                for (std::size_t n = 0; n < values.size(); ++n) {
+                                    const std::size_t i = first ? values.size() - 1U - n : n;
+                                    const bool skip = we->ignore_nulls && is_null_val(values[i]);
+                                    nearest[i] = !skip ? i : n == 0U ? values.size() : nearest[first ? i + 1U : i - 1U];
+                                }
+                                results.assign(values.size(), std::monostate{});
+                                for (std::size_t i = 0; i < values.size(); ++i) {
+                                    if (frames[i].first >= frames[i].second) continue;
+                                    const auto at = nearest[first ? frames[i].first : frames[i].second - 1U];
+                                    if (at >= frames[i].first && at < frames[i].second) results[i] = values[at];
+                                }
+                            }
+                        }
+                        if (!status.ok()) return status;
+                        for (std::size_t i = 0; i < results.size(); ++i) win_maps[p_indices[i]][we] = std::move(results[i]);
                     } else {
                         AggregateFunc afn = AggregateFunc::None;
                         if (!is_agg_name(we->func_name, afn)) {

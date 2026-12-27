@@ -255,7 +255,7 @@ public:
             for (std::size_t c = 0; c < sources_[s].columns; ++c) source_of_[sources_[s].first_column + c] = s;
         }
         group_ = 1;
-        while (group_ < sources_.size() &&
+        while (group_ < sources_.size() && !sources_[group_].lateral &&
                (logical_.joins[group_ - 1U].kind == JoinKind::Inner || logical_.joins[group_ - 1U].kind == JoinKind::Cross)) ++group_;
         for (std::size_t j = group_; j < sources_.size(); ++j) {
             const auto kind = logical_.joins[j - 1U].kind;
@@ -841,6 +841,7 @@ private:
             const bool usable = (source_of_[condition->key->first] == j) != (source_of_[condition->key->second] == j);
             if (usable && (!key || condition->selectivity < key->selectivity)) key = condition;
         }
+        if (sources_[j].lateral) key = nullptr;
         matches = std::max(l > 0.0 && r > 0.0 ? 1.0 : 0.0, matches);
         switch (kind) {
         case JoinKind::Left: step.rows = std::max(l, matches); break;
@@ -856,6 +857,7 @@ private:
         if (!key) {
             step.method = conditions.empty() ? JoinMethod::Cross : JoinMethod::NestedLoop;
             step.cost = scan.cost + l * r * (conditions.empty() ? cross_pair_cost : pair_cost) + pairs;
+            if (sources_[j].lateral) step.method = JoinMethod::Lateral;
         } else {
             step.key_condition = key->expr;
             const std::size_t ours = source_of_[key->key->first] == j ? key->key->second : key->key->first;
@@ -1300,8 +1302,8 @@ std::vector<std::pair<std::string, std::string>> describe(const LogicalPlan &pla
     if (!plan.filters.empty()) over("FILTER", join_text(plan.filters));
     const auto source = [&](const sql::Name &table, const std::optional<sql::Name> &alias, const std::shared_ptr<sql::Select> &query) {
         const std::string name = alias && alias->text != table.text ? table.text + " AS " + alias->text : table.text;
-        add(query ? "SUBQUERY" : "SCAN", name);
-        if (query) nested(*query);
+        add(query ? (query->function ? "FUNCTION" : "SUBQUERY") : "SCAN", name);
+        if (query && !query->function) nested(*query);
     };
     static constexpr const char *kinds[] = {"JOIN_INNER", "JOIN_LEFT", "JOIN_RIGHT", "JOIN_FULL", "JOIN_CROSS"};
     for (std::size_t j = plan.joins.size(); j-- > 0U;) over(kinds[static_cast<std::size_t>(plan.joins[j].kind)], join_text(plan.joins[j].conditions));
@@ -1586,6 +1588,7 @@ const char *name_of(JoinMethod method) {
     case JoinMethod::IndexLoop: return "INDEX_LOOP";
     case JoinMethod::NestedLoop: return "NESTED_LOOP";
     case JoinMethod::Cross: return "CARTESIAN";
+    case JoinMethod::Lateral: return "FOR EACH ROW";
     }
     return "?";
 }

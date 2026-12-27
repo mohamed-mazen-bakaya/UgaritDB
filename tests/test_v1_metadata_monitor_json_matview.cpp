@@ -107,10 +107,10 @@ void test_monitoring_vacuum_and_governor(Database &db, const SqlSession &admin) 
 
     exec_ok(db, admin, "VACUUM");
     auto health = exec_ok(db, admin, "SHOW HEALTH");
-    CHECK(health.rows.size() == 7U);
+    CHECK(health.rows.size() == 8U);
 
     auto h2 = exec_ok(db, admin, "SELECT component, status FROM information_schema.health");
-    CHECK(h2.rows.size() == 7U);
+    CHECK(h2.rows.size() == 8U);
 
     auto sq = exec_ok(db, admin, "SELECT sql_text FROM information_schema.slow_queries");
     CHECK(!sq.rows.empty()); // slow_query_threshold_ms = 0 logs all queries

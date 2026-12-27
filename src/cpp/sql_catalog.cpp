@@ -5,6 +5,7 @@
 #include "sql_partitions.hpp"
 #include "sql_statistics.hpp"
 #include "sql_table_meta.hpp"
+#include "time_series.hpp"
 #include "sql_storage_helpers.hpp"
 #include "storage_reclamation.hpp"
 
@@ -552,6 +553,7 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::DropAuditPolicy>(statement) &&
         !std::holds_alternative<sql::CreatePartition>(statement) &&
         !std::holds_alternative<sql::AlterPartition>(statement) &&
+        !std::holds_alternative<sql::AlterRetention>(statement) &&
         !std::holds_alternative<sql::AnalyzeTable>(statement) &&
         !std::holds_alternative<sql::CreateSchema>(statement) &&
         !std::holds_alternative<sql::DropSchema>(statement) &&
@@ -610,6 +612,8 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_create_partition(tx, *cpart);
     } else if (const auto *apart = std::get_if<sql::AlterPartition>(&statement)) {
         status = stage_alter_partition(tx, *apart);
+    } else if (const auto *retention = std::get_if<sql::AlterRetention>(&statement)) {
+        status = stage_alter_retention(tx, *retention);
     } else if (const auto *an = std::get_if<sql::AnalyzeTable>(&statement)) {
         status = stage_analyze_table(tx, *an);
     } else if (const auto *csch = std::get_if<sql::CreateSchema>(&statement)) {
@@ -1282,6 +1286,35 @@ Status Database::stage_create_partition(framework::MvccTransaction &tx, const sq
     if (st.ok()) st = lock_table_definition(*store_, tx, table.name);
     if (!st.ok() || !moves) return st;
     return rebuild_table_locked(tx, table, table.columns, std::move(meta), std::move(rows), true);
+}
+
+Status Database::stage_alter_retention(framework::MvccTransaction &tx, const sql::AlterRetention &change) {
+    framework::TableSchema table;
+    auto st = catalog_->get_table(tx, change.table.text, &table);
+    if (!st.ok()) return st;
+    sql_partitions::Partitioning partitions;
+    st = sql_partitions::load(*store_, tx, table, partitions);
+    if (!st.ok()) return st;
+    const auto refuse = [](std::string message) { return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, std::move(message)); };
+    if (!partitions.meta) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Table is not partitioned: " + table.name);
+    sql_meta::TableExtendedMeta meta;
+    st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    if (!st.ok()) return st;
+    auto &pm = *partitions.meta;
+    const auto type = partitions.column < meta.columns.size() ? meta.columns[partitions.column].logical_type : sql::LogicalType::Native;
+    if (pm.kind != sql::PartitionKind::Range || (type != sql::LogicalType::Date && type != sql::LogicalType::Timestamp)) {
+        return refuse("RETENTION needs PARTITION BY RANGE with a column of type DATE or TIMESTAMP");
+    }
+    if (!pm.split) return refuse("The partitions of " + table.name + " have no storage of their own yet. Run VACUUM " + table.name + " first");
+    if (!change.interval.empty()) {
+        times::Interval interval;
+        st = times::parse_interval(change.interval, interval);
+        if (!st.ok()) return st;
+        if (interval.months < 0 || interval.micros < 0 || (interval.months == 0 && interval.micros == 0)) return refuse("RETENTION must be longer than 0");
+    }
+    pm.retention = change.interval;
+    st = lock_table_definition(*store_, tx, table.name);
+    return st.ok() ? store_->put(tx, sql_meta::partition_key(table.name), sql_meta::encode_partition_meta(pm)) : st;
 }
 
 Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql::AlterPartition &change) {

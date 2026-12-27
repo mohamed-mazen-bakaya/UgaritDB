@@ -100,6 +100,12 @@ struct AlterPartition {
     bool detach = false;
 };
 
+// Partitions whose times are all older are removed by themselves.
+struct AlterRetention {
+    Name table;
+    std::string interval; // Empty: they stay
+};
+
 struct DropTable {
     Name table;
     bool cascade = false;
@@ -307,9 +313,22 @@ struct OrderByItem {
     std::optional<bool> nulls_first;
 };
 
+struct FrameBound {
+    enum class Kind { UnboundedPreceding, Preceding, CurrentRow, Following, UnboundedFollowing };
+    Kind kind = Kind::CurrentRow;
+    Value distance{}; // Of PRECEDING and FOLLOWING: a number, or an interval as text
+};
+
+struct WindowFrame {
+    bool rows = false; // Else RANGE, where the distance is one of the key
+    FrameBound start{FrameBound::Kind::UnboundedPreceding};
+    FrameBound end{};
+};
+
 struct WindowSpec {
     std::vector<std::shared_ptr<Expr>> partition_by;
     std::vector<OrderByItem> order_by;
+    std::optional<WindowFrame> frame{};
 };
 
 struct CaseWhen {
@@ -354,6 +373,7 @@ struct Expr {
     std::vector<CaseWhen> when_clauses;
     framework::ColumnType cast_type = framework::ColumnType::INT64;
     std::optional<WindowSpec> window;
+    bool ignore_nulls = false; // FIRST_VALUE and LAST_VALUE
     std::uint32_t height = 1; // Levels in this tree, including subqueries
 };
 
@@ -407,6 +427,15 @@ struct RowLocks {
     std::optional<std::int64_t> wait_ms = std::nullopt; // NOWAIT is 0. Without a value the session decides.
 };
 
+// A function in FROM. It is a query without FROM of its own, whose items are the arguments.
+struct TableFunction {
+    enum class Kind { Series };
+    Kind kind = Kind::Series;
+    std::vector<framework::ColumnDef> columns; // Of its rows
+    bool of_times = false;                     // Series: times, else numbers
+    bool lateral = false; // An argument can depend on the tables before it. Then it runs for each of their rows.
+};
+
 struct Select {
     Name table;
     bool all_columns = false;
@@ -430,6 +459,7 @@ struct Select {
     std::vector<OrderByItem> order_by{};
     std::vector<SetOp> unions{};
     std::optional<RowLocks> locks = std::nullopt;
+    std::shared_ptr<const TableFunction> function{};
 };
 
 struct Insert {
@@ -595,7 +625,7 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                Explain, AlterTableAddColumn, AlterTableDropColumn, CreateView, DropView,
                                CreateTrigger, DropTrigger, CopyTable, ShowTables,
                                TxControl, CreatePolicy, DropPolicy, CreateMaskingPolicy, DropMaskingPolicy,
-                               LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition, AlterPartition,
+                               LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition, AlterPartition, AlterRetention,
                                PrepareStmt, ExecuteStmt, DeallocateStmt, AnalyzeTable, VacuumStmt, ShowHealth,
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,

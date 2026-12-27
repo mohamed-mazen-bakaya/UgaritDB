@@ -2,6 +2,9 @@
 #include "row_set.hpp"
 #include "scheduler.hpp"
 #include "sql_indexes.hpp"
+#include "sql_table_meta.hpp"
+#include "statement_context.hpp"
+#include "time_series.hpp"
 #include "ugarit/dbms/column_store.hpp"
 
 #include "ugarit/framework/crypto_openssl.h"
@@ -345,6 +348,10 @@ framework::Status Database::open(
     vacuum_interval_ = cfg.vacuum_interval;
     vacuum_free_bytes_ = cfg.vacuum_free_bytes;
     vacuum_status_ = UGARIT_OK;
+    retains_ = cfg.automatic_retention.value_or(cfg.filesystem == nullptr);
+    retention_interval_ = cfg.retention_interval;
+    retention_status_ = UGARIT_OK;
+    removed_partitions_ = 0;
     automatic_merges_ = automatic_shrinks_ = 0;
     checkpoint_log_bytes_ = cfg.checkpoint_log_bytes;
     checkpoint_interval_ = cfg.checkpoint_interval;
@@ -365,7 +372,7 @@ framework::Status Database::open(
         log_sizes_.clear();
     }
     (void)measure_log();
-    if (reclaims_ || checkpoints_ || vacuums_ || !archive_dir_.empty()) {
+    if (reclaims_ || checkpoints_ || vacuums_ || retains_ || !archive_dir_.empty()) {
         try {
             maintenance_worker_ = std::jthread([this](std::stop_token stop) { run_maintenance(stop); });
         } catch (const std::system_error &) {
@@ -402,6 +409,7 @@ struct Database::Maintenance {
     std::size_t left_bytes = 0; // The least memory for versions since the last checkpoint, while
     std::uint64_t left_ts = 0;  // transactions from before its end are active
     Clock::time_point next_vacuum = Clock::now();
+    Clock::time_point next_retention = Clock::now();
     std::uint64_t vacuumed_lsn = 0;
 };
 
@@ -438,7 +446,61 @@ void Database::run_maintenance(std::stop_token stop) {
         }
         maintain_log(state, stop);
         if (vacuums_ && Maintenance::Clock::now() >= state.next_vacuum) vacuum_by_itself(state, stop);
+        if (retains_ && Maintenance::Clock::now() >= state.next_retention) {
+            remove_old_partitions(stop);
+            state.next_retention = Maintenance::Clock::now() + retention_interval_;
+        }
     }
+}
+
+void Database::remove_old_partitions(std::stop_token stop) {
+    if (wal_->is_poisoned()) return;
+    std::vector<sql::AlterPartition> old;
+    auto status = framework::Status::Ok();
+    {
+        const std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        framework::MvccTransaction tx;
+        std::vector<framework::MvccRow> tables;
+        const std::string root = sql_meta::partition_key("");
+        status = store_->begin(&tx);
+        if (status.ok()) status = store_->scan_prefix(tx, root, &tables);
+        const auto now = times::now();
+        for (const auto &table : tables) {
+            sql_meta::PartitionMeta partitions;
+            status = sql_meta::decode_partition_meta(table.value, partitions);
+            if (!status.ok()) break;
+            times::Interval interval;
+            if (partitions.retention.empty() || !times::parse_interval(partitions.retention, interval).ok()) continue;
+            const auto limit = times::add(now.micros, -interval);
+            for (const auto &range : partitions.ranges) {
+                const auto *end = std::get_if<std::string>(&range.to_val.value);
+                const auto until = end ? times::parse_moment(*end) : std::nullopt;
+                if (limit && until && until->micros <= *limit) old.push_back({{table.key.substr(root.size())}, {range.name}, false});
+            }
+        }
+        if (tx.is_active()) store_->abort(tx);
+    }
+    for (const auto &partition : old) {
+        // Close can hold lifecycle_mu_ while it waits for this worker, so that lock is only tried.
+        const std::unique_lock gate(gate_, std::try_to_lock);
+        std::unique_lock lock(lifecycle_mu_, std::defer_lock);
+        const auto until = Maintenance::Clock::now() + std::chrono::seconds(1);
+        while (gate.owns_lock() && !stop.stop_requested() && !lock.try_lock() && Maintenance::Clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!lock.owns_lock() || stop.stop_requested()) return;
+        framework::MvccTransaction tx;
+        auto removed = store_->begin(&tx);
+        if (removed.ok()) removed = execute_ddl_locked(tx, partition);
+        if (removed.ok()) removed = append_audit_events_locked(tx, "retention", {AuditEvent{"REMOVE_OLD_PARTITION", partition.table.text}}, "ALLOW");
+        if (removed.ok()) removed = store_->commit(tx);
+        if (tx.is_active()) store_->abort(tx);
+        if (removed.ok()) ++removed_partitions_;
+        // Another change of the table came first, and the next search finds what is left.
+        else if (removed.code != UGARIT_ERR_WRITE_BUSY && removed.code != UGARIT_ERR_STALE_SNAPSHOT && removed.code != UGARIT_ERR_NOT_FOUND) status = removed;
+    }
+    retention_status_ = status.code;
 }
 
 void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
@@ -1139,6 +1201,7 @@ sql::QueryResult Database::health_locked() const {
         "automatic=" + std::to_string(state.automatic_checkpoints));
     add("vacuum", state.vacuum_status == UGARIT_OK ? "OK" : "FAILED",
         "merges=" + std::to_string(state.automatic_merges) + " shrinks=" + std::to_string(state.automatic_shrinks));
+    add("retention", state.retention_status == UGARIT_OK ? "OK" : "FAILED", "removed_partitions=" + std::to_string(state.removed_partitions));
     add("memory", "OK", "statement_bytes=" + std::to_string(state.statement_memory) + " statement_limit=" +
                             std::to_string(memory_budget_ ? memory_budget_->total() : 0U) + " temp_bytes=" + std::to_string(state.temp_bytes) +
                             " temp_limit=" + std::to_string(spill_ ? spill_->max_bytes() : 0U) +
@@ -1186,6 +1249,8 @@ DatabaseStats Database::stats_locked() const {
     out.vacuum_status = vacuum_status_;
     out.automatic_merges = automatic_merges_;
     out.automatic_shrinks = automatic_shrinks_;
+    out.retention_status = retention_status_;
+    out.removed_partitions = removed_partitions_;
     out.archives_log = !archive_dir_.empty();
     out.archive_status = archive_status_;
     out.archived_lsn = archived_lsn_;

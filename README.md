@@ -233,6 +233,24 @@ A column of type `GEOMETRY` keeps points, lines and areas as text: `POINT(1 2)`,
 A spatial index serves `ST_INTERSECTS`, `ST_CONTAINS`, `ST_WITHIN`, `ST_COVERS`, `ST_DWITHIN` and
 `ST_DISTANCE(a, b) < number` when one side is the column and the other a constant geometry.
 
+Rows that come one after the other in time are grouped and compared with:
+
+| Function | Result |
+|---|---|
+| `TIME_BUCKET('15 minutes', time[, origin])` | The beginning of the bucket that a time falls into. Weeks begin on Monday. With numbers it is `TIME_BUCKET(10, n)` |
+| `DATE_ADD(time, '-1 month')`, `EPOCH_SECONDS(time)` | A time moved by an interval, and its seconds since 1970 |
+| `generate_series(start, end[, step])` in `FROM` | One row for each step, for times or numbers, so that gaps show up with `LEFT JOIN`. It can use columns of the tables before it |
+| `FIRST_VALUE`, `LAST_VALUE(x IGNORE NULLS) OVER (...)` | The last known value in a gap |
+| `INTERPOLATE(x) OVER (ORDER BY time)` | Values on the line between the known ones |
+
+Windows take a frame: `ROWS 9 PRECEDING` or `RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND CURRENT ROW`. An interval is
+a text such as `'1 day 12 hours'`, with units from microseconds to years. For example, by hour with a moving average:
+
+```sql
+SELECT time_bucket('1 hour', at) AS hour, avg(used) FROM load GROUP BY hour ORDER BY hour;
+SELECT at, avg(used) OVER (ORDER BY at RANGE INTERVAL '10 minutes' PRECEDING) FROM load;
+```
+
 `CHECK TABLE t` and `CHECK INDEX i ON t` compare the indexes with the rows and show missing and extra entries.
 `REINDEX TABLE t` and `REINDEX INDEX i ON t` build them again while other sessions read and write. All bitmap
 indexes of a table are built together, and `VACUUM t` does it too. Both statements need an administrator.
@@ -246,6 +264,10 @@ match, which `EXPLAIN` shows as `PARTITION_PRUNE`. `ALTER TABLE table ADD PARTIT
 `ALTER TABLE table DROP PARTITION name` frees its space without touching the others, and
 `ALTER TABLE table DETACH PARTITION name` makes it a table of its own. Partitions from before this
 storage are divided by the next `VACUUM`.
+
+`ALTER TABLE table SET RETENTION '30 days'` removes ranges of a `DATE` or `TIMESTAMP` column by themselves, once all their
+times are older than that. **Their rows are deleted.** `SET RETENTION NULL` ends it. Each removal is in the audit log, and
+`SHOW HEALTH` has the line `retention`. Embedding applications use `DatabaseConfig::automatic_retention`.
 
 `LABEL ON COLUMN table.column IS 'confidential'` limits who can read a column. The levels are `public`, `internal`,
 `confidential` and `secret`, from the lowest. `LABEL ON ROLE role IS 'internal'` gives a role a level, and `IS NULL` removes
