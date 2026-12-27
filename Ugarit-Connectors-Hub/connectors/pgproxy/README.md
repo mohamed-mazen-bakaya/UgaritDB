@@ -8,7 +8,7 @@
 - **Cancel:** the stop button of a client, `Ctrl+C` in `psql` and the time limits that drivers set with a cancel request end the statement with the SQLSTATE `57014`.
 - **Cluster:** `--upstream-host db1,db2:5434` connects each client to the main server, and `--target standby`, `prefer-standby` or `any` to others. The client sees which one it got in `in_hot_standby`, `transaction_read_only` and `pg_is_in_recovery()`, so `target_session_attrs` of libpq and `targetServerType` of the Java driver work with one proxy beside each server. When the main server stops, the connections end, and new ones reach the next main server. A change on a standby gives the SQLSTATE `25006`.
 - **COPY:** `COPY table TO STDOUT` and `COPY (SELECT ...) TO STDOUT` send text or CSV, with the options `HEADER`, `DELIMITER`, `NULL`, `QUOTE` and `ESCAPE`. `COPY ... FROM STDIN` is not supported.
-- **Checked with:** DBeaver 26.3, HeidiSQL 12.23, `psql` 17, the PostgreSQL drivers of Java (42.7) and Python (psycopg 3.2)
+- **Checked with:** DBeaver 26.3, HeidiSQL 12.23, Oracle SQL Developer 26.2, `psql` 17, the PostgreSQL drivers of Java (42.7) and Python (psycopg 3.2)
 - **Editing rows:** checked on the screen with DBTEST in DBeaver 26.3.1 and HeidiSQL 12.23: changing texts, dates, times, `DECIMAL` and `BOOLEAN`, and adding and deleting rows. HeidiSQL also edits tables without a key. DBeaver shows them, but by its own rule it changes only tables with a unique key
 - **Editing rows in tests:** the data grid of DBeaver uses the PostgreSQL driver of Java. `ctest -R pgproxy_java` edits rows of the sample database DBTEST with that driver, in autocommit and in transactions, when the hub is configured with `-DUGARIT_PGJDBC_JAR=<postgresql-42.7.jar>`
 - **Values:** `DECIMAL`, `DATE` and `TIMESTAMP` arrive as `numeric`, `date` and `timestamp`, as text or in binary form. A server from before December 2026 gives them as text. `BLOB` is `bytea`, also for parameters
@@ -27,3 +27,13 @@
    - **Database:** `ugarit`
    - **Username / Password:** your UgaritDB user (e.g. `operator`)
    - **SSL mode:** Disabled on local loopback (`ugarit-pgproxy` secures the upstream link to `ugarit-server` with TLS 1.3 + SCRAM-SHA-256-PLUS)
+
+## Oracle SQL Developer
+Checked on the screen with DBTEST and version 26.2.0:
+1. In **Tools > Preferences > Database > Third Party JDBC Drivers**, add the file `postgresql-42.7.jar` (from https://jdbc.postgresql.org).
+2. Create a connection with the database type **PostgreSQL**. Enter the host, the port of `ugarit-pgproxy`, your user and password, and click **Choose Database**.
+
+- **Works:** tables, views, procedures, functions and triggers in the tree, the columns and data of a table, the model with the foreign keys, queries, scripts, changes, and `BEGIN` with `ROLLBACK`
+- **Autocommit:** SQL Developer turns it on for PostgreSQL connections, so each change is kept at once. Write `BEGIN;` before changes that you want to be able to take back
+- **Indexes:** its list of indexes shows an error, because SQL Developer sends SQL with two names for one column, which PostgreSQL refuses too. The model of a table shows the indexes
+- **Fonts:** its standard font has no Hindi and Bengali letters and shows boxes. The data is right

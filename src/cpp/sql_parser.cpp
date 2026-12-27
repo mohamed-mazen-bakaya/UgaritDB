@@ -3,10 +3,12 @@
 #include "change_streams.hpp"
 #include "xml.hpp"
 #include "recursion_guard.hpp"
+#include "sql_table_meta.hpp"
 #include "text_functions.hpp"
 
 #include <set>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <unordered_set>
@@ -1553,6 +1555,16 @@ private:
         return {std::nullopt, std::move(first)};
     }
 
+    // The name of a result column. Without AS, it cannot be a word that goes on with the statement.
+    std::optional<Name> column_alias() {
+        static constexpr std::array<std::string_view, 32> others = {
+            "begin", "cross", "do", "else", "elsif", "end", "except", "fetch", "for", "from", "full", "group", "having", "inner", "intersect", "into",
+            "join", "left", "limit", "loop", "natural", "offset", "on", "order", "returning", "right", "then", "union", "when", "where", "window", "with"};
+        if (accept("as") || current_.kind == Kind::Identifier) return declared_name();
+        if (current_.kind != Kind::Word || std::binary_search(others.begin(), others.end(), current_.text)) return std::nullopt;
+        return declared_name();
+    }
+
     std::optional<Name> optional_alias(bool is_from_table) {
         if (accept("as")) return declared_name();
         if (current_.kind == Kind::Identifier) return declared_name();
@@ -2016,6 +2028,16 @@ private:
         }
 
         auto [q, c] = qualified_name();
+        if (!q && current_.kind == Kind::String && (c.text == "date" || c.text == "timestamp")) { // DATE '2026-12-27'
+            const auto text = literal();
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::Literal;
+            node->offset = off;
+            node->literal.offset = off;
+            const auto status = c.text == "date" ? sql_meta::normalize_date(text.value, node->literal.value) : sql_meta::normalize_timestamp(text.value, node->literal.value);
+            if (!status.ok()) throw ParseError{text.offset, status.message};
+            return measured(std::move(node));
+        }
         if (!q && accept(Kind::Left)) {
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::FuncCall;
@@ -2562,8 +2584,7 @@ private:
         }
 
         auto ex = parse_expr();
-        std::optional<Name> alias;
-        if (accept("as")) alias = declared_name();
+        auto alias = column_alias();
 
         SelectItem item;
         item.expr = ex;

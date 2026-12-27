@@ -161,6 +161,7 @@ information_schema.referential_constraints constraint_catalog:name constraint_sc
 information_schema.check_constraints constraint_catalog:name constraint_schema:name constraint_name:name check_clause:text
 information_schema.routines specific_catalog:name specific_schema:name specific_name:name routine_catalog:name routine_schema:name routine_name:name routine_type:text data_type:text type_udt_catalog:name type_udt_schema:name type_udt_name:name routine_body:text routine_definition:text external_name:text external_language:text is_deterministic:text sql_data_access:text security_type:text
 information_schema.parameters specific_catalog:name specific_schema:name specific_name:name ordinal_position:int4 parameter_mode:text parameter_name:name data_type:text udt_name:name parameter_default:text
+information_schema.triggers trigger_catalog:name trigger_schema:name trigger_name:name event_manipulation:text event_object_catalog:name event_object_schema:name event_object_table:name action_order:int4 action_condition:text action_statement:text action_orientation:text action_timing:text action_reference_old_table:name action_reference_new_table:name action_reference_old_row:name action_reference_new_row:name created:time
 information_schema.sequences sequence_catalog:name sequence_schema:name sequence_name:name data_type:text numeric_precision:int4 numeric_precision_radix:int4 numeric_scale:int4 start_value:text minimum_value:text maximum_value:text increment:text cycle_option:text current_value:int8 increment_by:int8
 )";
 
@@ -1441,6 +1442,8 @@ bool PgCatalog::load(std::string &error) {
     const auto views = read("SELECT table_name, view_definition FROM information_schema.views", false);
     const auto routines = read("SELECT routine_name, routine_type FROM information_schema.routines ORDER BY routine_name", false);
     const auto schemata = read("SELECT schema_name FROM information_schema.schemata ORDER BY schema_name", false);
+    const auto triggers = read("SELECT trigger_name, event_object_table, action_timing, event_manipulation FROM information_schema.triggers "
+                               "ORDER BY event_object_table, trigger_name", false);
     const auto sequences = read("SELECT sequence_name, current_value, increment_by FROM information_schema.sequences", false);
 
     struct Col {
@@ -1718,6 +1721,10 @@ bool PgCatalog::load(std::string &error) {
     w.into("information_schema.routines", "specific_catalog,specific_schema,specific_name,routine_catalog,routine_schema,routine_name,routine_type,"
                                           "routine_body,external_language");
     for (const PgRow &r : routines) w.row({db_name_, schema, text(r, 0), db_name_, schema, text(r, 0), text(r, 1), "EXTERNAL", "UGARITSCRIPT"});
+    w.into("information_schema.triggers", "trigger_catalog,trigger_schema,trigger_name,event_manipulation,event_object_catalog,event_object_schema,"
+                                          "event_object_table,action_order,action_orientation,action_timing");
+    for (const PgRow &r : triggers)
+        w.row({db_name_, schema_of(text(r, 1)), text(r, 0), text(r, 3), db_name_, schema_of(text(r, 1)), base_of(text(r, 1)), "1", "ROW", text(r, 2)});
     const std::string highest = "9223372036854775807";
     w.into("pg_catalog.pg_sequence", "seqrelid,seqtypid,seqstart,seqincrement,seqmax,seqmin,seqcache,seqcycle");
     for (const PgRow &r : sequences) w.row({num(oids.get("sequence", text(r, 0))), "20", "1", text(r, 2), highest, "1", "1", "0"});

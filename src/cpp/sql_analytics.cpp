@@ -5100,11 +5100,11 @@ private:
     }
 
     static void write(cluster::Writer &out, sql_meta::i128 number) {
-        out.number(static_cast<std::uint64_t>(static_cast<unsigned __int128>(number))).number(static_cast<std::uint64_t>(static_cast<unsigned __int128>(number) >> 64U));
+        out.number(static_cast<std::uint64_t>(static_cast<sql_meta::u128>(number))).number(static_cast<std::uint64_t>(static_cast<sql_meta::u128>(number) >> 64U));
     }
     static sql_meta::i128 read_whole(cluster::Reader &in) {
         const auto low = in.number(), high = in.number();
-        return static_cast<sql_meta::i128>(static_cast<unsigned __int128>(high) << 64U | low);
+        return static_cast<sql_meta::i128>(static_cast<sql_meta::u128>(high) << 64U | low);
     }
     static void write(cluster::Writer &out, const Group &group) {
         out.number(group.position);
@@ -6934,7 +6934,7 @@ public:
         Row out = group.key;
         out.emplace_back(group.rows);
         for (const auto &state : group.states) {
-            const auto sum = static_cast<unsigned __int128>(state.sum);
+            const auto sum = static_cast<sql_meta::u128>(state.sum);
             out.emplace_back(state.count);
             out.emplace_back(state.reals);
             out.emplace_back(std::bit_cast<std::int64_t>(static_cast<std::uint64_t>(sum >> 64U)));
@@ -7000,7 +7000,7 @@ private:
             for (auto &part : parts) {
                 if (!take(part)) return false;
             }
-            state.sum = static_cast<sql_meta::i128>(static_cast<unsigned __int128>(std::bit_cast<std::uint64_t>(high)) << 64U | std::bit_cast<std::uint64_t>(low));
+            state.sum = static_cast<sql_meta::i128>(static_cast<sql_meta::u128>(std::bit_cast<std::uint64_t>(high)) << 64U | std::bit_cast<std::uint64_t>(low));
             state.real_sum = ExactSum(std::move(parts), special);
         }
         return at == row.size();

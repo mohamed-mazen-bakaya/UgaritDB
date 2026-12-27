@@ -19,6 +19,20 @@
 
 using namespace std::chrono_literals;
 
+// A new election starts when the main server is silent for this long. Programs with a checker are many times slower.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define UGARIT_SLOW_TEST 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define UGARIT_SLOW_TEST 1
+#endif
+#endif
+#ifdef UGARIT_SLOW_TEST
+inline constexpr std::chrono::milliseconds kElectionTime = 3s;
+#else
+inline constexpr std::chrono::milliseconds kElectionTime = 600ms;
+#endif
+
 inline const std::string kPassword = "OperatorPass-2026!";
 
 inline std::string show_cell(const sql::Value &v) {
@@ -73,7 +87,7 @@ struct Servers {
             cfg.cluster->listen = cfg.cluster->address = address(i);
             cfg.cluster->client_address = "client-" + node->name + ":5432";
             cfg.cluster->key_file = (folder / "key").string();
-            cfg.cluster->election_time = 600ms;
+            cfg.cluster->election_time = kElectionTime;
             cfg.cluster->check_interval = 0ms;
             cfg.cluster->reaches = [this, own = node->name](const std::string &other) {
                 const std::lock_guard lock(cut_mu);
@@ -233,12 +247,17 @@ struct Servers {
 
     // Everything that the store has
     static std::map<std::string, std::vector<std::uint8_t>> content(Database &db, std::uint64_t &index) {
-        fw::MvccTransaction tx;
-        good(db.store()->begin(&tx));
-        index = tx.snapshot_ts();
         std::vector<fw::MvccRow> rows;
-        good(db.store()->scan_prefix(tx, "", &rows));
-        db.store()->abort(tx);
+        for (int tries = 0;; ++tries) {
+            fw::MvccTransaction tx;
+            good(db.store()->begin(&tx));
+            index = tx.snapshot_ts();
+            rows.clear();
+            const auto status = db.store()->scan_prefix(tx, "", &rows);
+            db.store()->abort(tx);
+            if (status.ok()) break;
+            if (status.code != UGARIT_ERR_STALE_SNAPSHOT || tries > 20) good(status); // The server may just get a new copy.
+        }
         std::map<std::string, std::vector<std::uint8_t>> out;
         for (auto &row : rows) out[row.key] = std::move(row.value);
         return out;

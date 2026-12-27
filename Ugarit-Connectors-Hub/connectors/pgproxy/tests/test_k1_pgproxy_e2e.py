@@ -249,6 +249,15 @@ def check_catalog(s):
                        ("SELECT CASE WHEN id = 1 THEN 0 ELSE price END FROM sales.child", b"4.50")):
         answer = extended(s, sql, result_formats=(1,))
         assert answer[1] == [[value]], (sql, answer)
+    # Oracle SQL Developer lists triggers and ends transactions that are not open.
+    for sql in ("CREATE TABLE sales.dated (id BIGINT PRIMARY KEY, day DATE)",
+                "CREATE TRIGGER dated_new AFTER INSERT ON sales.dated FOR EACH ROW LANGUAGE UGARITSCRIPT AS BEGIN DECLARE v BIGINT := 1; END;",
+                "INSERT INTO sales.dated VALUES (1, DATE '2026-12-27')", "COMMIT", "ROLLBACK", "END"):
+        query(sql)
+    assert query("select distinct trigger_name \"TNAME\" from information_schema.triggers where trigger_schema = 'sales'") == [["dated_new"]]
+    assert query("SELECT event_object_table, event_manipulation, action_timing FROM information_schema.triggers") == [["dated", "INSERT", "AFTER"]]
+    assert query("SELECT id \"Id\" FROM sales.dated WHERE day = DATE '2026-12-27'") == [["1"]]
+    query("DROP TABLE sales.dated")
     # Several statements with a transaction in one message
     assert pg_simple_query(s, "BEGIN; INSERT INTO child VALUES (1, 1, 'x'); ROLLBACK; SELECT COUNT(*) FROM child")[1] == [["0"]]
 

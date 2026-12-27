@@ -760,6 +760,11 @@ private:
         const bool is_rollback_to = (command == "rollback" && low.find(" to ") != std::string::npos);
         const bool is_rollback = (!is_rollback_to && (command == "rollback" || command == "abort"));
 
+        if ((is_commit || is_rollback) && tx_status_ == 'I') { // PostgreSQL only warns when no transaction is open.
+            out.tag = is_commit ? "COMMIT" : "ROLLBACK";
+            return out;
+        }
+
         out = run_upstream(client_, command == "end" ? "COMMIT" : command == "abort" ? "ROLLBACK" : stmt);
         if (!out.error.empty()) {
             if (is_commit || is_rollback) tx_status_ = 'I';

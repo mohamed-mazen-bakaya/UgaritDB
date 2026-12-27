@@ -148,11 +148,12 @@ inline std::uint64_t join_hashes(std::uint64_t so_far, std::uint64_t next) {
 void hash_all(const Vector &values, std::vector<std::uint64_t> &out); // Each hash
 void join_all(const std::vector<std::uint64_t> &next, std::vector<std::uint64_t> &so_far);
 
+__extension__ using Wide = __int128; // GCC reports it without the first word.
 struct WholeSum {
     std::uint64_t low = 0;
     std::int64_t high = 0;
     std::uint64_t count = 0;
-    [[nodiscard]] __int128 value() const { return static_cast<__int128>(high) * (__int128{1} << 32U) + static_cast<__int128>(low); }
+    [[nodiscard]] Wide value() const { return static_cast<Wide>(high) * (Wide{1} << 32U) + static_cast<Wide>(low); }
 };
 // For the rows that are on and not NULL
 [[nodiscard]] WholeSum sum_whole(const std::int64_t *values, const std::uint8_t *used, std::size_t count);
