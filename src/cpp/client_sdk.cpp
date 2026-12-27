@@ -33,15 +33,19 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -132,7 +136,8 @@ bool wait_for_socket(NativeSocket sock, bool write, Clock::time_point deadline) 
         FD_SET(sock, &fds);
         const long ms = static_cast<long>(std::min<long long>(remaining.count(), 100LL));
         timeval tv{0, ms * 1000L};
-        const int rc = select(0, write ? nullptr : &fds, write ? &fds : nullptr, nullptr, &tv);
+        fd_set failed = fds; // Where Windows shows that nobody listens there
+        const int rc = select(0, write ? nullptr : &fds, write ? &fds : nullptr, write ? &failed : nullptr, &tv);
         if (rc < 0 && WSAGetLastError() != WSAEINTR) return false;
 #else
         const int ms = static_cast<int>(std::min<long long>(remaining.count(), 100LL));
@@ -238,6 +243,9 @@ struct ugarit_client {
     std::chrono::milliseconds io_timeout{kDefaultTimeoutMs};
     std::uint32_t max_payload = kDefaultMaxPayload;
     bool broken = false;
+    std::string host;
+    std::uint16_t port = 0;
+    bool wants_main = false;
     ugarit_status_t last_status = UGARIT_OK;
     std::uint32_t last_detail = 0;
     std::string last_message;
@@ -408,7 +416,7 @@ bool decode_error_frame(std::span<const std::uint8_t> payload,
     std::uint32_t d = 0;
     if (!read_u32_be(payload, pos, c) || !read_u32_be(payload, pos, d)) return false;
     if (c == static_cast<std::uint32_t>(UGARIT_OK) ||
-        c > static_cast<std::uint32_t>(UGARIT_ERR_KEY_MISMATCH)) {
+        c > static_cast<std::uint32_t>(UGARIT_ERR_READ_ONLY)) {
         return false;
     }
     code = static_cast<ugarit_status_t>(c);
@@ -500,6 +508,58 @@ bool decode_result_packet(std::span<const std::uint8_t> payload, ugarit_result &
     return pos == payload.size();
 }
 
+struct Address {
+    std::string host;
+    std::uint16_t port = 0;
+};
+
+// "db1,db2:5433,[::1]:5434". An IPv6 address without brackets has no port.
+bool read_addresses(std::string_view text, std::uint16_t port, std::vector<Address> &out) {
+    while (true) {
+        const auto comma = text.find(',');
+        auto part = text.substr(0, comma);
+        while (part.starts_with(' ')) part.remove_prefix(1U);
+        while (part.ends_with(' ')) part.remove_suffix(1U);
+        std::string_view digits;
+        if (part.starts_with('[')) {
+            const auto end = part.find(']');
+            if (end == std::string_view::npos) return false;
+            const auto rest = part.substr(end + 1U);
+            if (!rest.empty() && (rest[0] != ':' || rest.size() == 1U)) return false;
+            if (!rest.empty()) digits = rest.substr(1U);
+            part = part.substr(1U, end - 1U);
+        } else if (const auto colon = part.find(':'); colon != std::string_view::npos && part.find(':', colon + 1U) == std::string_view::npos) {
+            digits = part.substr(colon + 1U);
+            if (digits.empty()) return false;
+            part = part.substr(0, colon);
+        }
+        Address address{std::string(part), port};
+        if (!digits.empty()) {
+            unsigned number = 0;
+            const auto [end, problem] = std::from_chars(digits.data(), digits.data() + digits.size(), number);
+            if (problem != std::errc{} || end != digits.data() + digits.size() || number > 65535U) return false;
+            address.port = static_cast<std::uint16_t>(number);
+        }
+        if (address.host.empty() || address.port == 0U || out.size() == 64U) return false;
+        out.push_back(std::move(address));
+        if (comma == std::string_view::npos) return true;
+        text.remove_prefix(comma + 1U);
+    }
+}
+
+// Whether the server takes changes. A server that does not know the question has no cluster.
+ugarit_status_t ask_role(ugarit_client_t *client, bool &is_main) {
+    constexpr std::string_view question = "SHOW server_role";
+    ugarit_result_t *answer = nullptr;
+    const auto status = ugarit_client_execute(client, question.data(), question.size(), &answer);
+    const std::unique_ptr<ugarit_result_t, decltype(&ugarit_result_free)> owned(answer, ugarit_result_free);
+    if (client->broken) return status;
+    const char *text = nullptr;
+    is_main = status != UGARIT_OK || ugarit_result_get_text(answer, 0, 0, &text, nullptr) != UGARIT_OK || std::string_view(text) != "standby";
+    client->set_error(UGARIT_OK, 0, {});
+    return UGARIT_OK;
+}
+
 ugarit_status_t send_verifier(ugarit_client_t *client, std::string_view command, const char *username,
                               std::string_view options, const char *password) {
     namespace scram = ugarit::dbms::scram;
@@ -543,9 +603,7 @@ uint32_t ugarit_client_abi_version(void) {
            static_cast<uint32_t>(UGARIT_CLIENT_ABI_VERSION_PATCH);
 }
 
-ugarit_status_t ugarit_client_connect(const ugarit_connect_options_t *opts, ugarit_client_t **out_client) {
-    if (!opts || !out_client) return UGARIT_ERR_INVALID_ARG;
-    *out_client = nullptr;
+static ugarit_status_t connect_one(const ugarit_connect_options_t *opts, ugarit_client_t **out_client) {
     if (!opts->host || opts->host[0] == '\0' || opts->port == 0 ||
         !opts->ca_file || opts->ca_file[0] == '\0' ||
         !opts->username || opts->username[0] == '\0' ||
@@ -706,6 +764,8 @@ ugarit_status_t ugarit_client_connect(const ugarit_connect_options_t *opts, ugar
         st = scram.verify_server_final(server_final);
         if (!st.ok()) return st.code;
 
+        client->host = opts->host;
+        client->port = opts->port;
         *out_client = client.release();
         return UGARIT_OK;
     } catch (const std::bad_alloc &) {
@@ -714,6 +774,81 @@ ugarit_status_t ugarit_client_connect(const ugarit_connect_options_t *opts, ugar
         return UGARIT_ERR_IO;
     }
 }
+
+ugarit_status_t ugarit_client_connect_target(const ugarit_connect_options_t *opts, ugarit_target_t target, ugarit_client_t **out_client) {
+    if (!opts || !out_client) return UGARIT_ERR_INVALID_ARG;
+    *out_client = nullptr;
+    if (!opts->host || target < UGARIT_TARGET_ANY || target > UGARIT_TARGET_PREFER_STANDBY) return UGARIT_ERR_INVALID_ARG;
+    try {
+        std::vector<Address> servers;
+        if (!read_addresses(opts->host, opts->port, servers)) return UGARIT_ERR_INVALID_ARG;
+        std::shuffle(servers.begin(), servers.end(), std::mt19937(std::random_device{}()));
+        using Client = std::unique_ptr<ugarit_client_t, decltype(&ugarit_client_close)>;
+        const auto timeout = std::chrono::milliseconds(opts->io_timeout_ms ? opts->io_timeout_ms : kDefaultTimeoutMs);
+        const auto deadline = Clock::now() + timeout;
+        ugarit_status_t problem = UGARIT_ERR_IO;
+        while (true) {
+            bool answered = false;
+            Client main(nullptr, ugarit_client_close);
+            for (std::size_t i = 0; i < servers.size(); ++i) {
+                // A server that does not answer leaves time for the others.
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()) / static_cast<int>(servers.size() - i);
+                if (left.count() <= 0) break;
+                auto one = *opts;
+                one.host = servers[i].host.c_str();
+                one.port = servers[i].port;
+                one.io_timeout_ms = static_cast<std::uint32_t>(left.count());
+                ugarit_client_t *raw = nullptr;
+                auto status = connect_one(&one, &raw);
+                Client client(raw, ugarit_client_close);
+                bool is_main = true;
+                if (status == UGARIT_OK && target != UGARIT_TARGET_ANY) status = ask_role(client.get(), is_main);
+                if (status != UGARIT_OK) {
+                    problem = status;
+                    // Wrong everywhere, because all servers have the same users
+                    if (status == UGARIT_ERR_INVALID_ARG || status == UGARIT_ERR_PERMISSION_DENIED) return status;
+                    continue;
+                }
+                answered = true;
+                client->io_timeout = timeout;
+                client->wants_main = target == UGARIT_TARGET_MAIN;
+                if (target == UGARIT_TARGET_ANY || is_main == (target == UGARIT_TARGET_MAIN)) {
+                    *out_client = client.release();
+                    return UGARIT_OK;
+                }
+                if (is_main) main = std::move(client);
+            }
+            if (main && target == UGARIT_TARGET_PREFER_STANDBY) {
+                *out_client = main.release();
+                return UGARIT_OK;
+            }
+            main.reset();
+            constexpr auto pause = std::chrono::milliseconds(200);
+            if (answered) problem = target == UGARIT_TARGET_MAIN ? UGARIT_ERR_READ_ONLY : UGARIT_ERR_NOT_FOUND;
+            // One server alone stays what it is for longer than anyone waits.
+            if (!answered || servers.size() == 1U || Clock::now() + pause >= deadline) return problem;
+            std::this_thread::sleep_for(pause);
+        }
+    } catch (const std::bad_alloc &) {
+        return UGARIT_ERR_LIMIT_EXCEEDED;
+    } catch (...) {
+        return UGARIT_ERR_IO;
+    }
+}
+
+ugarit_status_t ugarit_client_connect(const ugarit_connect_options_t *opts, ugarit_client_t **out_client) {
+    const bool several = opts && opts->host && std::strchr(opts->host, ',') != nullptr;
+    return ugarit_client_connect_target(opts, several ? UGARIT_TARGET_MAIN : UGARIT_TARGET_ANY, out_client);
+}
+
+ugarit_status_t ugarit_client_server(const ugarit_client_t *client, const char **out_host, uint16_t *out_port) {
+    if (!client) return UGARIT_ERR_INVALID_ARG;
+    if (out_host) *out_host = client->host.c_str();
+    if (out_port) *out_port = client->port;
+    return UGARIT_OK;
+}
+
+int ugarit_client_is_open(const ugarit_client_t *client) { return client && !client->broken ? 1 : 0; }
 
 ugarit_status_t ugarit_client_execute(
     ugarit_client_t *client,
@@ -764,6 +899,7 @@ ugarit_status_t ugarit_client_execute(
                 return UGARIT_ERR_CORRUPTION;
             }
             client->set_error(err_code, err_detail, err_msg);
+            if (err_code == UGARIT_ERR_READ_ONLY && client->wants_main) client->broken = true; // Another server is the main one now
             return err_code;
         }
         if (rtype != UGARIT_WIRE_MSG_RESULT) {

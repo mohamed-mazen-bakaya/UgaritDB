@@ -26,6 +26,7 @@ const char *state_of(ugarit_status_t status, const std::string &message) {
     case UGARIT_ERR_PERMISSION_DENIED: return "42000";
     case UGARIT_ERR_WRITE_BUSY:
     case UGARIT_ERR_STALE_SNAPSHOT: return "40001";
+    case UGARIT_ERR_READ_ONLY: return "25006";
     case UGARIT_ERR_IO:
     case UGARIT_ERR_POISONED:
     case UGARIT_ERR_TLS: return "08S01";

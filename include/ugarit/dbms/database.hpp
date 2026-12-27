@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -44,6 +45,9 @@ struct AuditEvent;
 struct SessionTxState;
 struct SqlAccess;
 class MemoryBudget;
+namespace cluster {
+class Cluster;
+}
 namespace models {
 class Cache;
 }
@@ -63,6 +67,34 @@ private:
     std::string username_;
     std::array<std::uint8_t, 16> credential_salt_{};
     mutable std::shared_ptr<SessionTxState> tx_state_;
+};
+
+// Several servers with the same data. One is the main server, which takes all changes, and
+// the others follow it. When it is lost, a majority of the others elects another one.
+struct ClusterConfig {
+    std::string name;           // Of this server
+    std::string listen;         // host:port for the other servers
+    std::string address;        // Where the others reach it
+    std::string client_address; // Where clients reach it
+    std::string key_file;       // The same key on all servers
+    std::chrono::milliseconds election_time{1500};
+    // Log that stays for servers that were away. After more than that they get a copy of all data.
+    std::uint64_t keep_log_bytes = 256ULL * 1024ULL * 1024ULL;
+    std::size_t memory_log_bytes = 64ULL * 1024ULL * 1024ULL;
+    std::chrono::milliseconds check_interval{std::chrono::hours{24}}; // Of comparing the data. 0 = only on command
+    std::function<bool(const std::string &name)> reaches;             // For tests that cut connections
+};
+
+// What information_schema.cluster_servers shows
+struct ClusterServer {
+    std::string name;
+    std::string role; // main, standby or unknown
+    std::string state;
+    std::string address;
+    std::string client_address;
+    bool votes = false;
+    std::uint64_t applied_index = 0;
+    std::int64_t delay_ms = -1; // How far behind the main server. -1: not known
 };
 
 struct DatabaseConfig {
@@ -132,6 +164,8 @@ struct DatabaseConfig {
     std::string foreign_dir; // The files of csv and parquet are below it.
     bool onnx_models = false; // Whether there is CREATE MODEL and PREDICT
     std::string model_dir;    // CREATE MODEL ... FROM 'file' reads files below it.
+    std::optional<ClusterConfig> cluster;
+    bool leave_cluster = false; // The database goes on alone, with all data that it has.
 };
 
 struct DatabaseOpenInfo {
@@ -197,7 +231,7 @@ std::shared_ptr<StatisticsCache> make_statistics_cache();
 
 class Database {
 public:
-    Database() = default;
+    Database();
     ~Database();
 
     Database(const Database &) = delete;
@@ -222,6 +256,19 @@ public:
         const DatabaseConfig &cfg,
         DatabaseOpenInfo *out_info = nullptr,
         std::uint64_t now_epoch_s = 0);
+
+    // Makes a cluster with this server only, from a database that is not open. The others
+    // begin with an empty database, and join when cluster_command({"add", ...}) names them.
+    [[nodiscard]] static framework::Status create_cluster(const DatabaseConfig &cfg);
+    [[nodiscard]] std::vector<ClusterServer> cluster_servers() const;
+    // status, add <name> <address> vote|no-vote, remove <name>, promote <name>, check
+    [[nodiscard]] framework::Status cluster_command(const std::vector<std::string> &words, std::string &answer);
+    // The same for a server that runs, from outside. Whoever has the key file may do it.
+    [[nodiscard]] static framework::Status ask_cluster(const std::string &address, const std::string &key_file,
+                                                       const std::vector<std::string> &words, std::string &answer,
+                                                       std::vector<ClusterServer> *servers = nullptr);
+    // Whether this server is the main one now. Always true without a cluster
+    [[nodiscard]] bool takes_changes() const;
 
     [[nodiscard]] framework::Status checkpoint(
         CheckpointResult *out_result = nullptr,
@@ -554,7 +601,7 @@ private:
                                                  const framework::PageCheckpoint *checkpoint);
     [[nodiscard]] framework::Status data_key(std::uint32_t id, std::string_view purpose, framework::PageKey *out);
     // Deletes the parts of the log that the last checkpoint covers.
-    [[nodiscard]] framework::Status remove_old_log_locked();
+    [[nodiscard]] framework::Status remove_old_log_locked(bool also_for_cluster = false);
     std::uint64_t measure_log(); // Returns the part that a checkpoint would make superfluous
     void archive_log_locked(bool now); // Needs backup_mu_
     [[nodiscard]] framework::Status backup_statement(const SqlSession &session, const sql::BackupDatabase &backup,
@@ -578,6 +625,14 @@ private:
     // After a REINDEX that did not end: removes what it has built.
     [[nodiscard]] framework::Status forget_rebuild_locked(framework::MvccTransaction &tx, const std::string &table_name);
     [[nodiscard]] framework::Status forget_rebuilds_locked();
+    // ---- With other servers
+    [[nodiscard]] framework::Status join_cluster_locked(const DatabaseConfig &cfg, bool has_data, bool &joins);
+    [[nodiscard]] framework::Status start_cluster_locked();
+    [[nodiscard]] framework::Status take_copy(const framework::PageStore::ChangeSource &rows, std::uint64_t index, std::uint64_t term,
+                                              const std::function<bool()> &stopped);
+    void become_main(const std::function<bool()> &stopped);
+    [[nodiscard]] bool main_locked() const;
+    [[nodiscard]] framework::Status standby_error_locked(const std::string &what) const;
     [[nodiscard]] DatabaseStats stats_locked() const;
     [[nodiscard]] sql::QueryResult health_locked() const; // SHOW HEALTH and information_schema.health
 
@@ -621,6 +676,9 @@ private:
     std::unique_ptr<framework::WalEngine> wal_;
     std::unique_ptr<framework::MvccStore> store_;
     std::unique_ptr<framework::Catalog> catalog_;
+    std::unique_ptr<cluster::Cluster> cluster_; // Null without other servers
+    // The last commit that changed a schema, by which the plans of all servers know that they are old
+    std::atomic<std::uint64_t> schema_index_{0};
     ugarit_status_t reclamation_status_ = UGARIT_OK;
     std::atomic<ugarit_status_t> checkpoint_status_{UGARIT_OK};
     std::atomic<std::uint64_t> automatic_checkpoints_{0};
@@ -680,6 +738,7 @@ private:
 
     std::mutex audit_mu_;
     std::uint64_t last_audit_seq_ = 0; // Zero until the log has been read
+    std::uint64_t audit_term_ = 0;     // Another main server may have added to it since.
 
     // Sequences do not follow transactions: a number is never given out twice.
     struct LiveSequence {

@@ -12,6 +12,10 @@ no native library.
 | `ca` | Required: file with the certificate that the server is checked against |
 | `cert`, `key` | Client certificate and its PKCS#8 key, if the server asks for one |
 | `timeout` | Seconds to wait for a connection, 30 if not set |
+| `target` | Which server of a cluster: `main` (default with several), `standby`, `prefer-standby` or `any` |
+
+For a cluster, name all servers: `jdbc:ugarit://db1,db2:5434?ca=...`. When the main server stops, `isValid` is false, so
+a connection pool opens a new connection to the next one. A change on a standby gives the state `25006`.
 
 Add `ugarit-jdbc.jar` and the three `bc*.jar` files beside it to the class path.
 Java before version 25 cannot bind a login to a connection, so Bouncy Castle does

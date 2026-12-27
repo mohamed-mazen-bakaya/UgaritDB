@@ -3,12 +3,14 @@
 #include "pg_wire.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace ugarit::connectors::pgproxy {
 
 struct UpstreamConfig {
-    std::string host = "127.0.0.1";
+    std::string host = "127.0.0.1"; // Or the servers of a cluster: db1,db2:5433
+    std::optional<ugarit_target_t> target; // Without one, the main server if there are several
     std::uint16_t port = 5433;
     std::string ca_file;
     std::string client_cert_file;

@@ -1,4 +1,5 @@
 #include "change_streams.hpp"
+#include "cluster.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"
@@ -1278,6 +1279,7 @@ Status SqlAccess::sequence_value(Database &db, MvccTransaction &tx, const std::s
         if (!granted) return error(UGARIT_ERR_PERMISSION_DENIED, "Sequence access denied");
     }
     if (!found) return error(UGARIT_ERR_NOT_FOUND, "Unknown sequence " + name);
+    if (advance && !db.main_locked()) return db.standby_error_locked("NEXTVAL");
 
     auto *session = statement_context.sequence_values;
     if (!advance && session) {
@@ -1518,10 +1520,14 @@ Status Database::append_audit_events_locked(MvccTransaction &tx, std::string_vie
         // A backup reads every table, and nobody asked for a removal at this time.
         const bool always = event.action.ends_with("_AUDIT_POLICY") || event.action == "BACKUP_DATABASE" || event.action == "REMOVE_OLD_PARTITION";
         if (!always && !watched.contains("") && !watched.contains(event.target)) continue;
+        if (!main_locked()) return standby_error_locked("What an audit policy watches");
         std::uint64_t seq = 0;
         {
             std::lock_guard lock(audit_mu_);
-            if (last_audit_seq_ == 0) {
+            const auto term = cluster_ ? cluster_->writable_term() : 0U;
+            if (last_audit_seq_ == 0 || audit_term_ != term) {
+                last_audit_seq_ = 0;
+                audit_term_ = term;
                 MvccTransaction latest;
                 st = store_->begin(&latest);
                 if (!st.ok()) return st;
@@ -1749,6 +1755,10 @@ Status Database::run_as_admin(const SqlSession &session, const std::string &acti
         if (status.ok()) status = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
         if (tx.is_active()) store_->abort(tx);
         if (status.ok() && !user.admin) status = error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+        if (status.ok() && audited && !main_locked()) {
+            audited = false;
+            status = standby_error_locked("What an audit policy watches");
+        }
         return status;
     };
     auto status = check();
@@ -1925,6 +1935,12 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         out = {};
         out.columns.push_back({"parallel_workers", framework::ColumnType::INT64, false, false});
         out.rows.push_back({static_cast<std::int64_t>(std::min(count.value_or(most), most))});
+        return record_and_return(Status::Ok());
+    }
+    if (std::holds_alternative<sql::ShowServerRole>(statement)) {
+        out = {};
+        out.columns.push_back({"server_role", framework::ColumnType::TEXT, false, false});
+        out.rows.push_back({std::string(takes_changes() ? "main" : "standby")});
         return record_and_return(Status::Ok());
     }
     if (const auto *exec = std::get_if<sql::ExecuteStmt>(&statement)) {
@@ -2240,6 +2256,13 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         if (!rewritten.empty()) input = rewritten;
     }
 
+    if (cluster_ && !main_locked()) {
+        const auto *select = std::get_if<sql::Select>(&statement);
+        const bool locks = std::holds_alternative<sql::LockTable>(statement) || (select && select->locks);
+        // A procedure may only read.
+        const bool reads = reads_only(statement) || copied_to_client(statement) != nullptr || std::holds_alternative<sql::CallRoutine>(statement);
+        if (locks || !reads) return record_and_return(standby_error_locked(locks ? "A lock" : "A change"));
+    }
     if (max_log_bytes_ != 0U && !reads_only(statement) && log_bytes_ > max_log_bytes_) {
         return record_and_return(error(UGARIT_ERR_LIMIT_EXCEEDED,
                                        "The log has reached its size limit, so nothing can be written until a checkpoint, or the copy to the log archive, succeeds"));

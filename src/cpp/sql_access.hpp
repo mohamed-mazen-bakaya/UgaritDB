@@ -64,6 +64,7 @@ struct SqlAccess {
     }
 
     static sql::QueryResult health(const Database &db) { return db.health_locked(); }
+    static std::vector<ClusterServer> cluster_servers(const Database &db);
 };
 
 } // namespace ugarit::dbms

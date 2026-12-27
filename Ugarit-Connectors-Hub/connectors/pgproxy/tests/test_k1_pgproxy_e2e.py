@@ -57,6 +57,7 @@ def send_msg(sock: socket.socket, tag: str, payload: bytes = b"") -> None:
 
 
 keys: dict[socket.socket, bytes] = {}  # what a client sends to cancel
+settings: dict[socket.socket, dict[str, str]] = {}  # what the server tells at the start
 
 
 def pg_connect(port: int, user: str, password: str, db: str = "ugarit", options: str = "") -> socket.socket:
@@ -83,6 +84,9 @@ def pg_connect(port: int, user: str, password: str, db: str = "ugarit", options:
         tag, body = read_msg(s)
         if tag == "K":
             keys[s] = body
+        if tag == "S":
+            name, value = body.decode().split("\x00")[:2]
+            settings.setdefault(s, {})[name] = value
         if tag == "Z":
             break
     return s

@@ -677,6 +677,8 @@ std::string sanitize_wire_error_message(const Status &status, bool pre_auth) {
         return safe_client_message("Object already exists");
     case UGARIT_ERR_LIMIT_EXCEEDED:
         return safe_client_message("Resource limit exceeded");
+    case UGARIT_ERR_READ_ONLY:
+        return safe_client_message("This server only reads");
     default:
         return "Server error";
     }

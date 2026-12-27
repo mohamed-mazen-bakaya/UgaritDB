@@ -38,6 +38,10 @@ public final class JdbcTest {
     }
 
     static Connection open(String password) throws SQLException {
+        return open(password, URL);
+    }
+
+    static Connection open(String password, String url) throws SQLException {
         Properties settings = new Properties();
         settings.setProperty("user", env("USER"));
         settings.setProperty("password", password);
@@ -46,7 +50,7 @@ public final class JdbcTest {
             settings.setProperty("cert", env("CERT"));
             settings.setProperty("key", env("KEY"));
         }
-        return DriverManager.getConnection(URL, settings);
+        return DriverManager.getConnection(url, settings);
     }
 
     static void same(Object got, Object want) {
@@ -352,7 +356,50 @@ public final class JdbcTest {
         if (!text.contains("PKIX") && !text.contains("not trusted")) throw new AssertionError(text);
     }
 
+    static Object value(Connection db, String sql) throws SQLException {
+        try (Statement statement = db.createStatement(); ResultSet rows = statement.executeQuery(sql)) {
+            rows.next();
+            return rows.getObject(1);
+        }
+    }
+
+    /** With tests/with_cluster.py: three servers, and the main one stops. */
+    static void cluster(String servers) throws Exception {
+        String url = "jdbc:ugarit://" + servers, password = env("PASSWORD");
+        for (String bad : new String[] {",a", "a:0", "a:70000", "a:x", "[::1", "a?target=all"}) {
+            fails(SQLException.class, () -> open(password, "jdbc:ugarit://" + bad));
+        }
+        try (Connection first = open(password, url); Connection standby = open(password, url + "?target=standby")) {
+            same(value(first, "SHOW server_role"), "main");
+            same(value(standby, "SHOW server_role"), "standby");
+            first.createStatement().execute("CREATE TABLE jdbc_cluster (id BIGINT PRIMARY KEY)");
+            first.createStatement().execute("INSERT INTO jdbc_cluster VALUES (1)");
+            same(value(standby, "SELECT COUNT(*) FROM sales.orders"), 1000L);
+            same(fails(SQLException.class, () -> standby.createStatement().execute("INSERT INTO jdbc_cluster VALUES (2)")).getSQLState(), "25006");
+            same(standby.isValid(5), true);
+            try (Connection reader = open(password, url + "?target=prefer-standby")) {
+                same(value(reader, "SHOW server_role"), "standby");
+            }
+            fails(SQLNonTransientConnectionException.class, () -> open(password, URL + "?target=main"));
+
+            System.out.println("KILL");
+            byte[] answer = new byte[6];
+            same(System.in.readNBytes(answer, 0, 6), 6);
+            fails(SQLNonTransientConnectionException.class, () -> first.createStatement().execute("INSERT INTO jdbc_cluster VALUES (3)"));
+            same(first.isValid(5), false);
+        }
+        try (Connection second = open(password, url)) {
+            second.createStatement().execute("INSERT INTO jdbc_cluster VALUES (4)");
+            same(value(second, "SELECT CAST(SUM(id) AS BIGINT) FROM jdbc_cluster"), 5L);
+        }
+        System.out.println("JDBC cluster test passed");
+    }
+
     public static void main(String[] arguments) throws Exception {
+        if (env("CLUSTER") != null) {
+            cluster(env("CLUSTER"));
+            return;
+        }
         certificates();
         try (Connection db = open(env("PASSWORD"))) {
             values(db);

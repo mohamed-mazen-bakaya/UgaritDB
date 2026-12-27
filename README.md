@@ -698,17 +698,89 @@ binding, queue capacity, independent concurrent clients, the result size cap,
 credential reset, revocation, and shutdown. The test uses Python, the OpenSSL
 command-line tool, and a test-only C++ client.
 
+## Several servers with the same data
+
+A cluster keeps the same data on several servers. One of them is the main server and takes all changes. The others are standbys:
+they get every change at once and answer queries. When the main server stops, the others choose the next one by themselves within a
+few seconds. With three servers one can be lost, with five two.
+
+A change is confirmed when the majority of the servers has it on disk, so no confirmed row is lost with a server. A server without
+the majority refuses changes and still answers queries. That is why there are never two main servers, and why two servers are not
+enough to lose one.
+
+**Setting it up.** Storage format 2 is needed (`ugarit-admin convert`). On the first server, while it is stopped:
+
+```bash
+ugarit-admin cluster create-key --out cluster.key          # copy it to all servers, readable only for the server
+ugarit-admin cluster create --data-dir <dir> --cluster-key-file cluster.key --name one \
+    --address one.example.com:7443 --client-address one.example.com:5433
+```
+
+On each other server, make an empty database without a user with `ugarit-admin init --data-dir <dir>`. Then every server gets these
+lines in its configuration, with its own name and addresses, and starts:
+
+```ini
+cluster_name = two
+cluster_listen = 10.0.0.2:7443                    # Where the other servers connect to
+cluster_address = two.example.com:7443            # The same place as the others see it. Default: cluster_listen
+cluster_client_address = two.example.com:5433     # What clients are told
+cluster_key_file = /etc/ugarit-dbms/cluster.key
+```
+
+A new server waits until it is named on one that runs. Then it gets all data and is ready:
+
+```bash
+ugarit-admin cluster add --server one.example.com:7443 --cluster-key-file cluster.key --name two --address two.example.com:7443
+```
+
+The servers speak TLS 1.3 with each other, and the key file proves that they belong together. Whoever has it can read and change all data.
+
+**Commands.** All take `--server`, the cluster address of any server that runs, and `--cluster-key-file`. The others go on meanwhile.
+
+| Command | |
+| --- | --- |
+| `cluster status` | All servers with role, state, position in the log and delay |
+| `cluster add --name --address [--no-vote]` | One more server. Without a vote it only gets the data, for example in another city |
+| `cluster remove --name` | Takes a server out. Its data stay on it, and `cluster leave --data-dir <dir>` lets it go on alone |
+| `cluster promote --name` | Makes this standby the main server, for example before maintenance. No change is lost |
+| `cluster check` | Compares the rows of all servers. A server with other rows than the majority gets a new copy. Also runs every 24 hours (`cluster_check_hours`) |
+
+`SELECT * FROM information_schema.cluster_servers` shows administrators the same list on every server, `SHOW server_role` tells everyone
+`main` or `standby`, and `SHOW HEALTH` has the part `cluster`, so an alert goes out when a server is missing.
+
+A server that was away gets the changes that it missed. If they are no longer in the log, which keeps `cluster_keep_log_mb`
+(256) for this, it gets a copy of all data. Nothing has to be done for either.
+
+**Clients.** All drivers take several servers, such as `db1,db2,db3:5434`, and a `target`:
+
+| Target | |
+| --- | --- |
+| `main` | The server that takes changes. Default with several servers. If there is none at the moment, the client waits for the next one |
+| `standby`, `prefer-standby` | A server for queries. The second also takes the main server when no standby answers |
+| `any` | Any server, in random order, so that the connections spread over all |
+
+When the main server stops, its connections break, as with one server. A program that connects again, or a connection pool, reaches the
+new main server. A statement whose answer did not arrive may have been done, so check it before you repeat it.
+
+**Good to know**
+
+- A standby can be some milliseconds behind the main server (`delay_ms`). Read from the main server what must include the last change.
+- On a standby, changes, `NEXTVAL`, locks and reads that an audit policy records are refused with the name of the main server.
+- Each server has its own configuration, key store, backups and log archive. `ALTER DATABASE CHANGE KEY`, `ugarit-admin rotate-wal-key` and files for foreign tables
+  or models are for one server alone.
+- Start several servers on different machines. With all of them on one disk they are lost together.
+
 ## Framework Consumption
 - **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
-- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v13`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
+- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v14`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
 - **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
 - **CMake integration:** `CMakeLists.txt` builds the Framework with `add_subdirectory(... EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
 - **Installed SDK scope:** Prebuilt installed `find_package()` SDK distribution is deferred to the C17-stable `libugarit.h` package in Release v4.
 
 ## Quick Build
 ```bash
-git clone --branch v13 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
+git clone --branch v14 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
 git clone https://git.intelligent-business-solutions.com/ibs/ugaritdb.git
 cd ugaritdb
 cmake --preset windows-clang-debug

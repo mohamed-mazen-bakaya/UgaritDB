@@ -1,5 +1,5 @@
 //! The crate against a running server. Start it with tests/with_server.py.
-use ugarit::{Config, Connection, Error, Value};
+use ugarit::{Config, Connection, Error, Target, Value};
 
 fn config() -> Config {
     let setting = |name: &str| std::env::var(format!("UGARIT_TEST_{name}")).expect("start this with tests/with_server.py");
@@ -68,8 +68,38 @@ fn binary_and_cancel(db: &mut Connection) {
     assert_eq!(db.query("SELECT COUNT(*) FROM rs_many", &[]).unwrap().rows[0][0].as_i64(), Some(300));
 }
 
+/// With tests/with_cluster.py: three servers, and the main one stops.
+fn cluster(servers: String) {
+    let to = |target| Config { host: servers.clone(), target, ..config() };
+    let mut main = to(None).connect().unwrap();
+    let mut standby = to(Some(Target::Standby)).connect().unwrap();
+    assert_ne!(main.server(), standby.server());
+    main.execute("CREATE TABLE rs_tx (id BIGINT PRIMARY KEY)", &[]).unwrap();
+    main.execute("INSERT INTO rs_tx VALUES (1)", &[]).unwrap();
+    assert_eq!(standby.query("SELECT COUNT(*) FROM sales.orders", &[]).unwrap().rows, [[Value::Int(1000)]]);
+    assert_eq!(standby.execute("INSERT INTO rs_tx VALUES (2)", &[]).unwrap_err().status, Error::READ_ONLY);
+    assert!(standby.is_open());
+    let alone = Config { target: Some(Target::Main), ..config() };
+    assert_eq!(alone.connect().unwrap_err().status, Error::READ_ONLY);
+
+    // The test harness of Rust keeps back what println! writes.
+    use std::io::Write;
+    writeln!(std::io::stdout(), "\nKILL").unwrap();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line, "KILLED\n");
+    main.execute("INSERT INTO rs_tx VALUES (3)", &[]).unwrap_err();
+    assert!(!main.is_open());
+    main = to(None).connect().unwrap();
+    main.execute("INSERT INTO rs_tx VALUES (4)", &[]).unwrap();
+    assert_eq!(count(&mut main), Some(2));
+}
+
 #[test]
 fn against_the_server() {
+    if let Ok(servers) = std::env::var("UGARIT_TEST_CLUSTER") {
+        return cluster(servers);
+    }
     let mut db = config().connect().unwrap();
     values(&mut db);
     transactions(&mut db);

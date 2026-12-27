@@ -63,8 +63,21 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
             ${WITH_SERVER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/python/tests/test_python_driver.py)
     set_tests_properties(k4_python_driver_test PROPERTIES TIMEOUT 180)
 
+    # And while a cluster of three servers is up, whose main server stops.
+    set(WITH_CLUSTER ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/with_cluster.py
+        $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server>)
+    add_test(NAME k1_pgproxy_cluster_test
+        COMMAND ${WITH_CLUSTER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/pgproxy/tests/test_cluster.py $<TARGET_FILE:ugarit-pgproxy>)
+    add_test(NAME k4_python_cluster_test
+        COMMAND ${CMAKE_COMMAND} -E env UGARIT_CLIENT_LIBRARY=$<TARGET_FILE:ugarit_client>
+            ${WITH_CLUSTER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/python/tests/test_cluster.py)
+    set_tests_properties(k1_pgproxy_cluster_test k4_python_cluster_test PROPERTIES TIMEOUT 180)
+
     find_program(NODE_PROGRAM node)
     if(NODE_PROGRAM)
+        add_test(NAME k4_dbgate_cluster_test
+            COMMAND ${WITH_CLUSTER} ${NODE_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/dbgate-plugin/tests/test_cluster.js)
+        set_tests_properties(k4_dbgate_cluster_test PROPERTIES TIMEOUT 180)
         add_test(NAME k4_dbgate_client_test
             COMMAND ${WITH_SERVER} ${NODE_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/dbgate-plugin/tests/test_client.js)
         set_tests_properties(k4_dbgate_client_test PROPERTIES TIMEOUT 180)
@@ -81,7 +94,9 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
     if(GO_PROGRAM AND NOT WIN32)
         add_test(NAME k4_go_driver_test COMMAND ${WITH_SERVER} ${GO_PROGRAM} test -count=1 .
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/connectors/go)
-        set_tests_properties(k4_go_driver_test PROPERTIES TIMEOUT 300
+        add_test(NAME k4_go_cluster_test COMMAND ${WITH_CLUSTER} ${GO_PROGRAM} test -count=1 -v -run "TestCluster|TestAddresses" .
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/connectors/go)
+        set_tests_properties(k4_go_driver_test k4_go_cluster_test PROPERTIES TIMEOUT 300
             ENVIRONMENT "CGO_LDFLAGS=-L$<TARGET_FILE_DIR:ugarit_client>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:ugarit_client>")
     endif()
 
@@ -89,7 +104,9 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
     if(CARGO_PROGRAM AND NOT WIN32)
         add_test(NAME k4_rust_crate_test COMMAND ${WITH_SERVER} ${CARGO_PROGRAM} test --offline -j 2
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/connectors/rust)
-        set_tests_properties(k4_rust_crate_test PROPERTIES TIMEOUT 300
+        add_test(NAME k4_rust_cluster_test COMMAND ${WITH_CLUSTER} ${CARGO_PROGRAM} test --offline -j 2 --test server
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/connectors/rust)
+        set_tests_properties(k4_rust_crate_test k4_rust_cluster_test PROPERTIES RESOURCE_LOCK cargo TIMEOUT 300
             ENVIRONMENT "UGARIT_CLIENT_LIB_DIR=$<TARGET_FILE_DIR:ugarit_client>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:ugarit_client>;CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/rust")
     endif()
 
@@ -99,6 +116,9 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
         add_test(NAME k2_jdbc_build
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/jdbc/build.py --bouncycastle ${UGARIT_BOUNCYCASTLE_DIR} --out ${JDBC_DIR})
         set_tests_properties(k2_jdbc_build PROPERTIES FIXTURES_SETUP jdbc)
+        add_test(NAME k2_jdbc_cluster_test
+            COMMAND ${WITH_CLUSTER} ${JAVA_PROGRAM} -cp ${JDBC_DIR}/ugarit-jdbc.jar ${CMAKE_CURRENT_SOURCE_DIR}/connectors/jdbc/tests/JdbcTest.java)
+        set_tests_properties(k2_jdbc_cluster_test PROPERTIES FIXTURES_REQUIRED jdbc TIMEOUT 180)
         foreach(certificate 0 1)
             add_test(NAME k2_jdbc_driver_test_${certificate}
                 COMMAND ${WITH_SERVER} ${JAVA_PROGRAM} -cp ${JDBC_DIR}/ugarit-jdbc.jar
@@ -112,7 +132,10 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
         add_test(NAME k3_odbc_driver_test
             COMMAND ${WITH_SERVER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/odbc/tests/run_odbc_test.py
                 $<TARGET_FILE:ugaritodbc> $<TARGET_FILE:ugarit-odbc-test>)
-        set_tests_properties(k3_odbc_driver_test PROPERTIES TIMEOUT 180)
+        add_test(NAME k3_odbc_cluster_test
+            COMMAND ${WITH_CLUSTER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/odbc/tests/run_odbc_test.py
+                $<TARGET_FILE:ugaritodbc> $<TARGET_FILE:ugarit-odbc-test>)
+        set_tests_properties(k3_odbc_driver_test k3_odbc_cluster_test PROPERTIES TIMEOUT 180)
     endif()
 endif()
 

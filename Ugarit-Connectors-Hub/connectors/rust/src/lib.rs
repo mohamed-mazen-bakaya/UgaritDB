@@ -37,6 +37,8 @@ impl Error {
     pub const PERMISSION_DENIED: i32 = 6;
     /// Another transaction changed the same row. Try again.
     pub const WRITE_BUSY: i32 = 7;
+    /// The server is a standby of a cluster, which only reads.
+    pub const READ_ONLY: i32 = 14;
 
     /// The statement was stopped with [`Canceller::cancel`].
     pub fn is_cancelled(&self) -> bool {
@@ -56,9 +58,23 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Which server of a cluster a connection wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The first that answers, in random order, so that connections spread over all.
+    Any = 0,
+    /// The server that takes changes.
+    Main = 1,
+    /// A server that only reads.
+    Standby = 2,
+    /// A server that only reads, else the main server.
+    PreferStandby = 3,
+}
+
 /// The settings of a connection.
 #[derive(Clone)]
 pub struct Config {
+    /// One server, or the servers of a cluster: "db1,db2:5434".
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -68,6 +84,8 @@ pub struct Config {
     pub cert_file: Option<String>,
     pub key_file: Option<String>,
     pub timeout: Duration,
+    /// Without one, [`Target::Main`] for several servers and [`Target::Any`] for one.
+    pub target: Option<Target>,
 }
 
 impl Config {
@@ -81,14 +99,15 @@ impl Config {
             cert_file: None,
             key_file: None,
             timeout: Duration::from_secs(30),
+            target: None,
         }
     }
 
     pub fn connect(&self) -> Result<Connection, Error> {
         // SAFETY: the function has no arguments and no state.
         let version = unsafe { ffi::ugarit_client_abi_version() };
-        if version >> 16 != 1 || (version >> 8) & 0xff < 2 {
-            return Err(Error::driver(format!("The client library has the ABI {}.{}, but 1.2 is needed", version >> 16, (version >> 8) & 0xff)));
+        if version >> 16 != 1 || (version >> 8) & 0xff < 3 {
+            return Err(Error::driver(format!("The client library has the ABI {}.{}, but 1.3 is needed", version >> 16, (version >> 8) & 0xff)));
         }
         let text = |value: &str| CString::new(value).map_err(|_| Error::driver("A setting contains a zero byte"));
         let optional = |value: &Option<String>| value.as_deref().map(text).transpose();
@@ -110,7 +129,13 @@ impl Config {
         };
         let mut client = ptr::null_mut();
         // SAFETY: all texts of options live until the end of this function.
-        match unsafe { ffi::ugarit_client_connect(&options, &mut client) } {
+        let status = unsafe {
+            match self.target {
+                None => ffi::ugarit_client_connect(&options, &mut client),
+                Some(target) => ffi::ugarit_client_connect_target(&options, target as i32, &mut client),
+            }
+        };
+        match status {
             0 => Ok(Connection { client, open: Canceller(Arc::new(Mutex::new(Some(Client(client))))) }),
             Error::PERMISSION_DENIED => {
                 Err(Error { status: Error::PERMISSION_DENIED, detail: 0, message: "The server refused the user name or the password".into() })
@@ -179,6 +204,23 @@ pub struct Connection {
 unsafe impl Send for Connection {}
 
 impl Connection {
+    /// False after the server stopped or gave its role to another one. Then connect again.
+    pub fn is_open(&self) -> bool {
+        // SAFETY: the client is open until self is dropped.
+        unsafe { ffi::ugarit_client_is_open(self.client) != 0 }
+    }
+
+    /// The host and the port of the server.
+    pub fn server(&self) -> (String, u16) {
+        let (mut host, mut port) = (ptr::null(), 0);
+        // SAFETY: the client is open until self is dropped, and so long lives the text.
+        let host = unsafe {
+            ffi::ugarit_client_server(self.client, &mut host, &mut port);
+            CStr::from_ptr(host)
+        };
+        (host.to_string_lossy().into_owned(), port)
+    }
+
     fn run(&mut self, sql: &str, parameters: &[Value]) -> Result<Handle, Error> {
         let text = value::bind(sql, parameters)?;
         if text.is_empty() {

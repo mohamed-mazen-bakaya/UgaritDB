@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"os"
@@ -202,6 +203,60 @@ func TestErrors(t *testing.T) {
 		if _, err := ParseURL(bad); err == nil {
 			t.Fatalf("%s was accepted", bad)
 		}
+	}
+}
+
+func TestAddresses(t *testing.T) {
+	config, err := ParseURL("ugarit://a:b%2Cc@db1,db2:5434,[::1]:5435/?ca=d,e&target=standby")
+	if err != nil || config.Host != "db1,db2:5434,[::1]:5435" || config.Port != 5433 || config.Password != "b,c" ||
+		config.CAFile != "d,e" || config.Target != "standby" {
+		t.Fatal(config.Host, config.Port, config.Target, err)
+	}
+}
+
+// With tests/with_cluster.py: three servers, and the main one stops.
+func TestCluster(t *testing.T) {
+	servers := os.Getenv("UGARIT_TEST_CLUSTER")
+	if servers == "" {
+		t.Skip("no cluster: start this with tests/with_cluster.py")
+	}
+	to := func(target string) *sql.DB {
+		db := sql.OpenDB(NewConnector(Config{Host: servers, User: os.Getenv("UGARIT_TEST_USER"), Password: os.Getenv("UGARIT_TEST_PASSWORD"),
+			CAFile: os.Getenv("UGARIT_TEST_CA"), Port: 1, Timeout: 30 * time.Second, Target: target}))
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	number := func(db *sql.DB, query string) (out int64) {
+		if err := db.QueryRow(query).Scan(&out); err != nil {
+			t.Fatal(query, err)
+		}
+		return
+	}
+	main, standby := to(""), to("standby")
+	must(t, main, "CREATE TABLE go_cluster (id BIGINT PRIMARY KEY)")
+	must(t, main, "INSERT INTO go_cluster VALUES (1)")
+	if number(standby, "SELECT COUNT(*) FROM sales.orders") != 1000 {
+		t.Fatal("not all orders")
+	}
+	if _, err := standby.Exec("INSERT INTO go_cluster VALUES (2)"); status(err) != StatusReadOnly {
+		t.Fatal(err)
+	}
+	if err := to("all").Ping(); err == nil {
+		t.Fatal("an unknown target was accepted")
+	}
+
+	fmt.Println("KILL")
+	line := make([]byte, 7)
+	if _, err := io.ReadFull(os.Stdin, line); err != nil || string(line) != "KILLED\n" {
+		t.Fatal(string(line), err)
+	}
+	if _, err := main.Exec("INSERT INTO go_cluster VALUES (3)"); err == nil {
+		t.Fatal("the main server is gone")
+	}
+	// The pool finds the next one by itself.
+	must(t, main, "INSERT INTO go_cluster VALUES (4)")
+	if number(main, "SELECT COUNT(*) FROM go_cluster") != 2 {
+		t.Fatal("not the rows that were written")
 	}
 }
 

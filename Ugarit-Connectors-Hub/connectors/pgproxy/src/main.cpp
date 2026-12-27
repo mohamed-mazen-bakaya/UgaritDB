@@ -43,7 +43,8 @@ void print_usage() {
               << "Options:\n"
               << "  --listen <ip>          Listen address (default: 127.0.0.1)\n"
               << "  --port <n>             Listen TCP port (default: 5432, 0 = ephemeral)\n"
-              << "  --upstream-host <ip>   Ugarit-DBMS server host (default: 127.0.0.1)\n"
+              << "  --upstream-host <ip>   Ugarit-DBMS server host (default: 127.0.0.1). Several servers of a cluster: db1,db2:5433,db3\n"
+              << "  --target <which>       main (default for several servers), standby, prefer-standby or any\n"
               << "  --client-cert <pem>    Optional client mTLS certificate\n"
               << "  --client-key <pem>     Optional client mTLS private key\n"
               << "  --alpn <proto>         ALPN protocol (default: ugarit-dbms-v1)\n"
@@ -74,6 +75,9 @@ int main(int argc, char **argv) {
         } else if (arg == "--port" && need(tmp)) {
             listen_port = static_cast<std::uint16_t>(std::stoul(tmp));
         } else if (arg == "--upstream-host" && need(upstream.host)) {
+        } else if (arg == "--target" && need(tmp) && (tmp == "main" || tmp == "standby" || tmp == "prefer-standby" || tmp == "any")) {
+            upstream.target = tmp == "main" ? UGARIT_TARGET_MAIN : tmp == "standby" ? UGARIT_TARGET_STANDBY
+                : tmp == "any" ? UGARIT_TARGET_ANY : UGARIT_TARGET_PREFER_STANDBY;
         } else if (arg == "--upstream-port" && need(tmp)) {
             upstream.port = static_cast<std::uint16_t>(std::stoul(tmp));
         } else if (arg == "--ca" && need(upstream.ca_file)) {

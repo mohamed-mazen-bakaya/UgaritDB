@@ -202,7 +202,7 @@ const std::map<std::string, std::vector<Column>> &catalog_tables() {
     return tables;
 }
 
-constexpr std::array<std::pair<const char *, const char *>, 31> kSettings{{
+constexpr std::array<std::pair<const char *, const char *>, 32> kSettings{{
     {"application_name", ""},
     {"bytea_output", "hex"},
     {"client_encoding", "UTF8"},
@@ -234,6 +234,7 @@ constexpr std::array<std::pair<const char *, const char *>, 31> kSettings{{
     {"statement_timeout", "0"},
     {"timezone", "UTC"},
     {"transaction_isolation", "repeatable read"},
+    {"transaction_read_only", "off"},
 }};
 
 // ---------------------------------------------------------------------------
@@ -945,6 +946,7 @@ struct Context {
     std::string user;
     std::string db;
     SearchPath *path;
+    ugarit_client_t *client;
 };
 
 Context &context(sqlite3_context *c) { return *static_cast<Context *>(sqlite3_user_data(c)); }
@@ -977,6 +979,7 @@ void fn_null(sqlite3_context *c, int, sqlite3_value **) { sqlite3_result_null(c)
 void fn_true(sqlite3_context *c, int, sqlite3_value **) { sqlite3_result_int(c, 1); }
 void fn_zero(sqlite3_context *c, int, sqlite3_value **) { sqlite3_result_int(c, 0); }
 void fn_empty(sqlite3_context *c, int, sqlite3_value **) { give(c, ""); }
+void fn_standby(sqlite3_context *c, int, sqlite3_value **) { sqlite3_result_int(c, is_standby(context(c).client) ? 1 : 0); }
 void fn_first(sqlite3_context *c, int n, sqlite3_value **v) {
     if (n > 0) sqlite3_result_value(c, v[0]);
 }
@@ -1037,6 +1040,7 @@ void fn_now(sqlite3_context *c, int, sqlite3_value **) { lookup(c, "SELECT strft
 void fn_setting(sqlite3_context *c, int n, sqlite3_value **v) {
     if (n == 0) return;
     if (lower(arg(v[0])) == "search_path") give(c, path_text(context(c).path->schemas));
+    else if (is_role_setting(arg(v[0]))) give(c, is_standby(context(c).client) ? "on" : "off");
     else if (const auto s = pg_setting(arg(v[0]))) give(c, *s);
     else if (n < 2 || !sqlite3_value_int(v[1])) sqlite3_result_error(c, ("unrecognized configuration parameter \"" + arg(v[0]) + "\"").c_str(), -1);
 }
@@ -1272,7 +1276,7 @@ constexpr std::pair<const char *, Function> kFunctions[] = {
     {"pg_tablespace_location", fn_empty}, {"pg_get_function_result", fn_empty}, {"pg_get_function_arguments", fn_empty},
     {"pg_get_function_identity_arguments", fn_empty}, {"txid_current", fn_true}, {"pg_backend_pid", fn_true}, {"age", fn_zero},
     {"inet_server_addr", fn_null}, {"inet_server_port", fn_null}, {"inet_client_addr", fn_null}, {"inet_client_port", fn_null},
-    {"array_ndims", fn_true}, {"pg_is_in_recovery", fn_zero}, {"pg_is_wal_replay_paused", fn_zero}, {"pg_is_other_temp_schema", fn_zero},
+    {"array_ndims", fn_true}, {"pg_is_in_recovery", fn_standby}, {"pg_is_wal_replay_paused", fn_zero}, {"pg_is_other_temp_schema", fn_zero},
     {"pg_my_temp_schema", fn_zero}, {"pg_relation_is_publishable", fn_zero}, {"pg_stat_get_numscans", fn_zero},
     {"pg_table_size", fn_zero}, {"pg_relation_size", fn_zero}, {"pg_total_relation_size", fn_zero}, {"pg_indexes_size", fn_zero},
     {"pg_database_size", fn_zero}, {"pg_tablespace_size", fn_zero},
@@ -1329,6 +1333,16 @@ std::string joined(const std::vector<std::string> &items, const char *between) {
 }
 
 } // namespace
+
+bool is_role_setting(std::string_view name) {
+    const std::string low = lower(name);
+    return low == "in_hot_standby" || low == "transaction_read_only";
+}
+
+bool is_standby(ugarit_client_t *client) {
+    const PgResult role = run_upstream(client, "SHOW server_role");
+    return role.error.empty() && !role.rows.empty() && role.rows[0][0] == "standby";
+}
 
 std::optional<std::string> pg_setting(std::string_view name) {
     const std::string low = lower(name);
@@ -1394,7 +1408,7 @@ bool PgCatalog::open(std::string &error) {
     }
     bool ok = run(sql);
     for (const auto &[name, function] : kFunctions) {
-        ok = ok && sqlite3_create_function_v2(db_, name, -1, SQLITE_UTF8, new Context{user_, db_name_, &path_}, function, nullptr, nullptr,
+        ok = ok && sqlite3_create_function_v2(db_, name, -1, SQLITE_UTF8, new Context{user_, db_name_, &path_, client_}, function, nullptr, nullptr,
                                               [](void *p) { delete static_cast<Context *>(p); }) == SQLITE_OK;
     }
     ok = ok && sqlite3_create_function_v2(db_, "array_agg", 1, SQLITE_UTF8, nullptr, nullptr, agg_step, agg_final, nullptr) == SQLITE_OK;
@@ -1531,8 +1545,9 @@ bool PgCatalog::load(std::string &error) {
     w.into("pg_catalog.pg_collation", "oid,collname,collnamespace,collowner,collprovider,collisdeterministic,collencoding")
         .row({"100", "default", num(kSystemSchema), owner, "d", "1", "-1"});
     w.into("pg_catalog.pg_settings", "name,setting,category,context,vartype,source,boot_val,reset_val,pending_restart");
+    const bool standby = is_standby(client_);
     for (const auto &[name, value] : kSettings) {
-        const std::string current = std::string_view(name) == "search_path" ? path_text(path_.schemas) : value;
+        const std::string current = std::string_view(name) == "search_path" ? path_text(path_.schemas) : is_role_setting(name) && standby ? "on" : value;
         w.row({name, current, "UgaritDB", "internal", "string", "default", value, value, "0"});
     }
     w.into("pg_catalog.pg_stat_activity", "datid,datname,pid,usesysid,usename,state,query,backend_type")

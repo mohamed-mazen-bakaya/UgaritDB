@@ -116,6 +116,8 @@ add_library(ugarit_dbms STATIC
     src/cpp/xml.cpp
     src/cpp/graphs.cpp
     src/cpp/network.cpp
+    src/cpp/cluster.cpp
+    src/cpp/cluster_database.cpp
     src/cpp/parquet.cpp
     src/cpp/change_streams.cpp
     src/cpp/models.cpp
@@ -334,6 +336,14 @@ if(UGARIT_BUILD_TESTS)
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:${_case}_client>)
         set_tests_properties(audit_server_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} RUN_SERIAL ON)
     endforeach()
+    add_executable(cluster_client tests/cluster_client.cpp)
+    set_target_properties(cluster_client PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_link_libraries(cluster_client PRIVATE ugarit::client Threads::Threads)
+    target_compile_options(cluster_client PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
+    add_test(NAME audit_cluster_failover
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_cluster.py failover
+                $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:cluster_client>)
+    set_tests_properties(audit_cluster_failover PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} RUN_SERIAL ON)
     if(UGARIT_EDITION STREQUAL "Lite")
         set_tests_properties(audit_server_pool PROPERTIES ENVIRONMENT "UGARIT_LITE=1")
     endif()
@@ -512,7 +522,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_streams_cases reconnect_rows reconnect_columns others rules keep dbtest)
     set(audit_continuous_cases same_rows same_columns worker numbers rules dbtest)
     set(audit_models_cases same_as_onnxruntime dbtest rules limits)
-    set(UGARIT_AUDIT_TESTS models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_cluster_cases join rules lost_main promote majority check dbtest away away_copy stress_1 stress_2)
+    set(UGARIT_AUDIT_TESTS cluster models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

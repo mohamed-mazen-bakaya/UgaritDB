@@ -11,6 +11,9 @@ change.commit()?;
 let rows = db.query("SELECT id, name FROM t", &[])?.rows;
 ```
 
+For a cluster, `host` names all servers, such as `"db1,db2:5434"`, and `Config::target` says which one is wanted. Without it
+that is the main server. When `db.is_open()` is false, connect again to reach the next main server.
+
 The crate is not published. Use it with a path in `Cargo.toml`:
 `ugarit = { path = "../path/to/rust" }`.
 

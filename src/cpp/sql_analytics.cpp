@@ -2262,6 +2262,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
     if (!qctx.caller_is_admin &&
         (tname.text == "information_schema.audit_log" || tname.text == "information_schema.slow_queries" ||
          tname.text == "information_schema.metrics" || tname.text == "information_schema.locks" || tname.text == "information_schema.health" ||
+         tname.text == "information_schema.cluster_servers" ||
          tname.text == "information_schema.roles")) {
         return error(UGARIT_ERR_PERMISSION_DENIED, tname.text + " requires administrator permission");
     }
@@ -2809,6 +2810,23 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         for (const auto &sq : qctx.db.monitor().slow_queries()) {
             src.rows.push_back({static_cast<std::int64_t>(sq.seq), sq.timestamp_utc, sq.username,
                                 static_cast<std::int64_t>(sq.duration_us), sq.sql_text});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.cluster_servers") {
+        src.schema.columns = {
+            {"server_name", ColumnType::TEXT, false, false},
+            {"role", ColumnType::TEXT, false, false},
+            {"state", ColumnType::TEXT, false, false},
+            {"client_address", ColumnType::TEXT, false, false},
+            {"cluster_address", ColumnType::TEXT, false, false},
+            {"votes", ColumnType::BOOL, false, false},
+            {"applied_index", ColumnType::INT64, false, false},
+            {"delay_ms", ColumnType::INT64, true, false},
+        };
+        for (const auto &s : SqlAccess::cluster_servers(qctx.db)) {
+            src.rows.push_back({s.name, s.role, s.state, s.client_address, s.address, s.votes, static_cast<std::int64_t>(s.applied_index),
+                                s.delay_ms < 0 ? Value{} : Value{s.delay_ms}});
         }
         return Status::Ok();
     }

@@ -384,6 +384,55 @@ void information(SQLHDBC connection) {
     CHECK(s.column(1) == Texts{"1"});
 }
 
+// With tests/with_cluster.py: three servers, and the main one stops.
+void cluster(SQLHENV environment, const std::string &base) {
+    const auto open = [&](const std::string &target, SQLRETURN expected = SQL_SUCCESS) {
+        const auto connection = connection_handle(environment);
+        const auto code = SQLDriverConnectA(connection, nullptr, text(base + target), SQL_NTS, nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT);
+        if (expected == SQL_SUCCESS) OK(SQL_HANDLE_DBC, connection, code);
+        else CHECK(code == expected);
+        return connection;
+    };
+    const auto close = [](SQLHDBC connection) {
+        (void)SQLDisconnect(connection);
+        OK(SQL_HANDLE_DBC, connection, SQLFreeHandle(SQL_HANDLE_DBC, connection));
+    };
+    const auto dead = [](SQLHDBC connection) {
+        SQLUINTEGER value = 0;
+        OK(SQL_HANDLE_DBC, connection, SQLGetConnectAttrA(connection, SQL_ATTR_CONNECTION_DEAD, &value, 0, nullptr));
+        return value == SQL_CD_TRUE;
+    };
+    auto main = open("");
+    const auto standby = open(";Target=standby");
+    {
+        Statement s(main), r(standby);
+        s.run("CREATE TABLE odbc_cluster (id BIGINT PRIMARY KEY)");
+        s.run("INSERT INTO odbc_cluster VALUES (1)");
+        r.run("SELECT COUNT(*) FROM sales.orders");
+        CHECK(r.column(1) == Texts{"1000"});
+        CHECK(r.state(SQLExecDirectA(r.handle, text("INSERT INTO odbc_cluster VALUES (2)"), SQL_NTS)) == "25006");
+        CHECK(!dead(standby) && !dead(main));
+        close(open(";Target=all", SQL_ERROR));
+
+        std::cout << "KILL" << std::endl;
+        std::string line;
+        CHECK(std::getline(std::cin, line) && line.starts_with("KILLED"));
+        CHECK(s.state(SQLExecDirectA(s.handle, text("INSERT INTO odbc_cluster VALUES (3)"), SQL_NTS)) == "08S01");
+        CHECK(dead(main)); // A pool sees this and opens a new one.
+    }
+    close(main);
+    main = open("");
+    {
+        Statement s(main);
+        s.run("INSERT INTO odbc_cluster VALUES (4)");
+        s.run("SELECT SUM(id) FROM odbc_cluster");
+        CHECK(s.column(1) == Texts{"5"});
+    }
+    close(main);
+    close(standby);
+    std::cout << "ODBC cluster test passed\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -394,6 +443,11 @@ int main(int argc, char **argv) {
     SQLHENV environment = nullptr;
     CHECK(SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &environment) == SQL_SUCCESS);
     OK(SQL_HANDLE_ENV, environment, SQLSetEnvAttr(environment, SQL_ATTR_ODBC_VERSION, reinterpret_cast<SQLPOINTER>(SQL_OV_ODBC3_80), 0));
+    if (const char *servers = std::getenv("UGARIT_TEST_CLUSTER")) {
+        cluster(environment, std::string(argv[1]) + ";Server={" + servers + "};UID=" + setting("UGARIT_TEST_USER") + ";CAFile={" +
+                             setting("UGARIT_TEST_CA") + "};PWD={" + setting("UGARIT_TEST_PASSWORD") + "}");
+        return 0;
+    }
     const auto connection = connection_handle(environment);
     OK(SQL_HANDLE_DBC, connection, SQLDriverConnectA(connection, nullptr, text(base + setting("UGARIT_TEST_PASSWORD")), SQL_NTS, nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT));
     values(connection);

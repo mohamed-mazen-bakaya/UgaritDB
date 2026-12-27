@@ -27,11 +27,15 @@ DRIVER={UgaritDB};Server=127.0.0.1;Port=5433;UID=operator;PWD=...;CAFile=C:\ugar
 ```
 | Setting | Meaning |
 |---|---|
-| `Server`, `Port` | Default `127.0.0.1` and `5433` |
+| `Server`, `Port` | Default `127.0.0.1` and `5433`. For a cluster all servers: `Server=db1,db2:5434` |
+| `Target` | Which server of a cluster: `main` (default with several), `standby`, `prefer-standby` or `any` |
 | `UID`, `PWD` | User name and password |
 | `CAFile` | The certificate that the server is checked against. Required |
 | `CertFile`, `KeyFile` | Client certificate, if the server asks for one |
 | `Timeout` | Seconds to wait for the server. Default 30 |
+
+When the server stops, or another one becomes the main server, `SQL_ATTR_CONNECTION_DEAD` is true, so a connection pool opens a
+new connection to the next main server. A change on a standby gives the state `25006`.
 
 ## Limits
 - Results are read only, and are read completely before the first row is returned.

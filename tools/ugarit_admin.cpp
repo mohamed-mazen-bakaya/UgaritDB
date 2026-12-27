@@ -187,6 +187,15 @@ int usage() {
         << "    (with the log archive up to the newest change, or up to a moment in UTC or a log position)\n"
         << "  backup list-keks --backup-dir <dir>\n"
         << "  backup rewrap-kek --backup-dir <dir> --old-kek-file <path> --new-kek-file <path> --new-kek-id <id> [--archive-dir <dir>]\n"
+        << "  cluster create-key --out <new file>   (the same key for all servers of a cluster)\n"
+        << "  cluster create --data-dir <dir> --cluster-key-file <path> --name <name> --address <host:port> [--client-address <host:port>]\n"
+        << "    (makes this database the first server of a cluster. The server must be stopped, and its data stay)\n"
+        << "  cluster add --server <host:port> --cluster-key-file <path> --name <name> --address <host:port> [--no-vote]\n"
+        << "    (another server, which begins with the empty database of init without a user. Without a vote it only gets the data)\n"
+        << "  cluster remove|promote --server <host:port> --cluster-key-file <path> --name <name>\n"
+        << "  cluster status|check --server <host:port> --cluster-key-file <path>\n"
+        << "    (--server is the cluster address of any server that runs. check compares the data of all servers)\n"
+        << "  cluster leave --data-dir <dir>   (a stopped server goes on alone with its data)\n"
         << "  quarantine list --data-dir <dir>\n"
         << "  quarantine segment --data-dir <dir> --segment <name> [--grace-seconds N]\n"
         << "  quarantine purge --data-dir <dir> [--now-epoch N]\n"
@@ -324,7 +333,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     std::string cmd = argv[1];
     int arg_start = 2;
-    if ((cmd == "backup" || cmd == "quarantine") && argc >= 3) {
+    if ((cmd == "backup" || cmd == "quarantine" || cmd == "cluster") && argc >= 3) {
         cmd += " ";
         cmd += argv[2];
         arg_start = 3;
@@ -347,6 +356,8 @@ int main(int argc, char **argv) {
     std::string user;
     bool as_admin = false;
     std::string out_file;
+    std::string server_address, cluster_key_file, server_name, address, client_address;
+    bool no_vote = false;
     bool admin_pw_stdin = false;
     bool no_sweep = false;
     bool discard_previous = false;
@@ -381,6 +392,12 @@ int main(int argc, char **argv) {
         else if (arg == "--admin-user") { if (!need_val(admin_user)) return usage(); }
         else if (arg == "--user") { if (!need_val(user)) return usage(); }
         else if (arg == "--admin") { as_admin = true; }
+        else if (arg == "--server") { if (!need_val(server_address)) return usage(); }
+        else if (arg == "--cluster-key-file") { if (!need_val(cluster_key_file)) return usage(); }
+        else if (arg == "--name") { if (!need_val(server_name)) return usage(); }
+        else if (arg == "--address") { if (!need_val(address)) return usage(); }
+        else if (arg == "--client-address") { if (!need_val(client_address)) return usage(); }
+        else if (arg == "--no-vote") { no_vote = true; }
         else if (arg == "--segment") { if (!need_val(segment)) return usage(); }
         else if (arg == "--out") { if (!need_val(out_file)) return usage(); }
         else if (arg == "--admin-password-stdin") { admin_pw_stdin = true; }
@@ -618,7 +635,60 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (cmd == "backup create-key") {
+    if (cmd == "cluster create") {
+        if (data_dir.empty() || cluster_key_file.empty() || server_name.empty() || address.empty()) return usage();
+        DatabaseConfig cfg;
+        cfg.data_dir = data_dir;
+        cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
+        cfg.cluster.emplace();
+        cfg.cluster->name = server_name;
+        cfg.cluster->address = cfg.cluster->listen = address;
+        cfg.cluster->client_address = client_address;
+        cfg.cluster->key_file = cluster_key_file;
+        const auto st = Database::create_cluster(cfg);
+        if (!st.ok()) return fail_status(st);
+        std::cout << "CLUSTER_CREATE OK\n";
+        return 0;
+    }
+
+    if (cmd == "cluster leave") {
+        if (data_dir.empty()) return usage();
+        DatabaseConfig cfg;
+        cfg.data_dir = data_dir;
+        cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
+        cfg.leave_cluster = true;
+        Database db;
+        auto st = db.open(cfg, nullptr, epoch);
+        if (st.ok()) st = db.close();
+        if (!st.ok()) return fail_status(st);
+        std::cout << "CLUSTER_LEAVE OK\n";
+        return 0;
+    }
+
+    if (cmd == "cluster status" || cmd == "cluster check" || cmd == "cluster add" || cmd == "cluster remove" || cmd == "cluster promote") {
+        const auto verb = cmd.substr(8);
+        const bool named = verb == "add" || verb == "remove" || verb == "promote";
+        if (server_address.empty() || cluster_key_file.empty() || named == server_name.empty() || (verb == "add") == address.empty()) return usage();
+        std::vector<std::string> words{verb};
+        if (named) words.push_back(server_name);
+        if (verb == "add") words.insert(words.end(), {address, no_vote ? "no-vote" : "vote"});
+        std::string answer;
+        std::vector<ugarit::dbms::ClusterServer> servers;
+        const auto st = Database::ask_cluster(server_address, cluster_key_file, words, answer, verb == "status" ? &servers : nullptr);
+        if (!st.ok()) return fail_status(st);
+        for (const auto &s : servers) {
+            std::cout << "name=" << s.name << " role=" << s.role << " votes=" << (s.votes ? "yes" : "no") << " applied_index=" << s.applied_index
+                      << " delay_ms=" << (s.delay_ms < 0 ? "unknown" : std::to_string(s.delay_ms)) << " cluster_address=" << s.address
+                      << " client_address=" << (s.client_address.empty() ? "unknown" : s.client_address) << " state=" << s.state << '\n';
+        }
+        if (verb == "check") std::cout << answer;
+        if (named) std::cout << "CLUSTER_" << (verb == "add" ? "ADD" : verb == "remove" ? "REMOVE" : "PROMOTE") << " OK\n";
+        return 0;
+    }
+
+    if (cmd == "backup create-key" || cmd == "cluster create-key") {
         if (out_file.empty()) return usage();
         if (!write_key_file(out_file)) {
             std::cerr << "ERROR: cannot create the new file " << out_file << '\n';

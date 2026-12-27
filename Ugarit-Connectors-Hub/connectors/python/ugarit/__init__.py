@@ -74,6 +74,7 @@ _STATUS = {
     11: ("TLS connection failed", OperationalError),
     12: ("The database was replaced", OperationalError),
     13: ("Key mismatch", OperationalError),
+    14: ("The server only reads, because it is a standby", OperationalError),
 }
 
 
@@ -204,14 +205,14 @@ class Connection:
     ProgrammingError = ProgrammingError
     NotSupportedError = NotSupportedError
 
-    def __init__(self, options, autocommit):
+    def __init__(self, options, autocommit, target=None):
         self._client = None
         self._lock = _threading.Lock()
         self._open_lock = _threading.Lock()  # Held to cancel and to close, but not while a statement runs.
         self._in_transaction = False
         self._autocommit = bool(autocommit)
         out = _ffi.new("ugarit_client_t **")
-        status = _lib.ugarit_client_connect(options, out)
+        status = _lib.ugarit_client_connect(options, out) if target is None else _lib.ugarit_client_connect_target(options, target, out)
         if status != 0:
             _raise(status)
         self._client = _ffi.gc(out[0], _lib.ugarit_client_close)
@@ -225,6 +226,20 @@ class Connection:
         if self._in_transaction:
             raise ProgrammingError("Commit or roll back before changing autocommit")
         self._autocommit = bool(value)
+
+    @property
+    def closed(self):
+        """True after close(), and after the server stopped or gave its role to another one. Then connect again."""
+        return self._client is None or not _lib.ugarit_client_is_open(self._client)
+
+    @property
+    def server(self):
+        """The host and the port of the server."""
+        if self._client is None:
+            raise InterfaceError("The connection is closed")
+        host, port = _ffi.new("const char **"), _ffi.new("uint16_t *")
+        _lib.ugarit_client_server(self._client, host, port)
+        return _ffi.string(host[0]).decode(), port[0]
 
     @property
     def in_transaction(self):
@@ -452,9 +467,21 @@ class Cursor:
         self.close()
 
 
+_TARGETS = {None: None, "any": 0, "main": 1, "standby": 2, "prefer-standby": 3}
+
+
 def connect(host="127.0.0.1", port=5433, user=None, password=None, *, ca_file=None, cert_file=None, key_file=None,
-            timeout=30.0, autocommit=False):
-    """Opens a TLS 1.3 connection. ca_file holds the certificate that the server is checked against."""
+            timeout=30.0, autocommit=False, target=None):
+    """Opens a TLS 1.3 connection. ca_file holds the certificate that the server is checked against.
+
+    host can name the servers of a cluster: "db1,db2:5434" or a list of them. target says which of them:
+    "main" takes changes and is the default for several servers, "standby" and "prefer-standby" are for
+    queries, and "any" spreads the connections over all.
+    """
+    if target not in _TARGETS:
+        raise InterfaceError("target is main, standby, prefer-standby or any")
+    if isinstance(host, (list, tuple)):
+        host = ",".join(host)
     if not user or not password or not ca_file:
         raise InterfaceError("user, password and ca_file are required")
     keep = {
@@ -462,4 +489,4 @@ def connect(host="127.0.0.1", port=5433, user=None, password=None, *, ca_file=No
         "client_key_file": _optional(key_file), "username": _optional(user), "password": _optional(password),
     }
     options = _ffi.new("ugarit_connect_options_t *", {**keep, "port": int(port), "io_timeout_ms": max(1, int(timeout * 1000))})
-    return Connection(options, autocommit)
+    return Connection(options, autocommit, _TARGETS[target])

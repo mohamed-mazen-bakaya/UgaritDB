@@ -11,6 +11,9 @@ Windows, or to `~/.dbgate/plugins` on Linux. Then restart DbGate.
 Add a connection of type **UgaritDB**. On the **SSL** tab, turn on SSL and choose the
 certificate of the server as **CA Cert**. The connection is refused without it.
 
+For a cluster, write all servers into the field **Server**: `db1,db2:5434`. DbGate then uses the main server, or a
+standby when the connection is read only.
+
 ## Limits
 - Write `BEGIN TRANSACTION;` in a script. After `BEGIN` alone, DbGate takes the next statements for one block.
 - `DECIMAL`, `DATE` and `TIMESTAMP` values are shown as text.

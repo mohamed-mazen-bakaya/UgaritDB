@@ -275,6 +275,8 @@ struct SetParallelWorkers {
     std::optional<std::size_t> count;
 };
 struct ShowParallelWorkers {};
+// "main" or "standby". For drivers that look for one of them, so every user may ask.
+struct ShowServerRole {};
 
 // Held until the transaction ends.
 struct LockTable {
@@ -788,7 +790,7 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                CreateSchema, DropSchema, CreateSequence, DropSequence,
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
                                ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase, ChangeKey,
-                               SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, LockTable, Reindex,
+                               SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, ShowServerRole, LockTable, Reindex,
                                CreateGraph, DropGraph, CreateServer, DropServer, CreateForeignTable, ChangeServerPrivilege,
                                CreateStream, DropStream, ChangeStreamPrivilege, CreateModel, DropModel, ChangeModelPrivilege>;
 

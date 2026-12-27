@@ -17,14 +17,19 @@ import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLInvalidAuthorizationSpecException;
 import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLNonTransientException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTransactionRollbackException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -38,6 +43,8 @@ final class Wire {
 
     /** Cells are Long, Double, Boolean, String, byte[] or null. */
     record Result(long affected, String[] names, int[] types, Object[][] rows) {}
+
+    record Address(String host, int port) {}
 
     private record Frame(int type, byte[] payload) {}
 
@@ -53,11 +60,13 @@ final class Wire {
     private static final int CANCEL = 18;
     private static final int CANCELLED = 100; // Detail of the error
     private static final int ERROR = 255;
+    private static final int READ_ONLY = 14; // Status: the server is a standby
 
     private final Socket socket;
     private final DataInputStream in;
     private final DataOutputStream out;
     private volatile boolean closed;
+    private boolean wantsMain;
     private Object running; // The owner of the statement that the server works on. Guarded by out.
 
     private Wire(Tls.Channel channel) {
@@ -66,18 +75,84 @@ final class Wire {
         out = new DataOutputStream(new BufferedOutputStream(channel.out(), 65536));
     }
 
-    static Wire connect(String host, int port, Properties settings) throws SQLException {
-        String user = settings.getProperty("user", "");
-        String password = settings.getProperty("password", "");
-        String ca = settings.getProperty("ca", "");
-        if (user.isEmpty() || password.isEmpty()) throw new SQLInvalidAuthorizationSpecException("user and password are required", "28000");
-        if (ca.isEmpty()) throw new SQLNonTransientConnectionException("ca is required: the file with the certificate of the server", "08001");
+    /** Connects to the server that the setting target asks for. */
+    static Wire connect(List<Address> given, Properties settings) throws SQLException {
+        String target = settings.getProperty("target", "");
+        if (target.isEmpty()) target = given.size() > 1 ? "main" : "any";
+        if (!Set.of("any", "main", "standby", "prefer-standby").contains(target)) {
+            throw new SQLNonTransientConnectionException("target is main, standby, prefer-standby or any", "08001");
+        }
         int timeout;
         try {
             timeout = Math.multiplyExact(Integer.parseUnsignedInt(settings.getProperty("timeout", "30")), 1000);
         } catch (ArithmeticException | NumberFormatException error) {
             throw new SQLNonTransientConnectionException("timeout is not valid", "08001", error);
         }
+        List<Address> servers = new ArrayList<>(given);
+        Collections.shuffle(servers); // Spreads the connections
+        long end = System.nanoTime() + timeout * 1_000_000L;
+        boolean wantsMain = target.equals("main");
+        SQLException problem = null;
+        while (true) {
+            boolean answered = false;
+            Wire main = null;
+            for (int i = 0; i < servers.size(); i++) {
+                // A server that does not answer leaves time for the others. 0 is without an end.
+                long left = (end - System.nanoTime()) / 1_000_000L / (servers.size() - i);
+                if (timeout > 0 && left <= 0) break;
+                Wire wire;
+                boolean isMain = true;
+                try {
+                    wire = connect(servers.get(i).host(), servers.get(i).port(), settings, timeout == 0 ? 0 : (int) left);
+                    if (!target.equals("any")) isMain = wire.isMain();
+                } catch (SQLException error) {
+                    problem = error;
+                    if ("28000".equals(error.getSQLState())) throw error; // All servers have the same users
+                    continue;
+                }
+                answered = true;
+                wire.wantsMain = wantsMain;
+                if (target.equals("any") || isMain == wantsMain) {
+                    if (main != null) main.close();
+                    return wire;
+                }
+                if (isMain && main == null) main = wire;
+                else wire.close();
+            }
+            if (main != null) {
+                if (target.equals("prefer-standby")) return main;
+                main.close();
+            }
+            if (!answered) throw problem != null ? problem : new SQLNonTransientConnectionException("No server answered in time", "08001");
+            // The cluster may choose its next main server at this moment.
+            if (servers.size() == 1 || (timeout > 0 && end - System.nanoTime() < 200_000_000L)) {
+                throw new SQLNonTransientConnectionException(wantsMain ? "None of the servers takes changes at this moment"
+                    : "None of the servers is a standby at this moment", "08001", wantsMain ? READ_ONLY : 0);
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException stop) {
+                Thread.currentThread().interrupt();
+                throw new SQLNonTransientConnectionException("The connecting was interrupted", "08001", stop);
+            }
+        }
+    }
+
+    // A server that does not know the question has no cluster.
+    private boolean isMain() throws SQLException {
+        try {
+            return !"standby".equals(query("SHOW server_role").rows()[0][0]);
+        } catch (SQLSyntaxErrorException unknown) {
+            return true;
+        }
+    }
+
+    private static Wire connect(String host, int port, Properties settings, int timeout) throws SQLException {
+        String user = settings.getProperty("user", "");
+        String password = settings.getProperty("password", "");
+        String ca = settings.getProperty("ca", "");
+        if (user.isEmpty() || password.isEmpty()) throw new SQLInvalidAuthorizationSpecException("user and password are required", "28000");
+        if (ca.isEmpty()) throw new SQLNonTransientConnectionException("ca is required: the file with the certificate of the server", "08001");
         Socket plain = new Socket();
         try {
             plain.connect(new InetSocketAddress(host, port), timeout);
@@ -176,6 +251,9 @@ final class Wire {
             Frame answer = exchange(QUERY, sql.getBytes(StandardCharsets.UTF_8), owner);
             if (answer.type != RESULT) throw damaged();
             return decode(answer.payload);
+        } catch (SQLException error) {
+            if (wantsMain && error.getErrorCode() == READ_ONLY) close(); // Another server is the main one now, and a pool finds it.
+            throw error;
         } catch (IOException | BufferUnderflowException | NegativeArraySizeException error) {
             close();
             throw new SQLNonTransientConnectionException("The connection is broken: " + error.getMessage(), "08006", error);
@@ -245,7 +323,7 @@ final class Wire {
         if (data.remaining() < 8) throw damaged();
         int code = data.getInt();
         int detail = data.getInt();
-        if (code < 1 || code > 13) throw damaged();
+        if (code < 1 || code > READ_ONLY) throw damaged();
         String text = "The server refused the statement";
         if (data.hasRemaining()) {
             if (data.remaining() < 4 || data.getInt() != data.remaining()) throw damaged();
@@ -261,6 +339,7 @@ final class Wire {
             case 6 -> new SQLSyntaxErrorException(text, "42501", code);
             case 7, 8 -> new SQLTransactionRollbackException(text, "40001", code);
             case 4, 9, 11 -> new SQLNonTransientConnectionException(text, "08006", code);
+            case READ_ONLY -> new SQLNonTransientException(text, "25006", code);
             default -> new SQLException(text, "HY000", code);
         };
     }

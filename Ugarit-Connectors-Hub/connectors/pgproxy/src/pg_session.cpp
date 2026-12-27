@@ -661,7 +661,7 @@ private:
             std::string name = trim_copy(low.substr(4));
             while (!name.empty() && name.back() == ';') name.pop_back();
             if (name == "transaction isolation level") name = "transaction_isolation";
-            const auto value = name == "search_path" ? path_text(catalog_.path().schemas) : name == "lock_timeout" ? std::nullopt : pg_setting(name);
+            const auto value = is_role_setting(name) ? std::optional<std::string>(is_standby(client_) ? "on" : "off") : name == "search_path" ? path_text(catalog_.path().schemas) : name == "lock_timeout" ? std::nullopt : pg_setting(name);
             if (value) {
                 out.has_rows = true;
                 out.cols = {{name, kText, -1}};
@@ -731,7 +731,11 @@ public:
         return out;
     }
 
-    bool send_error(const PgResult &r) { return send_error_response(sock_, "ERROR", r.sqlstate, r.error); }
+    // Without the server behind it, the connection of the client ends too, so that the client opens a new one.
+    bool send_error(const PgResult &r) {
+        const bool open = ugarit_client_is_open(client_) != 0;
+        return send_error_response(sock_, open ? "ERROR" : "FATAL", r.sqlstate, r.error) && open;
+    }
 
     bool send_description(const PgResult &r, const std::vector<std::uint16_t> &formats) {
         if (!r.has_rows) return send_no_data(sock_);
@@ -883,7 +887,7 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::ui
     opts.alpn_protocol = upstream.alpn_protocol.c_str();
 
     ugarit_client_t *client = nullptr;
-    const ugarit_status_t cst = ugarit_client_connect(&opts, &client);
+    const ugarit_status_t cst = upstream.target ? ugarit_client_connect_target(&opts, *upstream.target, &client) : ugarit_client_connect(&opts, &client);
     std::fill(password.begin(), password.end(), '\0');
     password.clear();
 
@@ -899,7 +903,7 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::ui
             }
             ugarit_client_close(client);
         }
-        send_error_response(sock, "FATAL", "28P01", msg);
+        send_error_response(sock, "FATAL", cst == UGARIT_ERR_PERMISSION_DENIED ? "28P01" : "08001", msg);
         close_socket(sock);
         return;
     }
@@ -919,6 +923,8 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::ui
               send_parameter_status(sock, "TimeZone", "UTC") &&
               send_parameter_status(sock, "standard_conforming_strings", "on") &&
               send_parameter_status(sock, "integer_datetimes", "on") &&
+              send_parameter_status(sock, "default_transaction_read_only", "off") &&
+              send_parameter_status(sock, "in_hot_standby", is_standby(client) ? "on" : "off") && // For target_session_attrs
               send_backend_key_data(sock, conn_id, secret) &&
               (start.error.empty() || send_error_response(sock, "FATAL", start.sqlstate, start.error)) &&
               start.error.empty() && send_ready_for_query(sock, 'I');

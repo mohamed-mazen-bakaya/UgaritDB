@@ -29,11 +29,17 @@ struct PgResult {
 // Runs a statement on the server.
 PgResult run_upstream(ugarit_client_t *client, const std::string &sql);
 
+// Whether the server only reads, because it is a standby of a cluster. That can change at any moment.
+bool is_standby(ugarit_client_t *client);
+
 // The items of an array such as {a,"b c"} or of a vector such as 1 2.
 std::vector<std::string> pg_array_items(std::string_view s);
 
 // The value of a PostgreSQL setting, for SHOW, current_setting and pg_settings.
 std::optional<std::string> pg_setting(std::string_view name);
+
+// The settings that tell whether the server is a standby.
+bool is_role_setting(std::string_view name);
 
 // The current search_path, and the one that set_config has asked for.
 struct SearchPath {

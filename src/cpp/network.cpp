@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -19,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <vector>
 
 namespace ugarit::dbms::net {
 
@@ -43,6 +46,47 @@ void close_socket(Socket socket) { ::close(socket); }
 bool would_block() { return errno == EINPROGRESS || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
 struct Sockets {};
 #endif
+
+// Waiting never blocks, and small messages leave at once.
+bool prepare(Socket socket) {
+    const int on = 1;
+    const auto *value = reinterpret_cast<const char *>(&on);
+    (void)setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, value, sizeof(on));
+    (void)setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, value, sizeof(on));
+#ifdef _WIN32
+    u_long yes = 1;
+    return ioctlsocket(socket, FIONBIO, &yes) == 0;
+#else
+    return fcntl(socket, F_SETFL, fcntl(socket, F_GETFL) | O_NONBLOCK) == 0 && fcntl(socket, F_SETFD, FD_CLOEXEC) == 0;
+#endif
+}
+
+constexpr std::string_view psk_name = "ugarit-cluster";
+
+SSL_SESSION *key_session(SSL *ssl) {
+    const auto *key = static_cast<const SharedKey *>(SSL_get_app_data(ssl));
+    constexpr unsigned char suite[] = {0x13, 0x02}; // TLS_AES_256_GCM_SHA384
+    const auto *cipher = SSL_CIPHER_find(ssl, suite);
+    auto *session = SSL_SESSION_new();
+    if (session != nullptr && cipher != nullptr && SSL_SESSION_set1_master_key(session, key->data(), key->size()) == 1 &&
+        SSL_SESSION_set_cipher(session, cipher) == 1 && SSL_SESSION_set_protocol_version(session, TLS1_3_VERSION) == 1) return session;
+    SSL_SESSION_free(session);
+    return nullptr;
+}
+
+int give_key(SSL *ssl, const EVP_MD *digest, const unsigned char **id, std::size_t *length, SSL_SESSION **session) {
+    *session = nullptr;
+    if (digest != nullptr && EVP_MD_get_type(digest) != NID_sha384) return 1;
+    *session = key_session(ssl);
+    *id = reinterpret_cast<const unsigned char *>(psk_name.data());
+    *length = psk_name.size();
+    return *session != nullptr ? 1 : 0;
+}
+
+int find_key(SSL *ssl, const unsigned char *id, std::size_t length, SSL_SESSION **session) {
+    *session = std::string_view(reinterpret_cast<const char *>(id), length) == psk_name ? key_session(ssl) : nullptr;
+    return 1;
+}
 
 } // namespace
 
@@ -158,14 +202,11 @@ Status Connection::connect(const Address &address) {
         s.socket = ::socket(one->ai_family, one->ai_socktype, one->ai_protocol);
         if (s.socket == no_socket) continue;
 #ifdef _WIN32
-        u_long on = 1;
-        const bool ready = ioctlsocket(s.socket, FIONBIO, &on) == 0;
         const auto size = static_cast<int>(one->ai_addrlen);
 #else
-        const bool ready = fcntl(s.socket, F_SETFL, fcntl(s.socket, F_GETFL) | O_NONBLOCK) == 0 && fcntl(s.socket, F_SETFD, FD_CLOEXEC) == 0;
         const auto size = one->ai_addrlen;
 #endif
-        if (!ready) continue;
+        if (!prepare(s.socket)) continue;
         if (::connect(s.socket, one->ai_addr, size) == 0) return Status::Ok();
         if (!would_block() || !s.wait(true)) continue;
         int problem = 0;
@@ -212,6 +253,36 @@ Status Connection::secure(const std::string &host, const std::string &ca_file) {
     }
 }
 
+Status Connection::secure_with_key(const SharedKey &key, bool server) {
+    auto &s = *state_;
+    s.context = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
+    if (s.context == nullptr || SSL_CTX_set_min_proto_version(s.context, TLS1_3_VERSION) != 1 ||
+        SSL_CTX_set_ciphersuites(s.context, "TLS_AES_256_GCM_SHA384") != 1 || SSL_CTX_set_num_tickets(s.context, 0) != 1) return failed("TLS cannot start");
+    // Without the key there is nothing that either side would trust.
+    SSL_CTX_set_verify(s.context, SSL_VERIFY_PEER, nullptr);
+    // OpenSSL 3 needs this name, but only on the side of the server.
+    if (server && SSL_CTX_set_session_id_context(s.context, reinterpret_cast<const unsigned char *>(psk_name.data()), static_cast<unsigned>(psk_name.size())) != 1) return failed("TLS cannot start");
+    if (server) SSL_CTX_set_psk_find_session_callback(s.context, find_key);
+    else SSL_CTX_set_psk_use_session_callback(s.context, give_key);
+    s.ssl = SSL_new(s.context);
+    if (s.ssl == nullptr || SSL_set_fd(s.ssl, static_cast<int>(s.socket)) != 1) return failed("TLS cannot start");
+    auto secret = key;
+    SSL_set_app_data(s.ssl, &secret);
+    int result = 0;
+    do {
+        result = server ? SSL_accept(s.ssl) : SSL_connect(s.ssl);
+    } while (result != 1 && s.again(result));
+    SSL_set_app_data(s.ssl, nullptr);
+    OPENSSL_cleanse(secret.data(), secret.size());
+    if (result == 1 && SSL_session_reused(s.ssl) == 1) return Status::Ok();
+    return failed(Clock::now() >= s.until ? "does not answer" : "does not have the same key");
+}
+
+bool Connection::wait_for_bytes(std::chrono::milliseconds limit) const {
+    const auto &s = *state_;
+    return !s.received.empty() || (s.ssl != nullptr && SSL_pending(s.ssl) > 0) || s.ready(false, static_cast<int>(limit.count()));
+}
+
 Status Connection::send(std::string_view text) {
     auto &s = *state_;
     while (!text.empty()) {
@@ -256,9 +327,75 @@ Status Connection::receive(std::size_t count, std::string &bytes) {
     while (s.received.size() < count) {
         if (!s.more().ok()) return failed("does not answer");
     }
+    if (s.received.size() == count) {
+        bytes = std::move(s.received);
+        s.received.clear();
+        return Status::Ok();
+    }
     bytes.assign(s.received, 0, count);
     s.received.erase(0, count);
     return Status::Ok();
+}
+
+struct Listener::State {
+    [[no_unique_address]] Sockets sockets{};
+    std::vector<Socket> open;
+};
+
+Listener::Listener() : state_(std::make_unique<State>()) {}
+Listener::~Listener() {
+    for (const auto socket : state_->open) close_socket(socket);
+}
+
+Status Listener::open(const Address &address) {
+    const auto failed = [&](const std::string &why) {
+        return Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, address.host + ":" + address.port + ": " + why);
+    };
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    addrinfo *found = nullptr;
+    if (getaddrinfo(address.host.c_str(), address.port.c_str(), &hints, &found) != 0) return failed("is not an address of this computer");
+    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> owner(found, &freeaddrinfo);
+    for (const auto *one = found; one != nullptr; one = one->ai_next) {
+        const auto socket = ::socket(one->ai_family, one->ai_socktype, one->ai_protocol);
+        if (socket == no_socket) continue;
+        const int on = 1;
+#ifdef _WIN32
+        // Or another program could take the same port.
+        (void)setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&on), sizeof(on));
+        const auto size = static_cast<int>(one->ai_addrlen);
+#else
+        (void)setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+        if (one->ai_family == AF_INET6) (void)setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
+        const auto size = one->ai_addrlen;
+#endif
+        if (prepare(socket) && ::bind(socket, one->ai_addr, size) == 0 && ::listen(socket, 64) == 0) state_->open.push_back(socket);
+        else close_socket(socket);
+    }
+    return state_->open.empty() ? failed("cannot be opened. Another program may use this port") : Status::Ok();
+}
+
+std::unique_ptr<Connection> Listener::accept(std::chrono::milliseconds wait, std::chrono::milliseconds limit, std::function<Status()> interrupted) {
+#ifdef _WIN32
+    std::vector<WSAPOLLFD> entries;
+    for (const auto socket : state_->open) entries.push_back({socket, POLLIN, 0});
+    if (WSAPoll(entries.data(), static_cast<ULONG>(entries.size()), static_cast<int>(wait.count())) <= 0) return nullptr;
+#else
+    std::vector<pollfd> entries;
+    for (const auto socket : state_->open) entries.push_back({socket, POLLIN, 0});
+    if (::poll(entries.data(), static_cast<nfds_t>(entries.size()), static_cast<int>(wait.count())) <= 0) return nullptr;
+#endif
+    for (const auto &entry : entries) {
+        if ((entry.revents & POLLIN) == 0) continue;
+        const auto socket = ::accept(entry.fd, nullptr, nullptr);
+        if (socket == no_socket) continue;
+        auto out = std::make_unique<Connection>("The other server", limit, std::move(interrupted));
+        out->state_->socket = socket;
+        return prepare(socket) ? std::move(out) : nullptr;
+    }
+    return nullptr;
 }
 
 } // namespace ugarit::dbms::net

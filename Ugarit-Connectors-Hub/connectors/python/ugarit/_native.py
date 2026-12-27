@@ -6,11 +6,14 @@ from pathlib import Path
 
 import cffi
 
-ABI = (1, 2)
+ABI = (1, 3)
 
 ffi = cffi.FFI()
 ffi.cdef("""
 typedef int32_t ugarit_status_t;
+typedef enum ugarit_target {
+    UGARIT_TARGET_ANY = 0, UGARIT_TARGET_MAIN = 1, UGARIT_TARGET_STANDBY = 2, UGARIT_TARGET_PREFER_STANDBY = 3
+} ugarit_target_t;
 typedef struct ugarit_client ugarit_client_t;
 typedef struct ugarit_result ugarit_result_t;
 typedef struct ugarit_connect_options {
@@ -28,6 +31,9 @@ typedef struct ugarit_connect_options {
 } ugarit_connect_options_t;
 uint32_t ugarit_client_abi_version(void);
 ugarit_status_t ugarit_client_connect(const ugarit_connect_options_t *opts, ugarit_client_t **out_client);
+ugarit_status_t ugarit_client_connect_target(const ugarit_connect_options_t *opts, ugarit_target_t target, ugarit_client_t **out_client);
+ugarit_status_t ugarit_client_server(const ugarit_client_t *client, const char **out_host, uint16_t *out_port);
+int ugarit_client_is_open(const ugarit_client_t *client);
 ugarit_status_t ugarit_client_execute(ugarit_client_t *client, const char *sql, size_t sql_len, ugarit_result_t **out_result);
 ugarit_status_t ugarit_client_cancel(ugarit_client_t *client);
 ugarit_status_t ugarit_client_create_user(ugarit_client_t *client, const char *username, const char *password, int is_admin);

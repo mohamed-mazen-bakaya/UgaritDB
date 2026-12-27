@@ -40,6 +40,8 @@ module.exports = {
     const client = await connect({
       host: server || '127.0.0.1',
       port: Number(port) || base.defaultPort,
+      // The field for the server can name the servers of a cluster. Reading goes to a standby.
+      target: isReadOnly && String(server).includes(',') ? 'prefer-standby' : undefined,
       user,
       password,
       ca: ssl.ca,

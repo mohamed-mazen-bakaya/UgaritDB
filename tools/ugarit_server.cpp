@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fw = ugarit::framework;
@@ -99,6 +100,9 @@ struct ServerOptions {
     std::string foreign_dir;
     bool onnx_models = false;
     std::string model_dir;
+    std::string cluster_name, cluster_listen, cluster_address, cluster_client_address, cluster_key_file;
+    std::uint32_t cluster_keep_log_mb = 256;
+    std::uint32_t cluster_check_hours = 24; // 0 = only on command
     KeystoreOptions keystore;
     std::string backup_key_file;
     std::string backup_key_id = "backup";
@@ -267,6 +271,23 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         } else if (key == "alert_calm_seconds") {
             if (!parse_u32(val, opts.alert_calm_s)) {
                 std::cerr << "ERROR: invalid alert_calm_seconds in config line " << line_no << '\n';
+                return false;
+            }
+        }
+        else if (key == "cluster_name") opts.cluster_name = std::string(val);
+        else if (key == "cluster_listen") opts.cluster_listen = std::string(val);
+        else if (key == "cluster_address") opts.cluster_address = std::string(val);
+        else if (key == "cluster_client_address") opts.cluster_client_address = std::string(val);
+        else if (key == "cluster_key_file") opts.cluster_key_file = std::string(val);
+        else if (key == "cluster_keep_log_mb") {
+            if (!parse_u32(val, opts.cluster_keep_log_mb)) {
+                std::cerr << "ERROR: invalid cluster_keep_log_mb in config line " << line_no << '\n';
+                return false;
+            }
+        }
+        else if (key == "cluster_check_hours") {
+            if (!parse_u32(val, opts.cluster_check_hours) || opts.cluster_check_hours > 24U * 366U) {
+                std::cerr << "ERROR: invalid cluster_check_hours in config line " << line_no << '\n';
                 return false;
             }
         }
@@ -603,6 +624,20 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     }
     db_cfg.archive_dir = opts.archive_dir;
     db_cfg.archive_interval = std::chrono::seconds(opts.archive_interval_s);
+    if (!opts.cluster_name.empty()) {
+        if (opts.cluster_listen.empty() || opts.cluster_key_file.empty()) {
+            std::cerr << "ERROR: a cluster needs cluster_name, cluster_listen and cluster_key_file\n";
+            return 2;
+        }
+        auto &cluster = db_cfg.cluster.emplace();
+        cluster.name = opts.cluster_name;
+        cluster.listen = opts.cluster_listen;
+        cluster.address = opts.cluster_address.empty() ? opts.cluster_listen : opts.cluster_address;
+        cluster.client_address = opts.cluster_client_address;
+        cluster.key_file = opts.cluster_key_file;
+        cluster.keep_log_bytes = static_cast<std::uint64_t>(opts.cluster_keep_log_mb) * 1024U * 1024U;
+        cluster.check_interval = std::chrono::hours(opts.cluster_check_hours);
+    }
     Database db;
     auto st = db.open(db_cfg);
     if (!st.ok()) {
@@ -613,6 +648,16 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
 
     SqlSession admin_session;
     st = db.authenticate(opts.admin_user, admin_pw.value, admin_session);
+    // A new server gets the users with the other data.
+    bool waits = false;
+    while (!st.ok() && db_cfg.cluster && !g_stop_requested.load(std::memory_order_relaxed)) {
+        const auto list = db.cluster_servers();
+        const bool complete = std::any_of(list.begin(), list.end(), [&](const auto &s) { return s.name == opts.cluster_name && s.state == "ready"; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        st = db.authenticate(opts.admin_user, admin_pw.value, admin_session);
+        if (st.ok() || complete) break;
+        if (!std::exchange(waits, true) && on_ready) on_ready(0U);
+    }
     admin_pw.clear_now();
     if (!st.ok()) {
         std::cerr << "AUTH ERROR code=" << st.code << " message=" << st.message << '\n';
@@ -923,6 +968,7 @@ int main(int argc, char **argv) {
 #endif
 
     return run_server(opts, [](std::uint16_t bound_port) {
-        std::cout << "READY " << bound_port << std::endl;
+        if (bound_port == 0U) std::cout << "WAITING for the data of the cluster" << std::endl;
+        else std::cout << "READY " << bound_port << std::endl;
     });
 }

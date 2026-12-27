@@ -13,7 +13,7 @@
     } while (0)
 
 int main(void) {
-    CHECK(ugarit_client_abi_version() == ((1U << 16U) | (2U << 8U) | 0U));
+    CHECK(ugarit_client_abi_version() == ((1U << 16U) | (3U << 8U) | 0U));
     CHECK(UGARIT_COL_INT64 == 1);
     CHECK(UGARIT_COL_DOUBLE == 2);
     CHECK(UGARIT_COL_TEXT == 3);
@@ -67,6 +67,19 @@ int main(void) {
     half_mtls.client_cert_file = "client.crt";
     CHECK(ugarit_client_connect(&half_mtls, &client) == UGARIT_ERR_INVALID_ARG);
     CHECK(client == NULL);
+
+    /* A list of servers that cannot be read. */
+    static const char *const bad_hosts[] = {"", ",", "a,", "a:0", "a:x", "a:70000", "a:", "[::1", "[::1]5", "[]:5"};
+    for (size_t i = 0; i < sizeof(bad_hosts) / sizeof(bad_hosts[0]); ++i) {
+        ugarit_connect_options_t hosts = empty_pw;
+        hosts.password = "SecretPassword123!";
+        hosts.host = bad_hosts[i];
+        CHECK(ugarit_client_connect_target(&hosts, UGARIT_TARGET_ANY, &client) == UGARIT_ERR_INVALID_ARG);
+        CHECK(client == NULL);
+    }
+    CHECK(ugarit_client_connect_target(NULL, UGARIT_TARGET_ANY, &client) == UGARIT_ERR_INVALID_ARG);
+    CHECK(ugarit_client_server(NULL, NULL, NULL) == UGARIT_ERR_INVALID_ARG);
+    CHECK(ugarit_client_is_open(NULL) == 0);
 
     ugarit_result_t *res = NULL;
     CHECK(ugarit_client_execute(NULL, "SELECT 1", 8U, &res) == UGARIT_ERR_INVALID_ARG);

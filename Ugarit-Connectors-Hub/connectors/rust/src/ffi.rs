@@ -29,6 +29,9 @@ pub struct ConnectOptions {
 extern "C" {
     pub fn ugarit_client_abi_version() -> u32;
     pub fn ugarit_client_connect(options: *const ConnectOptions, client: *mut *mut Client) -> i32;
+    pub fn ugarit_client_connect_target(options: *const ConnectOptions, target: i32, client: *mut *mut Client) -> i32;
+    pub fn ugarit_client_server(client: *const Client, host: *mut *const c_char, port: *mut u16) -> i32;
+    pub fn ugarit_client_is_open(client: *const Client) -> c_int;
     pub fn ugarit_client_execute(client: *mut Client, sql: *const c_char, length: usize, result: *mut *mut Result) -> i32;
     pub fn ugarit_client_cancel(client: *mut Client) -> i32;
     pub fn ugarit_client_last_error(client: *const Client, detail: *mut u32, text: *mut c_char, size: usize) -> i32;

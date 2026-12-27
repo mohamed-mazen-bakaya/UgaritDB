@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -40,7 +41,8 @@ int usage() {
     std::cerr
         << "Usage: ugarit-cli --port <port> --ca <pem> --user <name> (--password-stdin | env UGARIT_PASSWORD) [options]\n"
         << "Options:\n"
-        << "  --host <addr>       Server IP/hostname (default: 127.0.0.1)\n"
+        << "  --host <addr>       Server IP/hostname (default: 127.0.0.1). Several servers of a cluster: db1,db2:5433,db3\n"
+        << "  --target <which>    main (default for several servers), standby, prefer-standby or any\n"
         << "  --cert <pem>        Optional client mTLS certificate\n"
         << "  --key <pem>         Optional client mTLS private key\n"
         << "  --alpn <proto>      ALPN protocol (default: ugarit-dbms-v1)\n"
@@ -156,6 +158,7 @@ int main(int argc, char **argv) {
     std::string change_password;
     bool new_admin = false;
     std::uint32_t port = 0;
+    std::optional<ugarit_target_t> target;
     std::uint32_t timeout_ms = 30000U;
 
     for (int i = 1; i < argc; ++i) {
@@ -169,6 +172,14 @@ int main(int argc, char **argv) {
         else if (arg == "--port") {
             std::string tmp;
             if (!need_val(tmp) || !parse_u32(tmp, port) || port == 0U || port > UINT16_MAX) return usage();
+        } else if (arg == "--target") {
+            std::string which;
+            if (!need_val(which)) return usage();
+            if (which == "main") target = UGARIT_TARGET_MAIN;
+            else if (which == "standby") target = UGARIT_TARGET_STANDBY;
+            else if (which == "prefer-standby") target = UGARIT_TARGET_PREFER_STANDBY;
+            else if (which == "any") target = UGARIT_TARGET_ANY;
+            else return usage();
         } else if (arg == "--ca") { if (!need_val(ca_file)) return usage(); }
         else if (arg == "--cert") { if (!need_val(cert_file)) return usage(); }
         else if (arg == "--key") { if (!need_val(key_file)) return usage(); }
@@ -233,7 +244,7 @@ int main(int argc, char **argv) {
     opts.io_timeout_ms = timeout_ms;
 
     ugarit_client_t *client = nullptr;
-    const ugarit_status_t cst = ugarit_client_connect(&opts, &client);
+    const ugarit_status_t cst = target ? ugarit_client_connect_target(&opts, *target, &client) : ugarit_client_connect(&opts, &client);
     password.clear_now();
     if (cst != UGARIT_OK || !client) {
         std::cerr << "CONNECT ERROR code=" << cst << '\n';

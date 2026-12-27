@@ -151,7 +151,7 @@ std::string brace(const std::string &value) {
     return out + "}";
 }
 
-constexpr const char *stored_settings[] = {"server", "port", "uid", "pwd", "cafile", "certfile", "keyfile", "timeout"};
+constexpr const char *stored_settings[] = {"server", "port", "uid", "pwd", "cafile", "certfile", "keyfile", "timeout", "target"};
 
 void add_data_source(Settings &settings, const std::string &name) {
     for (const char *key : stored_settings) {
@@ -198,13 +198,19 @@ SQLRETURN open_connection(Connection &connection, Settings settings) {
     options.password = password.c_str();
     options.io_timeout_ms = number("timeout", connection.login_timeout ? connection.login_timeout : 30U, 86400U) * 1000U;
     ugarit_client_t *client = nullptr;
-    const auto status = ugarit_client_connect(&options, &client);
+    // Server can name the servers of a cluster: db1,db2:5433
+    const auto target = lower(get("target"));
+    const auto status = target.empty() ? ugarit_client_connect(&options, &client)
+        : ugarit_client_connect_target(&options, target == "main" ? UGARIT_TARGET_MAIN : target == "standby" ? UGARIT_TARGET_STANDBY
+            : target == "prefer-standby" ? UGARIT_TARGET_PREFER_STANDBY : target == "any" ? UGARIT_TARGET_ANY
+            : (fail("HY000", "target is not valid. Use main, standby, prefer-standby or any"), UGARIT_TARGET_ANY), &client);
     connection.client.reset(client);
     switch (status) {
     case UGARIT_OK: break;
     case UGARIT_ERR_PERMISSION_DENIED: fail("28000", "The server refused the user name or the password", status);
     case UGARIT_ERR_TLS: fail("08001", "The TLS connection failed. Check CAFile and the name of the server", status);
     case UGARIT_ERR_INVALID_ARG: fail("08001", "A connection setting is not valid. Check CAFile", status);
+    case UGARIT_ERR_READ_ONLY: fail("08001", "None of the servers takes changes at this moment: " + server, status);
     default: fail("08001", "Could not connect to " + server, status);
     }
     connection.server = server;
@@ -482,7 +488,7 @@ UGARIT_ODBC SQLGetConnectAttrW(SQLHDBC raw, SQLINTEGER attribute, SQLPOINTER val
         case SQL_ATTR_ASYNC_ENABLE:
         case SQL_ATTR_METADATA_ID:
         case SQL_ATTR_AUTO_IPD: return value_out(SQLUINTEGER{0}, value);
-        case SQL_ATTR_CONNECTION_DEAD: return value_out(static_cast<SQLUINTEGER>(connection.client ? SQL_CD_FALSE : SQL_CD_TRUE), value);
+        case SQL_ATTR_CONNECTION_DEAD: return value_out(static_cast<SQLUINTEGER>(ugarit_client_is_open(connection.client.get()) != 0 ? SQL_CD_FALSE : SQL_CD_TRUE), value);
         case SQL_ATTR_CURRENT_CATALOG: return report_cut(connection, text_out("", value, size, length));
         default: fail("HY092", "The attribute is not known");
         }
@@ -505,7 +511,7 @@ UGARIT_ODBC SQLDriverConnectW(SQLHDBC raw, SQLHWND, SQLWCHAR *input, SQLSMALLINT
         const auto settings = parse_settings(text);
         (void)open_connection(connection, settings);
         std::string complete;
-        for (const char *key : {"driver", "dsn", "server", "port", "uid", "pwd", "cafile", "certfile", "keyfile", "timeout"}) {
+        for (const char *key : {"driver", "dsn", "server", "port", "uid", "pwd", "cafile", "certfile", "keyfile", "timeout", "target"}) {
             if (const auto it = settings.find(key); it != settings.end()) complete += std::string(key) + "=" + brace(it->second) + ";";
         }
         return report_cut(connection, characters_out(complete, output, size, length));

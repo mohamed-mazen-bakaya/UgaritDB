@@ -76,3 +76,18 @@ temp_mb = 0
 # Trained models in the ONNX format, with CREATE MODEL and PREDICT. CREATE MODEL ... FROM reads files below model_dir.
 # onnx_models = yes
 # model_dir = /usr/local/var/ugarit-dbms/models
+
+# Several servers with the same data. The key file is the same on all of them: ugarit-admin cluster create-key --out <file>
+# Before the first start: ugarit-admin cluster create on the server with the data, and
+# ugarit-admin init --data-dir <dir>, without a user, on the others.
+# Then name each of the others with ugarit-admin cluster add.
+# cluster_name = one
+# cluster_listen = 10.0.0.1:7443
+# The addresses where the other servers and the clients reach this one
+# cluster_address = one.example.com:7443
+# cluster_client_address = one.example.com:5433
+# cluster_key_file = /usr/local/etc/ugarit-dbms/cluster.key
+# Log that is kept for a server that was away. After more than that it gets a copy of all data.
+# cluster_keep_log_mb = 256
+# How often all servers compare their data. 0 = only with ugarit-admin cluster check
+# cluster_check_hours = 24

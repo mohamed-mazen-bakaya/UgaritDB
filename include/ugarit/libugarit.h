@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #define UGARIT_CLIENT_ABI_VERSION_MAJOR 1U
-#define UGARIT_CLIENT_ABI_VERSION_MINOR 2U
+#define UGARIT_CLIENT_ABI_VERSION_MINOR 3U
 #define UGARIT_CLIENT_ABI_VERSION_PATCH 0U
 
 /* The detail of ugarit_client_last_error for a statement that was cancelled. */
@@ -48,6 +48,18 @@ typedef enum ugarit_value_type {
     UGARIT_VAL_TEXT = 4
 } ugarit_value_type_t;
 
+/* Which server of a cluster a client wants. */
+typedef enum ugarit_target {
+    UGARIT_TARGET_ANY = 0,           /* The first that answers, in random order, so that clients spread over all */
+    UGARIT_TARGET_MAIN = 1,          /* The server that takes changes */
+    UGARIT_TARGET_STANDBY = 2,       /* A server that only reads */
+    UGARIT_TARGET_PREFER_STANDBY = 3 /* A server that only reads, else the main server */
+} ugarit_target_t;
+
+/*
+ * host is one server, or since client ABI 1.3 the servers of a cluster, divided
+ * by commas: "db1,db2:5433,[::1]:5434". port is for those without their own.
+ */
 typedef struct ugarit_connect_options {
     const char *host;
     uint16_t port;
@@ -67,6 +79,34 @@ UGARIT_API uint32_t ugarit_client_abi_version(void);
 UGARIT_API ugarit_status_t ugarit_client_connect(
     const ugarit_connect_options_t *opts,
     ugarit_client_t **out_client);
+
+/*
+ * Connect to one of several servers. ugarit_client_connect does the same with
+ * UGARIT_TARGET_MAIN for several servers and UGARIT_TARGET_ANY for one.
+ * When the cluster has no main server at this moment, this waits for the new one,
+ * but not longer than io_timeout_ms for everything together. It returns
+ * UGARIT_ERR_READ_ONLY if servers answered and none was the main server, and
+ * UGARIT_ERR_NOT_FOUND if none was a standby.
+ *
+ * A connection never moves to another server, because a transaction and the
+ * settings of the session would be lost. If the server stops, or a client that
+ * wants the main server gets UGARIT_ERR_READ_ONLY because another one is it now,
+ * every later call returns UGARIT_ERR_POISONED. Close it and connect again to
+ * reach the new main server. Since client ABI 1.3.
+ */
+UGARIT_API ugarit_status_t ugarit_client_connect_target(
+    const ugarit_connect_options_t *opts,
+    ugarit_target_t target,
+    ugarit_client_t **out_client);
+
+/* The server of this connection. The text is valid until ugarit_client_close. Since client ABI 1.3. */
+UGARIT_API ugarit_status_t ugarit_client_server(
+    const ugarit_client_t *client,
+    const char **out_host,
+    uint16_t *out_port);
+
+/* 1 while the connection can run statements, 0 after it broke. Does not ask the server. Since client ABI 1.3. */
+UGARIT_API int ugarit_client_is_open(const ugarit_client_t *client);
 
 UGARIT_API ugarit_status_t ugarit_client_execute(
     ugarit_client_t *client,

@@ -4,6 +4,12 @@
 // An address looks like ugarit://user:password@host:5433?ca=server.crt. The
 // other settings are cert, key and timeout, in seconds. DECIMAL, DATE and
 // TIMESTAMP values are returned as strings.
+//
+// An address can name the servers of a cluster: ugarit://user:password@db1,db2:5434?ca=server.crt.
+// The setting target says which of them a connection wants: main takes changes and
+// is the default for several servers, standby and prefer-standby are for queries,
+// and any spreads the connections over all. When the main server stops, database/sql
+// connects to the next one.
 package ugarit
 
 /*
@@ -29,6 +35,8 @@ typedef struct ugarit_connect_options {
 } ugarit_connect_options_t;
 uint32_t ugarit_client_abi_version(void);
 ugarit_status_t ugarit_client_connect(const ugarit_connect_options_t *opts, ugarit_client_t **out_client);
+ugarit_status_t ugarit_client_connect_target(const ugarit_connect_options_t *opts, int32_t target, ugarit_client_t **out_client);
+int ugarit_client_is_open(const ugarit_client_t *client);
 ugarit_status_t ugarit_client_execute(ugarit_client_t *client, const char *sql, size_t sql_len, ugarit_result_t **out_result);
 ugarit_status_t ugarit_client_cancel(ugarit_client_t *client);
 ugarit_status_t ugarit_client_last_error(const ugarit_client_t *client, uint32_t *out_detail, char *buf, size_t buf_len);
@@ -74,6 +82,7 @@ const (
 	StatusPoisoned         = 9
 	StatusLimitExceeded    = 10
 	StatusTLS              = 11
+	StatusReadOnly         = 14 // The server is a standby of a cluster
 )
 
 // Error is what the server or the client library reported.
@@ -88,16 +97,32 @@ func (e *Error) Error() string {
 }
 
 // Config holds the settings of a connection. CAFile is the certificate that the
-// server is checked against.
+// server is checked against. Host can name the servers of a cluster: db1,db2:5434.
+// Target is main, standby, prefer-standby, any or empty.
 type Config struct {
 	Host, User, Password, CAFile, CertFile, KeyFile string
 	Port                                            uint16
 	Timeout                                         time.Duration
+	Target                                          string
 }
 
 // ParseURL reads an address such as ugarit://user:password@host:5433?ca=server.crt.
 func ParseURL(address string) (Config, error) {
 	config := Config{Host: "127.0.0.1", Port: 5433, Timeout: 30 * time.Second}
+	// url.Parse does not know several servers.
+	servers := ""
+	if start := strings.Index(address, "://"); start >= 0 {
+		start += len("://")
+		end := start + len(address[start:])
+		if length := strings.IndexAny(address[start:], "/?#"); length >= 0 {
+			end = start + length
+		}
+		start += strings.LastIndexByte(address[start:end], '@') + 1
+		if strings.Contains(address[start:end], ",") {
+			servers = address[start:end]
+			address = address[:start] + address[end:]
+		}
+	}
 	parsed, err := url.Parse(address)
 	if err != nil {
 		// The error of url.Parse would show the password.
@@ -116,6 +141,9 @@ func ParseURL(address string) (Config, error) {
 		}
 		config.Port = uint16(port)
 	}
+	if servers != "" {
+		config.Host = servers
+	}
 	config.User = parsed.User.Username()
 	config.Password, _ = parsed.User.Password()
 	for name, values := range parsed.Query() {
@@ -127,6 +155,8 @@ func ParseURL(address string) (Config, error) {
 			config.CertFile = value
 		case "key":
 			config.KeyFile = value
+		case "target":
+			config.Target = value
 		case "timeout":
 			seconds, err := strconv.ParseUint(value, 10, 20)
 			if err != nil {
@@ -172,12 +202,21 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, err
 	}
 	version := uint32(C.ugarit_client_abi_version())
-	if version>>16 != 1 || version>>8&0xff < 2 {
-		return nil, fmt.Errorf("ugarit: the client library has the ABI %d.%d, but 1.2 is needed", version>>16, version>>8&0xff)
+	if version>>16 != 1 || version>>8&0xff < 3 {
+		return nil, fmt.Errorf("ugarit: the client library has the ABI %d.%d, but 1.3 is needed", version>>16, version>>8&0xff)
 	}
 	config := c.config
 	if config.User == "" || config.Password == "" || config.CAFile == "" {
 		return nil, errors.New("ugarit: user, password and ca are required")
+	}
+	target, known := map[string]C.int32_t{"any": 0, "main": 1, "standby": 2, "prefer-standby": 3}[config.Target]
+	if !known {
+		if config.Target != "" {
+			return nil, errors.New("ugarit: target is main, standby, prefer-standby or any")
+		}
+		if strings.Contains(config.Host, ",") {
+			target = 1
+		}
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		if left := time.Until(deadline); config.Timeout <= 0 || left < config.Timeout {
@@ -208,10 +247,12 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 	options.port = C.uint16_t(config.Port)
 	options.io_timeout_ms = C.uint32_t(min(max(config.Timeout.Milliseconds(), 1), math.MaxInt32))
 	var client *C.ugarit_client_t
-	if status := C.ugarit_client_connect(&options, &client); status != 0 {
+	if status := C.ugarit_client_connect_target(&options, target, &client); status != 0 {
 		message := "could not connect"
 		if status == StatusPermissionDenied {
 			message = "the server refused the user name or the password"
+		} else if status == StatusReadOnly {
+			message = "none of the servers takes changes at this moment"
 		}
 		return nil, &Error{Status: int(status), Message: message}
 	}
@@ -269,7 +310,7 @@ func (c *conn) run(ctx context.Context, query string, args []driver.NamedValue) 
 	var detail C.uint32_t
 	var message [4200]C.char
 	C.ugarit_client_last_error(c.client, &detail, &message[0], C.size_t(len(message)))
-	if status == StatusIO || status == StatusPoisoned || status == StatusTLS {
+	if status == StatusIO || C.ugarit_client_is_open(c.client) == 0 {
 		c.broken = true // database/sql opens a new connection. The statement is not repeated, as it may have run.
 	}
 	if detail == detailCancelled && ctx.Err() != nil {

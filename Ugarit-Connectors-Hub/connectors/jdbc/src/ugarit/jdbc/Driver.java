@@ -8,15 +8,23 @@ import java.sql.DriverManager;
 import java.sql.DriverPropertyInfo;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
 import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
-/** jdbc:ugarit://host:port?ca=server.crt, with the properties user and password. */
+/**
+ * jdbc:ugarit://host:port?ca=server.crt, with the properties user and password. The address can name the servers of a
+ * cluster: jdbc:ugarit://db1,db2:5434?ca=server.crt
+ */
 public final class Driver implements java.sql.Driver {
     static final int MAJOR = 1;
     static final int MINOR = 0;
     static final int DEFAULT_PORT = 5433;
     private static final String PREFIX = "jdbc:ugarit:";
+    private static final Pattern SERVER = Pattern.compile("(?:\\[([^\\[\\]]+)]|([^:@\\[\\]]+))(?::(\\d{1,5}))?");
     private static final String[][] PROPERTIES = {
         {"user", "User name"},
         {"password", "Password"},
@@ -24,6 +32,8 @@ public final class Driver implements java.sql.Driver {
         {"cert", "File with the client certificate (PEM), if the server asks for one"},
         {"key", "File with the key (PKCS#8 PEM) of the client certificate"},
         {"timeout", "Seconds to wait for a connection. Default 30"},
+        {"target", "Which server of a cluster: main takes changes and is the default for several servers, standby and prefer-standby"
+            + " are for queries, any spreads the connections over all"},
     };
 
     static {
@@ -59,9 +69,21 @@ public final class Driver implements java.sql.Driver {
         if (given != null) {
             for (String name : given.stringPropertyNames()) settings.setProperty(name, given.getProperty(name));
         }
-        String host = address.getHost() == null ? "127.0.0.1" : address.getHost().replaceAll("^\\[|]$", "");
-        int port = address.getPort() < 0 ? DEFAULT_PORT : address.getPort();
-        return new UgaritConnection(Wire.connect(host, port, settings), url, settings.getProperty("user")).self();
+        return new UgaritConnection(Wire.connect(servers(address), settings), url, settings.getProperty("user")).self();
+    }
+
+    private static List<Wire.Address> servers(URI address) throws SQLException {
+        String all = address.getRawAuthority();
+        if (all == null) return List.of(new Wire.Address("127.0.0.1", DEFAULT_PORT));
+        List<Wire.Address> out = new ArrayList<>();
+        for (String one : all.split(",", -1)) {
+            Matcher parts = SERVER.matcher(one);
+            int port = -1;
+            if (parts.matches()) port = parts.group(3) == null ? DEFAULT_PORT : Integer.parseInt(parts.group(3));
+            if (port < 1 || port > 65535) throw new SQLException("The address of the server is not valid: " + one, "08001");
+            out.add(new Wire.Address(parts.group(1) == null ? parts.group(2) : parts.group(1), port));
+        }
+        return out;
     }
 
     // A plus sign can be part of a file name.

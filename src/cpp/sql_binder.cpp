@@ -352,6 +352,17 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"sql_text", ColumnType::TEXT, false, false}};
         return true;
     }
+    if (t == "information_schema.cluster_servers") {
+        cols = {{"server_name", ColumnType::TEXT, false, false},
+                {"role", ColumnType::TEXT, false, false},
+                {"state", ColumnType::TEXT, false, false},
+                {"client_address", ColumnType::TEXT, false, false},
+                {"cluster_address", ColumnType::TEXT, false, false},
+                {"votes", ColumnType::BOOL, false, false},
+                {"applied_index", ColumnType::INT64, false, false},
+                {"delay_ms", ColumnType::INT64, true, false}};
+        return true;
+    }
     if (t == "information_schema.health") {
         cols = {{"component", ColumnType::TEXT, false, false},
                 {"status", ColumnType::TEXT, false, false},

@@ -21,4 +21,6 @@ db.close()
 - `BLOB` values are `bytes`, also as parameters.
 - `db.cancel()` stops the statement that another thread runs on the connection. The error has the detail `ugarit.CANCELLED`.
 - When a statement fails in a transaction, call `rollback()`.
+- For a cluster, give all servers: `ugarit.connect("db1,db2:5434", ...)` or a list. `target` is `"main"` (default with several),
+  `"standby"`, `"prefer-standby"` or `"any"`. After the main server has stopped, `db.closed` is true. Connect again to reach the next one.
 - The wheel holds the client library. To use another one, set `UGARIT_CLIENT_LIBRARY` to its path.

@@ -92,6 +92,7 @@ int http_status(const Status &status) {
     case UGARIT_ERR_WRITE_BUSY:
     case UGARIT_ERR_STALE_SNAPSHOT: return 409;
     case UGARIT_ERR_LIMIT_EXCEEDED: return 422;
+    case UGARIT_ERR_READ_ONLY:
     case UGARIT_ERR_POISONED:
     case UGARIT_ERR_STALE_GENERATION: return 503;
     default: return 500;

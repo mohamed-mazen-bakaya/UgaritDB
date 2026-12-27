@@ -12,7 +12,7 @@ const MAX_ITERATIONS = 1200000;
 const MESSAGE = { clientFirst: 1, serverFirst: 2, clientFinal: 3, serverFinal: 4, query: 16, result: 17, error: 255 };
 const STATUS = [
   'OK', 'INVALID_ARG', 'NOT_FOUND', 'ALREADY_EXISTS', 'IO', 'CORRUPTION', 'PERMISSION_DENIED', 'WRITE_BUSY',
-  'STALE_SNAPSHOT', 'POISONED', 'LIMIT_EXCEEDED', 'TLS', 'STALE_GENERATION', 'KEY_MISMATCH',
+  'STALE_SNAPSHOT', 'POISONED', 'LIMIT_EXCEEDED', 'TLS', 'STALE_GENERATION', 'KEY_MISMATCH', 'READ_ONLY',
 ];
 const TYPES = [null, 'BIGINT', 'DOUBLE', 'TEXT', 'BLOB', 'BOOLEAN'];
 
@@ -216,7 +216,11 @@ class UgaritClient {
   // are returned as BigInt.
   query(sql) {
     const run = async () => {
-      const payload = await this.ask(MESSAGE.query, sql, MESSAGE.result);
+      const payload = await this.ask(MESSAGE.query, sql, MESSAGE.result).catch(error => {
+        // Another server of the cluster is the main one now. The next connection finds it.
+        if (this.wantsMain && error.code === 'READ_ONLY') this.fail(error);
+        throw error;
+      });
       try {
         return decodeResult(payload);
       } catch (error) {
@@ -234,8 +238,7 @@ class UgaritClient {
   }
 }
 
-// ca, cert and key are PEM texts. The certificate of the server is always checked.
-async function connect({ host = '127.0.0.1', port = 5433, user, password, ca, cert, key, connectTimeout = 30000, queryTimeout = 0 }) {
+async function connectOne({ host = '127.0.0.1', port = 5433, user, password, ca, cert, key, connectTimeout = 30000, queryTimeout = 0 }) {
   if (!user || !password) throw new UgaritError('The user and the password are required', 'INVALID_ARG');
   const socket = await new Promise((resolve, reject) => {
     const options = { host, port, ca, cert, key, ALPNProtocols: ['ugarit-dbms-v1'], minVersion: 'TLSv1.3', rejectUnauthorized: true };
@@ -263,6 +266,76 @@ async function connect({ host = '127.0.0.1', port = 5433, user, password, ca, ce
   }
   client.timeout = queryTimeout;
   return client;
+}
+
+// "db1,db2:5434,[::1]:5435". An IPv6 address without brackets has no port.
+function readServers(text, port) {
+  return text.split(',').map(part => {
+    const [, address, name, own] = /^(?:\[([^[\]]+)\]|([^:[\]]+|[^[\]]*:[^[\]]*:[^[\]]*?))(?::(\d{1,5}))?$/.exec(part.trim()) || [];
+    const server = { host: address || name, port: own === undefined ? port : Number(own) };
+    if (!server.host || server.port < 1 || server.port > 65535) throw new UgaritError(`The server ${part} is not valid`, 'INVALID_ARG');
+    return server;
+  });
+}
+
+// A server that does not know the question has no cluster.
+async function isMain(client) {
+  try {
+    return (await client.query('SHOW server_role')).rows[0][0] !== 'standby';
+  } catch (error) {
+    if (client.failure) throw error;
+    return true;
+  }
+}
+
+// ca, cert and key are PEM texts. The certificate of the server is always checked.
+// host can name the servers of a cluster. target says which of them: main takes
+// changes and is the default for several servers, standby and prefer-standby are for
+// queries, and any spreads the connections over all.
+async function connect({ host = '127.0.0.1', port = 5433, target, connectTimeout = 30000, ...rest }) {
+  const servers = readServers(host, port);
+  const wanted = target || (servers.length > 1 ? 'main' : 'any');
+  if (!['any', 'main', 'standby', 'prefer-standby'].includes(wanted)) {
+    throw new UgaritError('target is main, standby, prefer-standby or any', 'INVALID_ARG');
+  }
+  for (let i = servers.length - 1; i > 0; i--) {
+    const other = crypto.randomInt(i + 1);
+    [servers[i], servers[other]] = [servers[other], servers[i]];
+  }
+  const end = Date.now() + connectTimeout;
+  for (;;) {
+    let problem = new UgaritError('No server answered in time');
+    let answered = false;
+    let spare = null;
+    for (const [i, server] of servers.entries()) {
+      // A server that does not answer leaves time for the others.
+      const left = Math.floor((end - Date.now()) / (servers.length - i));
+      if (left <= 0) break;
+      try {
+        const client = await connectOne({ ...rest, ...server, connectTimeout: left });
+        const main = wanted === 'any' || (await isMain(client));
+        answered = true;
+        client.wantsMain = wanted === 'main';
+        if (wanted === 'any' || main === client.wantsMain) {
+          if (spare) spare.close();
+          return client;
+        }
+        if (main && !spare) spare = client;
+        else client.close();
+      } catch (error) {
+        if (error.code === 'PERMISSION_DENIED' || error.code === 'INVALID_ARG') throw error; // The same on all servers
+        problem = error;
+      }
+    }
+    if (spare && wanted === 'prefer-standby') return spare;
+    if (spare) spare.close();
+    if (!answered) throw problem;
+    // The cluster may choose its next main server at this moment.
+    if (servers.length === 1 || end - Date.now() < 200) {
+      throw new UgaritError(`None of the servers is ${wanted === 'main' ? 'the main server' : 'a standby'} at this moment`, wanted === 'main' ? 'READ_ONLY' : 'NOT_FOUND');
+    }
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
 }
 
 module.exports = { connect, UgaritError };

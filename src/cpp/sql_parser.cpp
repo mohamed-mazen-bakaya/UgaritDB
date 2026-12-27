@@ -530,6 +530,7 @@ private:
             if (accept("search_path")) return ShowSearchPath{};
             if (accept("lock_timeout")) return ShowLockTimeout{};
             if (accept("parallel_workers")) return ShowParallelWorkers{};
+            if (accept("server_role")) return ShowServerRole{};
             expect("tables");
             return ShowTables{};
         }

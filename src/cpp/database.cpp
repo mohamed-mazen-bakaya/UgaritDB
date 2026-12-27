@@ -1,4 +1,5 @@
 #include "change_streams.hpp"
+#include "cluster.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "models.hpp"
 #include "row_set.hpp"
@@ -68,6 +69,8 @@ private:
 
 } // namespace
 
+Database::Database() = default;
+
 Database::~Database() {
     std::lock_guard lk(lifecycle_mu_);
     reset_components_locked();
@@ -82,6 +85,9 @@ void Database::reset_components_locked() noexcept {
         maintenance_worker_.request_stop();
         maintenance_worker_.join();
     }
+    cluster_.reset();
+    schema_index_ = 0;
+    audit_term_ = 0;
     reclamation_status_ = UGARIT_OK;
     session_scope_.reset();
     provisioning_.reset();
@@ -271,6 +277,14 @@ framework::Status Database::open(
     page_cache_bytes_ = cfg.page_cache_bytes;
     checkpoint_memory_bytes_ = cfg.checkpoint_memory_bytes;
     const bool on_pages = wrec.manifest.format_version == 2U;
+    bool joins = false;
+    const bool has_data = wrec.manifest.checkpoint_lsn > 0U ||
+                          std::any_of(wrec.records.begin(), wrec.records.end(), [](const auto &r) { return r.type == framework::WalRecordType::COMMIT; });
+    st = join_cluster_locked(cfg, has_data, joins);
+    if (!st.ok()) {
+        reset_components_locked();
+        return st;
+    }
     framework::PageCheckpoint page_checkpoint;
     if (wrec.manifest.checkpoint_lsn > 0U) {
         framework::CheckpointMeta ck_meta{};
@@ -296,7 +310,7 @@ framework::Status Database::open(
     }
 
     if (on_pages) st = attach_pages(wrec.manifest, wrec.manifest.checkpoint_lsn > 0U ? &page_checkpoint : nullptr);
-    if (st.ok()) st = store_->replay_wal_records(wrec.records);
+    if (st.ok()) st = store_->replay_wal_records(wrec.records, joins);
     if (!st.ok()) {
         reset_components_locked();
         return st;
@@ -354,7 +368,7 @@ framework::Status Database::open(
                 max_log_bytes_, std::max<std::uint64_t>(disk.capacity / 4U, 4U * wal_config_.wal_segment_size_bytes));
         }
     }
-    if (const auto status = forget_rebuilds_locked(); !status.ok()) {
+    if (const auto status = joins ? start_cluster_locked() : forget_rebuilds_locked(); !status.ok()) {
         reset_components_locked();
         return status;
     }
@@ -451,13 +465,14 @@ void Database::run_maintenance(std::stop_token stop) {
         wake.wait_for(sleeper, stop, std::chrono::milliseconds(250), [] { return false; });
         if (stop.stop_requested()) break;
         // Close can stop and join this worker while holding the lifecycle lock.
-        if (state.reclaims) {
+        if (state.reclaims && main_locked()) {
             const std::unique_lock lock(lifecycle_mu_, std::try_to_lock);
             if (lock.owns_lock()) {
                 const auto status = reclaim_dropped_tables_locked(1U, nullptr);
                 reclamation_status_ = status.code;
                 state.reclaims = status.ok() || status.code == UGARIT_ERR_LIMIT_EXCEEDED ||
-                                 status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT;
+                                 status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT ||
+                                 status.code == UGARIT_ERR_READ_ONLY;
             }
         }
         if (Maintenance::Clock::now() < state.next_check) continue;
@@ -472,7 +487,7 @@ void Database::run_maintenance(std::stop_token stop) {
         }
         maintain_log(state, stop);
         if (vacuums_ && Maintenance::Clock::now() >= state.next_vacuum) vacuum_by_itself(state, stop);
-        if (retains_ && Maintenance::Clock::now() >= state.next_retention) {
+        if (retains_ && main_locked() && Maintenance::Clock::now() >= state.next_retention) {
             remove_old_partitions(stop);
             remove_old_changes(stop);
             state.next_retention = Maintenance::Clock::now() + retention_interval_;
@@ -550,7 +565,7 @@ void Database::run_views(std::stop_token stop) {
     while (!stop.stop_requested()) {
         wake.wait_for(sleeper, stop, view_interval_, [] { return false; });
         if (stop.stop_requested()) continue;
-        if (wal_->is_poisoned()) continue;
+        if (wal_->is_poisoned() || !main_locked()) continue;
         // Close can hold lifecycle_mu_ while it waits for this worker, so that lock is only tried.
         const std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
         if (!lock.owns_lock()) continue;
@@ -657,7 +672,7 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
     if (wal_->is_poisoned() || last_lsn == state.vacuumed_lsn) return;
     std::vector<std::string> merges, bitmaps;
     auto status = framework::Status::Ok();
-    {
+    if (main_locked()) { // Standbys get the result.
         const std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
         if (!lock.owns_lock()) return;
         framework::MvccTransaction tx;
@@ -719,6 +734,10 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
             const std::unique_lock backup(backup_mu_, std::try_to_lock);
             finished = finished && backup.owns_lock();
             if (backup.owns_lock()) status = shrink_storage_locked();
+            if (cluster_ && status.code == UGARIT_ERR_WRITE_BUSY) { // Entries still wait for the majority.
+                status = framework::Status::Ok();
+                finished = false;
+            }
             if (backup.owns_lock() && status.ok()) ++automatic_shrinks_;
             // Statements that read old pages can keep the file as it is.
             state.next_vacuum = Clock::now() + 10 * vacuum_interval_;
@@ -859,7 +878,7 @@ void Database::archive_log_locked(bool now) {
     archive_status_ = UGARIT_OK;
 }
 
-framework::Status Database::remove_old_log_locked() {
+framework::Status Database::remove_old_log_locked(bool also_for_cluster) {
     const auto manifest = wal_->manifest();
     if (manifest.sealed_segments.empty()) return framework::Status::Ok();
     std::vector<std::string> files;
@@ -871,6 +890,22 @@ framework::Status Database::remove_old_log_locked() {
     auto segments = manifest.sealed_segments;
     std::sort(segments.begin(), segments.end(), [](const auto &a, const auto &b) { return a.seg_num < b.seg_num; });
     segments.pop_back();
+    if (cluster_ && !also_for_cluster) {
+        const auto needed = cluster_->needed_position();
+        std::uint64_t kept = 0;
+        std::size_t old = segments.size();
+        while (old > 0U) {
+            const auto &segment = segments[old - 1U];
+            std::unique_ptr<framework::FileHandle> file;
+            std::uint64_t size = 0;
+            const auto name = framework::WalEngine::format_segment_filename(manifest.generation_id, segment.seg_num);
+            if (present.contains(name) && fs_->open(data_dir_ + "/" + name, framework::OpenOptions{.read = true}, &file).ok()) (void)file->file_size(&size);
+            kept += size;
+            if (kept > cluster_->keep_log_bytes() && (needed == 0U || segment.end_lsn < needed)) break;
+            --old;
+        }
+        segments.resize(old);
+    }
     bool removed = false;
     std::uint64_t last = 0;
     for (const auto &segment : segments) {
@@ -899,7 +934,7 @@ framework::Status Database::checkpoint(
         const std::lock_guard gate(gate_); // Or new readers could keep it waiting
         const std::lock_guard lock(lifecycle_mu_);
         if (!open_ || !store_ || !store_->pages()) return checkpoint_locked(out_result, now_epoch_s, sweep_after);
-        if (!wal_->is_poisoned()) {
+        if (!wal_->is_poisoned() && main_locked()) {
             const auto cleanup = reclaim_dropped_tables_locked(1U, nullptr);
             if (!cleanup.ok() && cleanup.code != UGARIT_ERR_LIMIT_EXCEEDED) return cleanup;
         }
@@ -933,7 +968,7 @@ framework::Status Database::checkpoint_pages(
     framework::OrphanSweepResult swept{};
     if (sweep_after) {
         st = framework::CheckpointStore::sweep_orphans(*fs_, data_dir_, leases_, resolve_epoch_s(now_epoch_s), &swept, wal_.get());
-        if (st.ok()) st = remove_old_log_locked();
+        if (st.ok()) st = remove_old_log_locked(rewrite == framework::PageRewrite::Everything);
         if (!st.ok()) return st;
     }
     if (out_result != nullptr) {
@@ -1281,9 +1316,14 @@ framework::Status Database::close() {
     if (!open_) {
         return framework::Status::Ok();
     }
-    if (store_ && store_->active_snapshot_count() != 0U) {
+    const auto own = cluster_ ? cluster_->own_snapshots() : 0U;
+    if (store_ && store_->active_snapshot_count() > own) {
         return framework::Status::Error(UGARIT_ERR_WRITE_BUSY, framework::StatusDetail::NONE,
                                         "Finish active transactions before closing the database");
+    }
+    if (cluster_) {
+        cluster_->hand_over();
+        cluster_->stop();
     }
     // What cannot be copied now is copied after the next start.
     archive_log_locked(true);
@@ -1360,6 +1400,10 @@ sql::QueryResult Database::health_locked() const {
     if (state.archives_log) {
         add("log_archive", state.archive_status == UGARIT_OK ? "OK" : "FAILED",
             "archived_lsn=" + std::to_string(state.archived_lsn));
+    }
+    if (cluster_) {
+        const auto problem = cluster_->problem();
+        add("cluster", problem.empty() ? "OK" : "DEGRADED", problem.empty() ? main_locked() ? "This is the main server" : "This is a standby server" : problem);
     }
     if (const auto time = backup_time_.load(); time != 0) {
         add("backup", backup_status_ == UGARIT_OK ? "OK" : "FAILED", "last_backup=" + std::to_string(time));

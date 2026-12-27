@@ -117,7 +117,10 @@ const char *map_ugarit_status_to_sqlstate(ugarit_status_t st) noexcept {
     case UGARIT_ERR_WRITE_BUSY:
     case UGARIT_ERR_STALE_SNAPSHOT:
         return "40001";
+    case UGARIT_ERR_READ_ONLY:
+        return "25006";
     case UGARIT_ERR_IO:
+    case UGARIT_ERR_POISONED:
     case UGARIT_ERR_TLS:
         return "08006";
     default:

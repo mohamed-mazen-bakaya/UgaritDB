@@ -154,7 +154,9 @@ Status SqlExecutor::build_or_fetch_plan(Database &db,
                                         const Select &ast,
                                         std::string_view raw_sql_key,
                                         OptimizedQuery &out_plan) {
-    const std::uint64_t epoch = db.schema_epoch_.load(std::memory_order_acquire);
+    const std::uint64_t changed = db.schema_index_.load(std::memory_order_acquire);
+    const std::uint64_t epoch = db.schema_epoch_.load(std::memory_order_acquire) + changed;
+    if (tx.snapshot_ts() < changed) raw_sql_key = {}; // This transaction still sees the older schema.
     if (!raw_sql_key.empty() && db.plan_cache_.lookup(std::string(raw_sql_key), epoch, out_plan)) {
         db.monitor_.record_plan_cache_hit();
         return Status::Ok();
