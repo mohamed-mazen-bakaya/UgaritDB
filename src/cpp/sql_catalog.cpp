@@ -2,6 +2,7 @@
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"
+#include "foreign.hpp"
 #include "graphs.hpp"
 #include "sql_partitions.hpp"
 #include "sql_statistics.hpp"
@@ -78,7 +79,7 @@ std::vector<std::uint8_t> encode_table_storage_kind(TableStorageKind kind) {
 Status decode_table_storage_kind(const std::vector<std::uint8_t> &data, TableStorageKind &out_kind) {
     if (data.size() != 6U ||
         !std::equal(table_storage_magic.begin(), table_storage_magic.end(), data.begin()) ||
-        data[4] != table_storage_version || data[5] > static_cast<std::uint8_t>(TableStorageKind::Column)) {
+        data[4] != table_storage_version || data[5] > static_cast<std::uint8_t>(TableStorageKind::Foreign)) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE,
                              "Invalid table storage-kind metadata");
     }
@@ -409,6 +410,33 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
     return drop_routine(store, tx, std::get<sql::DropRoutine>(statement));
 }
 
+// The changes of a table that need its rows here, and foreign keys to it
+Status refuse_foreign(const framework::MvccStore &store, const framework::MvccTransaction &tx, const sql::Statement &statement) {
+    std::vector<std::string> tables;
+    std::visit([&](const auto &change) {
+        using S = std::decay_t<decltype(change)>;
+        if constexpr (std::is_same_v<S, sql::CreateTable>) {
+            for (const auto &key : change.foreign_keys) tables.push_back(key.ref_table);
+        } else if constexpr (std::is_same_v<S, sql::AlterTableAddColumn>) {
+            tables.push_back(change.table.text);
+            if (change.fk) tables.push_back(change.fk->ref_table);
+        } else if constexpr (std::is_same_v<S, sql::CreatePartition>) {
+            tables.push_back(change.parent_table.text);
+        } else if constexpr (std::is_same_v<S, sql::AlterTableStorage> || std::is_same_v<S, sql::AlterTableDropColumn> || std::is_same_v<S, sql::CreateIndex> ||
+                             std::is_same_v<S, sql::AlterPartition> || std::is_same_v<S, sql::AlterRetention> || std::is_same_v<S, sql::CreateTrigger> ||
+                             std::is_same_v<S, sql::AnalyzeTable>) {
+            tables.push_back(change.table.text);
+        }
+    }, statement);
+    for (const auto &table : tables) {
+        std::string server;
+        const auto status = foreign::server_of(store, tx, table, server);
+        if (!status.ok()) return status;
+        if (!server.empty()) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, table + " is a foreign table, and its rows are elsewhere. This needs a table of this database");
+    }
+    return Status::Ok();
+}
+
 // Writers of the table and this change then exclude each other.
 Status lock_table_definition(framework::MvccStore &store, framework::MvccTransaction &tx, const std::string &name) {
     const auto key = "__sys/tables/" + name;
@@ -545,6 +573,9 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::DropView>(statement) &&
         !std::holds_alternative<sql::CreateGraph>(statement) &&
         !std::holds_alternative<sql::DropGraph>(statement) &&
+        !std::holds_alternative<sql::CreateServer>(statement) &&
+        !std::holds_alternative<sql::DropServer>(statement) &&
+        !std::holds_alternative<sql::CreateForeignTable>(statement) &&
         !std::holds_alternative<sql::CreateTrigger>(statement) &&
         !std::holds_alternative<sql::DropTrigger>(statement) &&
         !std::holds_alternative<sql::CreatePolicy>(statement) &&
@@ -573,7 +604,9 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
     if (const auto *table = std::get_if<sql::CreateTable>(&statement)) created = &table->table;
     else if (const auto *view = std::get_if<sql::CreateView>(&statement)) created = &view->name;
     else if (const auto *graph = std::get_if<sql::CreateGraph>(&statement)) created = &graph->name;
+    else if (const auto *elsewhere = std::get_if<sql::CreateForeignTable>(&statement)) created = &elsewhere->table.table;
     if (created) status = require_schema(*store_, tx, created->text);
+    if (status.ok()) status = refuse_foreign(*store_, tx, statement);
     if (!status.ok()) {
         discard_locked(tx);
         return status;
@@ -598,6 +631,12 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_create_graph(tx, *cgraph);
     } else if (const auto *dgraph = std::get_if<sql::DropGraph>(&statement)) {
         status = stage_drop_graph(tx, *dgraph);
+    } else if (const auto *cserver = std::get_if<sql::CreateServer>(&statement)) {
+        status = stage_create_server(tx, *cserver);
+    } else if (const auto *dserver = std::get_if<sql::DropServer>(&statement)) {
+        status = stage_drop_server(tx, *dserver);
+    } else if (const auto *cforeign = std::get_if<sql::CreateForeignTable>(&statement)) {
+        status = stage_create_foreign_table(tx, *cforeign);
     } else if (const auto *ctrig = std::get_if<sql::CreateTrigger>(&statement)) {
         status = stage_create_trigger(tx, *ctrig);
     } else if (const auto *dtrig = std::get_if<sql::DropTrigger>(&statement)) {
@@ -828,6 +867,65 @@ Status Database::stage_drop_graph(framework::MvccTransaction &tx, const sql::Dro
     if (!status.ok()) return status;
     if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Property graph not found: " + graph.name.text);
     return store_->del(tx, key);
+}
+
+Status Database::stage_create_server(framework::MvccTransaction &tx, const sql::CreateServer &server) {
+    if (!valid_catalog_name(server.name.text)) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid name of a foreign server");
+    const foreign::Server entry{server.source, server.options};
+    auto status = foreign::check(entry);
+    if (status.ok()) status = foreign::Settings{foreign_sources_, foreign_dir_}.allow(server.source);
+    if (!status.ok()) return status;
+    bool found = false;
+    std::vector<std::uint8_t> ignored;
+    const auto key = foreign::server_key(server.name.text);
+    status = store_->get(tx, key, &found, &ignored);
+    if (!status.ok()) return status;
+    if (found) return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Foreign server already exists: " + server.name.text);
+    return store_->put(tx, key, foreign::encode(entry));
+}
+
+Status Database::stage_drop_server(framework::MvccTransaction &tx, const sql::DropServer &server) {
+    foreign::Server entry;
+    auto status = foreign::load(*store_, tx, server.name.text, entry);
+    if (!status.ok()) return status;
+    std::vector<framework::MvccRow> rows;
+    status = store_->scan_prefix(tx, std::string(foreign::tables_root), &rows);
+    if (!status.ok()) return status;
+    for (const auto &row : rows) {
+        foreign::Table table;
+        status = foreign::decode(row.value, table);
+        if (!status.ok()) return status;
+        if (table.server != server.name.text) continue;
+        const auto name = row.key.substr(foreign::tables_root.size());
+        if (!server.cascade) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "The foreign table " + name + " uses this server. CASCADE drops it too");
+        status = stage_drop_table(tx, sql::DropTable{{name}, true, true});
+        if (!status.ok()) return status;
+    }
+    rows.clear();
+    status = store_->scan_prefix(tx, std::string(foreign::grants_root) + server.name.text + "/", &rows);
+    for (const auto &row : rows) {
+        if (status.ok()) status = store_->del(tx, row.key);
+    }
+    return status.ok() ? store_->del(tx, foreign::server_key(server.name.text)) : status;
+}
+
+Status Database::stage_create_foreign_table(framework::MvccTransaction &tx, const sql::CreateForeignTable &create) {
+    const foreign::Settings settings{foreign_sources_, foreign_dir_};
+    foreign::Server server;
+    auto status = foreign::load(*store_, tx, create.server, server);
+    if (status.ok()) status = store_->guard_key(tx, foreign::server_key(create.server));
+    if (status.ok()) status = settings.allow(server.source);
+    if (!status.ok()) return status;
+    auto made = create;
+    if ((server.source == "postgresql" || server.source == "odbc") && foreign::find(made.options, "table_name") == nullptr) {
+        const auto &name = made.table.table.text;
+        made.options.emplace_back("table_name", name.substr(name.find('.') + 1U));
+    }
+    status = foreign::check(server, foreign::Table{create.server, made.options, made.source_columns});
+    if (status.ok() && made.source_columns.empty()) status = foreign::columns_of(settings, server, made);
+    if (status.ok()) status = stage_ddl(*catalog_, *store_, tx, sql::Statement{made.table});
+    if (!status.ok()) return status;
+    return store_->put(tx, foreign::table_key(made.table.table.text), foreign::encode(foreign::Table{create.server, made.options, made.source_columns}));
 }
 
 Status Database::stage_create_trigger(framework::MvccTransaction &tx, const sql::CreateTrigger &trig) {

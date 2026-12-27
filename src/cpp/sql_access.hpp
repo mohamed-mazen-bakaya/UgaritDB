@@ -3,6 +3,7 @@
 // What a user may reach, for the parts of the engine that do not authorize
 // whole statements.
 
+#include "foreign.hpp"
 #include "ugarit/dbms/database.hpp"
 
 #include <cstdint>
@@ -25,6 +26,7 @@ struct SqlAccess {
         NameSet graphs;
         NameSet routines;
         NameSet sequences;
+        NameSet servers; // Of foreign tables
         NameSet hidden_columns; // table.column, by their labels
     };
 
@@ -39,6 +41,8 @@ struct SqlAccess {
     // What ANALYZE found in a table. Empty when it did not run.
     static framework::Status table_statistics(Database &db, const framework::MvccTransaction &tx, const std::string &table,
                                               std::shared_ptr<const sql_meta::StoredTableStats> &out);
+
+    static foreign::Settings foreign_settings(const Database &db) { return {db.foreign_sources_, db.foreign_dir_}; }
 
     static sql::QueryResult health(const Database &db) { return db.health_locked(); }
 };

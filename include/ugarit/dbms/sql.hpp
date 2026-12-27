@@ -109,6 +109,28 @@ struct AlterRetention {
 struct DropTable {
     Name table;
     bool cascade = false;
+    bool foreign = false;
+};
+
+using ForeignOptions = std::vector<std::pair<std::string, std::string>>;
+
+// Where foreign tables are
+struct CreateServer {
+    Name name;
+    std::string source; // csv, parquet, postgresql or odbc
+    ForeignOptions options{};
+};
+
+struct DropServer {
+    Name name;
+    bool cascade = false;
+};
+
+struct CreateForeignTable {
+    CreateTable table;
+    std::vector<std::string> source_columns{}; // Empty: as the file has them
+    std::string server{};
+    ForeignOptions options{};
 };
 
 struct AlterTableStorage {
@@ -712,6 +734,12 @@ struct ChangeSequencePrivilege {
     bool revoke = false;
 };
 
+struct ChangeServerPrivilege {
+    Name server;
+    Name role;
+    bool revoke = false;
+};
+
 using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select, Insert, RoutineSignature, DropRoutine,
                                CallRoutine, ChangeRoutinePrivilege, Update, Delete, CreateIndex, DropIndex, CreateUser,
                                CreateRole, ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole,
@@ -724,7 +752,7 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                CreateMaterializedView, RefreshMaterializedView, DropMaterializedView,
                                ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase, ChangeKey,
                                SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, LockTable, Reindex,
-                               CreateGraph, DropGraph>;
+                               CreateGraph, DropGraph, CreateServer, DropServer, CreateForeignTable, ChangeServerPrivilege>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {

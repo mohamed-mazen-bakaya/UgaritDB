@@ -30,6 +30,7 @@ void describe_logical(const OptimizedQuery &query, QueryResult &out) {
 }
 
 const char *scan_name(const BoundQuery &bound, const sql_planner::Source &source, std::size_t number) {
+    if (source.stored && source.stored->kind == TableStorageKind::Foreign) return "SCAN_FOREIGN";
     if (source.stored) return source.stored->kind == TableStorageKind::Column ? "SCAN_COLUMN" : "SCAN_ROW";
     const BoundSource *from = number == 0U && bound.from ? &*bound.from : nullptr;
     for (const auto &join : bound.joins) {

@@ -121,6 +121,9 @@ struct DatabaseConfig {
     std::size_t query_threads = 0U;
     std::size_t parallel_min_rows = 20000U; // Smaller tables are read by one thread.
     std::uint64_t max_temp_bytes = 0U; // Of all statements. 0 = a quarter of the free disk space at the start
+    // From where foreign tables may read: csv, parquet, postgresql, odbc. Empty: there are none.
+    std::vector<std::string> foreign_sources;
+    std::string foreign_dir; // The files of csv and parquet are below it.
 };
 
 struct DatabaseOpenInfo {
@@ -392,6 +395,9 @@ private:
     framework::Status stage_drop_view(framework::MvccTransaction &tx, const sql::DropView &view);
     framework::Status stage_create_graph(framework::MvccTransaction &tx, const sql::CreateGraph &graph);
     framework::Status stage_drop_graph(framework::MvccTransaction &tx, const sql::DropGraph &graph);
+    framework::Status stage_create_server(framework::MvccTransaction &tx, const sql::CreateServer &server);
+    framework::Status stage_drop_server(framework::MvccTransaction &tx, const sql::DropServer &server);
+    framework::Status stage_create_foreign_table(framework::MvccTransaction &tx, const sql::CreateForeignTable &create);
     framework::Status stage_create_trigger(framework::MvccTransaction &tx, const sql::CreateTrigger &trig);
     framework::Status stage_drop_trigger(framework::MvccTransaction &tx, const sql::DropTrigger &trig);
     framework::Status execute_copy_locked(framework::MvccTransaction &tx,
@@ -633,6 +639,8 @@ private:
     mutable sql::SqlPlanCache plan_cache_{256U};
     std::shared_ptr<StatisticsCache> statistics_ = make_statistics_cache();
     std::atomic<std::uint64_t> schema_epoch_{1U};
+    std::vector<std::string> foreign_sources_;
+    std::string foreign_dir_;
     std::size_t max_query_rows_ = 0U;
     std::chrono::milliseconds statement_timeout_{0};
     std::size_t max_statement_memory_bytes_ = 0U;

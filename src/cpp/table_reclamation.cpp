@@ -1,4 +1,5 @@
 #include "ugarit/dbms/database.hpp"
+#include "foreign.hpp"
 #include "graphs.hpp"
 #include "sql_dependencies.hpp"
 #include "storage_reclamation.hpp"
@@ -120,9 +121,19 @@ Status stage_reclamation(MvccTransaction &tx, framework::MvccStore &store,
 } // namespace
 
 Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &drop, bool keep_dependent_views) {
+    std::string server;
+    auto status = foreign::server_of(*store_, tx, drop.table.text, server);
+    if (!status.ok()) return status;
+    if (server.empty() == drop.foreign) {
+        framework::TableSchema schema;
+        status = catalog_->get_table(tx, drop.table.text, &schema);
+        return !status.ok() ? status : Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, drop.table.text + (drop.foreign ? " is no foreign table. Use DROP TABLE" : " is a foreign table. Use DROP FOREIGN TABLE"));
+    }
+    if (drop.foreign) status = store_->del(tx, foreign::table_key(drop.table.text));
+    if (!status.ok()) return status;
     // Reject DROP TABLE if another table's FOREIGN KEY references it
     std::vector<framework::MvccRow> metas;
-    auto status = store_->scan_prefix(tx, "__sys/table_meta/", &metas);
+    status = store_->scan_prefix(tx, "__sys/table_meta/", &metas);
     if (!status.ok()) return status;
     const std::string self_meta_key = sql_meta::table_meta_key(drop.table.text);
     for (const auto &m : metas) {

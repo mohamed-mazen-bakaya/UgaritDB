@@ -266,6 +266,37 @@ twice) or `SIMPLE` (only the first vertex can come again, at the end) before the
 `MIN`, `MAX` and `LISTAGG` work. The rights, policies and labels of the tables hold here too.
 `information_schema.property_graphs` lists the graphs.
 
+A foreign table shows rows that are elsewhere: in a CSV or Parquet file, in PostgreSQL, or in any database with an ODBC
+driver. It can be used in every `SELECT` like another table, and only read. It is switched off until the configuration names
+the sources, for example `foreign_sources = csv, parquet, postgresql, odbc`. Files must be below the folder `foreign_dir`.
+
+```sql
+CREATE SERVER files FOREIGN DATA WRAPPER csv;
+CREATE FOREIGN TABLE bonus (employee BIGINT, amount DECIMAL(10,2)) SERVER files
+  OPTIONS (filename 'bonus.csv', header 'true', delimiter ';', null 'NA');
+CREATE SERVER lake FOREIGN DATA WRAPPER parquet;
+CREATE FOREIGN TABLE sales SERVER lake OPTIONS (filename 'sales.parquet'); -- The columns come from the file.
+CREATE SERVER shop FOREIGN DATA WRAPPER postgresql
+  OPTIONS (host 'db.example.com', dbname 'shop', user 'reader', password '...', ca_file '/etc/ssl/shop-ca.pem');
+CREATE FOREIGN TABLE orders (id BIGINT, word TEXT OPTIONS (column_name 'The Word')) SERVER shop
+  OPTIONS (schema_name 'public', table_name 'Orders');
+CREATE SERVER other FOREIGN DATA WRAPPER odbc OPTIONS (connection 'DSN=other;UID=reader;PWD=...');
+SELECT e.name, b.amount FROM hr.employees e JOIN bonus b ON b.employee = e.id;
+GRANT USAGE ON FOREIGN SERVER files TO clerk; -- Beside SELECT on the table
+```
+
+- Only administrators create servers and foreign tables. A role needs `SELECT` on the table and `USAGE` on its server.
+  Policies, masks and column levels work as for other tables.
+- PostgreSQL is asked over TLS, except on the same computer (`tls 'on'` or `'off'` decides otherwise), and with
+  SCRAM-SHA-256. The session there is read only.
+- Only the needed columns are asked for. PostgreSQL and ODBC sources also get comparisons of `BIGINT` columns with numbers;
+  all other conditions are checked here.
+- Each query reads the source as it is then. It is not part of the snapshot of a transaction. A materialized view keeps a
+  copy.
+- Parquet: no lists or structures, no encryption, and no compression with Zstandard, Brotli or LZO.
+- The password of a server is stored in the encrypted database. `information_schema.foreign_servers`, the audit log and the
+  list of slow queries do not show it.
+
 Rows that come one after the other in time are grouped and compared with:
 
 | Function | Result |

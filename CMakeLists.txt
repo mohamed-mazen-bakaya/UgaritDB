@@ -116,6 +116,10 @@ add_library(ugarit_dbms STATIC
     src/cpp/xml.cpp
     src/cpp/graphs.cpp
     src/cpp/network.cpp
+    src/cpp/parquet.cpp
+    src/cpp/foreign.cpp
+    src/cpp/foreign_postgres.cpp
+    src/cpp/foreign_odbc.cpp
     src/cpp/sql_executor.cpp
     src/cpp/sql_monitor.cpp
     src/cpp/sql_catalog.cpp
@@ -150,7 +154,7 @@ set_target_properties(ugarit_dbms PROPERTIES
 )
 
 target_link_libraries(ugarit_dbms PUBLIC ugarit::framework)
-target_link_libraries(ugarit_dbms PRIVATE OpenSSL::SSL Threads::Threads)
+target_link_libraries(ugarit_dbms PRIVATE OpenSSL::SSL Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
     target_link_libraries(ugarit_dbms PRIVATE ws2_32 advapi32 crypt32)
 endif()
@@ -334,6 +338,12 @@ if(UGARIT_BUILD_TESTS)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_alerts.py
                 $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
     set_tests_properties(audit_alerts_delivery PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT})
+    foreach(_case IN ITEMS postgres odbc hostile)
+        add_test(NAME audit_foreign_${_case}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_foreign.py ${_case}
+                    $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
+        set_tests_properties(audit_foreign_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} SKIP_RETURN_CODE 77)
+    endforeach()
     foreach(_case IN ITEMS requests sessions hostile)
         add_test(NAME audit_rest_${_case}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_rest.py ${_case}
@@ -495,7 +505,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_series_cases functions series by_hour rules retention windows_1 windows_2)
     set(audit_xml_cases same_as_libxml functions table_function attacks)
     set(audit_graphs_cases dbtest random_graphs rules large)
-    set(UGARIT_AUDIT_TESTS graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_foreign_cases dbtest parquet damaged rules)
+    set(UGARIT_AUDIT_TESTS foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

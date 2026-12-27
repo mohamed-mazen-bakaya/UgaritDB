@@ -220,6 +220,18 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"graph_definition", ColumnType::TEXT, false, false}};
         return true;
     }
+    if (t == "information_schema.foreign_servers") {
+        cols = {{"foreign_server_name", ColumnType::TEXT, false, false},
+                {"foreign_data_wrapper_name", ColumnType::TEXT, false, false},
+                {"options", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.foreign_tables") {
+        cols = {{"foreign_table_name", ColumnType::TEXT, false, false},
+                {"foreign_server_name", ColumnType::TEXT, false, false},
+                {"options", ColumnType::TEXT, false, false}};
+        return true;
+    }
     if (t == "information_schema.triggers") {
         cols = {{"trigger_name", ColumnType::TEXT, false, false},
                 {"event_object_table", ColumnType::TEXT, false, false},

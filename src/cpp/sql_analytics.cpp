@@ -1738,6 +1738,7 @@ Status hide_catalog_rows(QueryContext &qctx, TableSource &src) {
         if (view == "sequences") return !in(0, visible.sequences);
         if (view == "triggers") return !in(1, visible.tables);
         if (view == "property_graphs") return !in(0, visible.graphs);
+        if (view == "foreign_servers") return !in(0, visible.servers);
         if (view == "object_dependencies") {
             const auto &kind = std::get<std::string>(row[0]);
             if (kind == "PROPERTY_GRAPH") return !in(1, visible.graphs);
@@ -1755,9 +1756,43 @@ Status hide_catalog_rows(QueryContext &qctx, TableSource &src) {
 Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const std::optional<sql::Name> &alias_opt,
                                TableSource &src);
 
+struct ForeignSource {
+    foreign::Server server;
+    foreign::Table table;
+    bool in_subquery = false;
+};
+
+// The foreign tables that a statement read. A subquery that runs for each row around
+// it does not ask the source each time.
+struct ForeignReads {
+    struct Entry {
+        bool again = false;
+        std::shared_ptr<const RowSet> rows{};
+    };
+    std::map<std::string, Entry> tables{};
+};
+thread_local ForeignReads *foreign_reads = nullptr;
+
+class ForeignReadsScope {
+public:
+    ForeignReadsScope() : outermost_(foreign_reads == nullptr) {
+        if (outermost_) foreign_reads = &own_;
+    }
+    ~ForeignReadsScope() {
+        if (outermost_) foreign_reads = nullptr;
+    }
+    ForeignReadsScope(const ForeignReadsScope &) = delete;
+    ForeignReadsScope &operator=(const ForeignReadsScope &) = delete;
+
+private:
+    ForeignReads own_;
+    bool outermost_;
+};
+
 // What is needed to read a stored table once the plan is made.
 struct StoredTable {
     bool used = false; // Else the rows are in memory already
+    std::shared_ptr<const ForeignSource> foreign{}; // When they are elsewhere
     sql_meta::TableExtendedMeta meta;
     RowSecurity security;
 };
@@ -1975,6 +2010,14 @@ Status open_table_source(QueryContext &qctx,
     src.col_exts = columns_of(src.schema, stored.meta);
     st = qctx.get_storage_kind(src.schema.name, src.kind);
     if (!st.ok()) return st;
+    if (src.kind == TableStorageKind::Foreign) {
+        auto source = std::make_shared<ForeignSource>();
+        st = foreign::load(qctx.store, qctx.tx, src.schema.name, source->table);
+        if (st.ok()) st = foreign::load(qctx.store, qctx.tx, source->table.server, source->server);
+        if (!st.ok()) return st;
+        source->in_subquery = outer != nullptr;
+        stored.foreign = std::move(source);
+    }
     return load_row_security(qctx, src.schema, stored.security);
 }
 
@@ -2002,6 +2045,26 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
         done = done || scan.stop_after == ++passed;
         return status;
     };
+    if (stored.foreign) {
+        const auto from_source = [&](const std::vector<bool> &wanted, const std::vector<sql_planner::Filter> &filters, const RowVisitor &each) {
+            return foreign::read(SqlAccess::foreign_settings(qctx.db), {stored.foreign->server, stored.foreign->table, src.schema, src.col_exts, wanted, filters}, each);
+        };
+        const RowVisitor each = [&](Row &&row, bool &done) { return add_row({}, std::move(row), done); };
+        if (foreign_reads == nullptr || !stored.foreign->in_subquery) return from_source(src.wanted, scan.filters, each);
+        auto &known = foreign_reads->tables[src.schema.name];
+        if (!known.again) {
+            known.again = true;
+            return from_source(src.wanted, scan.filters, each);
+        }
+        if (!known.rows) {
+            auto rows = std::make_shared<RowSet>();
+            const auto status = from_source({}, {}, [&](Row &&row, bool &) { return rows->add(std::move(row)); });
+            if (!status.ok()) return status;
+            known.rows = std::move(rows);
+        }
+        const auto rows = known.rows;
+        return rows->read(each);
+    }
     const std::string prefix = "__row/" + std::to_string(src.schema.table_id) + "/r/";
     const auto decode = [&](const std::string &id, const Bytes &data, bool &done) -> Status {
         std::vector<Value> cells;
@@ -2114,8 +2177,9 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             TableStorageKind k = TableStorageKind::Row;
             st = qctx.get_storage_kind(t.name, k);
             if (!st.ok()) return st;
-            src.rows.push_back({t.name, std::string("BASE TABLE"),
-                                std::string(k == TableStorageKind::Column ? "COLUMN" : "ROW")});
+            const bool elsewhere = k == TableStorageKind::Foreign;
+            src.rows.push_back({t.name, std::string(elsewhere ? "FOREIGN TABLE" : "BASE TABLE"),
+                                std::string(elsewhere ? "FOREIGN" : k == TableStorageKind::Column ? "COLUMN" : "ROW")});
         }
         std::vector<MvccRow> views;
         st = qctx.store.scan_prefix(qctx.tx, "__sys/views/", &views);
@@ -2298,6 +2362,38 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         if (!st.ok()) return st;
         for (const auto &r : rows) src.rows.push_back({r.key.substr(graphs::root.size()), std::string(r.value.begin(), r.value.end())});
         return Status::Ok();
+    }
+    if (tname.text == "information_schema.foreign_servers") {
+        src.schema.columns = {
+            {"foreign_server_name", ColumnType::TEXT, false, false},
+            {"foreign_data_wrapper_name", ColumnType::TEXT, false, false},
+            {"options", ColumnType::TEXT, false, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, std::string(foreign::servers_root), &rows);
+        for (const auto &r : rows) {
+            foreign::Server server;
+            if (st.ok()) st = foreign::decode(r.value, server);
+            if (!st.ok()) return st;
+            src.rows.push_back({r.key.substr(foreign::servers_root.size()), server.source, foreign::to_text(server.options)});
+        }
+        return st;
+    }
+    if (tname.text == "information_schema.foreign_tables") {
+        src.schema.columns = {
+            {"foreign_table_name", ColumnType::TEXT, false, false},
+            {"foreign_server_name", ColumnType::TEXT, false, false},
+            {"options", ColumnType::TEXT, false, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, std::string(foreign::tables_root), &rows);
+        for (const auto &r : rows) {
+            foreign::Table table;
+            if (st.ok()) st = foreign::decode(r.value, table);
+            if (!st.ok()) return st;
+            src.rows.push_back({r.key.substr(foreign::tables_root.size()), table.server, foreign::to_text(table.options)});
+        }
+        return st;
     }
     if (tname.text == "information_schema.triggers") {
         src.schema.columns = {
@@ -3079,8 +3175,8 @@ Status FromRows::open(const sql_planner::LogicalPlan &logical) {
     for (std::size_t s = 0; select_.locks && s < count; ++s) {
         const auto &of = select_.locks->of;
         if (!of.empty() && std::none_of(of.begin(), of.end(), [&](const auto &name) { return name.text == tables_[s].alias; })) continue;
-        if (!stored_[s].used) {
-            return error(UGARIT_ERR_INVALID_ARG, "FOR UPDATE and FOR SHARE lock rows of tables, and " + tables_[s].alias +
+        if (!stored_[s].used || stored_[s].foreign) {
+            return error(UGARIT_ERR_INVALID_ARG, "FOR UPDATE and FOR SHARE lock rows of tables in this database, and " + tables_[s].alias +
                                                      " is none. Name the tables with OF");
         }
         // Holds off LOCK TABLE and changes of the table's definition.
@@ -3385,7 +3481,7 @@ Status FromRows::share(std::size_t source, const LaneVisitor &visit, const LaneB
     shared = false;
     auto &table = tables_[source];
     const auto &scan = plan.scans[source];
-    if (!parallel_ || (stored_[source].used ? scan.index.has_value() || scan.stop_after.has_value() : !table.data || table.data->on_disk())) return Status::Ok();
+    if (!parallel_ || stored_[source].foreign || (stored_[source].used ? scan.index.has_value() || scan.stop_after.has_value() : !table.data || table.data->on_disk())) return Status::Ok();
     const auto least = std::max<std::size_t>(statement_limits.parallel_rows, 1U);
     const auto names = names_of(source);
     const auto &security = stored_[source].security;
@@ -4901,6 +4997,7 @@ Status execute_select_single(QueryContext &qctx,
     }
 
     CteEnv local_ctes = qctx.cte_env;
+    const ForeignReadsScope foreign_scope;
     SubqueryCache subqueries;
     QueryContext local_ctx{qctx.db, qctx.store, qctx.catalog, qctx.tx, qctx.caller_user,
                            qctx.caller_is_admin, qctx.result_budget, local_ctes,

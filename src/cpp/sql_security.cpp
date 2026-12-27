@@ -283,6 +283,8 @@ Status drop_role(MvccStore &store, MvccTransaction &tx, const std::string &role)
     if (!status.ok()) return status;
     status = erase_catalog_entries(store, tx, sequence_grants_root, suffix);
     if (!status.ok()) return status;
+    status = erase_catalog_entries(store, tx, foreign::grants_root, suffix);
+    if (!status.ok()) return status;
     status = erase_catalog_entries(store, tx, sql_meta::col_grants_root, suffix);
     if (!status.ok()) return status;
     status = store.del(tx, std::string(sql_meta::role_levels_root) + role);
@@ -412,6 +414,21 @@ Status change_sequence_privilege(MvccStore &store, MvccTransaction &tx, const sq
     if (!status.ok()) return status;
     if (!found) return error(UGARIT_ERR_NOT_FOUND, "Sequence not found: " + change.sequence.text);
     const auto key = sequence_grant_key(change.sequence.text, change.role.text);
+    status = read_marker(store, tx, key, found);
+    if (!status.ok()) return status;
+    if (change.revoke) return found ? store.del(tx, key) : Status::Ok();
+    return found ? Status::Ok() : store.put(tx, key, {format_version});
+}
+
+Status change_server_privilege(MvccStore &store, MvccTransaction &tx, const sql::ChangeServerPrivilege &change) {
+    if (!valid_name(change.server.text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid name of a foreign server");
+    auto status = require_role(store, tx, change.role.text);
+    if (!status.ok()) return status;
+    foreign::Server server;
+    status = foreign::load(store, tx, change.server.text, server);
+    if (!status.ok()) return status;
+    const auto key = std::string(foreign::grants_root) + change.server.text + "/" + change.role.text;
+    bool found = false;
     status = read_marker(store, tx, key, found);
     if (!status.ok()) return status;
     if (change.revoke) return found ? store.del(tx, key) : Status::Ok();
@@ -954,7 +971,15 @@ Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const f
                              std::ranges::all_of(access.columns, [&](const auto &name) { return columns.contains(name); });
         if ((allowed & required) != required && !covered) return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
         status = authorize_labels(store, tx, catalog, table, access, grants);
+        std::string server;
+        if (status.ok()) status = foreign::server_of(store, tx, table.name, server);
         if (!status.ok()) return status;
+        bool usable = server.empty();
+        for (const auto &role : roles) {
+            if (!usable) status = read_marker(store, tx, std::string(foreign::grants_root) + server + "/" + role, usable);
+            if (!status.ok()) return status;
+        }
+        if (!usable) return error(UGARIT_ERR_PERMISSION_DENIED, table.name + " needs the right USAGE on the foreign server " + server);
     }
     return Status::Ok();
 }
@@ -1010,6 +1035,10 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::DropView>) return on("DROP_VIEW", s.name.text);
         else if constexpr (std::is_same_v<S, sql::CreateGraph>) return on("CREATE_PROPERTY_GRAPH", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropGraph>) return on("DROP_PROPERTY_GRAPH", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::CreateServer>) return on("CREATE_SERVER", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropServer>) return on("DROP_SERVER", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::CreateForeignTable>) return on("CREATE_FOREIGN_TABLE", s.table.table.text);
+        else if constexpr (std::is_same_v<S, sql::ChangeServerPrivilege>) return on(s.revoke ? "REVOKE" : "GRANT", s.server.text);
         else if constexpr (std::is_same_v<S, sql::CreateMaterializedView>) return on("CREATE_MATERIALIZED_VIEW", s.name.text);
         else if constexpr (std::is_same_v<S, sql::RefreshMaterializedView>) return on("REFRESH_MATERIALIZED_VIEW", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropMaterializedView>) return on("DROP_MATERIALIZED_VIEW", s.name.text);
@@ -1120,7 +1149,8 @@ Status SqlAccess::visible_objects(Database &db, const MvccTransaction &tx, std::
         return st;
     };
     status = granted(exec_grants_root, 1U, out.routines);
-    return status.ok() ? granted(sequence_grants_root, 0U, out.sequences) : status;
+    if (status.ok()) status = granted(sequence_grants_root, 0U, out.sequences);
+    return status.ok() ? granted(foreign::grants_root, 0U, out.servers) : status;
 }
 
 // Decoding many values costs more than most queries, so the result is kept.
@@ -1729,7 +1759,11 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 std::chrono::steady_clock::now() - q_start)
                 .count());
         // A verifier is a secret, also in a statement that failed.
-        const auto secret = input.find(scram::verifier_prefix);
+        auto secret = input.find(scram::verifier_prefix);
+        // So can be the options of a foreign server.
+        constexpr std::string_view wrapper = "wrapper";
+        const auto options = std::search(input.begin(), input.end(), wrapper.begin(), wrapper.end(), [](char a, char b) { return (a >= 'A' && a <= 'Z' ? a - 'A' + 'a' : a) == b; });
+        if (options != input.end()) secret = std::min(secret, static_cast<std::size_t>(options - input.begin()));
         monitor_.record_query(session.username_, input.substr(0, secret), dur_us, st.ok());
         return st;
     };
@@ -2023,6 +2057,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             st = change_routine_privilege(*store_, tx, *rgrant);
         } else if (const auto *sgrant = std::get_if<sql::ChangeSequencePrivilege>(&stmt)) {
             st = change_sequence_privilege(*store_, tx, *sgrant);
+        } else if (const auto *fgrant = std::get_if<sql::ChangeServerPrivilege>(&stmt)) {
+            st = change_server_privilege(*store_, tx, *fgrant);
         } else if (const auto *copy = std::get_if<sql::CopyTable>(&stmt)) {
             st = execute_copy_locked(tx, *copy, result, result_budget, session.username_, user.admin);
             if (!st.ok()) discard_locked(tx);

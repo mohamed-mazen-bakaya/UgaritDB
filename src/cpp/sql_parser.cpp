@@ -683,6 +683,12 @@ private:
             }
             if (accept("schema")) return DropSchema{name()};
             if (accept("sequence")) return DropSequence{name()};
+            if (accept("server")) {
+                DropServer drop{name()};
+                drop.cascade = accept("cascade");
+                if (!drop.cascade) (void)accept("restrict");
+                return drop;
+            }
             if (accept("policy")) {
                 auto pname = name();
                 expect("on");
@@ -709,12 +715,13 @@ private:
                 expect("on");
                 return DropIndex{std::move(index), object_name()};
             }
+            const bool foreign = accept("foreign");
             expect("table");
             auto tname = object_name();
             bool cascade = false;
             if (accept("cascade")) cascade = true;
             else (void)accept("restrict");
-            return DropTable{std::move(tname), cascade};
+            return DropTable{std::move(tname), cascade, foreign};
         }
         if (accept("create")) {
             bool replace = false;
@@ -752,6 +759,19 @@ private:
                 throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, MATERIALIZED VIEW, TRIGGER, and POLICY"};
             }
             if (accept("schema")) return CreateSchema{declared_name()};
+            if (accept("server")) {
+                CreateServer create{declared_name(), {}};
+                expect("foreign");
+                expect("data");
+                expect("wrapper");
+                create.source = name().text;
+                create.options = foreign_options();
+                return create;
+            }
+            if (accept("foreign")) {
+                expect("table");
+                return create_foreign_table();
+            }
             if (accept("sequence")) {
                 auto sqname = declared_name();
                 std::int64_t start_with = 1;
@@ -916,6 +936,12 @@ private:
             if (!accept("on")) { // A role with this name
                 expect(revoke ? "from" : "to");
                 return ChangeMembership{{word.text, word.offset}, name(), revoke};
+            }
+            if (accept("foreign")) {
+                expect("server");
+                auto server = name();
+                expect(revoke ? "from" : "to");
+                return ChangeServerPrivilege{std::move(server), name(), revoke};
             }
             expect("sequence");
             auto sequence = name();
@@ -1149,6 +1175,54 @@ private:
             result.partition_by = std::move(ps);
         }
         return result;
+    }
+
+    ForeignOptions foreign_options() {
+        ForeignOptions options;
+        if (!accept("options")) return options;
+        expect(Kind::Left, "'('");
+        do {
+            if (current_.kind != Kind::Word && current_.kind != Kind::Identifier) expected("the name of an option");
+            auto option = take().text;
+            if (current_.kind != Kind::String) expected("a text in single quotes");
+            options.emplace_back(std::move(option), take().text);
+        } while (accept(Kind::Comma));
+        expect(Kind::Right, "')'");
+        return options;
+    }
+
+    CreateForeignTable create_foreign_table() {
+        CreateForeignTable create{CreateTable{object_name(true), {}, ugarit::dbms::TableStorageKind::Foreign}};
+        if (accept(Kind::Left)) {
+            std::unordered_set<std::string> seen;
+            do {
+                const auto column = declared_name();
+                if (!seen.insert(column.text).second) throw ParseError{column.offset, "Duplicate column " + column.text};
+                ColumnExtDef ext;
+                ext.name = column.text;
+                framework::ColumnDef definition{column.text, parse_column_type(ext)};
+                auto at_source = column.text;
+                const auto offset = current_.offset;
+                for (const auto &[option, value] : foreign_options()) {
+                    if (option != "column_name") throw ParseError{offset, "The option of a column is column_name, its name at the source"};
+                    at_source = value;
+                }
+                if (accept("not")) {
+                    expect("null");
+                    definition.nullable = false;
+                } else {
+                    (void)accept("null");
+                }
+                create.table.columns.push_back(std::move(definition));
+                create.table.column_ext.push_back(std::move(ext));
+                create.source_columns.push_back(std::move(at_source));
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        }
+        expect("server");
+        create.server = name().text;
+        create.options = foreign_options();
+        return create;
     }
 
     CreatePolicy create_policy(bool replace) {

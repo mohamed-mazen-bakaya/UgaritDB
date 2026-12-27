@@ -1,3 +1,5 @@
+#include "csv.hpp"
+#include "foreign.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/sql_executor.hpp"
@@ -1157,60 +1159,15 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
     // COPY FROM
     std::ifstream ifs(copy.path, std::ios::binary);
     if (!ifs) return error(UGARIT_ERR_IO, "Cannot open COPY FROM file: " + copy.path);
-    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-
-    // Parse RFC-4180 CSV records
-    std::vector<std::vector<std::pair<bool, std::string>>> records;
-    {
-        std::vector<std::pair<bool, std::string>> cur_rec;
-        std::string field;
-        bool in_quotes = false;
-        bool was_quoted = false;
-        bool at_field_start = true;
-        for (std::size_t i = 0; i < content.size(); ++i) {
-            const char c = content[i];
-            if (in_quotes) {
-                if (c == '"') {
-                    if (i + 1 < content.size() && content[i + 1] == '"') {
-                        field.push_back('"');
-                        ++i;
-                    } else {
-                        in_quotes = false;
-                    }
-                } else {
-                    field.push_back(c);
-                }
-            } else if (at_field_start && c == '"') {
-                in_quotes = true;
-                was_quoted = true;
-                at_field_start = false;
-            } else if (c == ',') {
-                cur_rec.emplace_back(was_quoted, std::move(field));
-                field.clear();
-                was_quoted = false;
-                at_field_start = true;
-            } else if (c == '\r' || c == '\n') {
-                if (c == '\r' && i + 1 < content.size() && content[i + 1] == '\n') ++i;
-                cur_rec.emplace_back(was_quoted, std::move(field));
-                field.clear();
-                was_quoted = false;
-                at_field_start = true;
-                if (!(cur_rec.size() == 1U && !cur_rec[0].first && cur_rec[0].second.empty())) {
-                    records.push_back(std::move(cur_rec));
-                }
-                cur_rec.clear();
-            } else {
-                field.push_back(c);
-                at_field_start = false;
-            }
-        }
-        if (in_quotes) return error(UGARIT_ERR_INVALID_ARG, "Unterminated CSV quote in COPY FROM");
-        if (!at_field_start || !cur_rec.empty()) {
-            cur_rec.emplace_back(was_quoted, std::move(field));
-            if (!(cur_rec.size() == 1U && !cur_rec[0].first && cur_rec[0].second.empty())) {
-                records.push_back(std::move(cur_rec));
-            }
-        }
+    const auto reader = std::make_unique<csv::Reader>(ifs);
+    std::vector<std::vector<csv::Field>> records;
+    for (std::vector<csv::Field> record;;) {
+        const auto result = reader->next(record);
+        if (result == csv::Reader::Result::End) break;
+        if (result == csv::Reader::Result::OpenQuote) return error(UGARIT_ERR_INVALID_ARG, "Unterminated CSV quote in COPY FROM");
+        if (result == csv::Reader::Result::TooLong) return error(UGARIT_ERR_LIMIT_EXCEEDED, "A record of COPY FROM is larger than 64 MiB");
+        if (result == csv::Reader::Result::Failed) return error(UGARIT_ERR_IO, "Cannot read COPY FROM file: " + copy.path);
+        records.push_back(std::move(record));
     }
 
     std::size_t start_row = 0;
@@ -1295,6 +1252,15 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         out = health_locked();
         return Status::Ok();
     }
+    const auto *into = std::get_if<sql::Insert>(&statement);
+    const auto *updated = std::get_if<sql::Update>(&statement);
+    const auto *deleted = std::get_if<sql::Delete>(&statement);
+    if (const auto *target = into ? &into->table : updated ? &updated->table : deleted ? &deleted->table : nullptr) {
+        std::string server;
+        status = foreign::server_of(*store_, tx, target->text, server);
+        if (!status.ok()) return status;
+        if (!server.empty()) return error(UGARIT_ERR_INVALID_ARG, target->text + " is a foreign table, which can only be read");
+    }
     if (std::holds_alternative<sql::ShowTables>(statement)) {
         std::vector<framework::TableSchema> tables;
         status = catalog_->list_tables(tx, &tables);
@@ -1316,8 +1282,9 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
             TableStorageKind k = TableStorageKind::Row;
             status = get_table_storage_kind_locked(tx, t.name, k);
             if (!status.ok()) return status;
-            res.rows.push_back({t.name, std::string("BASE TABLE"),
-                                std::string(k == TableStorageKind::Column ? "COLUMN" : "ROW")});
+            const bool elsewhere = k == TableStorageKind::Foreign;
+            res.rows.push_back({t.name, std::string(elsewhere ? "FOREIGN TABLE" : "BASE TABLE"),
+                                std::string(elsewhere ? "FOREIGN" : k == TableStorageKind::Column ? "COLUMN" : "ROW")});
         }
         std::vector<framework::MvccRow> views;
         status = store_->scan_prefix(tx, "__sys/views/", &views);

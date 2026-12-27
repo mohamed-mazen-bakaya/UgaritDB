@@ -131,7 +131,7 @@ def generate_self_signed_tls(cert_dir: Path) -> tuple[Path, Path, Path, Path, Pa
 
 
 def run_cmd(cmd: list[str], stdin_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, input=stdin_text, text=True, capture_output=True, timeout=60)
+    proc = subprocess.run(cmd, input=stdin_text, text=True, encoding="utf-8", capture_output=True, timeout=60)
     if check and proc.returncode != 0:
         raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
     return proc

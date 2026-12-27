@@ -68,3 +68,8 @@ temp_mb = 0
 #alert_password_file =
 #alert_system_log = yes
 #alert_rule = disk_free_mb < 1024
+
+# What foreign tables may read: csv, parquet, postgresql, odbc. Nothing here means that there are none.
+# The files of csv and parquet must be below foreign_dir.
+# foreign_sources = csv, parquet
+# foreign_dir = /var/lib/ugarit-dbms/foreign

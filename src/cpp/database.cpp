@@ -224,6 +224,13 @@ framework::Status Database::open(
     data_dir_ = cfg.data_dir;
     wal_config_ = cfg.wal_config;
     monitor_.set_slow_threshold_ms(cfg.slow_query_threshold_ms);
+    for (const auto &source : cfg.foreign_sources) {
+        if (source != "csv" && source != "parquet" && source != "postgresql" && source != "odbc") {
+            return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, "Foreign tables read csv, parquet, postgresql and odbc, not " + source);
+        }
+    }
+    foreign_sources_ = cfg.foreign_sources;
+    foreign_dir_ = cfg.foreign_dir;
     max_query_rows_ = cfg.max_query_rows;
     statement_timeout_ = cfg.statement_timeout;
     max_statement_memory_bytes_ = cfg.max_statement_memory_bytes;

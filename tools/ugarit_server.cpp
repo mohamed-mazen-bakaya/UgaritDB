@@ -95,6 +95,8 @@ struct ServerOptions {
     std::uint32_t query_threads = 0; // 0 = one for each processor
     std::uint32_t temp_mb = 0;   // 0 = a quarter of the free disk space
     std::string temp_dir;
+    std::vector<std::string> foreign_sources;
+    std::string foreign_dir;
     KeystoreOptions keystore;
     std::string backup_key_file;
     std::string backup_key_id = "backup";
@@ -230,6 +232,14 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "keystore_pkcs11_module_sha256") opts.keystore.pkcs11_module_sha256 = std::string(val);
         else if (key == "backup_key_id") opts.backup_key_id = std::string(val);
         else if (key == "archive_dir") opts.archive_dir = std::string(val);
+        else if (key == "foreign_dir") opts.foreign_dir = std::string(val);
+        else if (key == "foreign_sources") {
+            for (std::string_view rest = val; !rest.empty();) {
+                const auto comma = std::min(rest.find(','), rest.size());
+                if (const auto one = trim_sv(rest.substr(0, comma)); !one.empty()) opts.foreign_sources.emplace_back(one);
+                rest.remove_prefix(std::min(comma + 1U, rest.size()));
+            }
+        }
         else if (key == "alert_url") opts.alert_url = std::string(val);
         else if (key == "alert_smtp") opts.alert_smtp = std::string(val);
         else if (key == "alert_from") opts.alert_from = std::string(val);
@@ -564,6 +574,8 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     db_cfg.keystore_protector_id = KeystoreOptions::key_id;
     db_cfg.query_threads = opts.query_threads;
     db_cfg.temp_dir = opts.temp_dir;
+    db_cfg.foreign_sources = opts.foreign_sources;
+    db_cfg.foreign_dir = opts.foreign_dir;
     db_cfg.max_temp_bytes = static_cast<std::uint64_t>(opts.temp_mb) * 1024U * 1024U;
     if (!opts.backup_key_file.empty()) {
         auto keys = std::make_shared<fw::KekFileKeyProvider>(opts.backup_key_file, opts.data_dir);

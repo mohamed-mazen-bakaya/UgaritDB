@@ -634,11 +634,16 @@ std::string sanitize_wire_error_message(const Status &status, bool pre_auth) {
             }
         }
         if (cleaned.size() > 512U) {
-            cleaned.resize(509U);
+            std::size_t end = 509U;
+            while (end > 0U && (static_cast<unsigned char>(cleaned[end]) & 0xC0U) == 0x80U) --end; // Not in the middle of a character
+            cleaned.resize(end);
             cleaned += "...";
         }
         return cleaned;
     };
+
+    // What another server said is not about the inside of this one.
+    if (status.message.starts_with("The foreign server")) return safe_client_message("The foreign server failed");
 
     switch (status.code) {
     case UGARIT_ERR_PERMISSION_DENIED:
