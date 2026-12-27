@@ -6,9 +6,9 @@
   "framework": {
     "repo": "https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git",
     "submodule_path": "../Ugarit-Framwork",
-    "tag": "v11",
-    "commit": "d779ef625d7b580c661867e639a52c2ce28838f2",
-    "tree_sha256": "ea3b47712574b86dfcc540183e177144838a4c1bd81b9098d83f3d5c00ffcd89",
+    "tag": "v12",
+    "commit": "a718d079be65066eb68011b9e046e7b15e8535ca",
+    "tree_sha256": "7874119198b2e956484925fedf60be81e129d1ec46a47ecafe2834853acceb9f",
     "tree_hash_format": "lf-v2"
   },
   "phase_revision": 1
