@@ -186,7 +186,7 @@ def cancel(programs, root):
 
 def pool(programs, root):
     """N7: a client that waits needs no worker, and clients can share sessions for each transaction."""
-    many = "16" if "UGARIT_LITE" in os.environ else os.environ.get("UGARIT_POOL_CLIENTS", "1000")
+    many = "15" if "UGARIT_LITE" in os.environ else os.environ.get("UGARIT_POOL_CLIENTS", "1000")  # One more connects later.
     for case, clients, settings in (
             ("many", many, ("workers = 8",)), ("shared", many, ("workers = 8", "shared_sessions = 8")),
             ("locks", "0", ("workers = 2",)), ("turns", "0", ("workers = 2", "shared_sessions = 2"))):

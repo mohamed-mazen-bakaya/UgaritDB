@@ -357,6 +357,9 @@ if(UGARIT_BUILD_TESTS)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_cluster.py failover
                 $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:cluster_client>)
     set_tests_properties(audit_cluster_failover PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} RUN_SERIAL ON)
+    if(NOT UGARIT_TEST_TIMEOUT GREATER 600)
+        set_tests_properties(audit_server_pool PROPERTIES TIMEOUT 600) # 2,000 logins, slow in debug builds
+    endif()
     if(UGARIT_EDITION STREQUAL "Lite")
         set_tests_properties(audit_server_pool PROPERTIES ENVIRONMENT "UGARIT_LITE=1")
     endif()

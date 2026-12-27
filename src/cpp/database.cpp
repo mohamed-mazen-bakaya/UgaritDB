@@ -455,7 +455,7 @@ struct Database::Maintenance {
     std::uint64_t left_ts = 0;  // transactions from before its end are active
     Clock::time_point next_vacuum = Clock::now();
     Clock::time_point next_retention = Clock::now();
-    std::uint64_t vacuumed_lsn = 0;
+    std::uint64_t vacuumed_lsn = 0, vacuumed_ts = 0;
 };
 
 void Database::run_maintenance(std::stop_token stop) {
@@ -673,8 +673,10 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
     using Clock = Maintenance::Clock;
     constexpr std::size_t least_changes = 4096U;
     state.next_vacuum = Clock::now() + vacuum_interval_;
+    // A change is in the log a moment before others see it, so the log alone does not tell what was looked at.
+    const auto last_ts = store_->committed_ts();
     const auto last_lsn = wal_->last_lsn();
-    if (wal_->is_poisoned() || last_lsn == state.vacuumed_lsn) return;
+    if (wal_->is_poisoned() || (last_lsn == state.vacuumed_lsn && last_ts == state.vacuumed_ts)) return;
     std::vector<std::string> merges, bitmaps;
     auto status = framework::Status::Ok();
     if (main_locked()) { // Standbys get the result.
@@ -704,6 +706,12 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
         if (tx.is_active()) store_->abort(tx);
     }
     bool finished = true;
+    const auto count = [&](framework::Status &result) {
+        if (result.ok()) ++automatic_merges_;
+        const bool later = result.code == UGARIT_ERR_WRITE_BUSY || result.code == UGARIT_ERR_STALE_SNAPSHOT;
+        if (later) finished = false;
+        if (later || result.code == UGARIT_ERR_NOT_FOUND) result = framework::Status::Ok();
+    };
     for (const auto &table : merges) {
         if (!status.ok()) break;
         const std::unique_lock gate(gate_, std::try_to_lock);
@@ -717,8 +725,7 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
             break;
         }
         status = merge_column_table_locked(table);
-        if (status.ok()) ++automatic_merges_;
-        else if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT) status = framework::Status::Ok();
+        count(status);
     }
     for (const auto &table : bitmaps) {
         const std::unique_lock gate(gate_, std::try_to_lock);
@@ -729,8 +736,7 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
             break;
         }
         status = rebuild_bitmaps_locked(table);
-        if (status.ok()) ++automatic_merges_;
-        else if (status.code == UGARIT_ERR_NOT_FOUND || status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT) status = framework::Status::Ok();
+        count(status);
     }
     const auto pages = store_->pages();
     if (status.ok() && pages && !stop.stop_requested()) {
@@ -749,7 +755,10 @@ void Database::vacuum_by_itself(Maintenance &state, std::stop_token stop) {
         }
     }
     vacuum_status_ = status.code;
-    if (finished && status.ok()) state.vacuumed_lsn = last_lsn;
+    if (finished && status.ok()) {
+        state.vacuumed_lsn = last_lsn;
+        state.vacuumed_ts = last_ts;
+    }
 }
 
 void Database::maintain_log(Maintenance &state, std::stop_token stop) {

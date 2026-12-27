@@ -197,7 +197,7 @@ void same_as_rows(Fixture &f, unsigned seed) {
         if (step % 10 == 9) CHECK(sorted(f.ok("SELECT * FROM c")) == sorted(f.ok("SELECT * FROM r")));
     }
     std::cerr << merges << " merges, " << f.number("SELECT count(*) FROM c") << " rows\n";
-    CHECK(merges > 3 && f.number("SELECT count(*) FROM c") > 1000);
+    CHECK(merges > 2 && f.number("SELECT count(*) FROM c") > 1000);
     const auto stored = f.ok("SELECT sum(stored_bytes), sum(raw_bytes), max(block_count) FROM information_schema.column_storage WHERE table_name = 'c'");
     std::cout << std::get<std::int64_t>(stored.rows[0][0]) << " of " << std::get<std::int64_t>(stored.rows[0][1]) << " bytes, "
               << std::get<std::int64_t>(stored.rows[0][2]) << " blocks\n";

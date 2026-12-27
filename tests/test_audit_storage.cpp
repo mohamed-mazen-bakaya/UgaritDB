@@ -272,8 +272,14 @@ void by_itself(Fixture &) {
         CHECK(status.ok());
         return result;
     };
-    const auto wait = [&](const auto &reached) {
-        for (int i = 0; i < 3000 && !reached(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto wait = [&](const char *what, const auto &reached) {
+        for (int i = 0; i < 1500; ++i) {
+            if (reached()) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const auto now = db.stats();
+        std::cerr << "No " << what << ": " << now.automatic_merges << " merges, " << now.automatic_shrinks << " shrinks, " << now.pages.free_pages << " of "
+                  << now.pages.file_pages << " pages free, status " << now.vacuum_status << "\n";
         CHECK(reached());
     };
     run(session, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
@@ -296,16 +302,16 @@ void by_itself(Fixture &) {
     CHECK(db.stats().automatic_merges == 0U);
     run(other, "UPDATE t SET v = 'mine' WHERE id = -1");
     run(other, "COMMIT");
-    wait([&] { return db.stats().automatic_merges == 1U; });
+    wait("first merge", [&] { return db.stats().automatic_merges == 1U; });
     CHECK(std::get<std::int64_t>(run(session, "SELECT max(row_count) FROM information_schema.column_storage WHERE table_name = 't'").rows[0][0]) == 6001);
     CHECK(run(session, "SELECT row_count FROM information_schema.column_storage WHERE table_name = 'few' AND row_count > 0").rows.empty());
     CHECK(db.checkpoint().ok());
     const auto before = db.stats().pages.file_pages;
     run(session, "DELETE FROM t WHERE id >= 10");
-    wait([&] { return db.stats().automatic_merges == 2U; });
+    wait("second merge", [&] { return db.stats().automatic_merges == 2U; });
     CHECK(db.checkpoint().ok());
     run(session, "INSERT INTO few VALUES (3)");
-    wait([&] { return db.stats().automatic_shrinks > 0U; });
+    wait("shrink", [&] { return db.stats().automatic_shrinks > 0U; });
     const auto after = db.stats();
     std::cout << before << " -> " << after.pages.file_pages << " pages\n";
     CHECK(after.pages.file_pages < before / 3U && after.vacuum_status == UGARIT_OK);

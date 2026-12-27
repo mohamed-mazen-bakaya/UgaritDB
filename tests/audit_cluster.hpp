@@ -160,7 +160,7 @@ struct Servers {
             status = nodes[main()]->db->cluster_command(words, text);
             if (status.ok()) break;
             std::this_thread::sleep_for(50ms);
-        } while (std::chrono::steady_clock::now() < until && (status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_READ_ONLY));
+        } while (std::chrono::steady_clock::now() < until && (status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_READ_ONLY || status.code == UGARIT_ERR_IO));
         good(status);
         if (answer != nullptr) *answer = text;
     }
