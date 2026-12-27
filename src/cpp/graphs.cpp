@@ -128,7 +128,7 @@ Status complete_end(GraphElement::End &end, const GraphElement &edge, const Stor
     return Status::Ok();
 }
 
-std::string quoted(std::string_view name) {
+std::string as_identifier(std::string_view name) {
     std::string text = "\"";
     for (const char c : name) text.append(c == '"' ? 2U : 1U, c);
     return text + '"';
@@ -136,30 +136,30 @@ std::string quoted(std::string_view name) {
 
 std::string object(std::string_view name) {
     const auto dot = name.find('.');
-    return dot == std::string_view::npos ? quoted(name) : quoted(name.substr(0, dot)) + '.' + quoted(name.substr(dot + 1U));
+    return dot == std::string_view::npos ? as_identifier(name) : as_identifier(name.substr(0, dot)) + '.' + as_identifier(name.substr(dot + 1U));
 }
 
 std::string list(const std::vector<std::string> &names) {
     std::string text = "(";
-    for (const auto &name : names) text += (text.size() > 1U ? ", " : "") + quoted(name);
+    for (const auto &name : names) text += (text.size() > 1U ? ", " : "") + as_identifier(name);
     return text + ')';
 }
 
 std::string elements_text(const std::vector<GraphElement> &elements, bool edges) {
     std::string text;
     for (const auto &element : elements) {
-        text += (text.empty() ? "" : ", ") + object(element.table.text) + " AS " + quoted(element.alias) + " KEY " + list(element.key);
+        text += (text.empty() ? "" : ", ") + object(element.table.text) + " AS " + as_identifier(element.alias) + " KEY " + list(element.key);
         if (edges) {
-            text += " SOURCE KEY " + list(element.source.columns) + " REFERENCES " + quoted(element.source.vertex) + ' ' + list(element.source.references);
-            text += " DESTINATION KEY " + list(element.destination.columns) + " REFERENCES " + quoted(element.destination.vertex) + ' ' +
+            text += " SOURCE KEY " + list(element.source.columns) + " REFERENCES " + as_identifier(element.source.vertex) + ' ' + list(element.source.references);
+            text += " DESTINATION KEY " + list(element.destination.columns) + " REFERENCES " + as_identifier(element.destination.vertex) + ' ' +
                     list(element.destination.references);
         }
         for (const auto &label : element.labels) {
-            text += " LABEL " + quoted(label.name);
+            text += " LABEL " + as_identifier(label.name);
             if (label.properties.empty()) text += " NO PROPERTIES";
             std::string properties;
             for (const auto &[property, column] : label.properties) {
-                properties += (properties.empty() ? "" : ", ") + quoted(column) + (property == column ? "" : " AS " + quoted(property));
+                properties += (properties.empty() ? "" : ", ") + as_identifier(column) + (property == column ? "" : " AS " + as_identifier(property));
             }
             if (!properties.empty()) text += " PROPERTIES (" + properties + ')';
         }

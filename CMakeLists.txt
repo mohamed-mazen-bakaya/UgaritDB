@@ -115,6 +115,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/time_series.cpp
     src/cpp/xml.cpp
     src/cpp/graphs.cpp
+    src/cpp/network.cpp
     src/cpp/sql_executor.cpp
     src/cpp/sql_monitor.cpp
     src/cpp/sql_catalog.cpp
