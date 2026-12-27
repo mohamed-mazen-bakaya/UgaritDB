@@ -7374,6 +7374,10 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                     if (!st.ok()) return st;
                 }
                 const auto column = targets[i];
+                const auto &literal = assignments[i].expr && assignments[i].expr->kind == Expr::Kind::Literal ? assignments[i].expr->literal : assignments[i].value;
+                if (literal.rounded && cols[column].ext_def.logical_type == sql::LogicalType::Decimal) {
+                    return error(UGARIT_ERR_INVALID_ARG, "A number with more than 15 digits for column " + table.columns[column].name + " must be in quotes");
+                }
                 auto st = coerce_cell(table.columns[column], cols[column].ext_def, value, change.after[column]);
                 if (!st.ok()) return st;
             }

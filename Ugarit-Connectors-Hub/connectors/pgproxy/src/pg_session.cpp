@@ -427,35 +427,57 @@ struct Param {
     std::uint32_t oid = 0;
 };
 
-// A number that the server may want as a text: the client did not name its type, or the
-// column is a DECIMAL, whose values the server compares and stores as texts.
-bool is_open(const Param &p) {
+// A date or a time without the time zone behind it: 2026-01-31 +02, 2026-01-31 10:20:30.5+02:00.
+// As in PostgreSQL, a column without a time zone takes the time as it is written.
+std::string without_zone(const std::string &text) {
+    std::size_t at = 0;
+    const auto matches = [&](std::string_view shape) { // 0 stands for a digit.
+        if (text.size() - at < shape.size()) return false;
+        for (std::size_t i = 0; i < shape.size(); ++i)
+            if (shape[i] == '0' ? std::isdigit(static_cast<unsigned char>(text[at + i])) == 0 : text[at + i] != shape[i]) return false;
+        at += shape.size();
+        return true;
+    };
+    if (!matches("0000-00-00")) return text;
+    if (matches(" 00:00:00") && matches(".0"))
+        while (matches("0")) {}
+    const std::size_t end = at;
+    (void)matches(" ");
+    if (!matches("+00") && !matches("-00")) return text;
+    while (matches(":00")) {}
+    return at == text.size() ? text.substr(0, end) : text;
+}
+
+bool is_time(std::uint32_t oid) { return oid == kDate || oid == kTimestamp || oid == kTimestamptz; }
+
+// A number that the server may want as a text, because the client did not name its type.
+bool is_open(const Param &p) { return (p.oid == 0 || p.oid == kUnknown) && p.value && is_number(*p.value); }
+
+// The value as it is written in the SQL.
+std::string literal(const Param &p, bool as_text) {
+    if (!p.value) return "NULL";
+    if (is_open(p)) return as_text ? sql_text(*p.value) : *p.value;
     switch (p.oid) {
-    case 0:
-    case kUnknown:
     case kInt2:
     case kInt4:
     case kInt8:
     case kOid:
     case kFloat4:
     case kFloat8:
-    case kNumeric:
-        return p.value && is_number(*p.value);
-    default:
-        return false;
+        return is_number(*p.value) ? *p.value : sql_text(*p.value);
+    case kNumeric: { // Only a DECIMAL column has more digits than a DOUBLE, and it takes them as a text.
+        const auto digits = std::count_if(p.value->begin(), p.value->end(), [](char c) { return c >= '0' && c <= '9'; });
+        return is_number(*p.value) && digits <= 15 ? *p.value : sql_text(*p.value);
     }
-}
-
-// The value as it is written in the SQL.
-std::string literal(const Param &p, bool as_text) {
-    if (!p.value) return "NULL";
-    if (is_open(p)) return as_text ? sql_text(*p.value) : *p.value;
-    if (p.oid == kBool) {
+    case kBool: {
         const std::string low = lower_copy(*p.value);
         return low == "t" || low == "true" || low == "1" || low == "on" || low == "yes" ? "TRUE" : "FALSE";
     }
-    if (p.oid == kBytea) return "X'" + hex_text(bytes_of(*p.value)).substr(2) + "'";
-    return sql_text(*p.value);
+    case kBytea:
+        return "X'" + hex_text(bytes_of(*p.value)).substr(2) + "'";
+    default:
+        return sql_text(*p.value);
+    }
 }
 
 // Calls found(begin, end, number) for each $1, $2, … outside texts, names and comments.
@@ -776,11 +798,15 @@ public:
         for (const Param &p : params)
             if (is_open(p)) ++open;
         const char before = tx_status_;
+        // An error ends the transaction of the client, so each new try starts from here.
+        const bool marked = open != 0 && before == 'T' && run_upstream(client_, "SAVEPOINT ugarit_pgproxy_try").error.empty();
         PgResult out = run(with_params(sql, params, 0));
         for (unsigned as_text = 1; as_text < (1U << std::min(open, 5U)) && wrong_type(out.error); ++as_text) {
+            if (marked && !run_upstream(client_, "ROLLBACK TO SAVEPOINT ugarit_pgproxy_try").error.empty()) break;
             tx_status_ = before;
             out = run(with_params(sql, params, as_text));
         }
+        if (marked && tx_status_ == 'T') (void)run_upstream(client_, "RELEASE SAVEPOINT ugarit_pgproxy_try");
         return out;
     }
 
@@ -982,6 +1008,9 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::ui
               (start.error.empty() || send_error_response(sock, "FATAL", start.sqlstate, start.error)) &&
               start.error.empty() && send_ready_for_query(sock, 'I');
 
+    // The Java driver, also in DBeaver, names the type of its texts, but not that of java.sql.Date and java.sql.Timestamp.
+    const bool java = startup.count("DateStyle") != 0 && startup.count("TimeZone") != 0;
+
     std::unordered_map<std::string, PreparedStmt> stmts;
     std::unordered_map<std::string, Portal> portals;
 
@@ -1067,6 +1096,7 @@ void handle_pg_client(SocketHandle sock, const UpstreamConfig &upstream, std::ui
                     p.value = format == 0 ? std::string(bytes) : from_binary(p.oid, bytes);
                     if (!p.value) problem = "Parameter $" + std::to_string(i + 1) + " has a binary format that is not supported (type " + std::to_string(p.oid) + ")";
                 }
+                if (p.value && (is_time(p.oid) || (java && (p.oid == 0 || p.oid == kText)))) p.value = without_zone(*p.value);
                 portal.params.push_back(std::move(p));
             }
             portal.formats.resize(complete ? number() : 0);

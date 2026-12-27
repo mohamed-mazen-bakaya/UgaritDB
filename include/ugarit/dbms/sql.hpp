@@ -29,6 +29,7 @@ struct Literal {
     Value value;
     std::size_t offset = 0;
     bool binary = false; // X'00FF': the text holds bytes, for a BLOB column
+    bool rounded = false; // A number with more digits than a DOUBLE keeps
 };
 
 enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3, Geometry = 4, Xml = 5 };
@@ -859,7 +860,8 @@ struct BoundMutation {
 [[nodiscard]] framework::Status bind_insert(const Insert &statement,
                                             const framework::Catalog &catalog,
                                             const framework::MvccTransaction &tx,
-                                            BoundInsert &out);
+                                            BoundInsert &out,
+                                            const std::vector<ColumnExtDef> &exts = {});
 
 [[nodiscard]] framework::Status bind_update(const Update &statement,
                                             const framework::Catalog &catalog,

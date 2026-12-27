@@ -7,6 +7,7 @@ option(UGARIT_CONNECTORS_BUILD_TESTS "Build and register Ugarit Connectors Hub t
 set(UGARIT_BOUNCYCASTLE_DIR "" CACHE PATH "Folder with the jars bcprov, bcutil and bctls. Turns on the JDBC tests")
 set(UGARIT_DBGATE_TOOLS_DIR "" CACHE PATH "Folder of the npm package dbgate-tools. Turns on the test of the DbGate plugin")
 
+set(UGARIT_PGJDBC_JAR "" CACHE FILEPATH "The PostgreSQL driver of Java. Turns on the test that edits rows with it, as DBeaver does")
 option(UGARIT_TEST_EXCEL "Test the ODBC driver with the Microsoft Excel of this computer" OFF)
 
 set(UGARIT_COMMON_WARNING_FLAGS -Wall -Wextra -Wpedantic)
@@ -112,6 +113,13 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/connectors/rust)
         set_tests_properties(k4_rust_crate_test k4_rust_cluster_test PROPERTIES RESOURCE_LOCK cargo TIMEOUT 300
             ENVIRONMENT "UGARIT_CLIENT_LIB_DIR=$<TARGET_FILE_DIR:ugarit_client>;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:ugarit_client>;CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/rust")
+    endif()
+
+    if(UGARIT_PGJDBC_JAR)
+        find_program(JAVA_PROGRAM java REQUIRED)
+        add_test(NAME k1_pgproxy_java_test
+            COMMAND ${WITH_SERVER} ${JAVA_PROGRAM} -cp ${UGARIT_PGJDBC_JAR} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/pgproxy/tests/PgJdbcTest.java $<TARGET_FILE:ugarit-pgproxy>)
+        set_tests_properties(k1_pgproxy_java_test PROPERTIES TIMEOUT 180 ENVIRONMENT "UGARIT_TEST_DATABASE=dbtest")
     endif()
 
     if(UGARIT_BOUNCYCASTLE_DIR)

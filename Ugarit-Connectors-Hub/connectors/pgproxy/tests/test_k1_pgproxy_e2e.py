@@ -165,6 +165,17 @@ def check_drivers(s):
     assert extended(s, "SELECT * FROM typed WHERE id = $1", (b"2",)) == ("12TDCZ", [text])
     # A value without a type can be a number or a text.
     assert extended(s, "SELECT * FROM typed WHERE id = $1 AND name = $2", (b"2", b"5")) == ("12TDCZ", [text])
+    # In a transaction too, where an error of a first try would end it.
+    assert pg_simple_query(s, "BEGIN")[2] is None
+    for _ in range(2):
+        assert extended(s, "UPDATE typed SET name = $1, price = $2 WHERE id = $3", (b"77", b"1.5", b"3"))[0] == "12nCZ"
+    assert extended(s, "SELECT name, price FROM typed WHERE name = $1", (b"77",)) == ("12TDCZ", [[b"77", b"1.50"]])
+    assert pg_simple_query(s, "ROLLBACK")[2] is None
+    assert extended(s, "SELECT name FROM typed WHERE id = $1", (b"3",)) == ("12TDCZ", [[b"5"]])
+    # A numeric with more digits than a double
+    assert pg_simple_query(s, "CREATE TABLE exact (id BIGINT PRIMARY KEY, n DECIMAL(18,2))")[2] is None
+    assert extended(s, "INSERT INTO exact VALUES ($1, $2)", (b"1", b"1234567890123456.78"), (20, 1700))[0] == "12nCZ"
+    assert pg_simple_query(s, "SELECT n FROM exact")[1] == [["1234567890123456.78"]]
     tags, rows = extended(s, "SELECT id, rate, ok, name FROM typed WHERE id = $1", (struct.pack("!i", 2),), (23,), (1,), (1,))
     assert rows == [[struct.pack("!q", 2), struct.pack("!d", 0.1), b"\x01", b"5"]], rows
     # Calculated numbers and dates in binary form

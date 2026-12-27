@@ -1411,7 +1411,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         }
 
         sql::BoundInsert bound;
-        status = sql::bind_insert(*ins_ptr, *catalog_, tx, bound);
+        status = sql::bind_insert(*ins_ptr, *catalog_, tx, bound, meta.columns);
         if (!status.ok()) return status;
         TableStorageKind kind;
         status = get_table_storage_kind_locked(tx, bound.table.name, kind);

@@ -95,7 +95,8 @@ Status bind_where(const framework::TableSchema &table, const ColumnIndexes &colu
 Status bind_insert(const Insert &statement,
                    const framework::Catalog &catalog,
                    const framework::MvccTransaction &tx,
-                   BoundInsert &out) {
+                   BoundInsert &out,
+                   const std::vector<ColumnExtDef> &exts) {
     BoundInsert result;
     auto status = catalog.get_table(tx, statement.table.text, &result.table);
     if (!status.ok()) return status;
@@ -130,7 +131,15 @@ Status bind_insert(const Insert &statement,
         }
         auto &bound_row = result.rows.emplace_back(row);
         for (std::size_t i = 0; i < bound_row.size(); ++i) {
-            status = bind_literal(schema_columns[result.columns[i]], bound_row[i], true);
+            const auto column = result.columns[i];
+            const auto &literal = bound_row[i];
+            // The number gets the digits of the column when its limits are checked.
+            if (column < exts.size() && exts[column].logical_type == LogicalType::Decimal &&
+                (std::holds_alternative<std::int64_t>(literal.value) || std::holds_alternative<double>(literal.value))) {
+                if (literal.rounded) return at(literal.offset, "A number with more than 15 digits for column " + schema_columns[column].name + " must be in quotes");
+                continue;
+            }
+            status = bind_literal(schema_columns[column], bound_row[i], true);
             if (!status.ok()) return status;
         }
     }

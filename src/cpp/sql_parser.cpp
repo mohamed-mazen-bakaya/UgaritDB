@@ -47,7 +47,8 @@ enum class Kind {
     RightBracket,
     LeftBrace,
     RightBrace,
-    Bar
+    Bar,
+    DoubleColon
 };
 
 struct Token {
@@ -151,6 +152,9 @@ public:
         case '|':
             if (peek() == '|') { ++pos_; return {Kind::Concat, start, {}}; }
             return {Kind::Bar, start, {}};
+        case ':':
+            if (peek() == ':') { ++pos_; return {Kind::DoubleColon, start, {}}; }
+            throw ParseError{start, "Unexpected character"};
         case '.':
             if (!digit(peek())) return {Kind::Dot, start, {}};
             break;
@@ -447,7 +451,11 @@ private:
         }
         double value = 0;
         const auto [last, error] = std::from_chars(number.data(), end, value);
-        if (last == end && error == std::errc{} && std::isfinite(value)) return {value, offset};
+        if (last == end && error == std::errc{} && std::isfinite(value)) {
+            std::size_t digits = 0; // Without zeros in front
+            for (const char c : number) digits += (c >= '1' && c <= '9') || (c == '0' && digits != 0U) ? 1U : 0U;
+            return {value, offset, false, digits > 15U};
+        }
         throw ParseError{offset, "Numeric literal is outside DOUBLE range"};
     }
 
@@ -1821,7 +1829,7 @@ private:
                 node->kind = Expr::Kind::Literal;
                 node->offset = off;
                 node->literal = parse_number_literal(off, true, take());
-                return measured(std::move(node));
+                return parse_casts(measured(std::move(node)));
             }
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Unary;
@@ -1836,7 +1844,7 @@ private:
                 node->kind = Expr::Kind::Literal;
                 node->offset = off;
                 node->literal = parse_number_literal(off, false, take());
-                return measured(std::move(node));
+                return parse_casts(measured(std::move(node)));
             }
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Unary;
@@ -1845,7 +1853,41 @@ private:
             node->lhs = parse_unary();
             return measured(std::move(node));
         }
-        return parse_primary();
+        return parse_casts(parse_primary());
+    }
+
+    // The type of a cast, also with the short names of PostgreSQL
+    ColumnType cast_type() {
+        if (accept("int8") || accept("int4") || accept("int2") || accept("int") || accept("smallint")) return ColumnType::INT64;
+        if (accept("float8") || accept("float4") || accept("real")) return ColumnType::DOUBLE;
+        if (accept("bool")) return ColumnType::BOOL;
+        if (accept("bytea")) return ColumnType::BLOB;
+        return type();
+    }
+
+    // value::type is CAST(value AS type).
+    std::shared_ptr<Expr> parse_casts(std::shared_ptr<Expr> value) {
+        for (std::size_t casts = 0; accept(Kind::DoubleColon); ++casts) {
+            if (casts == 16U) throw ParseError{current_.offset, "Too many casts of one value"};
+            const auto off = value->offset;
+            value = cast_node(off, std::move(value));
+        }
+        return value;
+    }
+
+    std::shared_ptr<Expr> cast_node(std::size_t off, std::shared_ptr<Expr> inner) {
+        auto node = std::make_shared<Expr>();
+        node->offset = off;
+        if (accept("xml")) {
+            node->kind = Expr::Kind::FuncCall;
+            node->func_name = "xmlparse";
+            node->args = {std::move(inner), text_literal("content", off)};
+        } else {
+            node->kind = Expr::Kind::Cast;
+            node->cast_type = cast_type();
+            node->lhs = std::move(inner);
+        }
+        return measured(std::move(node));
     }
 
     std::shared_ptr<Expr> parse_primary() {
@@ -1928,22 +1970,9 @@ private:
             expect(Kind::Left, "'('");
             auto inner = parse_expr();
             expect("as");
-            auto node = std::make_shared<Expr>();
-            if (accept("xml")) {
-                expect(Kind::Right, "')'");
-                node->kind = Expr::Kind::FuncCall;
-                node->offset = off;
-                node->func_name = "xmlparse";
-                node->args = {std::move(inner), text_literal("content", off)};
-                return measured(std::move(node));
-            }
-            auto target_type = type();
+            auto node = cast_node(off, std::move(inner));
             expect(Kind::Right, "')'");
-            node->kind = Expr::Kind::Cast;
-            node->offset = off;
-            node->lhs = std::move(inner);
-            node->cast_type = target_type;
-            return measured(std::move(node));
+            return node;
         }
         if (accept("position")) {
             expect(Kind::Left, "'('");

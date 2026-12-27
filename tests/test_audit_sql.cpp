@@ -73,6 +73,25 @@ void insert_calculations(Fixture &f) {
         f.ok("EXECUTE p (20, 1, 'it''s')");
         SAME("SELECT n, s FROM " + t + " WHERE id = 20", "2,it's");
         f.ok("DEALLOCATE p");
+        // value::type is CAST(value AS type), as HeidiSQL writes it.
+        SAME("SELECT SUBSTRING(\"s\"::text, 1, 3), n::text || '!', '12'::int4 + 1, -5::text, ('1' || '2')::int8::double FROM " + t + " WHERE id::text = '5'", "yes,-3!,13,-5,12d");
+        SAME("SELECT COUNT(*) FROM " + t + " WHERE n = '14'::bigint", "1");
+        f.ok("UPDATE " + t + " SET s = 7::text WHERE id = '5'::int");
+        SAME("SELECT s FROM " + t + " WHERE id = 5", "7");
+        f.refused("SELECT id::nothing FROM " + t);
+        f.refused("SELECT id: :text FROM " + t);
+        // DECIMAL columns take numbers with and without quotes.
+        const std::string money = "calc_money_" + kind;
+        f.ok("CREATE " + kind + " TABLE " + money + " (id BIGINT PRIMARY KEY, p DECIMAL(18,2) DEFAULT 0.5)");
+        f.ok("INSERT INTO " + money + " VALUES (1, 0.10), (2, 7), (3, -1234567.89), (4, '1234567890123456.78'), (5, 1 + 0.25)");
+        f.ok("INSERT INTO " + money + " (id) VALUES (6)");
+        f.ok("INSERT INTO " + money + " SELECT id + 10, 2.5 FROM " + money + " WHERE id = 1");
+        f.ok("UPDATE " + money + " SET p = 0.35 WHERE p = 0.10");
+        SAME("SELECT * FROM " + money + " ORDER BY id", "1,0.35;2,7.00;3,-1234567.89;4,1234567890123456.78;5,1.25;6,0.50;11,2.50");
+        f.refused("INSERT INTO " + money + " VALUES (7, 1234567890123456.78)"); // It would lose digits.
+        f.refused("UPDATE " + money + " SET p = 1234567890123456.78 WHERE id = 1");
+        f.refused("INSERT INTO " + money + " VALUES (7, TRUE)");
+        f.refused("INSERT INTO " + money + " VALUES (7, 1e17)");
         // Clients see the types of subqueries and of own functions.
         const std::string twice = "calc_twice_" + kind;
         f.ok("CREATE FUNCTION " + twice + "(x BIGINT) RETURNS BIGINT LANGUAGE UGARITSCRIPT AS BEGIN RETURN x * 2; END");
