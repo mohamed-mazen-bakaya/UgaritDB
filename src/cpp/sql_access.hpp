@@ -24,6 +24,7 @@ struct SqlAccess {
         NameSet tables; // Tables and views
         NameSet routines;
         NameSet sequences;
+        NameSet hidden_columns; // table.column, by their labels
     };
 
     // The objects on which the user holds any privilege.

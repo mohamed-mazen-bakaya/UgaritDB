@@ -477,6 +477,15 @@ private:
         }
         if (accept("label")) {
             expect("on");
+            if (accept("role")) {
+                LabelColumn result{name(), {}, {}, true};
+                expect("is");
+                if (!accept("null")) {
+                    if (current_.kind != Kind::String) expected("a level or NULL");
+                    result.label = take().text;
+                }
+                return result;
+            }
             expect("column");
             auto tbl = name();
             expect(Kind::Dot, "'.'");
@@ -488,7 +497,8 @@ private:
                 note_bare_name(tbl, false);
             }
             expect("is");
-            if (current_.kind != Kind::String) expected("a label string");
+            if (accept("null")) return LabelColumn{std::move(tbl), std::move(col), {}};
+            if (current_.kind != Kind::String) expected("a level or NULL");
             return LabelColumn{std::move(tbl), std::move(col), take().text};
         }
         if (accept("grant")) return change_grant(false);

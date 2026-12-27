@@ -1658,6 +1658,9 @@ Status hide_catalog_rows(QueryContext &qctx, TableSource &src) {
         if (view == "object_dependencies") {
             return !in(2, visible.tables) || (std::get<std::string>(row[0]) != "TRIGGER" && !in(1, visible.tables));
         }
+        // Numbers about the values of a column that the caller cannot read
+        const auto column = view == "table_statistics" ? 2U : view == "column_storage" ? 1U : 0U;
+        if (column != 0U && !is_null_val(row[column]) && visible.hidden_columns.contains(std::get<std::string>(row[0]) + '.' + std::get<std::string>(row[column]))) return true;
         if (view == "key_column_usage" && !is_null_val(row[5]) && !in(5, visible.tables)) return true;
         return !in(0, visible.tables);
     });
@@ -1868,7 +1871,8 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
                                TableSource &src) {
     if (!qctx.caller_is_admin &&
         (tname.text == "information_schema.audit_log" || tname.text == "information_schema.slow_queries" ||
-         tname.text == "information_schema.metrics" || tname.text == "information_schema.locks" || tname.text == "information_schema.health")) {
+         tname.text == "information_schema.metrics" || tname.text == "information_schema.locks" || tname.text == "information_schema.health" ||
+         tname.text == "information_schema.roles")) {
         return error(UGARIT_ERR_PERMISSION_DENIED, tname.text + " requires administrator permission");
     }
     src.table_name = tname.text;
@@ -1940,13 +1944,29 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
                 Bytes lbytes;
                 st = qctx.store.get(qctx.tx, sql_meta::label_key(t.name, c.name), &lfound, &lbytes);
                 if (!st.ok()) return st;
-                if (lfound) lbl_v = std::string(lbytes.begin(), lbytes.end());
+                if (const auto level = sql_meta::decode_label(lbytes); lfound && level) lbl_v = std::string(sql_meta::label_levels[*level]);
+                else if (lfound) lbl_v = std::string(lbytes.begin(), lbytes.end());
                 src.rows.push_back({t.name, c.name, static_cast<std::int64_t>(i + 1),
                                     std::move(dt), std::string(c.nullable ? "YES" : "NO"),
                                     std::move(def_v), std::move(lbl_v)});
             }
         }
         return Status::Ok();
+    }
+    if (tname.text == "information_schema.roles") {
+        src.schema.columns = {{"role_name", ColumnType::TEXT, false, false}, {"sensitivity_label", ColumnType::TEXT, false, false}};
+        constexpr std::string_view root = "__sys/auth/roles/";
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, root, &rows);
+        for (const auto &row : rows) {
+            const auto role = row.key.substr(root.size());
+            bool found = false;
+            Bytes label;
+            if (st.ok()) st = qctx.store.get(qctx.tx, std::string(sql_meta::role_levels_root) + role, &found, &label);
+            const auto level = found ? sql_meta::decode_label(label).value_or(0U) : std::uint8_t{0};
+            src.rows.push_back({role, std::string(sql_meta::label_levels[level])});
+        }
+        return st;
     }
     if (tname.text == "information_schema.audit_log") {
         src.schema.columns = {

@@ -5,6 +5,8 @@
 #include "ugarit/framework/mvcc.hpp"
 #include "ugarit/framework/status.hpp"
 
+#include <optional>
+#include <map>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -691,6 +693,37 @@ inline std::string label_prefix(std::string_view table_name) {
 }
 inline std::string label_key(std::string_view table_name, std::string_view col_name) {
     return label_prefix(table_name) + std::string(col_name);
+}
+inline constexpr std::string_view role_levels_root = "__sys/gov/role_levels/";
+
+// The levels of labels, from the lowest. A column without a label and a role without one have the first.
+inline constexpr std::array<std::string_view, 4> label_levels{"public", "internal", "confidential", "secret"};
+
+inline std::optional<std::uint8_t> label_level(std::string_view name) {
+    std::string lower(name);
+    for (char &c : lower) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+    const auto found = std::find(label_levels.begin(), label_levels.end(), lower);
+    if (found == label_levels.end()) return std::nullopt;
+    return static_cast<std::uint8_t>(found - label_levels.begin());
+}
+inline Bytes encode_label(std::uint8_t level) { return {1U, level}; }
+// Labels from before levels are only text, and have none.
+inline std::optional<std::uint8_t> decode_label(const Bytes &bytes) {
+    if (bytes.size() != 2U || bytes[0] != 1U) return std::nullopt;
+    // One that this version does not know limits as much as the highest.
+    return std::min<std::uint8_t>(bytes[1], static_cast<std::uint8_t>(label_levels.size() - 1U));
+}
+
+// The labelled columns of a table
+inline Status load_labels(const framework::MvccStore &store, const framework::MvccTransaction &tx, std::string_view table_name,
+                          std::map<std::string, std::uint8_t, std::less<>> &out) {
+    const auto prefix = label_prefix(table_name);
+    std::vector<framework::MvccRow> rows;
+    const auto st = store.scan_prefix(tx, prefix, &rows);
+    for (const auto &row : rows) {
+        if (const auto level = decode_label(row.value); level && *level != 0U) out.emplace(row.key.substr(prefix.size()), *level);
+    }
+    return st;
 }
 inline std::string audit_policy_key(std::string_view name) {
     return "__sys/gov/audit_policies/" + std::string(name);

@@ -284,6 +284,8 @@ Status drop_role(MvccStore &store, MvccTransaction &tx, const std::string &role)
     if (!status.ok()) return status;
     status = erase_catalog_entries(store, tx, sql_meta::col_grants_root, suffix);
     if (!status.ok()) return status;
+    status = store.del(tx, std::string(sql_meta::role_levels_root) + role);
+    if (!status.ok()) return status;
     // A later role with this name must not inherit an exemption from masking.
     // Row policies stay: without them the table would be open to everyone.
     std::vector<framework::MvccRow> masks;
@@ -448,6 +450,7 @@ struct RowAccess {
     bool all_columns = false;
     std::vector<std::string> columns{}; // Read by a SELECT access
     bool locking = false; // By LOCK TABLE, FOR UPDATE or FOR SHARE
+    std::vector<std::string> written{}; // By INSERT or UPDATE
 };
 
 constexpr auto select_privilege = static_cast<std::uint8_t>(TablePrivilege::Select);
@@ -506,7 +509,8 @@ public:
             return explain->select ? select(*explain->select, {}) : Status::Ok();
         }
         if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
-            out_.push_back({insert->table.text, static_cast<std::uint8_t>(TablePrivilege::Insert), true});
+            out_.push_back({insert->table.text, static_cast<std::uint8_t>(TablePrivilege::Insert), true, insert->columns.empty()});
+            for (const auto &column : insert->columns) out_.back().written.push_back(column.text);
             return insert->select_source ? select(*insert->select_source, {}) : Status::Ok();
         }
         if (const auto *update = std::get_if<sql::Update>(&statement)) {
@@ -624,6 +628,9 @@ private:
     Status change(const std::string &table, TablePrivilege privilege, const std::optional<sql::Predicate> &where,
                   const sql::Expr *where_expr, const std::vector<sql::Assignment> *assignments) {
         out_.push_back({table, static_cast<std::uint8_t>(privilege)});
+        if (assignments) {
+            for (const auto &assignment : *assignments) out_.back().written.push_back(assignment.column.text);
+        }
         const auto reading = out_.size();
         Source target{table, table};
         auto status = source(target);
@@ -761,29 +768,126 @@ Status read_memberships(const MvccStore &store, const MvccTransaction &tx, std::
     return Status::Ok();
 }
 
+// What one role may do with a table
+struct RoleGrant {
+    std::uint8_t privileges = 0;
+    NameSet columns;        // It may read these if it cannot read the whole table.
+    std::uint8_t level = 0; // It reads columns with labels up to this one.
+
+    bool reads(const std::string &column) const { return (privileges & select_privilege) != 0 || columns.contains(column); }
+};
+
 Status read_table_grants(const MvccStore &store, const MvccTransaction &tx, std::uint64_t table_id,
-                         const std::vector<std::string> &roles, std::uint8_t &privileges, NameSet &columns) {
+                         const std::vector<std::string> &roles, std::vector<RoleGrant> &out) {
     for (const auto &role : roles) {
-        std::uint8_t mask = 0;
-        auto status = read_privileges(store, tx, privilege_prefix(table_id) + role, mask);
+        auto &grant = out.emplace_back();
+        auto status = read_privileges(store, tx, privilege_prefix(table_id) + role, grant.privileges);
         if (!status.ok()) return status;
-        privileges = static_cast<std::uint8_t>(privileges | mask);
         bool found = false;
         Bytes data;
         status = store.get(tx, sql_meta::col_grant_key(table_id, role), &found, &data);
         if (!status.ok()) return status;
-        if (!found) continue;
-        std::vector<std::string> granted;
-        status = sql_meta::decode_col_grants(data, granted);
+        if (found) {
+            std::vector<std::string> granted;
+            status = sql_meta::decode_col_grants(data, granted);
+            if (!status.ok()) return status;
+            grant.columns.insert(granted.begin(), granted.end());
+        }
+        data.clear();
+        status = store.get(tx, std::string(sql_meta::role_levels_root) + role, &found, &data);
         if (!status.ok()) return status;
-        columns.insert(granted.begin(), granted.end());
+        if (found) grant.level = sql_meta::decode_label(data).value_or(0U);
+    }
+    return Status::Ok();
+}
+
+using Labels = std::map<std::string, std::uint8_t, std::less<>>;
+
+// The columns that a CHECK compares
+Status add_checked_columns(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog, const std::string &check,
+                           const std::string &table, std::vector<NameSet> &out) {
+    sql::Statement parsed;
+    auto status = sql::parse("SELECT " + check, parsed);
+    if (!status.ok()) return status;
+    const auto *condition = std::get_if<sql::Select>(&parsed);
+    if (condition == nullptr || condition->items.empty()) return error(UGARIT_ERR_CORRUPTION, "Invalid CHECK of " + table);
+    sql::Select query = *condition;
+    query.table = {table};
+    query.has_from = true;
+    std::vector<RowAccess> accesses;
+    status = AccessCollector(store, tx, catalog, accesses).select(query, {});
+    auto &names = out.emplace_back();
+    for (const auto &access : accesses) names.insert(access.columns.begin(), access.columns.end());
+    return status;
+}
+
+// Reading needs one role that may read the column and has its level. An error about a key, a CHECK or
+// a foreign key tells something about stored values, so a change that can cause one needs the level too.
+Status authorize_labels(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog, const framework::TableSchema &table,
+                        const RowAccess &access, const std::vector<RoleGrant> &grants) {
+    if (access.locking) return Status::Ok();
+    const auto denied = [&](const std::string &name, const std::string &column, std::uint8_t level) {
+        return error(UGARIT_ERR_PERMISSION_DENIED, "No role of this user reads " + name + "." + column + " with the label " + std::string(sql_meta::label_levels[level]));
+    };
+    const auto has_level = [&](std::uint8_t level) { return std::ranges::any_of(grants, [&](const auto &grant) { return grant.level >= level; }); };
+    Labels labels;
+    auto status = sql_meta::load_labels(store, tx, table.name, labels);
+    if (!status.ok()) return status;
+    if ((access.mask & select_privilege) != 0) {
+        for (const auto &[column, level] : labels) {
+            if (!access.all_columns && std::ranges::find(access.columns, column) == access.columns.end()) continue;
+            if (std::ranges::none_of(grants, [&](const auto &grant) { return grant.level >= level && grant.reads(column); })) return denied(table.name, column, level);
+        }
+    }
+    const bool whole_rows = access.inserting;
+    if (!whole_rows && access.written.empty()) return Status::Ok();
+
+    sql_meta::TableExtendedMeta meta;
+    status = sql_meta::load_table_meta(store, tx, table.name, meta);
+    if (!status.ok()) return status;
+    const auto touched = [&](const auto &columns) {
+        return whole_rows || std::ranges::any_of(access.written, [&](const auto &name) { return std::ranges::find(columns, name) != std::ranges::end(columns); });
+    };
+    if (!labels.empty()) {
+        std::vector<NameSet> together; // Columns whose values one error compares
+        for (const auto &column : table.columns) {
+            if (column.primary_key) together.push_back({column.name});
+        }
+        const auto add = [&](const std::vector<std::string> &names) { together.emplace_back(names.begin(), names.end()); };
+        add(meta.composite_pk);
+        for (const auto &index : table.indexes) if (index.unique) add(index.column_names);
+        for (const auto &index : meta.composite_indexes) if (index.unique) add(index.columns);
+        if (!whole_rows) { // A new row has only values that its writer knows.
+            auto checks = meta.table_checks;
+            for (const auto &column : meta.columns) if (!column.check_sql.empty()) checks.push_back(column.check_sql);
+            for (const auto &check : checks) {
+                status = add_checked_columns(store, tx, catalog, check, table.name, together);
+                if (!status.ok()) return status;
+            }
+        }
+        for (const auto &names : together) {
+            if (!touched(names)) continue;
+            for (const auto &name : names) {
+                const auto label = labels.find(name);
+                if (label != labels.end() && !has_level(label->second)) return denied(table.name, name, label->second);
+            }
+        }
+    }
+    for (const auto &key : meta.foreign_keys) {
+        if (!touched(key.columns)) continue;
+        Labels parent;
+        status = sql_meta::load_labels(store, tx, key.ref_table, parent);
+        if (!status.ok()) return status;
+        for (const auto &[column, level] : parent) {
+            if (!has_level(level) && (key.ref_columns.empty() || std::ranges::find(key.ref_columns, column) != key.ref_columns.end())) return denied(key.ref_table, column, level);
+        }
     }
     return Status::Ok();
 }
 
 Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
                       const std::vector<std::string> &roles, const std::vector<RowAccess> &accesses) {
-    static constexpr std::array<std::string_view, 5> monitoring{"audit_log", "slow_queries", "metrics", "health", "locks"};
+    static constexpr std::array<std::string_view, 6> monitoring{"audit_log", "slow_queries", "metrics", "health", "locks", "roles"};
     constexpr std::string_view catalog_schema = "information_schema.";
     for (const auto &access : accesses) {
         if (access.mask == 0) continue;
@@ -812,14 +916,20 @@ Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const f
             if (!status.ok()) return status;
             if (std::ranges::any_of(meta.composite_indexes, &sql_meta::CompositeIndexMeta::unique)) required |= select_privilege;
         }
+        std::vector<RoleGrant> grants;
+        status = read_table_grants(store, tx, table.table_id, roles, grants);
+        if (!status.ok()) return status;
         std::uint8_t allowed = 0;
         NameSet columns;
-        status = read_table_grants(store, tx, table.table_id, roles, allowed, columns);
-        if (!status.ok()) return status;
-        if ((allowed & required) == required) continue;
+        for (const auto &grant : grants) {
+            allowed = static_cast<std::uint8_t>(allowed | grant.privileges);
+            columns.insert(grant.columns.begin(), grant.columns.end());
+        }
         const bool covered = required == select_privilege && !access.all_columns && !columns.empty() &&
                              std::ranges::all_of(access.columns, [&](const auto &name) { return columns.contains(name); });
-        if (!covered) return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
+        if ((allowed & required) != required && !covered) return error(UGARIT_ERR_PERMISSION_DENIED, "Table access denied");
+        status = authorize_labels(store, tx, catalog, table, access, grants);
+        if (!status.ok()) return status;
     }
     return Status::Ok();
 }
@@ -881,7 +991,7 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::DropPolicy>) return on("DROP_POLICY", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreateMaskingPolicy>) return on("CREATE_MASKING_POLICY", s.table.text);
         else if constexpr (std::is_same_v<S, sql::DropMaskingPolicy>) return on("DROP_MASKING_POLICY", s.table.text);
-        else if constexpr (std::is_same_v<S, sql::LabelColumn>) return on("LABEL_COLUMN", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::LabelColumn>) return on(s.on_role ? "LABEL_ROLE" : "LABEL_COLUMN", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreateAuditPolicy>) return on("CREATE_AUDIT_POLICY", s.table ? s.table->text : "");
         else if constexpr (std::is_same_v<S, sql::DropAuditPolicy>) return on("DROP_AUDIT_POLICY", s.name.text);
         else if constexpr (std::is_same_v<S, sql::ChangeTablePrivileges>) return on(s.revoke ? "REVOKE" : "GRANT", s.table.text);
@@ -933,11 +1043,16 @@ Status SqlAccess::visible_objects(Database &db, const MvccTransaction &tx, std::
     status = db.catalog_->list_tables(tx, &tables);
     if (!status.ok()) return status;
     for (const auto &table : tables) {
-        std::uint8_t privileges = 0;
-        NameSet columns;
-        status = read_table_grants(store, tx, table.table_id, roles, privileges, columns);
+        std::vector<RoleGrant> grants;
+        status = read_table_grants(store, tx, table.table_id, roles, grants);
         if (!status.ok()) return status;
-        if (privileges != 0 || !columns.empty()) out.tables.insert(table.name);
+        if (std::ranges::any_of(grants, [](const auto &grant) { return grant.privileges != 0 || !grant.columns.empty(); })) out.tables.insert(table.name);
+        Labels labels;
+        status = sql_meta::load_labels(store, tx, table.name, labels);
+        if (!status.ok()) return status;
+        for (const auto &[column, level] : labels) {
+            if (std::ranges::none_of(grants, [&](const auto &grant) { return grant.level >= level && grant.reads(column); })) out.hidden_columns.insert(table.name + '.' + column);
+        }
     }
     constexpr std::string_view views_root = "__sys/views/";
     std::vector<framework::MvccRow> rows;
@@ -1292,6 +1407,23 @@ Status Database::append_audit_events_locked(MvccTransaction &tx, std::string_vie
         if (!st.ok()) return st;
     }
     return Status::Ok();
+}
+
+Status Database::label_copy_locked(MvccTransaction &tx, const sql::Select &query, const std::string &copy, const std::vector<framework::ColumnDef> &columns) {
+    std::vector<RowAccess> accesses;
+    auto status = AccessCollector(*store_, tx, *catalog_, accesses).select(query, {});
+    std::uint8_t highest = 0;
+    for (const auto &access : accesses) {
+        Labels labels;
+        if (status.ok()) status = sql_meta::load_labels(*store_, tx, access.table, labels);
+        for (const auto &[column, level] : labels) {
+            if (access.all_columns || std::ranges::find(access.columns, column) != access.columns.end()) highest = std::max(highest, level);
+        }
+    }
+    for (const auto &column : columns) {
+        if (status.ok() && highest != 0U) status = store_->put(tx, sql_meta::label_key(copy, column.name), sql_meta::encode_label(highest));
+    }
+    return status;
 }
 
 Status Database::audit_script_statement_locked(const MvccTransaction &tx, const sql::Statement &statement) {

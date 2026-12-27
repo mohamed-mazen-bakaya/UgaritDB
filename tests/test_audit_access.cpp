@@ -75,6 +75,121 @@ void recursive_name(Fixture &f) {
                "SELECT n FROM t").size() == 3U);
 }
 
+// N7, decision Q2: each role reads columns with labels up to its own level.
+void labels(Fixture &f) {
+    for (const std::string kind : {"row", "column"}) {
+        const auto t = "t_" + kind, o = "o_" + kind, v = "v_" + kind, m = "m_" + kind;
+        const auto each = [&](std::string sql) {
+            for (std::size_t at; (at = sql.find('#')) != std::string::npos;) sql.replace(at, 1, kind);
+            return sql;
+        };
+        f.ok("CREATE " + kind + " TABLE " + t + " (id BIGINT PRIMARY KEY, name TEXT, salary BIGINT, ssn TEXT, CHECK (id < salary))");
+        f.ok("CREATE UNIQUE INDEX i_" + kind + " ON " + t + " (ssn)");
+        f.ok("CREATE " + kind + " TABLE " + o + " (id BIGINT PRIMARY KEY, name TEXT, ssn TEXT, FOREIGN KEY (ssn) REFERENCES " + t + " (ssn))");
+        f.ok("INSERT INTO " + t + " VALUES (1, 'a', 100, 'x'), (2, 'b', 200, 'y')");
+        f.ok("INSERT INTO " + o + " VALUES (1, 'a', 'x')");
+        f.ok("LABEL ON COLUMN " + t + ".salary IS 'Confidential'");
+        f.ok("LABEL ON COLUMN " + t + ".ssn IS 'secret'");
+        f.ok("CREATE VIEW " + v + " AS SELECT id, salary FROM " + t);
+        f.ok("CREATE MATERIALIZED VIEW " + m + " AS SELECT id, salary + 1 AS s FROM " + t);
+        f.ok("ANALYZE TABLE " + t);
+        User low(f, "low_" + kind), middle(f, "middle_" + kind), split(f, "split_" + kind);
+        f.ok("LABEL ON ROLE r_middle_" + kind + " IS 'confidential'");
+        for (const std::string role : {"low_", "middle_", "split_"}) {
+            f.ok("GRANT SELECT, INSERT, UPDATE, DELETE ON " + t + " TO r_" + role + kind);
+            f.ok("GRANT SELECT, INSERT, UPDATE ON " + o + " TO r_" + role + kind);
+            f.ok("GRANT SELECT ON " + m + " TO r_" + role + kind);
+        }
+        // A level without rights on the table, beside rights without the level, are not both.
+        f.ok("CREATE ROLE high_" + kind);
+        f.ok("LABEL ON ROLE high_" + kind + " IS 'secret'");
+        f.ok("GRANT high_" + kind + " TO split_" + kind);
+        const std::vector<std::string> secrets{
+            "SELECT salary FROM t_#", "SELECT * FROM t_#", "SELECT t_#.* FROM t_#", "SELECT id, (SELECT salary) FROM t_#", "SELECT id, (SELECT x.salary) FROM t_# x",
+            "SELECT id FROM t_# WHERE salary = 100", "SELECT id FROM t_# WHERE EXISTS (SELECT 1 FROM o_# WHERE salary > 150)", "SELECT id FROM t_# ORDER BY salary",
+            "SELECT COUNT(*) FROM t_# GROUP BY salary", "SELECT name FROM t_# GROUP BY name HAVING SUM(salary) > 100", "SELECT SUM(salary) FROM t_#",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY salary) FROM t_#", "SELECT CASE WHEN salary > 1 THEN 1 ELSE 0 END FROM t_#",
+            "SELECT o_#.id FROM o_# JOIN t_# ON t_#.salary = o_#.id", "SELECT x FROM (SELECT salary AS x FROM t_#) d", "WITH c AS (SELECT salary FROM t_#) SELECT * FROM c",
+            "SELECT id FROM t_# UNION SELECT salary FROM t_#", "SELECT * FROM v_#", "SELECT s FROM m_#", "EXPLAIN SELECT salary FROM t_#", "COPY (SELECT salary FROM t_#) TO STDOUT",
+            "UPDATE t_# SET name = 'z' WHERE salary = 100", "UPDATE t_# SET id = salary WHERE id = 1", "DELETE FROM t_# WHERE salary = 100", "INSERT INTO o_# (id) SELECT salary FROM t_#"};
+        for (const auto &query : secrets) {
+            low.denied(each(query));
+            split.denied(each(query));
+        }
+        for (const std::string query : {"SELECT ssn FROM t_#", "SELECT * FROM t_#", "SELECT id FROM t_# WHERE ssn = 'x'"}) {
+            low.denied(each(query));
+            middle.denied(each(query));
+            split.denied(each(query));
+        }
+        CHECK(text(middle.ok(each("SELECT SUM(salary) FROM t_#"))[0][0]) == "300");
+        CHECK(middle.ok(each("SELECT * FROM v_#")).size() == 2U && middle.ok(each("SELECT s FROM m_#")).size() == 2U);
+        CHECK(low.ok(each("SELECT id, name FROM t_# WHERE id > 0 ORDER BY name")).size() == 2U);
+        CHECK(text(low.ok(each("SELECT COUNT(*) FROM t_#"))[0][0]) == "2");
+        CHECK(f.ok(each("SELECT * FROM t_#")).rows.size() == 2U); // An administrator reads everything.
+        // Errors of keys, CHECK and foreign keys would tell a value.
+        low.denied(each("UPDATE t_# SET id = 150 WHERE id = 1"));
+        low.denied(each("UPDATE t_# SET ssn = 'y' WHERE id = 1"));
+        middle.denied(each("INSERT INTO t_# (id, ssn) VALUES (9, 'y')"));
+        middle.denied(each("INSERT INTO o_# VALUES (9, 'n', 'y')"));
+        middle.denied(each("UPDATE o_# SET ssn = 'z' WHERE id = 1"));
+        low.ok(each("UPDATE t_# SET name = 'c' WHERE id = 1"));
+        low.ok(each("UPDATE o_# SET name = 'c' WHERE id = 1"));
+        // The catalog has no numbers about hidden values.
+        for (const std::string view : {"table_statistics", "column_storage"}) {
+            const auto of = " FROM information_schema." + view + " WHERE table_name = '" + t + "' AND column_name = ";
+            CHECK(low.ok("SELECT 1" + of + "'salary'").empty());
+            CHECK(low.ok("SELECT 1" + of + "'ssn'").empty() && middle.ok("SELECT 1" + of + "'ssn'").empty());
+            CHECK(low.ok("SELECT 1" + of + "'name'").size() == f.ok("SELECT 1" + of + "'name'").rows.size());
+            CHECK(middle.ok("SELECT 1" + of + "'salary'").size() == f.ok("SELECT 1" + of + "'salary'").rows.size());
+        }
+        // Grants on columns and levels are both needed. Changes hold at once.
+        User part(f, "part_" + kind);
+        f.ok("GRANT SELECT (id, salary) ON " + t + " TO r_part_" + kind);
+        part.denied(each("SELECT salary FROM t_#"));
+        f.ok("LABEL ON ROLE r_part_" + kind + " IS 'secret'");
+        CHECK(part.ok(each("SELECT salary FROM t_#")).size() == 2U);
+        part.denied(each("SELECT name FROM t_#"));
+        f.ok("LABEL ON ROLE r_part_" + kind + " IS NULL");
+        part.denied(each("SELECT salary FROM t_#"));
+        // A changed table keeps its labels, and a new column with an old name has none.
+        f.ok("ALTER TABLE " + t + " ADD COLUMN extra BIGINT");
+        low.denied(each("SELECT salary FROM t_#"));
+        f.ok("LABEL ON COLUMN " + t + ".extra IS 'secret'");
+        low.denied(each("SELECT extra FROM t_#"));
+        f.ok("ALTER TABLE " + t + " DROP COLUMN extra");
+        f.ok("ALTER TABLE " + t + " ADD COLUMN extra BIGINT");
+        CHECK(low.ok(each("SELECT extra FROM t_#")).size() == 2U);
+        f.ok("REFRESH MATERIALIZED VIEW " + m);
+        low.denied(each("SELECT s FROM m_#"));
+        f.ok("LABEL ON COLUMN " + t + ".salary IS NULL");
+        CHECK(low.ok(each("SELECT salary FROM t_#")).size() == 2U);
+        // A role that is dropped takes its level along.
+        f.ok("DROP ROLE high_" + kind);
+        f.ok("CREATE ROLE high_" + kind);
+        f.ok("GRANT SELECT ON " + t + " TO high_" + kind);
+        f.ok("GRANT high_" + kind + " TO split_" + kind);
+        split.denied(each("SELECT ssn FROM t_#"));
+        CHECK(f.number("SELECT COUNT(*) FROM information_schema.roles WHERE role_name = 'r_middle_" + kind + "' AND sensitivity_label = 'confidential'") == 1);
+        CHECK(f.number("SELECT COUNT(*) FROM information_schema.columns WHERE table_name = '" + t + "' AND sensitivity_label = 'secret'") == 1);
+        low.denied("SELECT * FROM information_schema.roles");
+        low.denied("LABEL ON ROLE r_low_" + kind + " IS 'secret'");
+        low.denied("LABEL ON COLUMN " + t + ".ssn IS NULL");
+    }
+    // A detached partition is as secret as before.
+    f.ok("CREATE TABLE p (id BIGINT PRIMARY KEY, s TEXT) PARTITION BY RANGE (id)");
+    f.ok("ALTER TABLE p ADD PARTITION p1 VALUES FROM (0) TO (10)");
+    f.ok("INSERT INTO p VALUES (1, 'x')");
+    f.ok("LABEL ON COLUMN p.s IS 'secret'");
+    f.ok("ALTER TABLE p DETACH PARTITION p1");
+    User u(f, "alice");
+    f.ok("GRANT SELECT ON p1 TO r_alice");
+    u.denied("SELECT s FROM p1");
+    CHECK(u.ok("SELECT id FROM p1").size() == 1U);
+    f.refused("LABEL ON COLUMN p.s IS 'PII'");
+    f.refused("LABEL ON COLUMN p.nothing IS 'secret'");
+    f.refused("LABEL ON ROLE nobody IS 'secret'");
+}
+
 // H2
 void column_grants(Fixture &f) {
     f.ok("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT, salary BIGINT)");
@@ -529,6 +644,7 @@ void verifier_users(Fixture &f) {
 int main(int argc, char **argv) {
     return run_case(argc, argv, {{"recursive_name", recursive_name},
                                  {"column_grants", column_grants},
+                                 {"labels", labels},
                                  {"row_policies", row_policies},
                                  {"masking", masking},
                                  {"role_and_column_grants", role_and_column_grants},

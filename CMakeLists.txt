@@ -466,7 +466,7 @@ if(UGARIT_BUILD_TESTS)
         deep_expression runaway_recursion)
     set(audit_data_cases decimal_sums json_text index_reads schemas unique_index correlated_aliases lag_and_lead region_totals version unique_keys keys_from_1_0_0 orphans foreign_key_reads foreign_key_speed shifting_keys parameters mixed_type_joins
         recursive_queries)
-    set(audit_access_cases recursive_name column_grants row_policies masking role_and_column_grants audit_log
+    set(audit_access_cases recursive_name column_grants labels row_policies masking role_and_column_grants audit_log
         savepoints catalog_visibility verifier_users)
     set(audit_limits_cases text_size statement_time statement_memory unicode_text self_joins)
     set(audit_log_cases checkpoint_by_size checkpoint_by_time log_limit idle_proof)

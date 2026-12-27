@@ -276,10 +276,12 @@ struct DropMaskingPolicy {
     Name table;
 };
 
+// LABEL ON COLUMN table.column IS 'level', or LABEL ON ROLE role IS 'level'
 struct LabelColumn {
-    Name table;
+    Name table; // Or the role
     Name column;
-    std::string label;
+    std::optional<std::string> label; // Without one, IS NULL removes the label.
+    bool on_role = false;
 };
 
 struct CreateAuditPolicy {

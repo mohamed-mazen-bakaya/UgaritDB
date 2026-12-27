@@ -231,9 +231,15 @@ match, which `EXPLAIN` shows as `PARTITION_PRUNE`. `ALTER TABLE table ADD PARTIT
 `ALTER TABLE table DETACH PARTITION name` makes it a table of its own. Partitions from before this
 storage are divided by the next `VACUUM`.
 
-Labels from
-`LABEL ON COLUMN` are a note in the catalog and restrict nothing; use masking
-policies, row policies and column grants for that.
+`LABEL ON COLUMN table.column IS 'confidential'` limits who can read a column. The levels are `public`, `internal`,
+`confidential` and `secret`, from the lowest. `LABEL ON ROLE role IS 'internal'` gives a role a level, and `IS NULL` removes
+either. A column and a role without a label are `public`. A role reads a column only when it has a grant for it and its own level is
+at least that of the column, in every kind of query, also through views. The level of one role does not help the grants
+of another. Administrators read everything. Because errors tell something about stored values, changes to keys, unique columns, columns
+in a `CHECK` and foreign keys need the level of the labelled columns that they are compared with. A materialized view gets the highest label of what its query reads
+on all its columns, and an administrator can change it. Labels from versions before
+these levels stay notes that restrict nothing until they are set again.
+`information_schema.columns` and, for administrators, `information_schema.roles` show the labels.
 
 `LAG(value, offset, default)` and `LEAD` read other rows of a window. In
 UgaritScript, `t = SELECT ...` fills a table variable, and `:t` can stand for a

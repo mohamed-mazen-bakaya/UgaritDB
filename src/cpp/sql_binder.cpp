@@ -280,6 +280,10 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"null_fraction", ColumnType::DOUBLE, false, false}};
         return true;
     }
+    if (t == "information_schema.roles") {
+        cols = {{"role_name", ColumnType::TEXT, false, false}, {"sensitivity_label", ColumnType::TEXT, false, false}};
+        return true;
+    }
     if (t == "information_schema.metrics") {
         cols = {{"metric_name", ColumnType::TEXT, false, false},
                 {"metric_value", ColumnType::INT64, false, false}};

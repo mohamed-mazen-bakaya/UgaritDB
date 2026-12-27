@@ -1083,6 +1083,8 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
         return std::find(index.columns.begin(), index.columns.end(), alter.column.text) != index.columns.end();
     });
     for (auto &[rid, cells] : rows) cells.erase(cells.begin() + static_cast<std::ptrdiff_t>(*drop_idx));
+    st = store_->del(tx, sql_meta::label_key(old_schema.name, alter.column.text));
+    if (!st.ok()) return st;
     return rebuild_table_locked(tx, old_schema, std::move(new_cols), std::move(meta), std::move(rows), partitions.split());
 }
 
@@ -1143,14 +1145,28 @@ Status Database::stage_drop_masking_policy(framework::MvccTransaction &tx, const
 }
 
 Status Database::stage_label_column(framework::MvccTransaction &tx, const sql::LabelColumn &lbl) {
+    std::optional<std::uint8_t> level;
+    if (lbl.label) {
+        level = sql_meta::label_level(*lbl.label);
+        if (!level) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "The levels of labels are public, internal, confidential and secret");
+    }
+    if (lbl.on_role) {
+        bool found = false;
+        std::vector<std::uint8_t> role;
+        const auto st = store_->get(tx, "__sys/auth/roles/" + lbl.table.text, &found, &role);
+        if (!st.ok()) return st;
+        if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Database role does not exist");
+        const auto key = std::string(sql_meta::role_levels_root) + lbl.table.text;
+        return level ? store_->put(tx, key, sql_meta::encode_label(*level)) : store_->del(tx, key);
+    }
     framework::TableSchema tbl;
     auto st = catalog_->get_table(tx, lbl.table.text, &tbl);
     if (!st.ok()) return st;
     const bool has_col = std::any_of(tbl.columns.begin(), tbl.columns.end(),
                                      [&](const auto &c) { return c.name == lbl.column.text; });
     if (!has_col) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Unknown column " + lbl.column.text);
-    std::vector<std::uint8_t> bytes(lbl.label.begin(), lbl.label.end());
-    return store_->put(tx, sql_meta::label_key(lbl.table.text, lbl.column.text), bytes);
+    const auto key = sql_meta::label_key(lbl.table.text, lbl.column.text);
+    return level ? store_->put(tx, key, sql_meta::encode_label(*level)) : store_->del(tx, key);
 }
 
 Status Database::stage_create_audit_policy(framework::MvccTransaction &tx, const sql::CreateAuditPolicy &pol) {
@@ -1361,6 +1377,12 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
     if (st.ok()) st = catalog_->get_table(tx, create.table.text, &created);
     if (st.ok() && !create.composite_pk.empty()) st = store_->del(tx, sql_meta::composite_pk_marker(created.table_id));
     if (st.ok()) st = store_rows_locked(tx, created, rows);
+    // What is secret stays so, also for those who get rights on the new table.
+    std::map<std::string, std::uint8_t, std::less<>> labels;
+    if (st.ok()) st = sql_meta::load_labels(*store_, tx, table.name, labels);
+    for (const auto &[column, level] : labels) {
+        if (st.ok()) st = store_->put(tx, sql_meta::label_key(created.name, column), sql_meta::encode_label(level));
+    }
     if (st.ok()) st = ensure_composite_pk_index_locked(tx, created);
     const auto create_index = [&](const std::string &name, const std::vector<std::string> &names, bool unique,
                                   sql::IndexKind index_kind = sql::IndexKind::BTree, const std::string &language = {}) {
@@ -1567,6 +1589,8 @@ Status Database::stage_create_materialized_view(framework::MvccTransaction &tx,
         st = execute_dml_locked(tx, sql::Statement{std::move(ins)}, ins_out, result_budget, caller_user, caller_is_admin);
         if (!st.ok()) return st;
     }
+    st = label_copy_locked(tx, *mv.query, mv.name.text, ct.columns);
+    if (!st.ok()) return st;
     sql_meta::StoredMatView smv{mv.name.text, mv.query_sql};
     return store_->put(tx, key, sql_meta::encode_matview(smv));
 }

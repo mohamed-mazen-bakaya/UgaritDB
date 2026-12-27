@@ -568,7 +568,7 @@ void schemas(Fixture &f) {
         CHECK(f.ok("SELECT " + t + ".*, x.* FROM " + t + " JOIN orders x ON x.id = " + alias + ".order_id").columns.size() == 5U);
         f.ok("ALTER TABLE " + t + " ADD COLUMN extra BIGINT");
         f.ok("ANALYZE TABLE " + t);
-        f.ok("LABEL ON COLUMN " + t + ".n IS 'internal'");
+        f.ok("LABEL ON COLUMN " + t + ".n IS 'public'");
         f.ok("DELETE FROM " + t + " WHERE id = 2");
         f.ok("CREATE VIEW hr.v_" + kind + " AS SELECT id, n FROM " + t);
         CHECK(f.number("SELECT n FROM hr.v_" + kind + " WHERE id = 1") == 11);

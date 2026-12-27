@@ -455,6 +455,9 @@ private:
     framework::Status stage_create_masking_policy(framework::MvccTransaction &tx, const sql::CreateMaskingPolicy &pol);
     framework::Status stage_drop_masking_policy(framework::MvccTransaction &tx, const sql::DropMaskingPolicy &pol);
     framework::Status stage_label_column(framework::MvccTransaction &tx, const sql::LabelColumn &lbl);
+    // Gives all columns of a copy the highest label of what its query reads.
+    framework::Status label_copy_locked(framework::MvccTransaction &tx, const sql::Select &query, const std::string &copy,
+                                        const std::vector<framework::ColumnDef> &columns);
     framework::Status stage_create_audit_policy(framework::MvccTransaction &tx, const sql::CreateAuditPolicy &pol);
     framework::Status stage_drop_audit_policy(framework::MvccTransaction &tx, const sql::DropAuditPolicy &pol);
     framework::Status stage_create_partition(framework::MvccTransaction &tx, const sql::CreatePartition &part);
