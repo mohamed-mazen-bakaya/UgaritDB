@@ -39,7 +39,7 @@ def check(server):
 
     # The ten languages with the most speakers, in the names of products and customers
     assert rows("SELECT n.name FROM sales.product_names n JOIN sales.languages l ON l.code = n.language WHERE n.product_id = 3 ORDER BY l.place") == \
-        [[f"{name} 3"] for name in ("Notebook", "笔记本", "नोटबुक", "Cuaderno", "دفتر", "Cahier", "নোটবুক", "Caderno", "Buku catatan", "نوٹ بک")]
+        [[f"{name} 3"] for name in ("Notebook", "笔记本", "नोटबुक", "Cuaderno", "دفتر", "Cahier", "খাতা", "Caderno", "Buku catatan", "نوٹ بک")]
     for name in ("Blue Harbor 1", "明月商店 12", "कमल भंडार 13", "Compañía Peña 14", "شركة النور 7", "Café Étoile 4", "পদ্মা ট্রেডার্স 15",
                  "Irmãos Conceição 16", "Toko Melati 17", "گلستان کتب خانہ 18"):
         assert rows(f"SELECT id FROM sales.customers WHERE name = '{name}'") == [[name.split()[-1]]], name
