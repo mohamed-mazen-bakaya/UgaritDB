@@ -35,12 +35,16 @@
 - `foreign_key_checks = 0` and most other variables are accepted and have no effect.
 - One request may have 1 MiB, and the rows of one result 16 MiB. These are the limits of the server.
 - **Not supported, with a clear error:** `REPLACE`, `INSERT IGNORE`, `ON DUPLICATE KEY UPDATE`, `UPDATE` and `DELETE` with a `LIMIT` that is smaller than the rows found, `DELETE` and `UPDATE` with a join, `ALTER TABLE … MODIFY`, `CHANGE` and `RENAME`, adding a key to an existing table, `DEFAULT CURRENT_TIMESTAMP`, `GROUP_CONCAT`, `REGEXP`, `WITH ROLLUP`, `LOCK TABLES`, `LOAD DATA`, temporary tables, events and users and roles with `CREATE USER 'a'@'%'`.
+- **MySQL Workbench:** of the administration pages only "Server Status" works. The others read tables that only a MySQL server has. Users are managed with the SQL of UgaritDB. The data grid of Workbench 26.10 sends a text with an apostrophe without escaping it, which gives an error. Write such a change as an `UPDATE` statement.
 - The text of procedures, functions and triggers is not shown. They are written in the SQL of UgaritDB.
 
 ## Cluster
 `--upstream-host db1,db2:5434` connects each client to the main server, and `--target standby`, `prefer-standby` or `any` to others. `@@read_only` tells which one it is. When the main server stops, the connections end, and new ones reach the next main server. A change on a standby gives the error 1290.
 
+## MySQL Workbench
+Checked on the screen with DBTEST in Workbench 26.10: the list of schemas, tables, views and columns, queries, scripts with several statements, transactions, the stop button, and changing, adding and deleting rows in the data grid.
+
 ## Build and tests
 - Needs the header and library of SQLite 3.44 or later (`libsqlite3-dev`, or `sqlite3` of MSYS2).
 - `ctest -R mysqlproxy` runs the adapter with the sample database DBTEST, with random broken input, and with a cluster whose main server stops.
-- **Checked with:** PyMySQL 1.2, MySQL Connector/Python 26.10, and MySQL Shell with the connection code of MySQL Workbench 26.10
+- **Checked with:** PyMySQL 1.2, MySQL Connector/Python 26.10, MySQL Workbench 26.10 with its MySQL Shell
