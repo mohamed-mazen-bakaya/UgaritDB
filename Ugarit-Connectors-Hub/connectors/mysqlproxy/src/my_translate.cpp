@@ -1590,7 +1590,7 @@ std::vector<Item> select_items(const Statement &statement, const Env &env) {
             found.name = item[n - 1].s;
             value.resize(end);
         }
-        const bool chain = is_name(value, 0) && value.back().kind != Kind::symbol && value.size() % 2 == 1 && 
+        const bool chain = is_name(value, 0) && value.back().kind != Kind::symbol && value.size() % 2 == 1 &&
                            std::all_of(value.begin(), value.end(), [](const Token &x) { return x.low == "." || x.kind == Kind::word || x.kind == Kind::quoted; });
         if (chain && value.size() <= 5 && (value.size() == 1 || value[1].low == ".")) {
             const std::string_view qualifier = value.size() > 1 ? std::string_view(value[value.size() - 3].s) : std::string_view();
