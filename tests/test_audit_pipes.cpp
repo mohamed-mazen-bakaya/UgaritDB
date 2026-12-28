@@ -3,6 +3,7 @@
 #include "audit_server.hpp"
 #include "dbtest_sql.hpp"
 #include "ugarit/framework/crypto_openssl.h"
+#include "ugarit/framework/zstd.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -58,7 +59,7 @@ struct Reader {
 // A small server with the protocol of Kafka and one topic, "orders"
 class Broker {
 public:
-    enum Kind { Plain = 0, Gzip = 1, Snappy = 2, Lz4 = 3 };
+    enum Kind { Plain = 0, Gzip = 1, Snappy = 2, Lz4 = 3, Zstd = 4 };
 
     Broker() {
         for (port_ = 39'000; port_ < 39'100; ++port_) {
@@ -101,6 +102,10 @@ public:
             records = head + static_cast<char>(61 << 2) + small(size - 1U, 2) + records;
         }
         if (kind == Lz4) records = std::string("\x04\x22\x4d\x18\x60\x40\x82", 7U) + small(size | 0x80000000U, 4) + records + small(0U, 4);
+        if (kind == Zstd) {
+            const auto packed = fw::zstd_compress({reinterpret_cast<const std::uint8_t *>(records.data()), records.size()});
+            records.assign(packed.begin(), packed.end());
+        }
         const auto last = static_cast<std::int32_t>(values.size()) - 1;
         const auto body = big(static_cast<std::uint16_t>(static_cast<unsigned>(kind) | flags)) + big(last) + big(std::int64_t{1'780'000'000'000}) + big(std::int64_t{1'780'000'000'000 + last}) + big(writer) + big(std::int16_t{0}) +
                           big(std::int32_t{0}) + big(static_cast<std::int32_t>(values.size())) + records;
@@ -131,6 +136,8 @@ public:
         logs_.emplace_back();
     }
     std::atomic<unsigned> breaks{0}; // Every so many answers break off.
+    std::atomic<bool> only_newer{false}; // As a topic that is set to Zstandard: requests before version 10 get an error.
+    std::atomic<unsigned> newer{0};      // Requests with version 10
 
 private:
     struct Aborted {
@@ -151,10 +158,10 @@ private:
             if (!line.receive(4U, size).ok() || !line.receive(static_cast<std::size_t>(Reader{size}.get<std::int32_t>()), request).ok()) return;
             Reader in{request};
             const auto kind = in.get<std::int16_t>();
-            (void)in.get<std::int16_t>();
+            const auto version = in.get<std::int16_t>();
             const auto number = in.get<std::int32_t>();
             (void)in.text();
-            auto out = big(number) + (kind == 3 ? metadata() : kind == 2 ? offsets(in) : kind == 1 ? fetch(in) : std::string{});
+            auto out = big(number) + (kind == 3 ? metadata() : kind == 2 ? offsets(in) : kind == 1 ? fetch(in, version) : std::string{});
             out = big(static_cast<std::int32_t>(out.size())) + out;
             const auto every = breaks.load();
             if (every != 0U && ++answers_ % every == 0U) {
@@ -183,25 +190,33 @@ private:
         const auto &log = logs_.at(static_cast<std::size_t>(partition));
         return big(std::int32_t{0}) + big(std::int32_t{1}) + text("orders") + big(std::int32_t{1}) + big(partition) + big(std::int16_t{0}) + big(std::int64_t{-1}) + big(time == -2 ? log.begin : log.end);
     }
-    std::string fetch(Reader &in) {
+    std::string fetch(Reader &in, std::int16_t version) {
+        CHECK(version == 4 || version == 10);
+        const bool late = version == 10, refused = only_newer && !late;
+        if (late) ++newer;
         (void)in.get<std::int32_t>();
         (void)in.get<std::int32_t>();
         (void)in.get<std::int32_t>();
         (void)in.get<std::int32_t>();
         (void)in.get<std::int8_t>();
+        if (late) CHECK(in.get<std::int32_t>() == 0 && in.get<std::int32_t>() == -1);
         (void)in.get<std::int32_t>();
         (void)in.text();
         const auto count = in.get<std::int32_t>();
         std::map<std::int32_t, std::int64_t> wanted;
         for (std::int32_t i = 0; i < count; ++i) {
             const auto partition = in.get<std::int32_t>();
+            if (late) (void)in.get<std::int32_t>();
             wanted[partition] = in.get<std::int64_t>();
+            if (late) (void)in.get<std::int64_t>();
             (void)in.get<std::int32_t>();
         }
+        if (late) CHECK(in.get<std::int32_t>() == 0);
+        CHECK(in.rest.empty());
         std::string out;
         for (int tries = 0; tries < 10; ++tries) {
             bool some = false;
-            out = big(std::int32_t{0}) + big(std::int32_t{1}) + text("orders") + big(count);
+            out = big(std::int32_t{0}) + (late ? big(std::int16_t{0}) + big(std::int32_t{0}) : std::string{}) + big(std::int32_t{1}) + text("orders") + big(count);
             {
                 const std::lock_guard lock(mu_);
                 for (const auto &[partition, from] : wanted) {
@@ -214,8 +229,9 @@ private:
                     }
                     if (sent > 1U) records.resize(records.size() - 7U); // Kafka cuts the end off, but never in the first batch.
                     const bool gone = from < log.begin;
-                    some = some || gone || !records.empty();
-                    out += big(partition) + big(static_cast<std::int16_t>(gone ? 1 : 0)) + big(log.end) + big(log.open.value_or(log.end)) + big(static_cast<std::int32_t>(std::ranges::count_if(log.aborted, [&](const auto &one) { return one.last >= from; })));
+                    if (refused) records.clear();
+                    some = some || gone || refused || !records.empty();
+                    out += big(partition) + big(static_cast<std::int16_t>(refused ? 76 : gone ? 1 : 0)) + big(log.end) + big(log.open.value_or(log.end)) + (late ? big(log.begin) : std::string{}) + big(static_cast<std::int32_t>(std::ranges::count_if(log.aborted, [&](const auto &one) { return one.last >= from; })));
                     for (const auto &one : log.aborted) if (one.last >= from) out += big(one.writer) + big(one.first);
                     out += big(static_cast<std::int32_t>(records.size())) + records;
                 }
@@ -293,9 +309,14 @@ void rules(Fixture &) {
     // Each compression, a message without a value, one that is no text, and a new partition
     for (const auto kind : {Broker::Gzip, Broker::Snappy, Broker::Lz4}) broker.write(1, {order(10 + kind), order(20 + kind)}, kind);
     wait(s, "SELECT COUNT(*) FROM t", one(8));
+    CHECK(broker.newer == 0U);
+    broker.only_newer = true;
+    broker.write(1, {order(14), order(24)}, Broker::Zstd);
+    wait(s, "SELECT COUNT(*) FROM t", one(10));
+    CHECK(broker.newer != 0U);
     s.ok("CREATE TABLE raw (word TEXT, text TEXT, bytes BLOB, place BIGINT)");
     s.ok("CREATE PIPE raw FROM SERVER events TOPIC 'orders' START LAST AS INSERT INTO raw SELECT message_key, message, message_bytes, message_offset FROM messages");
-    wait(s, "SELECT COUNT(*) FROM information_schema.pipes WHERE pipe_name = 'raw' AND places = '0:2, 1:6, 2:0'", one(1));
+    wait(s, "SELECT COUNT(*) FROM information_schema.pipes WHERE pipe_name = 'raw' AND places = '0:2, 1:8, 2:0'", one(1));
     s.ok("ALTER PIPE p PAUSE");
     broker.write(2, {std::nullopt, std::string("\xff\x01", 2U)});
     wait(s, "SELECT COUNT(*) FROM raw", one(2));
@@ -308,10 +329,10 @@ void rules(Fixture &) {
     CHECK(s.ok("SELECT status FROM information_schema.health WHERE component = 'pipes'") == (Rows{{std::string("FAILED")}}));
     s.ok("DROP PIPE p");
     s.ok("CREATE PIPE p FROM SERVER events TOPIC 'orders' ON ERROR SKIP" + as);
-    // 8 orders are there already and 2 messages are no orders.
+    // 10 orders are there already and 2 messages are no orders.
     broker.write(0, {order(30), std::string("no JSON"), order(31), order(30), order(32)});
-    wait(s, "SELECT COUNT(*) FROM t", one(11));
-    wait(s, "SELECT messages, skipped FROM information_schema.pipes", {{std::int64_t{3}, std::int64_t{12}}});
+    wait(s, "SELECT COUNT(*) FROM t", one(13));
+    wait(s, "SELECT messages, skipped FROM information_schema.pipes", {{std::int64_t{3}, std::int64_t{14}}});
 
     // Transactions of the other side, and messages that are gone
     broker.begin(0);
@@ -322,7 +343,7 @@ void rules(Fixture &) {
     wait(s, "SELECT id FROM t WHERE id >= 40 ORDER BY id", {{std::int64_t{41}}, {std::int64_t{42}}});
     s.ok("ALTER PIPE p PAUSE");
     broker.write(1, {order(50), order(51)});
-    broker.remove_before(1, 8);
+    broker.remove_before(1, 10);
     broker.write(1, {order(52)});
     s.ok("ALTER PIPE p RESUME");
     wait(s, "SELECT COUNT(*) FROM information_schema.pipes WHERE last_error LIKE '%START FIRST%'", one(1));
@@ -367,7 +388,7 @@ void once(Fixture &) {
                 amounts += id % 100;
                 syria += id % 3 == 0 ? 1 : 0;
             }
-            broker.write(partition, values, static_cast<Broker::Kind>(random() % 4U));
+            broker.write(partition, values, static_cast<Broker::Kind>(random() % 5U));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(random() % 40U));
         if (round % 15 == 14) s.restart(round % 2 == 0);

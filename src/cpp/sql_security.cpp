@@ -1798,8 +1798,10 @@ Status Database::backup_statement(const SqlSession &session, const sql::BackupDa
     const auto status = run_as_admin(session, "BACKUP_DATABASE", backup.path, [&]() -> Status {
         std::shared_ptr<framework::KeyProvider> keys;
         std::string key_id;
+        framework::BackupOptions options;
         {
             const std::shared_lock lock(lifecycle_mu_);
+            options.compress = compress_backups_;
             keys = backup_keys_;
             key_id = backup_key_id_;
         }
@@ -1810,12 +1812,12 @@ Status Database::backup_statement(const SqlSession &session, const sql::BackupDa
         if (!framework::path_of(backup.path).is_absolute() && !backup.path.starts_with('/')) {
             return error(UGARIT_ERR_INVALID_ARG, "Give the whole path of a folder on the server");
         }
-        return create_backup(backup.path, keys.get(), key_id, {}, &manifest);
+        return create_backup(backup.path, keys.get(), key_id, options, &manifest);
     });
     // Also a backup that could not begin is one that is missing.
     if (!status.ok() && status.code != UGARIT_ERR_PERMISSION_DENIED) note_backup(status);
     if (!status.ok()) return status;
-    std::uint64_t bytes = manifest.checkpoint_bytes;
+    std::uint64_t bytes = manifest.checkpoint_bytes + (manifest.pages_packed_bytes != 0U ? manifest.pages_packed_bytes : manifest.pages_bytes);
     for (const auto &segment : manifest.segments) bytes += segment.bytes;
     out.columns.push_back({"path", framework::ColumnType::TEXT, false, false});
     out.columns.push_back({"checkpoint_lsn", framework::ColumnType::INT64, false, false});

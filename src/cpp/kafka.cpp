@@ -3,6 +3,7 @@
 #include "parquet.hpp"
 #include "scram_client.hpp"
 #include "ugarit/framework/crypto_openssl.h"
+#include "ugarit/framework/zstd.hpp"
 
 #include <algorithm>
 #include <set>
@@ -153,6 +154,12 @@ std::string unpack_snappy(std::string_view in) {
     return out;
 }
 
+std::string unpack_zstd(std::string_view in) {
+    std::vector<std::uint8_t> out;
+    if (!framework::zstd_decompress(bytes_of(in), max_answer, &out)) throw Damaged{};
+    return {out.begin(), out.end()};
+}
+
 std::string why(std::int16_t code) {
     switch (code) {
     case 1: return "an offset is no longer there";
@@ -180,6 +187,7 @@ struct Consumer::State {
     std::map<std::string, Line> lines;               // By address
     std::map<std::int32_t, std::string> brokers;     // Their addresses
     std::map<std::pair<std::string, std::int32_t>, std::int32_t> leaders;
+    bool newer = false; // The topic needs version 10 of the request for messages, which servers before Kafka 2.1 do not know.
 
     std::string option(std::string_view name) const {
         const auto *value = foreign::find(server.options, name);
@@ -375,7 +383,8 @@ struct Consumer::State {
                 break;
             case 2: unpacked = unpack_snappy(body.rest); break;
             case 3: unpacked = unpack_lz4(body.rest); break;
-            default: return error(UGARIT_ERR_INVALID_ARG, "The topic has messages that are compressed with Zstandard. UgaritDB reads GZIP, Snappy and LZ4");
+            case 4: unpacked = unpack_zstd(body.rest); break;
+            default: return error(UGARIT_ERR_INVALID_ARG, "The topic has messages with a compression that UgaritDB does not know");
             }
             Reader all((attributes & 7U) == 0U ? body.rest : std::string_view(unpacked));
             for (std::int32_t i = 0; i < count; ++i) {
@@ -451,15 +460,29 @@ Status Consumer::fetch(const std::string &topic, const std::map<std::int32_t, st
             State::Line *line = nullptr;
             status = state_->line_to(where, line);
             if (!status.ok()) return status;
-            Writer body; // Version 4. Only what transactions have committed
+            const bool newer = state_->newer;
+            Writer body; // Version 4 or 10. Only what transactions have committed
             body.add(std::int32_t{-1}).add(static_cast<std::int32_t>(out.messages.empty() ? each.count() : 0)).add(std::int32_t{1}).add(static_cast<std::int32_t>(fetch_bytes)).add(std::int8_t{1});
+            if (newer) body.add(std::int32_t{0}).add(std::int32_t{-1}); // Without a session
             body.add(std::int32_t{1}).add_text(topic).add(static_cast<std::int32_t>(partitions.size()));
-            for (const auto partition : partitions) body.add(partition).add(from.at(partition)).add(static_cast<std::int32_t>(fetch_bytes / 4U));
+            for (const auto partition : partitions) {
+                body.add(partition);
+                if (newer) body.add(std::int32_t{-1});
+                body.add(from.at(partition));
+                if (newer) body.add(std::int64_t{-1});
+                body.add(static_cast<std::int32_t>(fetch_bytes / 4U));
+            }
+            if (newer) body.add(std::int32_t{0});
             std::string answer;
-            status = state_->ask(*line, 1, 4, body, answer, each);
+            status = state_->ask(*line, 1, newer ? 10 : 4, body, answer, each);
             if (!status.ok()) return status;
             Reader reader(answer);
             (void)reader.get<std::int32_t>();
+            if (newer) {
+                const auto code = reader.get<std::int16_t>();
+                (void)reader.get<std::int32_t>();
+                if (code != 0) return error(UGARIT_ERR_IO, "Kafka: " + why(code) + " (" + topic + ")");
+            }
             for (auto topics = reader.count(); topics-- > 0U;) {
                 (void)reader.text();
                 for (auto parts = reader.count(); parts-- > 0U;) {
@@ -467,6 +490,7 @@ Status Consumer::fetch(const std::string &topic, const std::map<std::int32_t, st
                     const auto code = reader.get<std::int16_t>();
                     (void)reader.get<std::int64_t>();
                     (void)reader.get<std::int64_t>();
+                    if (newer) (void)reader.get<std::int64_t>();
                     std::vector<std::pair<std::int64_t, std::int64_t>> aborted;
                     for (auto count = reader.count(); count-- > 0U;) {
                         const auto who = reader.get<std::int64_t>();
@@ -474,6 +498,10 @@ Status Consumer::fetch(const std::string &topic, const std::map<std::int32_t, st
                     }
                     std::sort(aborted.begin(), aborted.end());
                     const auto records = reader.bytes();
+                    if (code == 76 && !newer) { // The topic is set to Zstandard. The next request asks in the newer way.
+                        state_->newer = true;
+                        continue;
+                    }
                     if (code != 0) return error(code == 1 ? UGARIT_ERR_NOT_FOUND : UGARIT_ERR_IO, "Kafka: " + why(code) + " (" + topic + ", partition " + std::to_string(partition) + ")");
                     const auto start = from.find(partition);
                     if (start == from.end()) throw Damaged{};

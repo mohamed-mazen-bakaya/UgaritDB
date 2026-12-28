@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+ZSTD_VERSION = "1.6.0"
 
 
 def _commit() -> str:
@@ -36,10 +37,14 @@ def write(tree: pathlib.Path, openssl: str = "openssl") -> pathlib.Path:
         package("OpenSSL", "OpenSSL", openssl_version, "TLS and cryptography, version of the build", externalRefs=[{
             "referenceCategory": "SECURITY", "referenceType": "cpe23Type",
             "referenceLocator": f"cpe:2.3:a:openssl:openssl:{openssl_version}:*:*:*:*:*:*:*"}]),
+        package("Zstandard", "Zstandard", ZSTD_VERSION, "source in the framework, linked statically", licenseDeclared="BSD-3-Clause", externalRefs=[{
+            "referenceCategory": "SECURITY", "referenceType": "cpe23Type",
+            "referenceLocator": f"cpe:2.3:a:facebook:zstandard:{ZSTD_VERSION}:*:*:*:*:*:*:*"}]),
     ]
     relations = [("SPDXRef-DOCUMENT", "DESCRIBES", "SPDXRef-UgaritDB"),
                  ("SPDXRef-UgaritDB", "STATIC_LINK", "SPDXRef-Framework"),
-                 ("SPDXRef-UgaritDB", "DEPENDS_ON", "SPDXRef-OpenSSL")]
+                 ("SPDXRef-UgaritDB", "DEPENDS_ON", "SPDXRef-OpenSSL"),
+                 ("SPDXRef-UgaritDB", "STATIC_LINK", "SPDXRef-Zstandard")]
     files = []
     for path in sorted(path for folder in ("bin", "lib") for path in tree.rglob(f"{folder}/*") if path.is_file()):
         key = "SPDXRef-File-" + re.sub(r"[^A-Za-z0-9.]", "-", path.name)

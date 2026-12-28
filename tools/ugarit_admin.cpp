@@ -179,7 +179,7 @@ int usage() {
         << "  change-key --data-dir <dir> [--keystore-mode ...]\n"
         << "    (writes all data again with a new key and deletes the old ones; SQL on a running server: ALTER DATABASE CHANGE KEY)\n"
         << "  unprotect-keystore --data-dir <dir> <what protects the key store now> [--keystore-mode ...]\n"
-        << "  backup create --data-dir <dir> --backup-dir <dir> --kek-file <path> --kek-id <id> [--keystore-mode ...]\n"
+        << "  backup create --data-dir <dir> --backup-dir <dir> --kek-file <path> --kek-id <id> [--no-compression] [--keystore-mode ...]\n"
         << "  backup create-key --out <new file>   (the key that protects backups; keep a copy in a safe place)\n"
         << "  backup verify --backup-dir <dir> --kek-file <path>\n"
         << "  backup restore --backup-dir <dir> --data-dir <dir> --kek-file <path> [--archive-dir <dir>] [--to-time 'YYYY-MM-DD HH:MM:SS[.ffffff]' | --to-lsn N]\n"
@@ -362,6 +362,7 @@ int main(int argc, char **argv) {
     bool no_vote = false, lose_rows = false;
     bool admin_pw_stdin = false;
     bool no_sweep = false;
+    bool no_compression = false;
     bool discard_previous = false;
     bool without_mac_key = false;
     bool understand_mac_bypass = false;
@@ -405,6 +406,7 @@ int main(int argc, char **argv) {
         else if (arg == "--out") { if (!need_val(out_file)) return usage(); }
         else if (arg == "--admin-password-stdin") { admin_pw_stdin = true; }
         else if (arg == "--no-sweep") { no_sweep = true; }
+        else if (arg == "--no-compression") { no_compression = true; }
         else if (arg == "--discard-previous") { discard_previous = true; }
         else if (arg == "--without-mac-key") { without_mac_key = true; }
         else if (arg == "--i-understand-mac-bypass") { understand_mac_bypass = true; }
@@ -558,7 +560,7 @@ int main(int argc, char **argv) {
         }
         fw::KekFileKeyProvider kek(kek_file, data_dir);
         fw::BackupManifest manifest{};
-        st = db.create_backup(backup_dir, &kek, kek_id, fw::BackupOptions{epoch}, &manifest);
+        st = db.create_backup(backup_dir, &kek, kek_id, fw::BackupOptions{.now_epoch_s = epoch}, &manifest);
         if (st.ok()) {
             std::cout << "BACKUP OK dir=" << backup_dir << " key=" << kek_file << '\n';
             st = db.convert_storage();
@@ -622,7 +624,7 @@ int main(int argc, char **argv) {
         auto st = db.open(cfg, nullptr, epoch);
         if (!st.ok()) return fail_status(st);
         fw::KekFileKeyProvider kek(kek_file, data_dir);
-        fw::BackupOptions opts{epoch};
+        fw::BackupOptions opts{.now_epoch_s = epoch, .compress = !no_compression};
         fw::BackupManifest manifest{};
         st = db.create_backup(backup_dir, &kek, kek_id, opts, &manifest);
         if (!st.ok()) {

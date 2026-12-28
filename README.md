@@ -109,6 +109,10 @@ server, and a key that is made once:
 ugarit-admin backup create-key --out <file>
 ```
 
+The data in a backup is compressed with Zstandard and encrypted. The log files in it stay as they are. A version of UgaritDB
+from before this change cannot restore a compressed backup. `backup_compression = off` in the configuration, or
+`--no-compression` with `ugarit-admin backup create`, makes one that it can read. Backups from before go on working.
+
 Set `backup_key_file = <file>` in the configuration of the server. Without this file nobody can read the backups,
 so keep a copy in another place.
 
@@ -326,7 +330,7 @@ GRANT USAGE ON FOREIGN SERVER files TO clerk; -- Beside SELECT on the table
   all other conditions are checked here.
 - Each query reads the source as it is then. It is not part of the snapshot of a transaction. A materialized view keeps a
   copy.
-- Parquet: no lists or structures, no encryption, and no compression with Zstandard, Brotli or LZO.
+- Parquet: no lists or structures, no encryption, and no compression with Brotli or LZO. GZIP, Snappy, LZ4 and Zstandard work.
 - The password of a server is stored in the encrypted database. `information_schema.foreign_servers`, the audit log and the
   list of slow queries do not show it.
 
@@ -348,7 +352,8 @@ SELECT * FROM information_schema.pipes;
   the server. In a cluster the main server reads, and the next one goes on at the same place.
 - `ON ERROR STOP` waits with the message that does not fit, and `SHOW HEALTH` reports it. `ON ERROR SKIP` leaves it out and counts it.
 - A continuous view over the table gives sums by minute or hour that stay current, and a stream passes the rows on.
-- Messages of transactions that Kafka has not committed are not read. Compression with GZIP, Snappy and LZ4 works, Zstandard does not.
+- Messages of transactions that Kafka has not committed are not read. Compression with GZIP, Snappy, LZ4
+  and Zstandard works.
 - Only administrators create and see pipes.
 
 A stream gives other programs every change of some tables, in the order of the commits.
@@ -932,14 +937,14 @@ free space for the whole database. `cluster leave` asks for `SET COPIES ALL` fir
 ## Framework Consumption
 - **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
-- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v16`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
+- **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v17`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py).
 - **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
 - **CMake integration:** `CMakeLists.txt` builds the Framework with `add_subdirectory(... EXCLUDE_FROM_ALL)` and links only the `ugarit::framework` alias target so DBMS compiler/sanitizer flags apply uniformly and Framework's internal tests/fuzzers stay disabled.
 - **Installed SDK scope:** Prebuilt installed `find_package()` SDK distribution is deferred to the C17-stable `libugarit.h` package in Release v4.
 
 ## Quick Build
 ```bash
-git clone --branch v16 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
+git clone --branch v17 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
 git clone https://git.intelligent-business-solutions.com/ibs/ugaritdb.git
 cd ugaritdb
 cmake --preset windows-clang-debug

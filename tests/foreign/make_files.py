@@ -58,7 +58,8 @@ write("delta", use_dictionary=False, data_page_version="2.0", column_encoding={
 write("split", use_dictionary=False, column_encoding={"id": "BYTE_STREAM_SPLIT", "small": "BYTE_STREAM_SPLIT", "word": "DELTA_LENGTH_BYTE_ARRAY", "price": "BYTE_STREAM_SPLIT"})
 write("integer_decimal", store_decimal_as_integer=True)
 write("old_times", use_deprecated_int96_timestamps=True, version="1.0")
-write("zstd", compression="zstd")
+write("zstd", compression="zstd", data_page_size=1000, write_batch_size=50)
+write("brotli", compression="brotli")
 write("empty", table.slice(0, 0))
 write("nested", pa.table({"id": [1, 2], "list": [[1, 2], []], "part": [{"a": 1, "b": "x"}, None], "last": ["y", "z"]}))
 times = [datetime.datetime(2026, 1, 2, 3, 4, 5, 678000), datetime.datetime(1969, 12, 31, 23, 59, 59, 999000)]

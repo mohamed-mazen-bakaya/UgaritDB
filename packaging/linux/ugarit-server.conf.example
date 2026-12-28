@@ -53,6 +53,8 @@ temp_mb = 0
 # Backups while the server runs: BACKUP DATABASE TO '<folder>'. The key is made once with
 # ugarit-admin backup create-key --out <file>. Without it no backup can be read, so keep a copy elsewhere.
 # backup_key_file = /etc/ugarit-dbms/backup.key
+# Backups are compressed with Zstandard. "off" leaves the data as it is on the disk of the server.
+# backup_compression = zstd
 
 # Copies the log to another disk, so that a backup can be restored up to any later moment
 # archive_dir = /var/backups/ugarit-dbms/log

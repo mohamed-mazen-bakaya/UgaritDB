@@ -1,7 +1,7 @@
 #pragma once
 
 // Reads Parquet files with flat columns: every encoding of the format, and the
-// compressions Snappy, GZIP and LZ4.
+// compressions Snappy, GZIP, LZ4 and Zstandard.
 
 #include "row_set.hpp"
 #include "ugarit/dbms/sql.hpp"

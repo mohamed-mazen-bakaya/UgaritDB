@@ -157,6 +157,7 @@ struct DatabaseConfig {
     // BACKUP DATABASE and the archive need it.
     std::shared_ptr<framework::KeyProvider> backup_keys;
     std::string backup_key_id = "backup";
+    bool compress_backups = true; // BACKUP DATABASE, with Zstandard
     // Copies the log here, at the latest this long after a change, so that a backup
     // can be restored up to any later moment. Empty = no archive.
     std::string archive_dir;
@@ -753,6 +754,7 @@ private:
     std::map<std::uint64_t, std::uint64_t> log_sizes_; // By segment number
     std::shared_ptr<framework::KeyProvider> backup_keys_;
     std::string backup_key_id_;
+    bool compress_backups_ = true;
     std::string archive_dir_;
     std::chrono::milliseconds archive_interval_{0};
     std::chrono::steady_clock::time_point last_seal_{};

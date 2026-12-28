@@ -90,10 +90,15 @@ def restore(programs, root):
     assert run_cmd([admin, "backup", "create-key", "--out", str(key)], check=False).returncode != 0  # Never replaced
     run_cmd([admin, "create-dbtest", "--data-dir", str(data), "--admin-user", "operator", "--admin-password-stdin",
              "--keystore-mode", "file0600"], stdin_text=ADMIN + "\n")
+    run_cmd([admin, "checkpoint", "--data-dir", str(data), "--keystore-mode", "file0600"])  # So the rows are in the page file.
     settings = (f"backup_key_file = {key}", f"archive_dir = {archive}", "archive_interval_seconds = 1")
     with Server(programs, root, "dbtest", *settings, fresh=False) as server:
         server.run(f"BACKUP DATABASE TO '{backup}'")
         assert "VERIFY OK" in run_cmd([admin, "backup", "verify", "--backup-dir", str(backup), "--kek-file", str(key)]).stdout
+        # The copy of the pages is compressed, and still nobody can read it.
+        pages, copy = (next(folder.glob("pages-*.dat")).stat().st_size for folder in (data, backup))
+        assert copy < pages / 2, (pages, copy)
+        assert not files_with(backup, b"Anna Haddad")
         time.sleep(1.1)
         server.run("INSERT INTO sales.customers (id, name, email, country, city, created_at) "
                    "VALUES (900, 'Late customer', 'late@example.com', 'Germany', 'Berlin', '2026-01-01 00:00:00')")

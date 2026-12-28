@@ -108,6 +108,7 @@ struct ServerOptions {
     KeystoreOptions keystore;
     std::string backup_key_file;
     std::string backup_key_id = "backup";
+    bool compress_backups = true;
     std::string archive_dir;
     std::uint32_t archive_interval_s = 60;
     std::string alert_url, alert_smtp, alert_from, alert_to, alert_user, alert_password_file, alert_ca;
@@ -239,6 +240,13 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "keystore_pkcs11_uri") opts.keystore.pkcs11_uri = std::string(val);
         else if (key == "keystore_pkcs11_module_sha256") opts.keystore.pkcs11_module_sha256 = std::string(val);
         else if (key == "backup_key_id") opts.backup_key_id = std::string(val);
+        else if (key == "backup_compression") {
+            if (val != "zstd" && val != "off") {
+                std::cerr << "ERROR: backup_compression is zstd or off\n";
+                return false;
+            }
+            opts.compress_backups = val == "zstd";
+        }
         else if (key == "archive_dir") opts.archive_dir = std::string(val);
         else if (key == "model_dir") opts.model_dir = std::string(val);
         else if (key == "foreign_dir") opts.foreign_dir = std::string(val);
@@ -631,6 +639,7 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
         }
         db_cfg.backup_keys = std::move(keys);
         db_cfg.backup_key_id = opts.backup_key_id;
+        db_cfg.compress_backups = opts.compress_backups;
     }
     db_cfg.archive_dir = opts.archive_dir;
     db_cfg.archive_interval = std::chrono::seconds(opts.archive_interval_s);

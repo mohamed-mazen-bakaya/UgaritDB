@@ -118,7 +118,7 @@ void parquet(Fixture &) {
     s.ok(std::string("CREATE FOREIGN TABLE wanted (") + kColumns + ") SERVER files OPTIONS (filename 'rows.csv', header 'true', null 'NULL')");
     s.ok("CREATE MATERIALIZED VIEW here AS SELECT * FROM wanted");
     CHECK(s.ok("SELECT COUNT(*), COUNT(word), COUNT(price), COUNT(moment) FROM here")[0][0] == sql::Value{std::int64_t{400}});
-    for (const std::string name : {"plain", "dictionary", "snappy", "gzip", "lz4", "delta", "split", "integer_decimal", "old_times"}) {
+    for (const std::string name : {"plain", "dictionary", "snappy", "gzip", "lz4", "zstd", "delta", "split", "integer_decimal", "old_times"}) {
         s.ok("CREATE FOREIGN TABLE t_" + name + " SERVER lake OPTIONS (filename '" + name + ".parquet')");
         equal(s, "SELECT * FROM t_" + name, "SELECT * FROM here", 400);
         equal(s, "SELECT word, id FROM t_" + name + " WHERE kind > 2000000000 AND yes", "SELECT word, id FROM here WHERE kind > 2000000000 AND yes");
@@ -140,8 +140,8 @@ void parquet(Fixture &) {
         CHECK(first.starts_with(show(times[0][c])) && second.starts_with(show(times[1][c])));
     }
     // What cannot be read says so.
-    s.ok("CREATE FOREIGN TABLE t_zstd SERVER lake OPTIONS (filename 'zstd.parquet')");
-    CHECK(has(message(s, "SELECT * FROM t_zstd"), "Zstandard"));
+    s.ok("CREATE FOREIGN TABLE t_brotli SERVER lake OPTIONS (filename 'brotli.parquet')");
+    CHECK(has(message(s, "SELECT * FROM t_brotli"), "Brotli"));
     CHECK(has(message(s, "CREATE FOREIGN TABLE t_nested SERVER lake OPTIONS (filename 'nested.parquet')"), "The column list needs"));
     s.ok("CREATE FOREIGN TABLE t_nested (final TEXT OPTIONS (column_name 'last'), id BIGINT) SERVER lake OPTIONS (filename 'nested.parquet')");
     CHECK(s.ok("SELECT * FROM t_nested") == (Rows{{std::string("y"), std::int64_t{1}}, {std::string("z"), std::int64_t{2}}}));

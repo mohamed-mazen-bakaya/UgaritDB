@@ -4,6 +4,7 @@
 #include "statement_context.hpp"
 #include "text_functions.hpp"
 #include "time_series.hpp"
+#include "ugarit/framework/zstd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -612,7 +613,11 @@ Status unpack(std::int64_t codec, Bytes in, std::vector<std::uint8_t> &out) {
     case 7: good = unpack_lz4(in, out); break;
     case 3: return unsupported("the compression LZO");
     case 4: return unsupported("the compression Brotli");
-    case 6: return unsupported("the compression Zstandard");
+    case 6: {
+        const auto size = out.size();
+        good = framework::zstd_decompress(in, size, &out) && out.size() == size;
+        break;
+    }
     default: return unsupported("an unknown compression");
     }
     return good ? Status::Ok() : damaged("a compressed page");

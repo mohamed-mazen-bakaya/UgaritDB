@@ -401,6 +401,7 @@ framework::Status Database::open(
     automatic_checkpoints_ = 0;
     backup_keys_ = cfg.backup_keys;
     backup_key_id_ = cfg.backup_key_id;
+    compress_backups_ = cfg.compress_backups;
     archive_dir_ = cfg.archive_dir;
     archive_interval_ = cfg.archive_interval;
     archived_segment_ = 0;

@@ -606,7 +606,7 @@ install(FILES include/ugarit/libugarit.h
 install(FILES ${UGARIT_FRAMEWORK_DIR}/include/ugarit/framework/ugarit_abi.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ugarit/framework
 )
-install(FILES README.md LICENSE packaging/dbtest/dbtest.sql
+install(FILES README.md LICENSE NOTICE packaging/dbtest/dbtest.sql
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )
 if(WIN32)
