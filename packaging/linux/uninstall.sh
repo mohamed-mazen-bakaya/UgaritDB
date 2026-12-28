@@ -38,7 +38,7 @@ if [[ -f "$REGISTER" && "$(id -u)" -eq 0 ]] && command -v odbcinst >/dev/null; t
     sh "$REGISTER" remove "$PREFIX/lib/libugaritodbc.so"
 fi
 
-rm -f "$PREFIX/bin/ugarit-admin" "$PREFIX/bin/ugarit-server" "$PREFIX/bin/ugarit-cli" "$PREFIX/bin/ugarit-pgproxy"
+rm -f "$PREFIX/bin/ugarit-admin" "$PREFIX/bin/ugarit-server" "$PREFIX/bin/ugarit-cli" "$PREFIX/bin/ugarit-pgproxy" "$PREFIX/bin/ugarit-mysqlproxy"
 rm -f "$PREFIX/lib/libugarit_client.so" "$PREFIX/lib/libugaritodbc.so"
 rm -f "$PREFIX/lib/libugarit_dbms.a" "$PREFIX/lib/libugarit_framework.a"
 rm -rf "$PREFIX/include/ugarit"

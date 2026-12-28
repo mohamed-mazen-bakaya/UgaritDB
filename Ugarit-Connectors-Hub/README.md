@@ -42,6 +42,7 @@ OpenSSL 3 comes from the system, and the ODBC driver is built only if unixODBC i
 | **K4** | `connectors/python/` | Python 3.10+ (DB-API 2.0 over `libugarit.h` with `cffi`) | Implemented |
 | **K4** | `connectors/go/` | Go 1.21+ (`database/sql` over `libugarit.h` with cgo) | Implemented |
 | **K4** | `connectors/rust/` | Rust 1.70+ (safe crate over `libugarit.h`) | Implemented |
+| **K5** | `connectors/mysqlproxy/` | MySQL Workbench and MySQL drivers (protocol of MySQL 8) | Implemented |
 
 ## Security
 - Connectors authenticate to `ugarit-server` over TLS 1.3 (no 0-RTT) with SCRAM-SHA-256-PLUS.

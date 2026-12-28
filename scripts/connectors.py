@@ -8,6 +8,7 @@ import zipfile
 # Name: (title, what it is for)
 CONNECTORS = {
     "pgproxy": ("PostgreSQL adapter", "for DBeaver, HeidiSQL and psql"),
+    "mysqlproxy": ("MySQL adapter", "for MySQL Workbench and MySQL drivers"),
     "odbc": ("ODBC driver", "for Excel, Power BI and pyodbc"),
     "jdbc": ("JDBC driver", "for DBeaver, DataGrip and Java 17 or newer"),
     "dbgate": ("DbGate plugin", "for DbGate 7"),
@@ -49,8 +50,8 @@ def files(root: pathlib.Path, name: str, share: str) -> dict[str, pathlib.Path]:
     found = {f"{share}/{folder}/{path.relative_to(root / folder).as_posix()}": path
              for path in sorted((root / folder).rglob("*")) if path.is_file() and path.suffix != ".ps1"}
     assert found, f"The connectors package has no {folder}"
-    if name == "pgproxy":
-        program = "ugarit-pgproxy.exe" if windows else "ugarit-pgproxy"
+    if name in ("pgproxy", "mysqlproxy"):
+        program = f"ugarit-{name}.exe" if windows else f"ugarit-{name}"
         found[f"bin/{program}"] = root / "bin" / program
     elif name == "odbc" and windows:
         found[f"{share}/odbc/ugaritodbc.dll"] = root / "bin" / "ugaritodbc.dll"

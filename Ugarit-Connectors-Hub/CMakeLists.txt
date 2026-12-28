@@ -32,6 +32,7 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL 3.0 REQUIRED)
 
 add_subdirectory(connectors/pgproxy)
+add_subdirectory(connectors/mysqlproxy)
 add_subdirectory(connectors/client)
 add_subdirectory(connectors/odbc)
 
@@ -66,6 +67,10 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
             ${WITH_SERVER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/python/tests/test_python_driver.py)
     set_tests_properties(k4_python_driver_test PROPERTIES TIMEOUT 180)
 
+    add_test(NAME k5_mysqlproxy_test
+        COMMAND ${WITH_SERVER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/mysqlproxy/tests/test_mysqlproxy.py $<TARGET_FILE:ugarit-mysqlproxy>)
+    set_tests_properties(k5_mysqlproxy_test PROPERTIES TIMEOUT 180 ENVIRONMENT "UGARIT_TEST_DATABASE=dbtest;PYTHONUTF8=1")
+
     # And while a cluster of three servers is up, whose main server stops.
     set(WITH_CLUSTER ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/with_cluster.py
         $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server>)
@@ -74,7 +79,9 @@ if(UGARIT_CONNECTORS_BUILD_TESTS)
     add_test(NAME k4_python_cluster_test
         COMMAND ${CMAKE_COMMAND} -E env UGARIT_CLIENT_LIBRARY=$<TARGET_FILE:ugarit_client>
             ${WITH_CLUSTER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/python/tests/test_cluster.py)
-    set_tests_properties(k1_pgproxy_cluster_test k4_python_cluster_test PROPERTIES TIMEOUT 180)
+    add_test(NAME k5_mysqlproxy_cluster_test
+        COMMAND ${WITH_CLUSTER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/connectors/mysqlproxy/tests/test_mysql_cluster.py $<TARGET_FILE:ugarit-mysqlproxy>)
+    set_tests_properties(k1_pgproxy_cluster_test k4_python_cluster_test k5_mysqlproxy_cluster_test PROPERTIES TIMEOUT 180)
 
     find_program(NODE_PROGRAM node)
     if(NODE_PROGRAM)
@@ -160,3 +167,4 @@ endif()
 install(FILES LICENSE DESTINATION .)
 install(FILES README.md DESTINATION .)
 install(FILES connectors/pgproxy/README.md DESTINATION pgproxy)
+install(FILES connectors/mysqlproxy/README.md DESTINATION mysqlproxy)

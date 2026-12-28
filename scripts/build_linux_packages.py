@@ -306,6 +306,7 @@ share=$1; lib=$2; install=$3; remove=$4; again=$5
 odbcinst -u -d -n UgaritDB >/dev/null 2>&1 || true
 eval "$install"
 PATH=/usr/local/bin:/usr/bin:/bin ugarit-pgproxy --help 2>&1 | grep -q upstream-port
+PATH=/usr/local/bin:/usr/bin:/bin ugarit-mysqlproxy --help 2>&1 | grep -q upstream-port
 odbcinst -q -d -n UgaritDB | grep -qxF "Driver=$lib/libugaritodbc.so"
 python3 -c "import ctypes, sys; [ctypes.CDLL(f'{sys.argv[1]}/{name}.so') for name in ('libugarit_client', 'libugaritodbc')]" "$lib"
 for file in jdbc/ugarit-jdbc.jar dbgate-plugin-ugarit/dist/backend.js python/ugarit-*.whl go/ugarit.go rust/src/lib.rs; do

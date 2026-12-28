@@ -344,9 +344,10 @@ def verify_msi(msi_path: pathlib.Path, msys_env: dict[str, str]) -> None:
                       "connectors/go/ugarit.go", "connectors/rust/src/lib.rs"):
             assert (installed_root / place).is_file(), f"Missing file of a connector: {place}"
         assert list((installed_root / "connectors" / "python").glob("*.whl")), "Missing Python wheel"
-        proxy = subprocess.run([str(installed_root / "bin" / "ugarit-pgproxy.exe"), "--help"], capture_output=True, text=True,
-                               env={"SYSTEMROOT": os.environ["SYSTEMROOT"], "PATH": r"C:\Windows\System32"})
-        assert "--upstream-port" in proxy.stdout + proxy.stderr, f"ugarit-pgproxy does not start: {proxy}"
+        for name in ("ugarit-pgproxy", "ugarit-mysqlproxy"):
+            proxy = subprocess.run([str(installed_root / "bin" / f"{name}.exe"), "--help"], capture_output=True, text=True,
+                                   env={"SYSTEMROOT": os.environ["SYSTEMROOT"], "PATH": r"C:\Windows\System32"})
+            assert "--upstream-port" in proxy.stdout + proxy.stderr, f"{name} does not start: {proxy}"
 
 
 def build_portable_zip(stage_dir: pathlib.Path, out_dir: pathlib.Path, label: str, force: bool) -> pathlib.Path:

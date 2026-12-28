@@ -865,7 +865,7 @@ Clients that split a script at semicolons, such as `psql -f`, cut the statement 
 The tests `dbtest_create` and `dbtest_load` check it in every build.
 
 ## Connectors
-[`Ugarit-Connectors-Hub/`](Ugarit-Connectors-Hub/README.md) holds the client connectors, such as the PostgreSQL proxy for DBeaver, DbGate and HeidiSQL. It has its own build and its own package. The Windows and Linux installers take
+[`Ugarit-Connectors-Hub/`](Ugarit-Connectors-Hub/README.md) holds the client connectors, such as the PostgreSQL proxy for DBeaver, DbGate and HeidiSQL, and the MySQL proxy for MySQL Workbench. It has its own build and its own package. The Windows and Linux installers take
 that package with `--connectors <file>` and let the user choose:
 
 - **Windows (`.msi`):** a page with a checkbox for each connector. To add or remove one later, open UgaritDB in
@@ -874,7 +874,7 @@ that package with `--connectors <file>` and let the user choose:
 - **Linux (`.deb`, `.rpm`):** one package for each connector, `ugarit-connector-<name>`. The Go and Rust packages need `ugarit-client`.
 - **Linux (`.tar.gz`):** `install.sh` asks for each connector, or takes `--connectors odbc,python` or `--connectors all`.
 
-The names are `pgproxy`, `odbc`, `jdbc`, `dbgate`, `python`, `go` and `rust`. No connector is installed unless it is chosen.
+The names are `pgproxy`, `mysqlproxy`, `odbc`, `jdbc`, `dbgate`, `python`, `go` and `rust`. No connector is installed unless it is chosen.
 The Python wheel, the DbGate plugin and the JDBC jars then have to be added to Python, DbGate or the Java program, as their README files say.
 
 ## Windows Installer & Service
