@@ -73,7 +73,7 @@ void insert_calculations(Fixture &f) {
         f.ok("EXECUTE p (20, 1, 'it''s')");
         SAME("SELECT n, s FROM " + t + " WHERE id = 20", "2,it's");
         f.ok("DEALLOCATE p");
-        // Names of result columns without AS, as SQL Developer writes them, and dates with their type
+        // Names of result columns without AS, and dates with their type
         SAME("SELECT x \"Name\" FROM (SELECT DISTINCT n x, s word FROM " + t + " WHERE id = 5) a ORDER BY \"Name\"", "-3");
         SAME("SELECT COUNT(*) total FROM " + t + " WHERE id = 5", "1");
         SAME("SELECT n + 1 next, 'a' limit_text FROM " + t + " WHERE id = 5 LIMIT 1", "-2,a");

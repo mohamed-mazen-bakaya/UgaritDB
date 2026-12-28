@@ -249,7 +249,7 @@ def check_catalog(s):
                        ("SELECT CASE WHEN id = 1 THEN 0 ELSE price END FROM sales.child", b"4.50")):
         answer = extended(s, sql, result_formats=(1,))
         assert answer[1] == [[value]], (sql, answer)
-    # Oracle SQL Developer lists triggers and ends transactions that are not open.
+    # Clients list triggers and end transactions that are not open.
     for sql in ("CREATE TABLE sales.dated (id BIGINT PRIMARY KEY, day DATE)",
                 "CREATE TRIGGER dated_new AFTER INSERT ON sales.dated FOR EACH ROW LANGUAGE UGARITSCRIPT AS BEGIN DECLARE v BIGINT := 1; END;",
                 "INSERT INTO sales.dated VALUES (1, DATE '2026-12-27')", "COMMIT", "ROLLBACK", "END"):
