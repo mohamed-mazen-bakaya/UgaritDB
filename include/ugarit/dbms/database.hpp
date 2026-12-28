@@ -53,8 +53,12 @@ struct DividedTable;
 namespace models {
 class Cache;
 }
+namespace prepared {
+struct Appended;
+}
 namespace sql_codec {
 struct Fragment;
+struct Whole;
 }
 class Scheduler;
 class SpillSpace;
@@ -87,6 +91,10 @@ struct ClusterConfig {
     std::uint64_t keep_log_bytes = 256ULL * 1024ULL * 1024ULL;
     std::size_t memory_log_bytes = 64ULL * 1024ULL * 1024ULL;
     std::chrono::milliseconds check_interval{std::chrono::hours{24}}; // Of comparing the data. 0 = only on command
+    // Queries also run on servers with less to do, from this many statements at a time on. 1: always, and
+    // servers with the same work take turns. 0: from the number of processors on
+    bool share_queries = true;
+    std::size_t share_from = 0;
     std::function<bool(const std::string &name)> reaches;             // For tests that cut connections
 };
 
@@ -100,6 +108,7 @@ struct ClusterServer {
     bool votes = false;
     std::uint64_t applied_index = 0;
     std::int64_t delay_ms = -1; // How far behind the main server. -1: not known
+    std::int64_t running = -1;  // Statements that it works on. -1: not known
 };
 
 struct DatabaseConfig {
@@ -138,6 +147,9 @@ struct DatabaseConfig {
     // Brings continuous materialized views up to date. On or off like automatic_reclamation.
     std::optional<bool> automatic_views;
     std::chrono::milliseconds view_interval{100};
+    // Brings messages from Kafka into tables. On or off like automatic_reclamation.
+    std::optional<bool> automatic_pipes;
+    std::chrono::milliseconds pipe_interval{200}; // How soon a new pipe begins
     // Statements that write fail while the log is larger. 0 = the smaller of 32 GiB
     // and a quarter of the disk. Used unless wal_config sets a limit of its own.
     std::uint64_t max_log_bytes = 0U;
@@ -450,6 +462,13 @@ private:
     framework::Status stage_create_index(framework::MvccTransaction &tx, const sql::CreateIndex &index);
     framework::Status stage_drop_index(framework::MvccTransaction &tx, const sql::DropIndex &index);
     framework::Status stage_alter_add_column(framework::MvccTransaction &tx, const sql::AlterTableAddColumn &alter);
+    framework::Status stage_alter_change(framework::MvccTransaction &tx, const sql::AlterTableChange &alter);
+    framework::Status rename_table_locked(framework::MvccTransaction &tx, const framework::TableSchema &table, const std::string &new_name);
+    framework::Status rename_column_locked(framework::MvccTransaction &tx, framework::TableSchema table, const std::string &column, const std::string &new_name);
+    // Gives the value of an expression for each row.
+    framework::Status eval_for_rows_locked(framework::MvccTransaction &tx, const framework::TableSchema &table, std::string_view expression,
+                                           const std::map<std::string, std::vector<sql::Value>> &rows,
+                                           const std::function<framework::Status(const std::string &, sql::Value &&)> &each);
     framework::Status stage_alter_drop_column(framework::MvccTransaction &tx, const sql::AlterTableDropColumn &alter);
     framework::Status stage_create_view(framework::MvccTransaction &tx, const sql::CreateView &view);
     framework::Status stage_drop_view(framework::MvccTransaction &tx, const sql::DropView &view);
@@ -458,6 +477,18 @@ private:
     framework::Status stage_create_server(framework::MvccTransaction &tx, const sql::CreateServer &server);
     framework::Status stage_drop_server(framework::MvccTransaction &tx, const sql::DropServer &server);
     framework::Status stage_create_stream(framework::MvccTransaction &tx, const sql::CreateStream &create);
+    framework::Status stage_create_pipe(framework::MvccTransaction &tx, const sql::CreatePipe &create, std::string_view caller_user, bool caller_is_admin);
+    void run_pipes(std::stop_token stop);
+    // Queries that a server with less to do runs, in cluster_share.cpp
+    [[nodiscard]] bool may_share_locked(const framework::MvccTransaction &tx, std::string_view text, unsigned depth) const;
+    framework::Status share_query_locked(framework::MvccTransaction &tx, const sql::Select &query, std::string_view text, const std::string &user, bool admin,
+                                         std::size_t result_budget, sql::QueryResult &out, bool &done);
+    framework::Status run_whole_locked(framework::MvccTransaction &tx, const sql_codec::Whole &whole, const std::function<framework::Status(std::string &&part)> &send);
+    // Transactions that wait for COMMIT PREPARED or ROLLBACK PREPARED
+    framework::Status load_prepared_locked();
+    framework::Status prepare_locked(framework::MvccTransaction &tx, const std::string &name, const std::string &owner, const std::vector<prepared::Appended> &appended);
+    framework::Status finish_prepared_locked(const std::string &name, const std::string &user, bool admin, bool commits);
+    void run_pipe(std::stop_token stop, const std::string &name, const std::vector<std::uint8_t> &definition);
     framework::Status stage_create_foreign_table(framework::MvccTransaction &tx, const sql::CreateForeignTable &create);
     framework::Status stage_create_trigger(framework::MvccTransaction &tx, const sql::CreateTrigger &trig);
     framework::Status stage_drop_trigger(framework::MvccTransaction &tx, const sql::DropTrigger &trig);
@@ -547,7 +578,8 @@ private:
     // columns; split_before says whether their IDs start with a partition.
     framework::Status rebuild_table_locked(framework::MvccTransaction &tx, const framework::TableSchema &old_table,
                                            std::vector<framework::ColumnDef> columns, sql_meta::TableExtendedMeta meta,
-                                           std::map<std::string, std::vector<sql::Value>> rows, bool split_before);
+                                           std::map<std::string, std::vector<sql::Value>> rows, bool split_before,
+                                           const std::string &new_name = {});
     // Gives the partitions of a table from before format 2 their own storage.
     framework::Status split_partitions(std::string_view table_name);
     framework::Status stage_analyze_table(framework::MvccTransaction &tx, const sql::AnalyzeTable &analyze);
@@ -744,6 +776,16 @@ private:
     std::chrono::milliseconds view_interval_{};
     mutable std::mutex view_errors_mu_;
     std::map<std::string, std::string> view_errors_; // Of views that could not be brought up to date
+    bool shares_queries_ = true;
+    std::size_t share_from_ = 0;
+    mutable std::atomic<std::size_t> running_{0}; // Statements that this server works on itself
+    std::mutex prepared_mu_;
+    std::map<std::string, framework::MvccTransaction> prepared_; // By name. They hold their locks.
+    std::atomic<std::uint64_t> prepared_term_{0};                // Of the cluster when they were loaded, 0 for not yet
+    std::jthread pipe_worker_;
+    std::chrono::milliseconds pipe_interval_{};
+    mutable std::mutex pipe_errors_mu_;
+    std::map<std::string, std::string> pipe_errors_; // The last error of each pipe
     SqlMonitor monitor_;
     mutable sql::SqlPlanCache plan_cache_{256U};
     std::shared_ptr<StatisticsCache> statistics_ = make_statistics_cache();

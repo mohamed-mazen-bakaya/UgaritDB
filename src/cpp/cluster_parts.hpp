@@ -40,6 +40,7 @@ struct Cluster::Peer {
     Clock::time_point caught_up = Clock::now(); // When it had everything for the last time
     std::uint64_t oldest = 0; // The oldest snapshot that it uses. 0: not known
     std::uint64_t applied = 0;
+    std::int64_t running = -1;
     std::uint64_t check_index = 0;
     std::string check_sum;
     std::map<std::string, std::string> check_parts;

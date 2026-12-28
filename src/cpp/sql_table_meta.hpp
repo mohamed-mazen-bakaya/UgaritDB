@@ -2,6 +2,7 @@
 
 #include "ugarit/dbms/sql.hpp"
 #include "geometry.hpp"
+#include "json.hpp"
 #include "xml.hpp"
 #include "ugarit/framework/catalog.hpp"
 #include "ugarit/framework/mvcc.hpp"
@@ -42,6 +43,11 @@ struct TableExtendedMeta {
     std::vector<sql::ForeignKeyDef> foreign_keys;
     std::vector<std::string> table_checks;
     std::vector<CompositeIndexMeta> composite_indexes;
+    std::vector<std::string> check_names{}; // Of table_checks, as far as they have one
+
+    // Every constraint can be named, also one that was made without a name.
+    std::string key_name(std::size_t i) const { return foreign_keys[i].name.empty() ? "foreign_key_" + std::to_string(i + 1U) : foreign_keys[i].name; }
+    std::string check_name(std::size_t i) const { return i < check_names.size() && !check_names[i].empty() ? check_names[i] : "check_" + std::to_string(i + 1U); }
     std::string row_numbers{};         // Storage of the numbers of the rows, for bitmap indexes
     std::vector<std::string> rebuild{}; // Storages that REINDEX fills. In the first one writers list the rows they change.
 
@@ -180,9 +186,10 @@ inline bool read_literal(const Bytes &b, std::size_t &pos, std::optional<sql::Li
 }
 
 inline Bytes encode_table_meta(const TableExtendedMeta &meta) {
-    const bool newer = !meta.row_numbers.empty() || !meta.rebuild.empty() ||
+    const bool named = std::any_of(meta.check_names.begin(), meta.check_names.end(), [](const auto &name) { return !name.empty(); });
+    const bool newer = named || !meta.row_numbers.empty() || !meta.rebuild.empty() ||
                        std::any_of(meta.composite_indexes.begin(), meta.composite_indexes.end(), [](const auto &index) { return !index.storage.empty(); });
-    Bytes b{'U', 'G', 'T', 'M', static_cast<std::uint8_t>(newer ? 2U : 1U)};
+    Bytes b{'U', 'G', 'T', 'M', static_cast<std::uint8_t>(named ? 3U : newer ? 2U : 1U)};
     write_u32(b, static_cast<std::uint32_t>(meta.columns.size()));
     for (const auto &c : meta.columns) {
         write_str(b, c.name);
@@ -221,11 +228,12 @@ inline Bytes encode_table_meta(const TableExtendedMeta &meta) {
     write_str(b, meta.row_numbers);
     write_u32(b, static_cast<std::uint32_t>(meta.rebuild.size()));
     for (const auto &storage : meta.rebuild) write_str(b, storage);
+    for (std::size_t i = 0; named && i < meta.table_checks.size(); ++i) write_str(b, i < meta.check_names.size() ? meta.check_names[i] : std::string());
     return b;
 }
 
 inline Status decode_table_meta(const Bytes &b, TableExtendedMeta &meta) {
-    if (b.size() < 5U || b[0] != 'U' || b[1] != 'G' || b[2] != 'T' || b[3] != 'M' || b[4] < 1U || b[4] > 2U) {
+    if (b.size() < 5U || b[0] != 'U' || b[1] != 'G' || b[2] != 'T' || b[3] != 'M' || b[4] < 1U || b[4] > 3U) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid table extended metadata");
     }
     std::size_t pos = 5U;
@@ -311,13 +319,17 @@ inline Status decode_table_meta(const Bytes &b, TableExtendedMeta &meta) {
             return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM index storage");
         }
     }
-    if (b[4] == 2U) {
+    if (b[4] >= 2U) {
         if (!read_str(b, pos, meta.row_numbers) || !read_u32(b, pos, n) || n > b.size()) {
             return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM storages");
         }
         meta.rebuild.resize(n);
         for (auto &storage : meta.rebuild) {
             if (!read_str(b, pos, storage)) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM storages");
+        }
+        if (b[4] == 3U) meta.check_names.resize(meta.table_checks.size());
+        for (auto &name : meta.check_names) {
+            if (!read_str(b, pos, name)) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTM names");
         }
     }
     if (pos != b.size()) return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Trailing UGTM bytes");
@@ -589,6 +601,14 @@ inline Status normalize_logical_value(const sql::ColumnExtDef &ext, const sql::V
         const auto status = xml::check(*text, false);
         if (status.ok()) out = in;
         return status;
+    }
+    case sql::LogicalType::Json: {
+        const auto *text = std::get_if<std::string>(&in);
+        std::string document;
+        if (!text) json::add_value(document, in, false);
+        else if (const auto status = json::normalize(*text, document); !status.ok()) return status;
+        out = std::move(document);
+        return Status::Ok();
     }
     }
     out = in;

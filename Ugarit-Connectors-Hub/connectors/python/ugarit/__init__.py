@@ -177,7 +177,7 @@ def _bind(sql, parameters):
     return result
 
 
-_CONTROL = _re.compile(r"(?:\s|--[^\r\n]*|/\*.*?\*/)*(begin|start|commit|rollback)\b(?:\s+(to)\b)?", _re.DOTALL | _re.IGNORECASE)
+_CONTROL = _re.compile(r"(?:\s|--[^\r\n]*|/\*.*?\*/)*(begin|start|commit|rollback|prepare(?=\s+transaction\b))\b(?:\s+(to|prepared)\b)?", _re.DOTALL | _re.IGNORECASE)
 
 
 def _raise(status, message="", detail=0):
@@ -283,6 +283,8 @@ class Connection:
         word = control[1].lower()
         if word in ("begin", "start") and self._in_transaction and not self._autocommit:
             return None  # The driver has already opened it.
+        if word == "prepare":
+            self._in_transaction = False  # The server ends it even if this fails.
         result = self._run(sql)
         if control[2] is None:
             self._in_transaction = word in ("begin", "start")

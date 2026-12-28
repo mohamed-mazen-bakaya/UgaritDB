@@ -154,6 +154,126 @@ void rules(Fixture &) {
     CHECK(s.db->close().ok());
 }
 
+// tests/earth_cases.txt has distances, areas and other coordinates on the ellipsoid from PROJ 9.7.
+void same_as_proj(Fixture &) {
+    Server s;
+    std::ifstream file(UGARIT_TEST_SOURCE_DIR "/earth_cases.txt");
+    std::string line;
+    std::size_t count = 0, wrong = 0;
+    const auto earth = [](const std::string &shape) { return "'SRID=4326;" + shape + "'"; };
+    const auto check = [&](const Value &got, const std::string &wanted, double off) {
+        const auto *number = std::get_if<double>(&got);
+        if (number != nullptr && std::fabs(*number - std::stod(wanted)) <= off) return;
+        if (++wrong < 20U) std::cerr << line << "\n  " << show(got) << "\n";
+    };
+    for (; std::getline(file, line); ++count) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto one = split(line);
+        if (one[0] == "distance") {
+            check(s.ok("SELECT ST_DISTANCE(" + earth(one[1]) + ", " + earth(one[2]) + ")")[0][0], one[3], 1e-3 + 1e-9 * std::stod(one[3]));
+        } else if (one[0] == "area") {
+            const auto row = s.ok("SELECT ST_AREA(" + earth(one[1]) + "), ST_PERIMETER(" + earth(one[1]) + ")")[0];
+            check(row[0], one[2], 1e-2 + 1e-8 * std::stod(one[2]));
+            check(row[1], one[3], 1e-3 + 1e-9 * std::stod(one[3]));
+        } else {
+            const auto to = "ST_TRANSFORM(" + earth("POINT(" + one[2] + ")") + ", " + one[1] + ")";
+            const auto row = s.ok("SELECT ST_X(" + to + "), ST_Y(" + to + "), ST_SRID(" + to + "), ST_DISTANCE(ST_TRANSFORM(" + to + ", 4326), " + earth("POINT(" + one[2] + ")") + ")")[0];
+            const auto space = one[3].find(' ');
+            check(row[0], one[3].substr(0, space), 1e-3);
+            check(row[1], one[3].substr(space + 1U), 1e-3);
+            CHECK(row[2] == (Value{static_cast<std::int64_t>(std::stoll(one[1]))}));
+            check(row[3], "0", 1e-3);
+        }
+    }
+    CHECK(count == 775U && wrong == 0U);
+}
+
+void earth_rules(Fixture &) {
+    Server s;
+    const auto is = [&](const std::string &expression, const Value &value) {
+        const auto rows = s.ok("SELECT " + expression);
+        if (rows != Rows{{value}}) std::cerr << expression << " -> " << show(rows.at(0).at(0)) << "\n";
+        CHECK((rows == Rows{{value}}));
+    };
+    is("ST_SRID('POINT(1 2)')", std::int64_t{0});
+    is("ST_SRID('SRID=4326;POINT(1 2)')", std::int64_t{4326});
+    is("ST_ASTEXT('SRID=4326;POINT(1 2)')", std::string("POINT(1 2)"));
+    is("ST_ASEWKT(ST_POINT(1, 2, 4326))", std::string("SRID=4326;POINT(1 2)"));
+    is("ST_SRID(ST_SETSRID(ST_POINT(1, 2), 3857))", std::int64_t{3857});
+    is("ST_ASEWKT(ST_GEOMFROMTEXT('POINT(1 2)', 4326))", std::string("SRID=4326;POINT(1 2)"));
+    is("ST_ASEWKT(ST_MAKEENVELOPE(0, 0, 1, 1, 4326))", std::string("SRID=4326;POLYGON((0 0,0 1,1 1,1 0,0 0))"));
+    // Over the date line and at the poles
+    is("ST_INTERSECTS('SRID=4326;LINESTRING(179 0,-179 0)', 'SRID=4326;POINT(180 0)')", true);
+    is("ST_INTERSECTS('SRID=4326;LINESTRING(179 0,-179 0)', 'SRID=4326;POINT(0 0)')", false);
+    is("ST_INTERSECTS('SRID=4326;POLYGON((0 80,90 80,180 80,-90 80,0 80))', 'SRID=4326;POINT(45 90)')", true);
+    is("ST_CONTAINS('SRID=4326;POLYGON((179 -1,-179 -1,-179 1,179 1,179 -1))', 'SRID=4326;POINT(-179.5 0)')", true);
+    is("ST_CONTAINS('SRID=4326;POLYGON((179 -1,-179 -1,-179 1,179 1,179 -1))', 'SRID=4326;POINT(178 0)')", false);
+    is("ST_DISTANCE('SRID=4326;POINT(180 5)', 'SRID=4326;POINT(-180 5)') < 0.001", true);
+    is("ST_DWITHIN('SRID=4326;POINT(0 0)', 'SRID=4326;POINT(1 0)', 111320)", true);
+    is("ST_DWITHIN('SRID=4326;POINT(0 0)', 'SRID=4326;POINT(1 0)', 111319)", false);
+    is("ST_LENGTH('SRID=4326;LINESTRING(0 0,1 0)') BETWEEN 111319.4 AND 111319.6", true);
+    for (const std::string wrong : {"ST_DISTANCE('SRID=4326;POINT(1 2)', 'POINT(1 2)')", "ST_INTERSECTS('SRID=4326;POINT(1 2)', 'SRID=3857;POINT(1 2)')", "ST_ASTEXT('SRID=4326;POINT(1 91)')", "ST_TRANSFORM('POINT(1 2)', 4326)",
+                                    "ST_ASTEXT('SRID=x;POINT(1 2)')", "ST_TRANSFORM('SRID=4326;POINT(1 90)', 3857)"}) {
+        s.refused("SELECT " + wrong, UGARIT_ERR_INVALID_ARG);
+    }
+    s.refused("SELECT ST_TRANSFORM('SRID=4326;POINT(1 2)', 99)", UGARIT_ERR_NOT_FOUND);
+    s.ok("CREATE TABLE g (id BIGINT PRIMARY KEY, g GEOMETRY CHECK (ST_SRID(g) = 4326))");
+    s.ok("INSERT INTO g VALUES (1, 'SRID=4326;POINT(1 2)')");
+    s.refused("INSERT INTO g VALUES (2, 'POINT(1 2)')", UGARIT_ERR_INVALID_ARG);
+    CHECK(s.ok("SELECT name, unit FROM information_schema.spatial_ref_sys WHERE srid = 4326").size() == 1U);
+    CHECK(s.ok("SELECT * FROM information_schema.spatial_ref_sys").size() > 150U);
+}
+
+// The index finds the same rows as a table without one, everywhere on the earth.
+void earth_index(Fixture &) {
+    Server s;
+    std::mt19937_64 random(43);
+    const auto below = [&](std::uint64_t n) { return random() % n; };
+    s.ok("CREATE TABLE p (id BIGINT PRIMARY KEY, g GEOMETRY)");
+    s.ok("CREATE TABLE r (id BIGINT PRIMARY KEY, g GEOMETRY)");
+    s.ok("CREATE INDEX g ON p USING SPATIAL (g)");
+    struct Place {
+        double x, y;
+    };
+    const auto around = [&](const Place &place, double size) {
+        double x = place.x + (static_cast<double>(below(2001)) / 1000.0 - 1.0) * size;
+        const double y = std::clamp(place.y + (static_cast<double>(below(2001)) / 1000.0 - 1.0) * size, -90.0, 90.0);
+        if (x > 180.0) x -= 360.0;
+        if (x < -180.0) x += 360.0;
+        return std::to_string(x) + " " + std::to_string(y);
+    };
+    const std::vector<Place> places{{0, 0}, {180, 0}, {179.5, 60}, {0, 90}, {120, -89}, {-60, 85}, {36.3, 33.5}, {-179, -70}};
+    const auto shape = [&]() -> std::string {
+        const auto place = places[below(places.size())];
+        const double size = std::vector<double>{0.01, 1.0, 5.0, 20.0}[below(4)];
+        switch (below(5)) {
+        case 0: return "'SRID=4326;LINESTRING(" + around(place, size) + "," + around(place, size) + ")'";
+        case 1: {
+            const auto first = around(place, size);
+            return "'SRID=4326;POLYGON((" + first + "," + around(place, size) + "," + around(place, size) + "," + first + "))'";
+        }
+        default: return "'SRID=4326;POINT(" + around(place, size) + ")'";
+        }
+    };
+    std::string values;
+    for (int i = 0; i < 1500; ++i) values += (i == 0 ? "(" : ", (") + std::to_string(i) + ", " + shape() + ")";
+    s.ok("INSERT INTO p VALUES " + values);
+    s.ok("INSERT INTO r VALUES " + values);
+    s.ok("ANALYZE TABLE p");
+    std::size_t found = 0;
+    for (int i = 0; i < 100; ++i) {
+        const auto other = shape(), far = std::to_string(std::vector<int>{10, 5000, 200'000, 3'000'000}[below(4)]);
+        const std::vector<std::string> ways{"ST_INTERSECTS(g, " + other + ")", "ST_WITHIN(g, " + other + ")", "ST_CONTAINS(g, " + other + ")", "ST_DWITHIN(g, " + other + ", " + far + ")", "ST_DISTANCE(g, " + other + ") <= " + far};
+        const auto where = " WHERE " + ways[below(ways.size())];
+        if (i == 0) s.uses("SELECT id FROM p" + where, "SPATIAL_LOOKUP");
+        const auto p = s.sorted("SELECT id FROM p" + where), r = s.sorted("SELECT id FROM r" + where);
+        if (p != r) std::cerr << where << ": " << p.size() << " and " << r.size() << "\n";
+        CHECK(p == r);
+        found += p.size();
+    }
+    CHECK(found > 500U);
+}
+
 void same_as_plain(unsigned seed) {
     Server s;
     std::mt19937_64 random(seed);
@@ -229,7 +349,7 @@ void same_as_plain(unsigned seed) {
 } // namespace
 
 int main(int argc, char **argv) {
-    std::map<std::string, std::function<void(Fixture &)>> cases{{"same_as_geos", same_as_geos}, {"functions", functions}, {"rules", rules}};
+    std::map<std::string, std::function<void(Fixture &)>> cases{{"same_as_geos", same_as_geos}, {"functions", functions}, {"rules", rules}, {"same_as_proj", same_as_proj}, {"earth_rules", earth_rules}, {"earth_index", earth_index}};
     for (unsigned seed = 1; seed <= 2U; ++seed) cases["same_as_plain_" + std::to_string(seed)] = [seed](Fixture &) { same_as_plain(seed); };
     return run_case(argc, argv, cases);
 }

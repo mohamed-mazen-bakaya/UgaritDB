@@ -63,6 +63,13 @@ struct SqlAccess {
         return known == db.view_errors_.end() ? std::string{} : known->second;
     }
 
+    // Why a pipe does not go on, or why it left out a message, or empty
+    static std::string pipe_error(const Database &db, const std::string &name) {
+        const std::lock_guard lock(db.pipe_errors_mu_);
+        const auto known = db.pipe_errors_.find(name);
+        return known == db.pipe_errors_.end() ? std::string{} : known->second;
+    }
+
     static sql::QueryResult health(const Database &db) { return db.health_locked(); }
     static std::vector<ClusterServer> cluster_servers(const Database &db);
     // Null without other servers

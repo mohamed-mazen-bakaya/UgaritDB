@@ -50,6 +50,8 @@ std::vector<Value> read_row(Reader &in) {
 
 namespace {
 
+constexpr char part_mark = 'P', whole_mark = 'W';
+
 // Each struct lists its members once, for both ways.
 struct Out {
     Writer w;
@@ -85,6 +87,9 @@ template <typename A> void fields(A &a, sql::SelectItem &v);
 template <typename A> void fields(A &a, sql::JoinClause &v);
 template <typename A> void fields(A &a, sql::Select &v);
 template <typename A> void fields(A &a, Fragment &v);
+template <typename A> void fields(A &a, Whole &v);
+template <typename A> void fields(A &a, framework::ColumnDef &v);
+template <typename A> void fields(A &a, sql::ColumnKind &v);
 
 template <typename A, typename T>
 void one(A &a, T &v) {
@@ -149,23 +154,76 @@ template <typename A> void fields(A &a, sql::JoinClause &v) {
 }
 template <typename A> void fields(A &a, sql::Select &v) {
     all(a, v.table, v.all_columns, v.columns, v.where, v.limit, v.offset, v.table_alias, v.items, v.join, v.group_by, v.has_from, v.distinct, v.joins,
-        v.where_expr, v.group_by_exprs, v.having_expr, v.order_by);
+        v.where_expr, v.group_by_exprs, v.group_sets, v.having_expr, v.order_by);
 }
+template <typename A> void fields(A &a, Whole &v) { all(a, v.snapshot, v.user, v.admin, v.time_ms, v.result_budget, v.text); }
+template <typename A> void fields(A &a, framework::ColumnDef &v) { all(a, v.name, v.type, v.nullable, v.primary_key); }
+template <typename A> void fields(A &a, sql::ColumnKind &v) { all(a, v.type, v.scale); }
 template <typename A> void fields(A &a, Fragment &v) { all(a, v.snapshot, v.user, v.admin, v.time_ms, v.source, v.partitions, v.select); }
 
 } // namespace
 
 std::string encode(const Fragment &fragment) {
     Out out;
+    out.w.out.push_back(part_mark);
     auto copy = fragment; // The members are only read, but by the same code.
     fields(out, copy);
     return std::move(out.w.out);
 }
 
 bool decode(std::string_view bytes, Fragment &out) {
-    In in{{bytes}};
+    if (bytes.empty() || bytes[0] != part_mark) return false;
+    In in{{bytes.substr(1U)}};
     fields(in, out);
     return in.r.ended();
+}
+
+std::string encode(const Whole &whole) {
+    Out out;
+    out.w.out.push_back(whole_mark);
+    auto copy = whole;
+    fields(out, copy);
+    return std::move(out.w.out);
+}
+
+bool is_whole(std::string_view bytes) { return !bytes.empty() && bytes[0] == whole_mark; }
+
+bool decode(std::string_view bytes, Whole &out) {
+    if (!is_whole(bytes)) return false;
+    In in{{bytes.substr(1U)}};
+    fields(in, out);
+    return in.r.ended();
+}
+
+std::string write_columns(const sql::QueryResult &result) {
+    Out out;
+    auto columns = result.columns;
+    auto kinds = result.kinds;
+    std::uint64_t affected = result.affected_rows;
+    all(out, columns, kinds, affected);
+    return std::move(out.w.out);
+}
+
+bool read_columns(std::string_view part, sql::QueryResult &out) {
+    In in{{part}};
+    all(in, out.columns, out.kinds, out.affected_rows);
+    return in.r.ended();
+}
+
+std::string write_rows(const sql::QueryResult &result, std::size_t from, std::size_t to) {
+    Writer out;
+    out.number(to - from);
+    for (; from < to; ++from) write(out, result.rows[from]);
+    return std::move(out.out);
+}
+
+bool read_rows(std::string_view part, sql::QueryResult &out) {
+    Reader in{part};
+    for (auto count = in.number(); count > 0U && in.good; --count) {
+        out.rows.push_back(read_row(in));
+        if (out.rows.back().size() != out.columns.size()) return false;
+    }
+    return in.ended();
 }
 
 } // namespace ugarit::dbms::sql_codec

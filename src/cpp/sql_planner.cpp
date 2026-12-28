@@ -1,5 +1,6 @@
 #include "sql_planner.hpp"
 
+#include "aggregates.hpp"
 #include "sql_indexes.hpp"
 #include "sql_partitions.hpp"
 #include "sql_statistics.hpp"
@@ -67,7 +68,7 @@ void children(const Expr &expr, Visit visit) {
 }
 
 bool is_aggregate_name(const std::string &name) {
-    return name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" || name == "xmlagg";
+    return aggregates::find(name) != sql::AggregateFunc::None;
 }
 
 bool has(const Expr *expr, bool windows) {
@@ -141,7 +142,7 @@ struct SpatialCall {
     geometry::Box box;
 };
 
-std::optional<SpatialCall> as_spatial(const Expr &expr) {
+std::optional<SpatialCall> as_spatial(const Expr &expr, double near = 0.0) {
     if (expr.kind != Expr::Kind::FuncCall) return std::nullopt;
     const auto &fn = expr.func_name;
     const bool within = fn == "st_dwithin";
@@ -153,10 +154,10 @@ std::optional<SpatialCall> as_spatial(const Expr &expr) {
     const auto *text = value ? std::get_if<std::string>(&*value) : nullptr;
     geometry::Geometry shape;
     if (!text || !geometry::parse(*text, shape).ok()) return std::nullopt;
-    const auto box = geometry::box_of(shape);
-    const auto far = within ? number_in(*expr.args[2]) : std::optional{0.0};
-    if (!box || !far) return std::nullopt;
-    return SpatialCall{expr.args[side].get(), within ? geometry::around(*box, *far) : *box};
+    const auto far = within ? number_in(*expr.args[2]) : std::optional{near};
+    const auto box = far ? geometry::search_box(shape, *far) : std::nullopt;
+    if (!box) return std::nullopt;
+    return SpatialCall{expr.args[side].get(), *box};
 }
 
 // Also ST_DISTANCE(column, geometry) < number
@@ -167,11 +168,8 @@ std::optional<SpatialCall> spatial_search(const Expr &expr) {
     if (!less && expr.binary_op != BinaryOp::Gt && expr.binary_op != BinaryOp::Ge) return std::nullopt;
     const auto &call = less ? *expr.lhs : *expr.rhs;
     if (call.kind != Expr::Kind::FuncCall || call.func_name != "st_distance") return std::nullopt;
-    auto out = as_spatial(call);
     const auto far = number_in(less ? *expr.rhs : *expr.lhs);
-    if (!out || !far) return std::nullopt;
-    out->box = geometry::around(out->box, *far);
-    return out;
+    return far ? as_spatial(call, *far) : std::nullopt;
 }
 
 // Cannot fail on a row that another condition would have removed.
@@ -1094,8 +1092,12 @@ private:
             if (logical_.groups.size() > 1U) groups *= 1.0 - std::exp(-input / groups);
             groups = std::max(input > 0.0 ? 1.0 : 0.0, groups);
             groups = std::min(groups, std::max(1.0, input));
+            if (!select.group_sets.empty()) { // Those with fewer keys have fewer groups.
+                const auto sets = static_cast<double>(select.group_sets.size());
+                groups = std::max(1.0, std::min(input * sets, groups * std::sqrt(sets)));
+            }
             const auto col = logical_.groups.size() == 1U ? column(*logical_.groups.front(), cols_.size()) : std::nullopt;
-            const bool sorted = col && sorted_ == col && cols_[*col].ext_def.logical_type != LogicalType::Decimal;
+            const bool sorted = col && select.group_sets.empty() && sorted_ == col && cols_[*col].ext_def.logical_type != LogicalType::Decimal;
             plan_.group = sorted ? GroupMethod::Sorted : GroupMethod::Hash;
             plan_.cost += input * (sorted ? compare_cost : hash_probe_cost) + groups * output_cost;
             plan_.groups = groups;
@@ -1203,7 +1205,7 @@ LogicalPlan build_logical_plan(const sql::Select &select) {
         out.filters.push_back(std::move(test));
     }
     out.groups = select.group_by_exprs;
-    out.grouped = !select.group_by_exprs.empty() || !select.group_by.empty() || select.having_expr;
+    out.grouped = !select.group_by_exprs.empty() || !select.group_sets.empty() || !select.group_by.empty() || select.having_expr;
     for (const auto &item : select.items) {
         out.grouped = out.grouped || has(item.expr.get(), false);
         out.windows = out.windows || has(item.expr.get(), true);

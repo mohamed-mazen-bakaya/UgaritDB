@@ -111,6 +111,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_reindex.cpp
     src/cpp/scheduler.cpp
     src/cpp/text_search.cpp
+    src/cpp/earth.cpp
     src/cpp/geometry.cpp
     src/cpp/time_series.cpp
     src/cpp/xml.cpp
@@ -126,8 +127,13 @@ add_library(ugarit_dbms STATIC
     src/cpp/change_streams.cpp
     src/cpp/models.cpp
     src/cpp/onnx.cpp
+    src/cpp/training.cpp
     src/cpp/foreign.cpp
     src/cpp/foreign_postgres.cpp
+    src/cpp/kafka.cpp
+    src/cpp/pipes.cpp
+    src/cpp/prepared.cpp
+    src/cpp/cluster_share.cpp
     src/cpp/foreign_odbc.cpp
     src/cpp/sql_executor.cpp
     src/cpp/sql_monitor.cpp
@@ -523,17 +529,22 @@ if(UGARIT_BUILD_TESTS)
     set(audit_indexes_cases dbtest transactions reindex reindex_stopped damaged definitions same_as_plain_1 same_as_plain_2 same_as_plain_3 same_as_plain_4)
     set(audit_parallel_cases rows columns partitions little_memory stops settings scheduler many_sessions)
     set(audit_alerts_cases full_disk full_log failed_backup restart rules channels)
-    set(audit_geometry_cases same_as_geos functions rules same_as_plain_1 same_as_plain_2)
+    set(audit_geometry_cases same_as_geos functions rules same_as_proj earth_rules earth_index same_as_plain_1 same_as_plain_2)
     set(audit_series_cases functions series by_hour rules retention windows_1 windows_2)
+    set(audit_aggregates_cases statistics sets lists windows same_rows same_columns divided dbtest)
+    set(audit_alter_cases rename_table rename_column types rules dbtest)
+    set(audit_json_cases type build change table dbtest)
     set(audit_xml_cases same_as_libxml functions table_function attacks)
     set(audit_graphs_cases dbtest random_graphs rules large)
     set(audit_foreign_cases dbtest parquet damaged rules)
+    set(audit_pipes_cases rules once dbtest)
     set(audit_streams_cases reconnect_rows reconnect_columns others rules keep dbtest)
     set(audit_continuous_cases same_rows same_columns worker numbers rules dbtest)
-    set(audit_models_cases same_as_onnxruntime dbtest rules limits)
-    set(audit_cluster_cases join rules lost_main promote majority check dbtest away away_copy stress_1 stress_2)
-    set(audit_divided_cases dbtest new_server joins queries stopped rules space backup stress_1 stress_2)
-    set(UGARIT_AUDIT_TESTS cluster divided models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_models_cases same_as_onnxruntime networks training dbtest rules limits)
+    set(audit_cluster_cases join rules lost_main promote majority check share new_vote dbtest away away_copy stress_1 stress_2)
+    set(audit_divided_cases dbtest new_server joins queries stopped rules meanwhile space backup stress_1 stress_2)
+    set(audit_prepared_cases rules after_crash locks streams cluster stress)
+    set(UGARIT_AUDIT_TESTS prepared pipes alter aggregates json cluster divided models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

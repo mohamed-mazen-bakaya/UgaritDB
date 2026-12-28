@@ -32,7 +32,7 @@ struct Literal {
     bool rounded = false; // A number with more digits than a DOUBLE keeps
 };
 
-enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3, Geometry = 4, Xml = 5 };
+enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3, Geometry = 4, Xml = 5, Json = 6 };
 
 // What the text of a result column is
 struct ColumnKind {
@@ -99,6 +99,7 @@ struct CreateTable {
     std::vector<std::string> composite_pk{};
     std::vector<ForeignKeyDef> foreign_keys{};
     std::vector<std::string> table_checks{};
+    std::vector<std::string> check_names{}; // Of the same checks. Empty: it has none.
     std::optional<PartitionSpec> partition_by = std::nullopt;
 };
 
@@ -167,12 +168,39 @@ struct DropStream {
     Name name;
 };
 
-// A trained model in the ONNX format, from a file of the server or from a query with one value
+struct CreatePipe {
+    Name name;
+    Name server;
+    std::string topic;
+    std::string statement{}; // INSERT ... SELECT, which reads the table messages
+    bool from_last = false;  // Only messages from now on
+    bool skips_errors = false;
+};
+
+struct AlterPipe {
+    enum class Action { Pause, Resume, StartFirst, StartLast };
+    Name name;
+    Action action;
+};
+
+struct DropPipe {
+    Name name;
+};
+
+struct ModelTraining {
+    std::string kind; // Such as boosted_trees
+    std::vector<std::pair<std::string, double>> options{};
+    std::string target{}; // The column with what the model learns to say
+};
+
+// A trained model in the ONNX format, from a file of the server or from a query with one value. Or
+// one that is trained now, with all rows of the query.
 struct CreateModel {
     Name name;
     std::string file{};
     std::shared_ptr<Select> query{};
     bool replace = false;
+    std::optional<ModelTraining> training{};
 };
 
 struct DropModel {
@@ -194,6 +222,25 @@ struct AlterTableAddColumn {
 struct AlterTableDropColumn {
     Name table;
     Name column;
+};
+
+// The other changes of a table: names, the type and the rules of a column, and constraints
+struct AlterTableChange {
+    enum class Kind : std::uint8_t {
+        RenameTable, RenameColumn, RenameConstraint, SetType, SetDefault, DropDefault, SetNotNull, DropNotNull,
+        AddCheck, AddForeignKey, AddUnique, AddPrimaryKey, DropConstraint
+    };
+    Name table;
+    Kind kind = Kind::RenameTable;
+    Name name{};     // The column or the constraint
+    Name new_name{};
+    framework::ColumnDef type{};
+    ColumnExtDef type_ext{}; // Also the new DEFAULT
+    std::string using_sql{}; // What gives the values of the new type
+    ForeignKeyDef key{};
+    std::string check{};
+    std::vector<std::string> columns{};
+    bool if_exists = false;
 };
 
 enum class IndexKind : std::uint8_t { BTree, Hash, Bitmap, FullText, Spatial };
@@ -352,11 +399,11 @@ struct ChangeTablePrivileges {
     std::vector<Name> columns{};
 };
 
-enum class TxControlKind : std::uint8_t { Begin, Commit, Rollback, Savepoint, RollbackTo, Release };
+enum class TxControlKind : std::uint8_t { Begin, Commit, Rollback, Savepoint, RollbackTo, Release, Prepare, CommitPrepared, RollbackPrepared };
 
 struct TxControl {
     TxControlKind kind = TxControlKind::Begin;
-    std::string savepoint_name;
+    std::string savepoint_name; // Or that of a prepared transaction
 };
 
 struct CreatePolicy {
@@ -404,7 +451,11 @@ struct DropAuditPolicy {
 };
 
 enum class JoinKind { Inner, Left, Right, Full, Cross };
-enum class AggregateFunc { None, CountStar, Count, Sum, Min, Max, Avg, XmlAgg };
+enum class AggregateFunc {
+    None, CountStar, Count, Sum, Min, Max, Avg, XmlAgg,
+    StddevSamp, StddevPop, VarSamp, VarPop, CovarSamp, CovarPop, Corr, RegrSlope, RegrIntercept, RegrR2,
+    PercentileCont, PercentileDisc, StringAgg, JsonArrayAgg, JsonObjectAgg // These need all values at the end.
+};
 
 struct Expr;
 
@@ -476,7 +527,7 @@ struct Expr {
     std::shared_ptr<Select> subquery;
     std::vector<CaseWhen> when_clauses;
     framework::ColumnType cast_type = framework::ColumnType::INT64;
-    std::optional<WindowSpec> window; // Of XMLAGG: only its ORDER BY
+    std::optional<WindowSpec> window; // Of an aggregate function: only its ORDER BY
     bool ignore_nulls = false; // FIRST_VALUE and LAST_VALUE
     std::uint32_t height = 1; // Levels in this tree, including subqueries
 };
@@ -568,7 +619,7 @@ struct PathEdges {
 };
 
 struct TableFunction {
-    enum class Kind { Series, XmlTable, Paths, Changes };
+    enum class Kind { Series, XmlTable, Paths, Changes, JsonTable };
     struct PathValue {
         enum class Kind { Count, Sum, Avg, Min, Max, List };
         Kind kind = Kind::Count;
@@ -578,6 +629,7 @@ struct TableFunction {
         std::string path;
         bool number = false;          // FOR ORDINALITY
         bool required = false;        // NOT NULL
+        bool exists = false;          // JSON_TABLE: whether the path finds something
         std::size_t default_item = 0; // Or 0
     };
     Kind kind = Kind::Series;
@@ -618,6 +670,8 @@ struct Select {
     std::vector<JoinClause> joins{};
     std::shared_ptr<Expr> where_expr;
     std::vector<std::shared_ptr<Expr>> group_by_exprs{};
+    // Of ROLLUP, CUBE and GROUPING SETS: the keys of each set, as places in group_by_exprs. Empty: one set with all
+    std::vector<std::vector<std::uint32_t>> group_sets{};
     std::shared_ptr<Expr> having_expr;
     std::vector<OrderByItem> order_by{};
     std::vector<SetOp> unions{};
@@ -805,7 +859,7 @@ struct ChangeServerPrivilege {
 using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select, Insert, RoutineSignature, DropRoutine,
                                CallRoutine, ChangeRoutinePrivilege, Update, Delete, CreateIndex, DropIndex, CreateUser,
                                CreateRole, ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole,
-                               Explain, AlterTableAddColumn, AlterTableDropColumn, CreateView, DropView,
+                               Explain, AlterTableAddColumn, AlterTableDropColumn, AlterTableChange, CreateView, DropView,
                                CreateTrigger, DropTrigger, CopyTable, ShowTables,
                                TxControl, CreatePolicy, DropPolicy, CreateMaskingPolicy, DropMaskingPolicy,
                                LabelColumn, CreateAuditPolicy, DropAuditPolicy, CreatePartition, AlterPartition, AlterRetention, AlterCopies,
@@ -815,7 +869,7 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase, ChangeKey,
                                SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, ShowServerRole, LockTable, Reindex,
                                CreateGraph, DropGraph, CreateServer, DropServer, CreateForeignTable, ChangeServerPrivilege,
-                               CreateStream, DropStream, ChangeStreamPrivilege, CreateModel, DropModel, ChangeModelPrivilege>;
+                               CreateStream, DropStream, CreatePipe, AlterPipe, DropPipe, ChangeStreamPrivilege, CreateModel, DropModel, ChangeModelPrivilege>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {
@@ -827,6 +881,11 @@ struct BareTableName {
 // receives the table names without a schema by their offset.
 [[nodiscard]] framework::Status parse(std::string_view input, Statement &out,
                                       std::map<std::size_t, BareTableName> *bare_names = nullptr);
+
+// In the text of an expression about the rows of one table, such as a CHECK
+[[nodiscard]] bool mentions(std::string_view text, std::string_view name);
+[[nodiscard]] std::string rename_column(std::string_view text, std::string_view column, std::string_view new_name);
+[[nodiscard]] std::string quoted_name(std::string_view name);
 
 struct BoundPredicate {
     std::size_t column_index;

@@ -227,8 +227,11 @@ void away(bool copy) {
         s.stop(2);
     }
     load.more(copy ? 3000 : 500);
-    if (copy) CHECK(s.nodes[0]->db->checkpoint().ok() && s.nodes[0]->db->checkpoint().ok());
-    s.ok(0, "CREATE TABLE later (id BIGINT)");
+    if (copy) {
+        auto &db = *s.nodes[s.main()]->db;
+        CHECK(db.checkpoint().ok() && db.checkpoint().ok());
+    }
+    s.ok(s.main(), "CREATE TABLE later (id BIGINT)");
     {
         const std::unique_lock lock(load.mu);
         s.start(2);
@@ -237,6 +240,35 @@ void away(bool copy) {
     s.all_ready();
     load.check();
     CHECK(s.ok(2, "SELECT * FROM later").empty());
+}
+
+// The main server gives another one a vote and is cut off from it before that one hears of it. They
+// need each other to elect a main server again.
+void new_vote(Fixture &) {
+    std::atomic<bool> cuts{false}, hears_nothing{false};
+    Servers *all = nullptr;
+    Servers s(2, [&](DatabaseConfig &cfg) {
+        if (cfg.cluster->name != "b") return;
+        cfg.cluster->reaches = [&](const std::string &) {
+            if (cuts && !hears_nothing) {
+                for (const auto &server : all->nodes[0]->db->cluster_servers()) hears_nothing = hears_nothing || (server.name == "b" && server.votes);
+            }
+            return !hears_nothing;
+        };
+    }, true);
+    all = &s;
+    s.start(1);
+    cuts = true;
+    s.add(1);
+    s.until("a has given b a vote", [&] { return hears_nothing.load(); });
+    s.until("a gives up", [&] { return !s.nodes[0]->db->takes_changes(); });
+    const auto list = s.nodes[1]->db->cluster_servers();
+    const bool knows = std::any_of(list.begin(), list.end(), [](const auto &server) { return server.name == "b" && server.votes; });
+    std::cout << (knows ? "b knows of its vote\n" : "b does not know of its vote\n");
+    cuts = false;
+    hears_nothing = false;
+    s.all_ready();
+    s.ok(s.main(), "CREATE TABLE t (id BIGINT)");
 }
 
 void promote(Fixture &) {
@@ -372,7 +404,10 @@ void dbtest(Fixture &) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ';')) line.pop_back();
         if (line.empty() || line.starts_with("--")) continue;
         s.ok(0, line);
-        if (++statements == 40U) s.command({"promote", "b"}), s.command({"promote", "a"});
+        if (++statements != 40U) continue;
+        s.command({"promote", "b"});
+        s.command({"promote", "a"});
+        s.until("a is the main server", [&] { return s.main() == 0U; });
     }
     s.all_same();
     const auto text = [](const std::vector<std::vector<sql::Value>> &rows) {
@@ -462,6 +497,103 @@ void stress(std::uint32_t seed) {
     std::cout << load.count() << " rows confirmed, " << load.failed << " failed\n";
 }
 
+std::int64_t shared(Servers &s, std::size_t i) { return static_cast<std::int64_t>(s.nodes[i]->db->monitor().snapshot().shared_queries); }
+
+// Whole queries run on other servers too, and nobody can see a difference.
+void share(Fixture &) {
+    Servers s(3, [](DatabaseConfig &cfg) { cfg.cluster->share_from = 1U; });
+    s.ok(0, "CREATE SCHEMA sales");
+    s.ok(0, "CREATE TABLE sales.t (id BIGINT PRIMARY KEY, name TEXT, price DECIMAL(10,2), day DATE, data BLOB)");
+    s.ok(0, "INSERT INTO sales.t WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) SELECT i, concat('name ', i), concat(mod(i, 90), '.50'), '2026-01-02', X'00FF' FROM n");
+    s.ok(0, "CREATE VIEW sales.v AS SELECT mod(id, 7) AS k, COUNT(*) AS n FROM sales.t GROUP BY mod(id, 7)");
+    s.ok(0, "CREATE SEQUENCE numbers");
+    s.ok(0, "CREATE TABLE marks (id BIGINT)");
+    s.ok(0, "CREATE FUNCTION mark (IN x BIGINT) RETURNS BIGINT LANGUAGE UGARITSCRIPT AS BEGIN INSERT INTO marks VALUES (:x); RETURN x; END");
+    s.all_there();
+
+    // The types come back as they were, also in a schema of the session.
+    s.ok(0, "SET search_path TO sales");
+    sql::QueryResult first, next;
+    const std::string all = "SELECT * FROM t ORDER BY id";
+    const auto before = shared(s, 0);
+    Servers::good(s.run(0, all, first));
+    for (int i = 0; i < 11; ++i) {
+        Servers::good(s.run(0, all, next));
+        CHECK(next.rows == first.rows && next.kinds.size() == first.kinds.size());
+        for (std::size_t c = 0; c < first.columns.size(); ++c) CHECK(next.columns[c].name == first.columns[c].name && next.columns[c].type == first.columns[c].type);
+        for (std::size_t c = 0; c < first.kinds.size(); ++c) CHECK(next.kinds[c].type == first.kinds[c].type && next.kinds[c].scale == first.kinds[c].scale);
+    }
+    CHECK(shared(s, 0) - before >= 6);
+    s.ok(0, "SET search_path TO public");
+
+    // Each query sees what was committed before it, wherever it runs.
+    for (int i = 0; i < 60; ++i) {
+        s.ok(0, "UPDATE sales.t SET name = 'round " + std::to_string(i) + "' WHERE id = 7");
+        CHECK(std::get<std::string>(s.ok(0, "SELECT name FROM sales.t WHERE id = 7")[0][0]) == "round " + std::to_string(i));
+        CHECK(std::get<std::int64_t>(s.ok(0, "SELECT SUM(n) FROM sales.v")[0][0]) == 5000);
+    }
+    // These stay: they change something, or are about this server or this transaction.
+    const auto stays = [&](const std::string &query) {
+        const auto count = shared(s, 0);
+        for (int i = 0; i < 4; ++i) s.ok(0, query);
+        CHECK(shared(s, 0) == count);
+    };
+    stays("SELECT NEXTVAL('numbers') FROM sales.t WHERE id = 1");
+    stays("SELECT mark(id) FROM sales.t WHERE id = 1");
+    CHECK(std::get<std::int64_t>(s.ok(0, "SELECT NEXTVAL('numbers')")[0][0]) == 5);
+    stays("SELECT * FROM information_schema.cluster_servers");
+    s.ok(0, "BEGIN");
+    s.ok(0, "INSERT INTO marks VALUES (100)");
+    stays("SELECT * FROM marks WHERE id = 100");
+    s.ok(0, "COMMIT");
+    CHECK(std::get<std::int64_t>(s.ok(0, "SELECT COUNT(*) FROM marks")[0][0]) == 5);
+
+    // Rights and row policies of the user
+    s.ok(0, "CREATE ROLE readers");
+    sql::QueryResult ignored;
+    Servers::good(s.nodes[0]->db->execute_sql(s.nodes[0]->admin, "CREATE USER ann", ignored, "ReaderPass-2026!"));
+    s.ok(0, "GRANT readers TO ann");
+    s.ok(0, "GRANT SELECT ON sales.t TO readers");
+    s.ok(0, "CREATE POLICY few ON sales.t TO readers USING (id <= 10)");
+    SqlSession ann;
+    Servers::good(s.nodes[0]->db->authenticate("ann", "ReaderPass-2026!", ann));
+    const auto count = shared(s, 0);
+    for (int i = 0; i < 12; ++i) {
+        Servers::good(s.nodes[0]->db->execute_sql(ann, "SELECT COUNT(*) FROM sales.t", ignored));
+        CHECK(std::get<std::int64_t>(ignored.rows[0][0]) == 10);
+        CHECK(s.nodes[0]->db->execute_sql(ann, "SELECT COUNT(*) FROM marks", ignored).code == UGARIT_ERR_PERMISSION_DENIED);
+    }
+    CHECK(shared(s, 0) > count);
+
+    // A mistake is reported as always, and a standby shares too.
+    for (int i = 0; i < 6; ++i) s.refused(0, "SELECT 1 / (id - 7) FROM sales.t", UGARIT_ERR_INVALID_ARG);
+    s.all_there();
+    for (int i = 0; i < 12; ++i) CHECK(std::get<std::int64_t>(s.ok(1, "SELECT COUNT(*) FROM sales.t")[0][0]) == 5000);
+    CHECK(shared(s, 1) > 0);
+
+    // Servers come and go while many ask.
+    std::atomic<bool> stop{false};
+    std::vector<std::jthread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            SqlSession session;
+            Servers::good(s.nodes[0]->db->authenticate("operator", kPassword, session));
+            while (!stop) {
+                sql::QueryResult result;
+                Servers::good(s.nodes[0]->db->execute_sql(session, "SELECT COUNT(*), SUM(id) FROM sales.t", result));
+                CHECK(std::get<std::int64_t>(result.rows[0][0]) == 5000);
+            }
+        });
+    }
+    for (int round = 0; round < 3; ++round) {
+        std::this_thread::sleep_for(300ms);
+        s.kill(2);
+        std::this_thread::sleep_for(300ms);
+        s.start(2);
+    }
+    stop = true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -470,6 +602,6 @@ int main(int argc, char **argv) {
         return 0;
     }
     return run_case(argc, argv, {{"join", join}, {"rules", rules}, {"lost_main", lost_main}, {"promote", promote}, {"majority", majority}, {"check", check}, {"dbtest", dbtest},
-                                 {"away", [](Fixture &) { away(false); }}, {"away_copy", [](Fixture &) { away(true); }},
+                                 {"share", share}, {"new_vote", new_vote}, {"away", [](Fixture &) { away(false); }}, {"away_copy", [](Fixture &) { away(true); }},
                                  {"stress_1", [](Fixture &) { stress(1); }}, {"stress_2", [](Fixture &) { stress(2); }}});
 }

@@ -67,7 +67,7 @@ def lists(c):
     described = {r[0]: r[1:] for r in c.q("DESCRIBE sales.products")}
     assert described["id"][:3] == ("bigint", "NO", "PRI") and described["price"][0] == "decimal(10,2)", described
     assert "REFERENCES `hr`.`employees` (`id`)" in c.q("SHOW CREATE TABLE sales.orders")[0][1]
-    assert c.q("SELECT TABLE_NAME FROM information_schema.TABLES WHERE table_schema = 'SALES' AND table_type = 'VIEW'") == [("order_totals",)]
+    assert sorted(c.q("SELECT TABLE_NAME FROM information_schema.TABLES WHERE table_schema = 'SALES' AND table_type = 'VIEW'")) == [("order_totals",), ("revenue",)]
     assert c.q("SHOW VARIABLES LIKE 'lower\\_case\\_table%'") == [("lower_case_table_names", "2")]
     # What MySQL Workbench 26 asks at its start and for its lists
     c.q("SET SESSION explain_json_format_version=2")
@@ -120,6 +120,11 @@ def tables(c, other):
     assert c.q("SELECT COUNT(*) FROM items") == [("1",)] and other.q("SELECT COUNT(*) FROM items") == [("2",)]
     c.q("ROLLBACK")
     assert not c.status & 1 and c.q("SELECT COUNT(*) FROM items") == [("2",)]
+    c.q("START TRANSACTION")
+    c.q("DELETE FROM items")
+    c.q("PREPARE TRANSACTION 'my one'")
+    assert not c.status & 1
+    other.q("ROLLBACK PREPARED 'my one'")
     c.q("SET autocommit = 0")
     c.q("DELETE FROM items")
     c.q("ROLLBACK")

@@ -1,6 +1,7 @@
 // What a database does when it is one of several servers with the same data
 
 #include "cluster.hpp"
+#include "scheduler.hpp"
 #include "sql_access.hpp"
 #include "sql_codec.hpp"
 #include "sql_partitions.hpp"
@@ -39,7 +40,7 @@ bool changes_schema(const framework::LogEntry &entry) {
     auto it = std::lower_bound(entry.writes.begin(), entry.writes.end(), root, [](const auto &w, std::string_view k) { return w.key < k; });
     for (; it != entry.writes.end() && it->key.starts_with(root); ++it) {
         const auto rest = std::string_view(it->key).substr(root.size());
-        if (!rest.starts_with("gov/audit_log/") && !rest.starts_with("sequences/") && !rest.starts_with("cluster/") && !rest.starts_with("continuous/")) return true;
+        if (!rest.starts_with("gov/audit_log/") && !rest.starts_with("sequences/") && !rest.starts_with("cluster/") && !rest.starts_with("continuous/") && !rest.starts_with("prepared/") && !rest.starts_with("pipe_places/")) return true;
     }
     return false;
 }
@@ -99,7 +100,7 @@ Status Database::create_cluster(const DatabaseConfig &cfg) {
 
     auto alone = cfg;
     alone.cluster.reset();
-    alone.automatic_reclamation = alone.automatic_checkpoints = alone.automatic_vacuum = alone.automatic_retention = alone.automatic_views = false;
+    alone.automatic_reclamation = alone.automatic_checkpoints = alone.automatic_vacuum = alone.automatic_retention = alone.automatic_views = alone.automatic_pipes = false;
     Database db;
     status = db.open(alone); // Refuses the server of another cluster.
     if (!status.ok()) return status;
@@ -173,6 +174,9 @@ Status Database::join_cluster_locked(const DatabaseConfig &cfg, bool has_data, b
     host.places = places_.get();
     host.divided_tables = [this](const MvccTransaction &tx, std::vector<cluster::DividedTable> &out) { return divided_tables(tx, out); };
     host.run_fragment = [this](std::string_view body, const std::function<Status(std::string &&)> &send, const std::function<bool()> &stopped) { return run_fragment(body, send, stopped); };
+    host.running = [this] { return running_.load(); };
+    shares_queries_ = cfg.cluster->share_queries;
+    share_from_ = cfg.cluster->share_from;
     host.write_checkpoint = [this] {
         const std::unique_lock backup(backup_mu_, std::try_to_lock); // Close holds it, and waits for this thread.
         if (backup.owns_lock()) (void)checkpoint_pages(nullptr, 0U, true);
@@ -250,7 +254,7 @@ Status Database::back_up_divided(const std::string &backup_dir, framework::KeyPr
         const auto status = store_->begin(&tx);
         if (!status.ok()) return status;
     }
-    cfg.automatic_reclamation = cfg.automatic_checkpoints = cfg.automatic_vacuum = cfg.automatic_retention = cfg.automatic_views = false;
+    cfg.automatic_reclamation = cfg.automatic_checkpoints = cfg.automatic_vacuum = cfg.automatic_retention = cfg.automatic_views = cfg.automatic_pipes = false;
     const auto clear = [&] {
         std::vector<std::string> names;
         (void)fs_->list_dir(cfg.data_dir, &names);
@@ -308,7 +312,9 @@ Status Database::back_up_divided(const std::string &backup_dir, framework::KeyPr
 Status Database::run_fragment(std::string_view body, const std::function<Status(std::string &&)> &send, const std::function<bool()> &stopped) {
     using namespace std::chrono_literals;
     sql_codec::Fragment fragment;
-    if (!sql_codec::decode(body, fragment)) return error(UGARIT_ERR_IO, "A part of a query from another server cannot be read");
+    sql_codec::Whole whole;
+    const bool is_whole = sql_codec::is_whole(body);
+    if (!(is_whole ? sql_codec::decode(body, whole) : sql_codec::decode(body, fragment))) return error(UGARIT_ERR_IO, "A part of a query from another server cannot be read");
     struct Stopped final : CancelRequest {
         explicit Stopped(const std::function<bool()> &ask) : asks(ask) {}
         [[nodiscard]] bool cancelled() override { return asks(); }
@@ -322,7 +328,9 @@ Status Database::run_fragment(std::string_view body, const std::function<Status(
     limits.spill = spill_.get();
     limits.scheduler = scheduler_.get();
     limits.parallel_rows = parallel_min_rows_;
-    if (fragment.time_ms != 0U) limits.deadline = begin + std::chrono::milliseconds(fragment.time_ms);
+    const auto snapshot = is_whole ? whole.snapshot : fragment.snapshot;
+    if (const auto time_ms = is_whole ? whole.time_ms : fragment.time_ms; time_ms != 0U) limits.deadline = begin + std::chrono::milliseconds(time_ms);
+    if (is_whole) limits.workers = scheduler_->threads() + 1U;
     const StatementLimitsScope limits_scope(limits);
     // Closing the database waits for this thread.
     std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
@@ -331,14 +339,16 @@ Status Database::run_fragment(std::string_view body, const std::function<Status(
         std::this_thread::sleep_for(1ms);
         (void)lock.try_lock();
     }
-    while (store_->committed_ts() < fragment.snapshot) {
+    while (store_->committed_ts() < snapshot) {
         if (const auto status = statement_limits.check_now(); !status.ok()) return status;
-        if (std::chrono::steady_clock::now() > begin + 10s) return error(UGARIT_ERR_WRITE_BUSY, "This server does not have the newest transactions yet");
+        // A whole query can also run on the server that it came to.
+        if (std::chrono::steady_clock::now() > begin + (is_whole ? 1s : 10s)) return error(UGARIT_ERR_WRITE_BUSY, "This server does not have the newest transactions yet");
         std::this_thread::sleep_for(1ms);
     }
     MvccTransaction tx;
-    auto status = store_->begin_at(&tx, fragment.snapshot);
-    if (status.ok()) status = execute_fragment_locked(tx, fragment, send);
+    const Working working(running_);
+    auto status = store_->begin_at(&tx, snapshot);
+    if (status.ok()) status = is_whole ? run_whole_locked(tx, whole, send) : execute_fragment_locked(tx, fragment, send);
     if (tx.is_active()) store_->abort(tx);
     return status;
 }

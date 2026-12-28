@@ -12,6 +12,7 @@
 #include "sql_indexes.hpp"
 #include "sql_partitions.hpp"
 #include "sql_table_meta.hpp"
+#include "prepared.hpp"
 #include "scram_verifier.hpp"
 #include "scheduler.hpp"
 #include "parameters.hpp"
@@ -30,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -1063,7 +1065,7 @@ AuditEvent describe(const sql::Statement &statement) {
         if constexpr (std::is_same_v<S, sql::CreateTable>) return on("CREATE_TABLE", s.table.text);
         else if constexpr (std::is_same_v<S, sql::DropTable>) return on("DROP_TABLE", s.table.text);
         else if constexpr (std::is_same_v<S, sql::AlterTableStorage> || std::is_same_v<S, sql::AlterTableAddColumn> ||
-                           std::is_same_v<S, sql::AlterTableDropColumn>) return on("ALTER_TABLE", s.table.text);
+                           std::is_same_v<S, sql::AlterTableDropColumn> || std::is_same_v<S, sql::AlterTableChange>) return on("ALTER_TABLE", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CreatePartition>) return on("CREATE_PARTITION", s.parent_table.text);
         else if constexpr (std::is_same_v<S, sql::AlterPartition>) return on(s.detach ? "DETACH_PARTITION" : "DROP_PARTITION", s.table.text);
         else if constexpr (std::is_same_v<S, sql::AlterRetention>) return on("SET_RETENTION", s.table.text);
@@ -1085,6 +1087,9 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::CreateForeignTable>) return on("CREATE_FOREIGN_TABLE", s.table.table.text);
         else if constexpr (std::is_same_v<S, sql::CreateStream>) return on("CREATE_STREAM", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropStream>) return on("DROP_STREAM", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::CreatePipe>) return on("CREATE_PIPE", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::AlterPipe>) return on("ALTER_PIPE", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropPipe>) return on("DROP_PIPE", s.name.text);
         else if constexpr (std::is_same_v<S, sql::CreateModel>) return on("CREATE_MODEL", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropModel>) return on("DROP_MODEL", s.name.text);
         else if constexpr (std::is_same_v<S, sql::ChangeModelPrivilege>) return on(s.revoke ? "REVOKE" : "GRANT", s.model.text);
@@ -1125,6 +1130,8 @@ struct SessionTxState {
     framework::MvccTransaction tx;
     bool fresh = false; // Nothing has used its snapshot yet
     std::vector<std::string> savepoints; // The names of the savepoints of tx, by their number
+    std::vector<prepared::Appended> appended;     // For PREPARE TRANSACTION
+    std::vector<std::size_t> appended_before;     // How many of them there were at each savepoint
     std::chrono::milliseconds lock_timeout{0};
     std::optional<std::size_t> parallel_workers; // Else as many as the server allows
     std::unordered_map<std::string, std::string> prepared_statements;
@@ -2022,6 +2029,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         tx_state->active = false;
         tx_state->failed = false;
         tx_state->savepoints.clear();
+        tx_state->appended.clear();
+        tx_state->appended_before.clear();
     };
 
     bool audited = false;
@@ -2065,6 +2074,12 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 st = authorize_rows(*store_, tx, *catalog_, session.username_, accesses);
                 if (!st.ok()) return st;
             }
+            if (const auto *query = std::get_if<sql::Select>(&stmt); query != nullptr && !audited && !(tx_state && tx_state->active)) {
+                bool done = false;
+                st = share_query_locked(tx, *query, input, session.username_, user.admin, result_budget, result, done);
+                if (!st.ok() || done) return st;
+            }
+            const Working working(running_);
             st = execute_dml_locked(tx, stmt, result, result_budget, session.username_, user.admin, input);
         } else if (const auto *call = std::get_if<sql::CallRoutine>(&stmt)) {
             if (!user.admin) {
@@ -2148,6 +2163,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             st = change_stream_privilege(*store_, tx, *tgrant);
         } else if (const auto *mgrant = std::get_if<sql::ChangeModelPrivilege>(&stmt)) {
             st = change_model_privilege(*store_, tx, *mgrant);
+        } else if (const auto *cpipe = std::get_if<sql::CreatePipe>(&stmt)) {
+            st = user.admin ? stage_create_pipe(tx, *cpipe, session.username_, user.admin) : error(UGARIT_ERR_PERMISSION_DENIED, "CREATE PIPE requires administrator permission");
         } else if (const auto *cmodel = std::get_if<sql::CreateModel>(&stmt)) {
             st = stage_create_model(tx, *cmodel, session.username_, user.admin, result_budget);
             if (!st.ok()) discard_locked(tx);
@@ -2205,12 +2222,39 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             out = {};
             monitor_.record_tx_rollback();
             return record_and_return(Status::Ok());
+        case sql::TxControlKind::Prepare:
+            if (!tx_state->active) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "No active transaction"));
+            if (tx_state->failed) status = error(UGARIT_ERR_INVALID_ARG, "Transaction was aborted; rolled back");
+            else if (cluster_ && !main_locked()) status = standby_error_locked("PREPARE TRANSACTION");
+            else status = prepare_locked(tx_state->tx, txc->savepoint_name, session.username_, tx_state->appended);
+            // Without success it is rolled back, and otherwise it does not belong to the session any more.
+            end_transaction();
+            if (status.ok()) out = {};
+            return record_and_return(status);
+        case sql::TxControlKind::CommitPrepared:
+        case sql::TxControlKind::RollbackPrepared: {
+            const bool commits = txc->kind == sql::TxControlKind::CommitPrepared;
+            if (tx_state->active) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "A prepared transaction cannot be ended inside another transaction"));
+            if (cluster_ && !main_locked()) return record_and_return(standby_error_locked("The end of a prepared transaction"));
+            MvccTransaction now;
+            UserRecord user;
+            status = store_->begin(&now);
+            if (status.ok()) status = read_session_user(*store_, now, session.username_, session.credential_salt_, user);
+            if (now.is_active()) store_->abort(now);
+            if (status.ok()) status = finish_prepared_locked(txc->savepoint_name, session.username_, user.admin, commits);
+            if (status.ok()) {
+                out = {};
+                commits ? monitor_.record_tx_commit() : monitor_.record_tx_rollback();
+            }
+            return record_and_return(status);
+        }
         case sql::TxControlKind::Savepoint:
             if (!tx_state->active || tx_state->failed) {
                 return error(UGARIT_ERR_INVALID_ARG, "SAVEPOINT requires an active healthy transaction");
             }
             if (std::size_t number = 0; !(status = store_->set_savepoint(tx_state->tx, &number)).ok()) return status;
             tx_state->savepoints.push_back(txc->savepoint_name);
+            tx_state->appended_before.push_back(tx_state->appended.size());
             out = {};
             return Status::Ok();
         case sql::TxControlKind::Release: {
@@ -2222,6 +2266,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 return error(UGARIT_ERR_NOT_FOUND, "Unknown savepoint: " + txc->savepoint_name);
             }
             tx_state->savepoints.erase(std::next(it).base(), tx_state->savepoints.end());
+            tx_state->appended_before.resize(tx_state->savepoints.size());
             status = store_->release_savepoint(tx_state->tx, tx_state->savepoints.size());
             if (!status.ok()) return status;
             out = {};
@@ -2234,6 +2279,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 return error(UGARIT_ERR_NOT_FOUND, "Unknown savepoint: " + txc->savepoint_name);
             }
             tx_state->savepoints.erase(it.base(), tx_state->savepoints.end());
+            tx_state->appended_before.resize(tx_state->savepoints.size());
+            tx_state->appended.resize(tx_state->appended_before.back());
             status = store_->rollback_to_savepoint(tx_state->tx, tx_state->savepoints.size() - 1U);
             tx_state->failed = !status.ok();
             if (!status.ok()) return status;
@@ -2264,6 +2311,10 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         const bool reads = reads_only(statement) || copied_to_client(statement) != nullptr || std::holds_alternative<sql::CallRoutine>(statement);
         if (locks || !reads) return record_and_return(standby_error_locked(locks ? "A lock" : "A change"));
     }
+    if (cluster_ && !reads_only(statement)) {
+        status = load_prepared_locked();
+        if (!status.ok()) return record_and_return(status);
+    }
     if (max_log_bytes_ != 0U && !reads_only(statement) && log_bytes_ > max_log_bytes_) {
         return record_and_return(error(UGARIT_ERR_LIMIT_EXCEEDED,
                                        "The log has reached its size limit, so nothing can be written until a checkpoint, or the copy to the log archive, succeeds"));
@@ -2288,9 +2339,12 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     if (lock_table && lock_table->wait_ms) lock_wait = std::chrono::milliseconds(*lock_table->wait_ms);
     // These end the transaction themselves.
     if (std::holds_alternative<sql::CreateUser>(statement) || std::holds_alternative<sql::AlterUserPassword>(statement)) lock_wait = {};
-    const bool may_repeat = lock_wait.count() > 0 || takes_locks;
+    // The balancer of the cluster also changes keys. No statement fails because of that.
+    const bool balanced = cluster_ && cluster_->is_main() && !std::holds_alternative<sql::CreateUser>(statement) &&
+                          !std::holds_alternative<sql::AlterUserPassword>(statement);
+    const bool may_repeat = lock_wait.count() > 0 || takes_locks || balanced;
     const StatementContextScope context(
-        {audited ? &events : nullptr, tx_state ? &tx_state->sequence_values : nullptr, in_block || may_repeat, 0U});
+        {audited ? &events : nullptr, tx_state ? &tx_state->sequence_values : nullptr, in_block || may_repeat, 0U, nullptr, in_block ? &tx_state->appended : nullptr});
 
     // Runs the statement, and again after each lock that it had to wait for. It
     // waits without a lock on the database, so that the holder can go on. The locks
@@ -2300,29 +2354,46 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     bool closed = false;
     const auto run = [&](MvccTransaction &tx, sql::QueryResult &result, bool provision, bool fresh) -> Status {
         if (!may_repeat) return run_statement_in_tx(tx, statement, result, provision);
-        for (unsigned stale = 0;;) {
+        for (unsigned stale = 0, moved = 0;;) {
             std::size_t savepoint = 0;
+            const auto places = balanced ? cluster_->place_changes() : 0U;
+            const auto appended = in_block ? tx_state->appended.size() : 0U;
             auto st = store_->set_savepoint(tx, &savepoint);
             if (st.ok()) st = run_statement_in_tx(tx, statement, result, provision);
             if (!tx.is_active()) return st;
             const bool wait = st.code == UGARIT_ERR_WRITE_BUSY && tx.conflict() && lock_wait.count() > 0;
+            // With lock_timeout 0 too, a conflict that can be one with the balancer is tried again.
+            const bool pass = balanced && !wait && st.code == UGARIT_ERR_WRITE_BUSY && (places % 2U != 0U || cluster_->place_changes() != places) && ++moved < 100U;
             const bool renew = st.code == UGARIT_ERR_STALE_SNAPSHOT && fresh && ++stale < 100U;
-            if (!wait && !renew) {
+            if (!wait && !renew && !pass) {
                 const auto released = store_->release_savepoint(tx, savepoint);
                 return st.ok() ? released : st;
             }
             st = store_->rollback_to_savepoint(tx, savepoint);
+            if (in_block) tx_state->appended.resize(appended);
             if (st.ok()) st = store_->release_savepoint(tx, savepoint);
             if (!st.ok()) return st;
-            if (wait) {
+            if (wait || pass) {
                 if (write_lock.owns_lock()) write_lock.unlock();
                 if (read_lock.owns_lock()) read_lock.unlock();
-                const auto waited = MvccStore::wait_for(tx, *tx.conflict(), std::chrono::steady_clock::now() + lock_wait,
-                                                        [] { return statement_limits.check_now(); });
-                { const std::lock_guard gate(gate_); }
-                read_lock.lock();
-                closed = !open_ || session.database_scope_.lock() != session_scope_;
-                if (closed) return error(UGARIT_ERR_PERMISSION_DENIED, "Database session expired");
+                auto waited = Status::Ok();
+                if (wait) {
+                    waited = MvccStore::wait_for(tx, *tx.conflict(), std::chrono::steady_clock::now() + lock_wait,
+                                                 [] { return statement_limits.check_now(); });
+                }
+                const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                for (;;) {
+                    { const std::lock_guard gate(gate_); }
+                    read_lock.lock();
+                    closed = !open_ || session.database_scope_.lock() != session_scope_;
+                    if (closed) return error(UGARIT_ERR_PERMISSION_DENIED, "Database session expired");
+                    // The transaction of the balancer is a short one.
+                    if (wait || cluster_->place_changes() % 2U == 0U || std::chrono::steady_clock::now() > end) break;
+                    waited = statement_limits.check_now();
+                    if (!waited.ok()) break;
+                    read_lock.unlock();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 if (!waited.ok()) return waited;
             }
             if (fresh) st = store_->refresh(tx);
@@ -2374,7 +2445,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         if (std::holds_alternative<sql::DropTable>(statement) ||
             std::holds_alternative<sql::DropIndex>(statement) ||
             std::holds_alternative<sql::AlterTableAddColumn>(statement) ||
-            std::holds_alternative<sql::AlterTableDropColumn>(statement)) {
+            std::holds_alternative<sql::AlterTableDropColumn>(statement) ||
+            std::holds_alternative<sql::AlterTableChange>(statement)) {
             (void)reclaim_dropped_tables_locked(1U, nullptr);
         }
     }

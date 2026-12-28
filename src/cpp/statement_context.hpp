@@ -22,6 +22,9 @@ namespace ugarit::dbms {
 namespace sql_planner {
 struct Trace;
 }
+namespace prepared {
+struct Appended;
+}
 
 struct AuditEvent {
     std::string action;
@@ -42,9 +45,23 @@ struct StatementContext {
     unsigned trigger_depth = 0;
     // Set by EXPLAIN, and filled by the first query that is planned.
     sql_planner::Trace *trace = nullptr;
+    // In a transaction block: what it adds to the ends of lists, for PREPARE TRANSACTION
+    std::vector<prepared::Appended> *appended = nullptr;
 };
 
 inline thread_local StatementContext statement_context;
+
+// Counts a statement while this server works on it.
+class Working {
+public:
+    explicit Working(std::atomic<std::size_t> &count) : count_(count) { ++count_; }
+    ~Working() { --count_; }
+    Working(const Working &) = delete;
+    Working &operator=(const Working &) = delete;
+
+private:
+    std::atomic<std::size_t> &count_;
+};
 
 class StatementContextScope {
 public:

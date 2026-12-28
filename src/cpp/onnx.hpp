@@ -1,7 +1,7 @@
 #pragma once
 
-// Runs trained models in the ONNX format: linear models, trees, support vector machines, small neural
-// networks, and what prepares their inputs. A model is data from outside. Reading or running one never
+// Runs trained models in the ONNX format: linear models, trees, support vector machines, neural
+// networks with dense, convolution, attention and recurrent layers, and what prepares their inputs. A model is data from outside. Reading or running one never
 // uses more memory than allowed, asks regularly whether to stop, and cannot reach anything else.
 
 #include "ugarit/framework/status.hpp"
@@ -58,6 +58,7 @@ public:
     [[nodiscard]] const std::vector<Slot> &inputs() const;
     [[nodiscard]] const std::vector<Slot> &outputs() const;
     [[nodiscard]] std::size_t bytes() const; // About as much memory as it uses
+    [[nodiscard]] bool trained_here() const; // By CREATE MODEL ... TRAIN
     // Calculates one output. Several threads may do it at the same time.
     [[nodiscard]] Status run(std::vector<Tensor> inputs, std::size_t output, const Limits &limits, Tensor &out) const;
 

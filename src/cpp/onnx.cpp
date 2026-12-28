@@ -1214,6 +1214,719 @@ Operator batch_normalization(const Node &node) {
     };
 }
 
+// ---- Networks for pictures, sound and texts ----
+
+double logistic(double value) { return 1.0 / (1.0 + std::exp(-value)); }
+
+std::size_t at(const Dims &dims, std::size_t i) { return static_cast<std::size_t>(dims[i]); }
+
+// How a small window moves over the places of a tensor with rows, channels and any number of axes
+struct Window {
+    std::size_t axes = 0;
+    Dims in, size, step, spread, before, after, out;
+
+    Window(const Node &node, const Dims &from, Dims kernel, bool pool) : axes(kernel.size()), size(std::move(kernel)) {
+        if (from.size() != axes + 2U || axes == 0U || axes > 4U) wrong("a window needs rows, channels and as many axes as it has itself");
+        in.assign(from.begin() + 2, from.end());
+        step = node.wholes("strides");
+        spread = node.wholes("dilations");
+        auto pads = node.wholes("pads");
+        if (step.empty()) step.assign(axes, 1);
+        if (spread.empty()) spread.assign(axes, 1);
+        if (pads.empty()) pads.assign(axes * 2U, 0);
+        if (step.size() != axes || spread.size() != axes || pads.size() != axes * 2U) wrong("a window has too many or too few numbers");
+        const auto fill = node.text("auto_pad", "NOTSET");
+        for (std::size_t i = 0; i < axes; ++i) {
+            for (const auto number : {size[i], step[i], spread[i], pads[i] + 1, pads[axes + i] + 1}) if (number < 1 || number > 1'000'000) wrong("a window has a size that is not possible");
+            const auto reach = (size[i] - 1) * spread[i] + 1;
+            if (fill == "SAME_UPPER" || fill == "SAME_LOWER") {
+                const auto all = std::max<std::int64_t>(((in[i] + step[i] - 1) / step[i] - 1) * step[i] + reach - in[i], 0);
+                pads[i] = fill == "SAME_UPPER" ? all / 2 : all - all / 2;
+                pads[axes + i] = all - pads[i];
+            }
+            before.push_back(pads[i]);
+            after.push_back(pads[axes + i]);
+            const auto room = in[i] + pads[i] + pads[axes + i] - reach;
+            if (room < 0) wrong("a window is larger than what it moves over");
+            const bool more = pool && node.whole("ceil_mode", 0) != 0;
+            auto count = (room + (more ? step[i] - 1 : 0)) / step[i] + 1;
+            if (more && (count - 1) * step[i] >= in[i] + pads[i]) --count;
+            out.push_back(count);
+        }
+    }
+
+    // Calls visit(place in the input, place in the window) for what is inside, at one place of the result.
+    // Counts the places that are outside but in the edge that was asked for.
+    template <typename Visit>
+    std::size_t each(std::size_t place, const Visit &visit) const {
+        std::array<std::int64_t, 4> first{}, now{};
+        for (std::size_t i = axes; i-- > 0U;) {
+            first[i] = static_cast<std::int64_t>(place % at(out, i)) * step[i] - before[i];
+            place /= at(out, i);
+        }
+        std::size_t edge = 0;
+        for (std::size_t w = 0, all = count_of(size); w < all; ++w) {
+            std::size_t from = 0;
+            bool inside = true, padded = true;
+            for (std::size_t i = 0; i < axes; ++i) {
+                const auto spot = first[i] + now[i] * spread[i];
+                inside = inside && spot >= 0 && spot < in[i];
+                padded = padded && spot < in[i] + after[i];
+                from = from * at(in, i) + static_cast<std::size_t>(spot);
+            }
+            if (inside) visit(from, w);
+            else if (padded) ++edge;
+            for (std::size_t i = axes; i-- > 0U;) {
+                if (++now[i] < size[i]) break;
+                now[i] = 0;
+            }
+        }
+        return edge;
+    }
+};
+
+// Lets the work be done for FLOAT and for DOUBLE values.
+template <typename Work>
+void with_reals(const Tensor &from, const Work &work) {
+    if (from.type == Type::Double) work(std::get<Doubles>(from.data));
+    else work(floats(from));
+}
+
+Operator convolution(const Node &node) {
+    return [node](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &x = input(in, 0), &w = input(in, 1);
+        const auto *bias = optional_input(in, 2);
+        same_type(x, w);
+        if (w.dims.size() < 3U) wrong("Conv needs a window");
+        const Window window(node, x.dims, Dims(w.dims.begin() + 2, w.dims.end()), false);
+        const auto group = static_cast<std::size_t>(std::max<std::int64_t>(node.whole("group", 1), 1));
+        const auto channels = at(x.dims, 1), results = at(w.dims, 0), part = at(w.dims, 1);
+        if (part * group != channels || results % group != 0U) wrong("the sizes of two inputs do not go together");
+        if (bias != nullptr && (bias->size() != results || bias->data.index() != x.data.index())) wrong("the sizes of two inputs do not go together");
+        Dims dims{x.dims[0], w.dims[0]};
+        dims.insert(dims.end(), window.out.begin(), window.out.end());
+        auto result = run.make(x.type, dims);
+        const auto places = count_of(window.out), size = count_of(window.size), inner = count_of(window.in);
+        std::vector<std::pair<std::size_t, std::size_t>> pairs;
+        run.take(size * 16U);
+        pairs.reserve(size);
+        with_reals(x, [&](const auto &from) {
+            using Values = std::decay_t<decltype(from)>;
+            using Value = typename Values::value_type;
+            const auto &factors = std::get<Values>(w.data);
+            auto &to = std::get<Values>(result.data);
+            for (std::size_t p = 0; p < places; ++p) {
+                pairs.clear();
+                (void)window.each(p, [&](std::size_t place, std::size_t one) { pairs.emplace_back(place, one); });
+                run.work(size);
+                for (std::size_t n = 0; n < at(x.dims, 0); ++n) {
+                    for (std::size_t r = 0; r < results; ++r) {
+                        const auto first = r / (results / group) * part;
+                        Value sum = bias == nullptr ? Value{} : std::get<Values>(bias->data)[r];
+                        for (std::size_t c = 0; c < part; ++c) {
+                            const auto *source = from.data() + (n * channels + first + c) * inner;
+                            const auto *factor = factors.data() + (r * part + c) * size;
+                            for (const auto &[place, one] : pairs) sum += source[place] * factor[one];
+                        }
+                        to[(n * results + r) * places + p] = sum;
+                        run.work(part * pairs.size());
+                    }
+                }
+            }
+        });
+        out.push_back(std::move(result));
+    };
+}
+
+Operator convolution_back(const Node &node) {
+    return [node](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &x = input(in, 0), &w = input(in, 1);
+        const auto *bias = optional_input(in, 2);
+        same_type(x, w);
+        if (w.dims.size() < 3U || x.dims.size() != w.dims.size() || x.dims[1] != w.dims[0]) wrong("the sizes of two inputs do not go together");
+        const auto axes = w.dims.size() - 2U;
+        const auto group = static_cast<std::size_t>(std::max<std::int64_t>(node.whole("group", 1), 1));
+        const auto channels = at(x.dims, 1), part = at(w.dims, 1), results = part * group;
+        if (channels % group != 0U || (bias != nullptr && (bias->size() != results || bias->data.index() != x.data.index()))) wrong("the sizes of two inputs do not go together");
+        // The same window goes over the result and gives the input.
+        auto steps = node.wholes("strides"), spread = node.wholes("dilations"), pads = node.wholes("pads"), more = node.wholes("output_padding"), wanted = node.wholes("output_shape");
+        if (steps.empty()) steps.assign(axes, 1);
+        if (spread.empty()) spread.assign(axes, 1);
+        if (pads.empty()) pads.assign(axes * 2U, 0);
+        if (more.empty()) more.assign(axes, 0);
+        if (steps.size() != axes || spread.size() != axes || pads.size() != axes * 2U || more.size() != axes || (!wanted.empty() && wanted.size() < axes)) wrong("a window has too many or too few numbers");
+        const auto fill = node.text("auto_pad", "NOTSET");
+        Dims dims{x.dims[0], static_cast<std::int64_t>(results)};
+        for (std::size_t i = 0; i < axes; ++i) {
+            for (const auto number : {steps[i], spread[i], pads[i] + 1, pads[axes + i] + 1, more[i] + 1, w.dims[i + 2U]}) if (number < 1 || number > 1'000'000) wrong("a window has a size that is not possible");
+            const auto full = (x.dims[i + 2U] - 1) * steps[i] + more[i] + (w.dims[i + 2U] - 1) * spread[i] + 1;
+            const bool same = fill == "SAME_UPPER" || fill == "SAME_LOWER";
+            if (same || !wanted.empty()) {
+                const auto size = !wanted.empty() ? wanted[wanted.size() - axes + i] : x.dims[i + 2U] * steps[i];
+                const auto all = std::max<std::int64_t>(full - size, 0);
+                pads[i] = fill == "SAME_UPPER" ? all / 2 : all - all / 2;
+                pads[axes + i] = all - pads[i];
+            }
+            dims.push_back(full - pads[i] - pads[axes + i]);
+            if (dims.back() < 1) wrong("a window has a size that is not possible");
+        }
+        auto result = run.make(x.type, dims);
+        const Dims to_dims(dims.begin() + 2, dims.end()), from_dims(x.dims.begin() + 2, x.dims.end()), size(w.dims.begin() + 2, w.dims.end());
+        const auto places = count_of(from_dims), window = count_of(size), inner = count_of(to_dims);
+        with_reals(x, [&](const auto &from) {
+            using Values = std::decay_t<decltype(from)>;
+            const auto &factors = std::get<Values>(w.data);
+            auto &to = std::get<Values>(result.data);
+            for (std::size_t p = 0; p < places; ++p) {
+                for (std::size_t one = 0; one < window; ++one) {
+                    std::size_t rest = p, other = one, place = 0, scale = 1;
+                    bool inside = true;
+                    for (std::size_t i = axes; i-- > 0U;) {
+                        const auto spot = static_cast<std::int64_t>(rest % at(from_dims, i)) * steps[i] + static_cast<std::int64_t>(other % at(size, i)) * spread[i] - pads[i];
+                        inside = inside && spot >= 0 && spot < to_dims[i];
+                        place += static_cast<std::size_t>(spot) * scale;
+                        scale *= at(to_dims, i);
+                        rest /= at(from_dims, i);
+                        other /= at(size, i);
+                    }
+                    run.work(axes + (inside ? at(x.dims, 0) * channels * part : 0U));
+                    if (!inside) continue;
+                    for (std::size_t n = 0; n < at(x.dims, 0); ++n) {
+                        for (std::size_t c = 0; c < channels; ++c) {
+                            const auto value = from[(n * channels + c) * places + p];
+                            const auto first = c / (channels / group) * part;
+                            for (std::size_t r = 0; r < part; ++r) to[(n * results + first + r) * inner + place] += value * factors[(c * part + r) * window + one];
+                        }
+                    }
+                }
+            }
+            if (bias == nullptr) return;
+            const auto &added = std::get<Values>(bias->data);
+            for (std::size_t i = 0; i < to.size(); ++i) to[i] += added[i / inner % results];
+        });
+        out.push_back(std::move(result));
+    };
+}
+
+enum class Pool { Max, Average };
+Operator pool(const Node &node, Pool kind) {
+    return [node, kind](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &x = input(in, 0);
+        const Window window(node, x.dims, node.wholes("kernel_shape"), true);
+        Dims dims{x.dims[0], x.dims[1]};
+        dims.insert(dims.end(), window.out.begin(), window.out.end());
+        auto result = run.make(x.type, dims);
+        const auto planes = count_of({x.dims[0], x.dims[1]}), places = count_of(window.out), inner = count_of(window.in);
+        const bool with_edge = node.whole("count_include_pad", 0) != 0;
+        with_reals(x, [&](const auto &from) {
+            using Values = std::decay_t<decltype(from)>;
+            using Value = typename Values::value_type;
+            auto &to = std::get<Values>(result.data);
+            std::vector<std::size_t> found;
+            for (std::size_t p = 0; p < places; ++p) {
+                found.clear();
+                const auto edge = window.each(p, [&](std::size_t place, std::size_t) { found.push_back(place); });
+                run.work(count_of(window.size) + found.size() * planes);
+                for (std::size_t c = 0; c < planes; ++c) {
+                    const auto *source = from.data() + c * inner;
+                    auto value = kind == Pool::Max ? -std::numeric_limits<Value>::infinity() : Value{};
+                    for (const auto place : found) {
+                        if (kind == Pool::Max) value = source[place] > value ? source[place] : value;
+                        else value += source[place];
+                    }
+                    if (kind == Pool::Average) value /= static_cast<Value>(std::max<std::size_t>(found.size() + (with_edge ? edge : 0U), 1U));
+                    to[c * places + p] = value;
+                }
+            }
+        });
+        out.push_back(std::move(result));
+    };
+}
+
+Operator pool_all(Pool kind) {
+    return [kind](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &x = input(in, 0);
+        if (x.dims.size() < 3U) wrong("a pool needs rows, channels and places");
+        Dims dims(x.dims.size(), 1);
+        dims[0] = x.dims[0], dims[1] = x.dims[1];
+        auto result = run.make(x.type, dims);
+        const auto inner = count_of(Dims(x.dims.begin() + 2, x.dims.end()));
+        run.work(x.size());
+        with_reals(x, [&](const auto &from) {
+            using Values = std::decay_t<decltype(from)>;
+            using Value = typename Values::value_type;
+            auto &to = std::get<Values>(result.data);
+            for (std::size_t c = 0; c < to.size() && inner != 0U; ++c) {
+                const auto first = from.begin() + static_cast<std::ptrdiff_t>(c * inner), last = first + static_cast<std::ptrdiff_t>(inner);
+                to[c] = kind == Pool::Max ? *std::max_element(first, last) : static_cast<Value>(std::accumulate(first, last, 0.0) / static_cast<double>(inner));
+            }
+        });
+        out.push_back(std::move(result));
+    };
+}
+
+// Gives groups of values that follow each other a mean of 0 and a deviation of 1.
+template <typename Values>
+void normalize(const Values &from, Values &to, std::size_t group, double epsilon, bool only_size) {
+    using Value = typename Values::value_type;
+    for (std::size_t start = 0; group != 0U && start < from.size(); start += group) {
+        double mean = 0.0, square = 0.0;
+        for (std::size_t i = start; i < start + group && !only_size; ++i) mean += static_cast<double>(from[i]);
+        mean /= static_cast<double>(group);
+        for (std::size_t i = start; i < start + group; ++i) square += (static_cast<double>(from[i]) - mean) * (static_cast<double>(from[i]) - mean);
+        const double size = std::sqrt(square / static_cast<double>(group) + epsilon);
+        for (std::size_t i = start; i < start + group; ++i) to[i] = static_cast<Value>((static_cast<double>(from[i]) - mean) / size);
+    }
+}
+
+// Of all values from an axis on
+Operator layer_normalization(const Node &node, bool only_size) {
+    return [axis = node.whole("axis", -1), epsilon = static_cast<double>(node.real("epsilon", 1e-5F)), only_size](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &x = input(in, 0), &scale = input(in, 1);
+        const auto *bias = only_size ? nullptr : optional_input(in, 2);
+        const auto first = axis_of(axis, x.dims.size());
+        auto result = run.make(x.type, x.dims);
+        if (joined(scale.dims, x.dims) != x.dims || (bias != nullptr && joined(bias->dims, x.dims) != x.dims)) wrong("the sizes of two inputs do not go together");
+        same_type(x, scale);
+        if (bias != nullptr) same_type(x, *bias);
+        with_reals(x, [&](const auto &from) {
+            using Values = std::decay_t<decltype(from)>;
+            auto &to = std::get<Values>(result.data);
+            normalize(from, to, count_of(Dims(x.dims.begin() + static_cast<std::ptrdiff_t>(first), x.dims.end())), epsilon, only_size);
+            Spread s(scale.dims, x.dims), b(bias == nullptr ? Dims{} : bias->dims, x.dims);
+            for (auto &value : to) {
+                value *= std::get<Values>(scale.data)[s.next()];
+                if (bias != nullptr) value += std::get<Values>(bias->data)[b.next()];
+            }
+        });
+        out.push_back(std::move(result));
+    };
+}
+
+// Of each channel, or of groups of channels
+Operator channel_normalization(const Node &node, bool groups) {
+    return [node, groups](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &x = input(in, 0), &scale = input(in, 1), &bias = input(in, 2);
+        if (x.dims.size() < 2U) wrong("a normalization needs rows and channels");
+        const auto channels = at(x.dims, 1), parts = groups ? static_cast<std::size_t>(std::max<std::int64_t>(node.whole("num_groups", 1), 1)) : channels;
+        same_type(x, scale);
+        same_type(x, bias);
+        if (parts == 0U || channels % parts != 0U || scale.size() != bias.size() || (scale.size() != channels && scale.size() != parts)) wrong("the sizes of two inputs do not go together");
+        auto result = run.make(x.type, x.dims);
+        const auto inner = count_of(Dims(x.dims.begin() + 2, x.dims.end())), each = channels / scale.size();
+        with_reals(x, [&](const auto &from) {
+            using Values = std::decay_t<decltype(from)>;
+            auto &to = std::get<Values>(result.data);
+            normalize(from, to, channels / parts * inner, static_cast<double>(node.real("epsilon", 1e-5F)), false);
+            for (std::size_t i = 0; i < to.size(); ++i) {
+                const auto c = i / inner % channels / each;
+                to[i] = to[i] * std::get<Values>(scale.data)[c] + std::get<Values>(bias.data)[c];
+            }
+        });
+        out.push_back(std::move(result));
+    };
+}
+
+// The operator Attention: how much each place of the query takes from each place of the values
+Operator attention(const Node &node) {
+    return [node](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &q = input(in, 0), &k = input(in, 1), &v = input(in, 2);
+        const auto *mask = optional_input(in, 3);
+        if (optional_input(in, 4) != nullptr || optional_input(in, 5) != nullptr) wrong("Attention with values from before is not supported");
+        same_type(q, k);
+        same_type(q, v);
+        const bool flat = q.dims.size() == 3U;
+        if ((!flat && q.dims.size() != 4U) || k.dims.size() != q.dims.size() || v.dims.size() != q.dims.size()) wrong("Attention needs three inputs with 3 or 4 axes");
+        const auto heads = flat ? static_cast<std::size_t>(std::max<std::int64_t>(node.whole("q_num_heads", 0), 0)) : at(q.dims, 1);
+        const auto groups = flat ? static_cast<std::size_t>(std::max<std::int64_t>(node.whole("kv_num_heads", 0), 0)) : at(k.dims, 1);
+        const auto rows = at(q.dims, 0), to = at(q.dims, flat ? 1 : 2), from = at(k.dims, flat ? 1 : 2);
+        if (heads == 0U || groups == 0U || heads % groups != 0U || at(k.dims, 0) != rows || at(v.dims, 0) != rows || at(v.dims, flat ? 1 : 2) != from ||
+            (!flat && at(v.dims, 1) != groups) || (flat && (at(q.dims, 2) % heads != 0U || at(k.dims, 2) % groups != 0U || at(v.dims, 2) % groups != 0U))) wrong("the sizes of the inputs do not go together");
+        const auto wide = flat ? at(q.dims, 2) / heads : at(q.dims, 3), key = flat ? at(k.dims, 2) / groups : at(k.dims, 3), deep = flat ? at(v.dims, 2) / groups : at(v.dims, 3);
+        if (key != wide) wrong("the sizes of the inputs do not go together");
+        const auto number = [](std::size_t size) { return static_cast<std::int64_t>(size); };
+        const Dims pairs{number(rows), number(heads), number(to), number(from)};
+        Doubles added; // To each score. A place that is not allowed gets the lowest number.
+        if (mask != nullptr) {
+            auto dims = mask->dims;
+            if (dims.empty() || joined(dims, pairs) != pairs) wrong("the sizes of the mask and the inputs do not go together");
+            const auto values = numbers(run, *mask);
+            run.take(count_of(pairs) * 8U);
+            Spread place(dims, pairs);
+            added.resize(count_of(pairs));
+            for (auto &one : added) {
+                const double value = values[place.next()];
+                one = mask->type == Type::Bool ? (value != 0.0 ? 0.0 : -std::numeric_limits<double>::infinity()) : value;
+            }
+        }
+        const bool causal = node.whole("is_causal", 0) != 0;
+        const double given = static_cast<double>(node.real("scale", 0.0F)), scale = given != 0.0 ? given : 1.0 / std::sqrt(static_cast<double>(wide));
+        auto result = run.make(q.type, flat ? Dims{number(rows), number(to), number(heads * deep)} : Dims{number(rows), number(heads), number(to), number(deep)});
+        // The first value of a place in a head
+        const auto start = [&](std::size_t n, std::size_t h, std::size_t place, std::size_t all_heads, std::size_t length, std::size_t size) {
+            return flat ? (n * length + place) * all_heads * size + h * size : ((n * all_heads + h) * length + place) * size;
+        };
+        with_reals(q, [&](const auto &queries) {
+            using Values = std::decay_t<decltype(queries)>;
+            using Value = typename Values::value_type;
+            const auto &keys = std::get<Values>(k.data), &values = std::get<Values>(v.data);
+            auto &target = std::get<Values>(result.data);
+            Doubles scores(from), sums(deep);
+            for (std::size_t n = 0; n < rows; ++n) {
+                for (std::size_t h = 0; h < heads; ++h) {
+                    const auto g = h / (heads / groups);
+                    for (std::size_t t = 0; t < to; ++t) {
+                        const auto *one = queries.data() + start(n, h, t, heads, to, wide);
+                        for (std::size_t f = 0; f < from; ++f) {
+                            const auto *other = keys.data() + start(n, g, f, groups, from, wide);
+                            double sum = 0.0;
+                            for (std::size_t i = 0; i < wide; ++i) sum += static_cast<double>(one[i]) * static_cast<double>(other[i]);
+                            scores[f] = sum * scale;
+                            if (causal && f > t) scores[f] = -std::numeric_limits<double>::infinity();
+                            if (!added.empty()) scores[f] += added[((n * heads + h) * to + t) * from + f];
+                        }
+                        run.work(from * (wide + deep));
+                        const double most = *std::max_element(scores.begin(), scores.end());
+                        double all = 0.0;
+                        for (auto &score : scores) all += score = std::isinf(most) ? 0.0 : std::exp(score - most);
+                        std::fill(sums.begin(), sums.end(), 0.0);
+                        for (std::size_t f = 0; f < from; ++f) {
+                            const auto *value = values.data() + start(n, g, f, groups, from, deep);
+                            for (std::size_t i = 0; i < deep && all > 0.0; ++i) sums[i] += scores[f] / all * static_cast<double>(value[i]);
+                        }
+                        auto *place = target.data() + start(n, h, t, heads, to, deep);
+                        for (std::size_t i = 0; i < deep; ++i) place[i] = static_cast<Value>(sums[i]);
+                    }
+                }
+            }
+        });
+        out.push_back(std::move(result));
+    };
+}
+
+// The functions that the gates of a recurrent layer can have, with their usual constants
+using Curve = double (*)(double);
+Curve curve(const Node &node, const std::string &name) {
+    static const std::map<std::string, Curve, std::less<>> curves{
+        {"Tanh", [](double x) { return std::tanh(x); }},
+        {"Sigmoid", [](double x) { return logistic(x); }},
+        {"Relu", [](double x) { return std::max(x, 0.0); }},
+        {"HardSigmoid", [](double x) { return std::clamp(0.2 * x + 0.5, 0.0, 1.0); }},
+        {"Softsign", [](double x) { return x / (1.0 + std::abs(x)); }},
+        {"Softplus", [](double x) { return std::max(x, 0.0) + std::log1p(std::exp(-std::abs(x))); }},
+    };
+    const auto known = curves.find(name);
+    if (known == curves.end()) wrong(node.op + " with the function " + name + " is not supported");
+    return known->second;
+}
+
+// RNN, GRU and LSTM: one step for each place of a sequence
+enum class Memory { Simple, Gated, Long };
+Operator recurrent(const Node &node, Memory kind) {
+    const auto direction = node.text("direction", "forward");
+    const std::size_t ways = direction == "bidirectional" ? 2 : 1;
+    const auto usual = kind == Memory::Simple ? Texts{"Tanh"} : kind == Memory::Gated ? Texts{"Sigmoid", "Tanh"} : Texts{"Sigmoid", "Tanh", "Tanh"};
+    const auto given = node.texts("activations");
+    if (!given.empty() && given.size() != ways * usual.size()) wrong(node.op + " has a wrong number of functions");
+    std::vector<Curve> curves;
+    for (std::size_t i = 0; i < ways * usual.size(); ++i) curves.push_back(curve(node, given.empty() ? usual[i % usual.size()] : given[i]));
+    if (node.find("activation_alpha") != nullptr || node.find("activation_beta") != nullptr) wrong(node.op + " with activation_alpha or activation_beta is not supported");
+    if (node.whole("layout", 0) != 0 || node.whole("input_forget", 0) != 0) wrong(node.op + " with layout or input_forget is not supported");
+    const double most = node.find("clip") != nullptr ? static_cast<double>(node.real("clip", 0.0F)) : std::numeric_limits<double>::infinity();
+    if (!(most >= 0.0)) wrong(node.op + " has a clip below zero");
+    return [node, kind, ways, curves, most, each = usual.size(), backward = direction == "reverse"](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &x = input(in, 0), &w = input(in, 1), &r = input(in, 2);
+        if (x.dims.size() != 3U || w.dims.size() != 3U || r.dims.size() != 3U) wrong(node.op + " needs three inputs with 3 axes");
+        const std::size_t gates = kind == Memory::Simple ? 1 : kind == Memory::Gated ? 3 : 4;
+        const auto steps = at(x.dims, 0), rows = at(x.dims, 1), wide = at(x.dims, 2), size = at(r.dims, 2);
+        const auto number = [](std::size_t count) { return static_cast<std::int64_t>(count); };
+        if (w.dims != Dims{number(ways), number(gates * size), number(wide)} || r.dims != Dims{number(ways), number(gates * size), number(size)}) wrong("the sizes of the inputs do not go together");
+        const auto values = numbers(run, x), from_x = numbers(run, w), from_h = numbers(run, r);
+        const auto rest = [&](std::size_t i, std::size_t count) {
+            const auto *one = optional_input(in, i);
+            if (one != nullptr && one->size() != count) wrong("the sizes of the inputs do not go together");
+            run.take(count * 8U);
+            return one == nullptr ? Doubles(count) : numbers(run, *one);
+        };
+        const auto bias = rest(3, ways * 2U * gates * size);
+        auto h = rest(5, ways * rows * size), c = rest(6, kind == Memory::Long ? ways * rows * size : 0U);
+        const auto peep = rest(7, kind == Memory::Long ? ways * 3U * size : 0U); // Input, output, forget
+        std::vector<std::size_t> lengths(rows, steps);
+        if (const auto *some = optional_input(in, 4)) {
+            const auto asked = wholes(*some);
+            if (asked.size() != rows) wrong("the sizes of the inputs do not go together");
+            for (std::size_t n = 0; n < rows; ++n) {
+                if (asked[n] < 0 || asked[n] > number(steps)) wrong(node.op + " has a length that is not possible");
+                lengths[n] = static_cast<std::size_t>(asked[n]);
+            }
+        }
+        run.take(steps * ways * rows * size * 8U);
+        Doubles all(steps * ways * rows * size), sums(gates * size), old(size);
+        const bool late = node.whole("linear_before_reset", 0) != 0;
+        for (std::size_t d = 0; d < ways; ++d) {
+            const auto *wx = from_x.data() + d * gates * size * wide, *wh = from_h.data() + d * gates * size * size, *b = bias.data() + d * 2U * gates * size, *p = peep.data() + d * 3U * size;
+            const auto *use = curves.data() + d * each;
+            const auto cut = [&](double value) { return std::clamp(value, -most, most); };
+            for (std::size_t s = 0; s < steps; ++s) {
+                for (std::size_t n = 0; n < rows; ++n) {
+                    if (s >= lengths[n]) continue; // The rest of the output is zero, and the state stays.
+                    const auto t = backward || d == 1U ? lengths[n] - 1U - s : s;
+                    auto *state = h.data() + (d * rows + n) * size;
+                    const auto *one = values.data() + (t * rows + n) * wide;
+                    std::copy(state, state + size, old.begin());
+                    run.work(gates * size * (size + wide));
+                    const auto sum = [&](std::size_t gate, const Doubles &before, bool with_state) {
+                        for (std::size_t i = 0; i < size; ++i) {
+                            const auto g = gate * size + i;
+                            double value = b[g] + (with_state ? b[gates * size + g] : 0.0);
+                            for (std::size_t j = 0; j < wide; ++j) value += wx[g * wide + j] * one[j];
+                            for (std::size_t j = 0; j < size && with_state; ++j) value += wh[g * size + j] * before[j];
+                            sums[g] = value;
+                        }
+                    };
+                    if (kind == Memory::Simple) {
+                        sum(0, old, true);
+                        for (std::size_t i = 0; i < size; ++i) state[i] = use[0](cut(sums[i]));
+                    } else if (kind == Memory::Gated) { // Update, reset, new
+                        sum(0, old, true);
+                        sum(1, old, true);
+                        for (std::size_t i = 0; i < 2U * size; ++i) sums[i] = use[0](cut(sums[i]));
+                        auto kept = old;
+                        for (std::size_t i = 0; i < size && !late; ++i) kept[i] *= sums[size + i];
+                        sum(2, kept, !late);
+                        for (std::size_t i = 0; i < size; ++i) {
+                            double value = sums[2U * size + i];
+                            if (late) {
+                                double part = b[gates * size + 2U * size + i];
+                                for (std::size_t j = 0; j < size; ++j) part += wh[(2U * size + i) * size + j] * old[j];
+                                value += sums[size + i] * part;
+                            }
+                            state[i] = (1.0 - sums[i]) * use[1](cut(value)) + sums[i] * old[i];
+                        }
+                    } else { // Input, output, forget, new
+                        auto *cell = c.data() + (d * rows + n) * size;
+                        for (std::size_t gate = 0; gate < 4U; ++gate) sum(gate, old, true);
+                        for (std::size_t i = 0; i < size; ++i) {
+                            const double before = cell[i];
+                            cell[i] = use[0](cut(sums[2U * size + i] + p[2U * size + i] * before)) * before + use[0](cut(sums[i] + p[i] * before)) * use[1](cut(sums[3U * size + i]));
+                            state[i] = use[0](cut(sums[size + i] + p[size + i] * cell[i])) * use[2](cell[i]);
+                        }
+                    }
+                    std::copy(state, state + size, all.begin() + static_cast<std::ptrdiff_t>(((t * ways + d) * rows + n) * size));
+                }
+            }
+        }
+        const auto give = [&](const Doubles &from, Dims dims) {
+            auto result = run.make(x.type, std::move(dims));
+            std::visit([&](auto &to) {
+                using Value = typename std::decay_t<decltype(to)>::value_type;
+                if constexpr (std::is_floating_point_v<Value>) std::transform(from.begin(), from.end(), to.begin(), [](double value) { return static_cast<Value>(value); });
+            }, result.data);
+            out.push_back(std::move(result));
+        };
+        give(all, {number(steps), number(ways), number(rows), number(size)});
+        give(h, {number(ways), number(rows), number(size)});
+        if (kind == Memory::Long) give(c, {number(ways), number(rows), number(size)});
+    };
+}
+
+Operator pad(const Node &node) {
+    return [node](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &from = input(in, 0);
+        const auto rank = from.dims.size();
+        const auto given = node.version >= 11 ? wholes(input(in, 1)) : node.wholes("pads");
+        std::vector<std::size_t> axes;
+        if (const auto *some = optional_input(in, 3)) for (const auto axis : wholes(*some)) axes.push_back(axis_of(axis, rank));
+        else for (std::size_t i = 0; i < rank; ++i) axes.push_back(i);
+        if (given.size() != axes.size() * 2U) wrong("Pad needs two numbers for each axis");
+        Dims before(rank, 0), dims = from.dims;
+        for (std::size_t i = 0; i < axes.size(); ++i) {
+            if (std::abs(given[i]) > 1'000'000 || std::abs(given[axes.size() + i]) > 1'000'000) wrong("Pad has a size that is not possible");
+            before[axes[i]] = given[i];
+            dims[axes[i]] += given[i] + given[axes.size() + i];
+        }
+        const auto mode = node.text("mode", "constant");
+        if (mode != "constant" && mode != "edge" && mode != "reflect") wrong("Pad with the mode " + mode + " is not supported");
+        const auto *fill = node.version >= 11 ? optional_input(in, 2) : nullptr;
+        if (fill != nullptr) same_type(from, *fill);
+        auto result = run.make(from.type, dims);
+        std::visit([&](const auto &values) {
+            using Values = std::decay_t<decltype(values)>;
+            using Value = typename Values::value_type;
+            Value other{};
+            if (fill != nullptr && fill->size() == 1U) other = std::get<Values>(fill->data)[0];
+            else if constexpr (std::is_floating_point_v<Value>) other = static_cast<Value>(node.real("value", 0.0F));
+            auto &to = std::get<Values>(result.data);
+            for (std::size_t p = 0; p < to.size(); ++p) {
+                std::size_t rest = p, place = 0, step = 1;
+                bool inside = true;
+                for (std::size_t i = rank; i-- > 0U;) {
+                    auto spot = static_cast<std::int64_t>(rest % at(dims, i)) - before[i];
+                    const auto size = from.dims[i];
+                    rest /= at(dims, i);
+                    if (spot < 0 || spot >= size) {
+                        if (mode == "constant" || size == 0) inside = false;
+                        else if (mode == "edge") spot = spot < 0 ? 0 : size - 1;
+                        else {
+                            spot = spot < 0 ? -spot : 2 * (size - 1) - spot;
+                            if (spot < 0 || spot >= size) wrong("Pad reflects more than there is");
+                        }
+                    }
+                    if (inside) place += static_cast<std::size_t>(spot) * step;
+                    step *= static_cast<std::size_t>(size);
+                }
+                to[p] = inside ? values[place] : other;
+            }
+            run.work(to.size() * rank);
+        }, from.data);
+        out.push_back(std::move(result));
+    };
+}
+
+Operator triangle(const Node &node) {
+    return [upper = node.whole("upper", 1) != 0](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        auto result = with_dims(run, input(in, 0), input(in, 0).dims);
+        if (result.dims.size() < 2U) wrong("Trilu needs matrices");
+        const auto *k = optional_input(in, 1);
+        const auto side = k == nullptr || wholes(*k).empty() ? 0 : wholes(*k)[0];
+        const auto columns = at(result.dims, result.dims.size() - 1U), rows = at(result.dims, result.dims.size() - 2U);
+        std::visit([&](auto &values) {
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                const auto away = static_cast<std::int64_t>(i % columns) - static_cast<std::int64_t>(i / columns % rows);
+                if (upper ? away < side : away > side) values[i] = {};
+            }
+        }, result.data);
+        out.push_back(std::move(result));
+    };
+}
+
+Operator range(const Node &) {
+    return [](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &type = input(in, 0);
+        const auto from = numbers(run, input(in, 0)), to = numbers(run, input(in, 1)), step = numbers(run, input(in, 2));
+        if (from.size() != 1U || to.size() != 1U || step.size() != 1U || step[0] == 0.0) wrong("Range needs three numbers");
+        const double count = std::max(0.0, std::ceil((to[0] - from[0]) / step[0]));
+        if (!(count < 1e9)) wrong("Range is too long", UGARIT_ERR_LIMIT_EXCEEDED);
+        auto result = run.make(type.type, {static_cast<std::int64_t>(count)});
+        std::visit([&](auto &values) {
+            using Value = typename std::decay_t<decltype(values)>::value_type;
+            if constexpr (std::is_arithmetic_v<Value>) for (std::size_t i = 0; i < values.size(); ++i) values[i] = static_cast<Value>(from[0] + static_cast<double>(i) * step[0]);
+        }, result.data);
+        out.push_back(std::move(result));
+    };
+}
+
+Operator gather_nd(const Node &node) {
+    if (node.whole("batch_dims", 0) != 0) wrong("GatherND with batch_dims is not supported");
+    return [](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        const auto &from = input(in, 0), &indexes = input(in, 1);
+        if (indexes.dims.empty() || indexes.dims.back() < 1 || at(indexes.dims, indexes.dims.size() - 1U) > from.dims.size()) wrong("GatherND needs places");
+        const auto depth = at(indexes.dims, indexes.dims.size() - 1U);
+        Dims dims(indexes.dims.begin(), indexes.dims.end() - 1);
+        const Dims rest(from.dims.begin() + static_cast<std::ptrdiff_t>(depth), from.dims.end());
+        dims.insert(dims.end(), rest.begin(), rest.end());
+        const auto block = count_of(rest);
+        const auto &places = wholes(indexes);
+        out.push_back(picked(run, from, dims, [&](std::size_t place) {
+            std::size_t source = 0;
+            for (std::size_t i = 0; i < depth; ++i) source = source * at(from.dims, i) + index_of(places[place / block * depth + i], at(from.dims, i));
+            return source * block + place % block;
+        }));
+    };
+}
+
+Operator einsum(const Node &node) {
+    auto text = node.text("equation", "");
+    std::erase(text, ' ');
+    // Any number of axes in front, written with one sign here
+    for (auto dots = text.find("..."); dots != std::string::npos; dots = text.find("...")) text.replace(dots, 3U, "*");
+    if (text.find('.') != std::string::npos) wrong("the equation of Einsum is not right");
+    const auto arrow = text.find("->");
+    Texts parts;
+    std::string left = text.substr(0, arrow), result;
+    for (std::size_t start = 0; start <= left.size();) {
+        const auto end = std::min(left.find(',', start), left.size());
+        parts.push_back(left.substr(start, end - start));
+        start = end + 1U;
+    }
+    if (arrow != std::string::npos) result = text.substr(arrow + 2U);
+    else if (left.find('*') != std::string::npos) result = "*";
+    if (arrow == std::string::npos) for (char letter = 'A'; letter <= 'z'; ++letter) if (std::count(left.begin(), left.end(), letter) == 1) result += letter;
+    return [written = parts, wanted = result](Run &run, const Inputs &in, std::vector<Tensor> &out) {
+        if (in.size() != written.size()) wrong("Einsum has another number of inputs than its equation");
+        auto parts = written;
+        auto result = wanted;
+        std::size_t most = 0;
+        const auto spell = [](std::string &part, std::size_t count) { // The last of these axes has the sign 1.
+            const auto star = part.find('*');
+            if (star == std::string::npos) return;
+            std::string signs;
+            for (auto sign = count; sign > 0U; --sign) signs += static_cast<char>(sign);
+            part.replace(star, 1U, signs);
+        };
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const auto rank = input(in, i).dims.size();
+            if (parts[i].find('*') == std::string::npos) continue;
+            if (rank + 1U < parts[i].size() || rank > 30U) wrong("Einsum has another number of axes than its equation");
+            most = std::max(most, rank + 1U - parts[i].size());
+            spell(parts[i], rank + 1U - parts[i].size());
+        }
+        spell(result, most);
+        std::string letters = result; // Those of the result first, the others are summed.
+        std::map<char, std::int64_t> sizes;
+        std::vector<Doubles> values;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const auto &one = input(in, i);
+            if (one.dims.size() != parts[i].size()) wrong("Einsum has another number of axes than its equation");
+            for (std::size_t a = 0; a < parts[i].size(); ++a) {
+                const auto [known, added] = sizes.emplace(parts[i][a], one.dims[a]);
+                const bool front = parts[i][a] < ' '; // There a size of 1 goes with every other.
+                if (!added && front && known->second == 1) known->second = one.dims[a];
+                if (known->second != one.dims[a] && !(front && one.dims[a] == 1)) wrong("the sizes of two inputs do not go together");
+                if (letters.find(parts[i][a]) == std::string::npos) letters += parts[i][a];
+            }
+            values.push_back(numbers(run, one));
+        }
+        Dims dims, all;
+        for (const char letter : letters) {
+            if (!sizes.contains(letter)) wrong("Einsum has a letter that no input has");
+            all.push_back(sizes[letter]);
+        }
+        dims.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(result.size()));
+        std::vector<std::vector<std::size_t>> steps(parts.size(), std::vector<std::size_t>(letters.size()));
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            std::size_t step = 1;
+            for (std::size_t a = parts[i].size(); a-- > 0U; step *= at(input(in, i).dims, a)) {
+                if (parts[i][a] >= ' ' || at(input(in, i).dims, a) != 1U) steps[i][letters.find(parts[i][a])] += step;
+            }
+        }
+        auto target = run.make(input(in, 0).type, dims);
+        const auto places = count_of(dims), sum = count_of(Dims(all.begin() + static_cast<std::ptrdiff_t>(result.size()), all.end()));
+        Dims now(all.size(), 0);
+        std::vector<std::size_t> spots(parts.size());
+        std::visit([&](auto &to) {
+            using Value = typename std::decay_t<decltype(to)>::value_type;
+            for (std::size_t p = 0; p < places; ++p) {
+                double total = 0.0;
+                for (std::size_t s = 0; s < sum; ++s) {
+                    double product = 1.0;
+                    for (std::size_t i = 0; i < parts.size(); ++i) product *= values[i][spots[i]];
+                    total += product;
+                    for (std::size_t a = all.size(); a-- > 0U;) {
+                        for (std::size_t i = 0; i < parts.size(); ++i) spots[i] += steps[i][a];
+                        if (++now[a] < all[a]) break;
+                        for (std::size_t i = 0; i < parts.size(); ++i) spots[i] -= steps[i][a] * at(all, a);
+                        now[a] = 0;
+                    }
+                    run.work(parts.size() + all.size());
+                }
+                if constexpr (std::is_arithmetic_v<Value>) to[p] = static_cast<Value>(total);
+            }
+        }, target.data);
+        out.push_back(std::move(target));
+    };
+}
+
 // ---- Models that are not networks ----
 
 enum class After { None, SoftMax, SoftMaxZero, Logistic, Probit };
@@ -1228,7 +1941,6 @@ After after_of(const Node &node) {
     wrong("the transformation " + name + " is not supported");
 }
 
-double logistic(double value) { return 1.0 / (1.0 + std::exp(-value)); }
 double probit(double value) { // The inverse of the normal distribution, with the formula that the format names
     const double x = 2.0 * value - 1.0, log = std::log((1.0 - x) * (1.0 + x));
     const double v = 2.0 / (3.14159 * 0.147) + 0.5 * log, w = 1.0 / 0.147 * log;
@@ -1999,6 +2711,18 @@ const std::unordered_map<std::string_view, Maker> &makers() {
         {"ArgMax", [](const Node &node) { return arg_best(node, true); }}, {"ArgMin", [](const Node &node) { return arg_best(node, false); }}, {"TopK", top_k}, {"CumSum", cumulative_sum},
         {"Softmax", [](const Node &node) { return soft_max(node, false); }}, {"LogSoftmax", [](const Node &node) { return soft_max(node, true); }},
         {"MatMul", mat_mul}, {"Gemm", gemm}, {"BatchNormalization", batch_normalization},
+        {"Conv", convolution}, {"ConvTranspose", convolution_back}, {"Pad", pad}, {"Trilu", triangle}, {"Range", range}, {"GatherND", gather_nd}, {"Einsum", einsum}, {"Attention", attention},
+        {"MaxPool", [](const Node &node) { return pool(node, Pool::Max); }}, {"AveragePool", [](const Node &node) { return pool(node, Pool::Average); }},
+        {"GlobalMaxPool", simple(pool_all(Pool::Max))}, {"GlobalAveragePool", simple(pool_all(Pool::Average))},
+        {"LayerNormalization", [](const Node &node) { return layer_normalization(node, false); }}, {"RMSNormalization", [](const Node &node) { return layer_normalization(node, true); }},
+        {"InstanceNormalization", [](const Node &node) { return channel_normalization(node, false); }}, {"GroupNormalization", [](const Node &node) { return channel_normalization(node, true); }},
+        {"RNN", [](const Node &node) { return recurrent(node, Memory::Simple); }}, {"GRU", [](const Node &node) { return recurrent(node, Memory::Gated); }}, {"LSTM", [](const Node &node) { return recurrent(node, Memory::Long); }},
+        {"PRelu", simple(arithmetic([](auto a, auto b) { return a < 0 ? static_cast<decltype(a)>(a * b) : a; }))},
+        {"HardSwish", simple(each_real([](auto value) { return static_cast<decltype(value)>(static_cast<double>(value) * std::clamp(static_cast<double>(value) / 6.0 + 0.5, 0.0, 1.0)); }))},
+        {"Mish", simple(each_real([](auto value) {
+             const auto x = static_cast<double>(value);
+             return static_cast<decltype(value)>(x * std::tanh(x > 0.0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x))));
+         }))},
     };
     return known;
 }
@@ -2048,6 +2772,7 @@ struct Graph {
     std::vector<Step> steps;
     std::vector<std::vector<std::size_t>> needed; // The steps for each output
     std::size_t bytes = 0;
+    std::string producer; // The program that wrote the file
 
     static void calculate(Run &run, const Step &step, const std::vector<TensorPtr> &values, std::vector<Tensor> &out) {
         Inputs in;
@@ -2072,6 +2797,7 @@ Model::~Model() = default;
 const std::vector<Slot> &Model::inputs() const { return graph_->inputs; }
 const std::vector<Slot> &Model::outputs() const { return graph_->outputs; }
 std::size_t Model::bytes() const { return graph_->bytes; }
+bool Model::trained_here() const { return graph_->producer == "UgaritDB"; }
 
 Status Model::load(std::span<const std::uint8_t> bytes, const Limits &limits, std::shared_ptr<const Model> &out) {
     return guarded([&] {
@@ -2082,7 +2808,9 @@ Status Model::load(std::span<const std::uint8_t> bytes, const Limits &limits, st
         std::map<std::string, std::int64_t> versions;
         std::optional<std::span<const std::uint8_t>> body;
         for (Reader in(bytes); in.next();) {
-            if (in.field == 7U) {
+            if (in.field == 2U) {
+                graph.producer = in.text();
+            } else if (in.field == 7U) {
                 in.need(2);
                 body = in.data;
             } else if (in.field == 25U) {

@@ -925,7 +925,9 @@ Tokens rewrite(Tokens t, const Names &names) {
 std::string to_sql(const Tokens &t) {
     std::string out;
     for (const Token &tok : t) {
-        out += tok.kind == Kind::text ? quote(tok.s) : tok.s;
+        // A column of pg_prepared_xacts, and a reserved word in SQLite
+        const bool column = tok.kind == Kind::word && tok.low == "transaction";
+        out += tok.kind == Kind::text ? quote(tok.s) : column ? "\"transaction\"" : tok.s;
         out += ' ';
     }
     return out;
@@ -1444,6 +1446,7 @@ bool PgCatalog::load(std::string &error) {
     const auto schemata = read("SELECT schema_name FROM information_schema.schemata ORDER BY schema_name", false);
     const auto triggers = read("SELECT trigger_name, event_object_table, action_timing, event_manipulation FROM information_schema.triggers "
                                "ORDER BY event_object_table, trigger_name", false);
+    const auto prepared = read("SELECT transaction_name, username, prepared_at FROM information_schema.prepared_transactions", false);
     const auto sequences = read("SELECT sequence_name, current_value, increment_by FROM information_schema.sequences", false);
 
     struct Col {
@@ -1725,6 +1728,8 @@ bool PgCatalog::load(std::string &error) {
                                           "event_object_table,action_order,action_orientation,action_timing");
     for (const PgRow &r : triggers)
         w.row({db_name_, schema_of(text(r, 1)), text(r, 0), text(r, 3), db_name_, schema_of(text(r, 1)), base_of(text(r, 1)), "1", "ROW", text(r, 2)});
+    w.into("pg_catalog.pg_prepared_xacts", "\"transaction\",gid,prepared,owner,database");
+    for (std::size_t i = 0; i < prepared.size(); ++i) w.row({num(static_cast<std::int64_t>(i) + 1), prepared[i][0], prepared[i][2], prepared[i][1], db_name_});
     const std::string highest = "9223372036854775807";
     w.into("pg_catalog.pg_sequence", "seqrelid,seqtypid,seqstart,seqincrement,seqmax,seqmin,seqcache,seqcycle");
     for (const PgRow &r : sequences) w.row({num(oids.get("sequence", text(r, 0))), "20", "1", text(r, 2), highest, "1", "1", "0"});

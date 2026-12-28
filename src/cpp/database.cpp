@@ -77,6 +77,10 @@ Database::~Database() {
 }
 
 void Database::reset_components_locked() noexcept {
+    if (pipe_worker_.joinable()) {
+        pipe_worker_.request_stop();
+        pipe_worker_.join();
+    }
     if (view_worker_.joinable()) {
         view_worker_.request_stop();
         view_worker_.join();
@@ -86,6 +90,8 @@ void Database::reset_components_locked() noexcept {
         maintenance_worker_.join();
     }
     cluster_.reset();
+    prepared_.clear();
+    prepared_term_ = 0;
     schema_index_ = 0;
     audit_term_ = 0;
     reclamation_status_ = UGARIT_OK;
@@ -238,8 +244,8 @@ framework::Status Database::open(
     wal_config_ = cfg.wal_config;
     monitor_.set_slow_threshold_ms(cfg.slow_query_threshold_ms);
     for (const auto &source : cfg.foreign_sources) {
-        if (source != "csv" && source != "parquet" && source != "postgresql" && source != "odbc") {
-            return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, "Foreign tables read csv, parquet, postgresql and odbc, not " + source);
+        if (source != "csv" && source != "parquet" && source != "postgresql" && source != "odbc" && source != "kafka") {
+            return framework::Status::Error(UGARIT_ERR_INVALID_ARG, framework::StatusDetail::NONE, "Foreign servers are csv, parquet, postgresql, odbc and kafka, not " + source);
         }
     }
     foreign_sources_ = cfg.foreign_sources;
@@ -407,6 +413,14 @@ framework::Status Database::open(
         log_sizes_.clear();
     }
     (void)measure_log();
+    if (!cluster_) {
+        // Before anybody else can take the locks of prepared transactions
+        const auto loaded = load_prepared_locked();
+        if (!loaded.ok()) {
+            reset_components_locked();
+            return loaded;
+        }
+    }
     if (reclaims_ || checkpoints_ || vacuums_ || retains_ || !archive_dir_.empty()) {
         try {
             maintenance_worker_ = std::jthread([this](std::stop_token stop) { run_maintenance(stop); });
@@ -424,6 +438,16 @@ framework::Status Database::open(
         } catch (const std::system_error &) {
             reset_components_locked();
             return framework::Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, "Could not start the worker for materialized views");
+        }
+    }
+    pipe_errors_.clear();
+    pipe_interval_ = cfg.pipe_interval;
+    if (cfg.automatic_pipes.value_or(cfg.filesystem == nullptr) && std::ranges::find(foreign_sources_, "kafka") != foreign_sources_.end()) {
+        try {
+            pipe_worker_ = std::jthread([this](std::stop_token stop) { run_pipes(stop); });
+        } catch (const std::system_error &) {
+            reset_components_locked();
+            return framework::Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, "Could not start the worker for pipes");
         }
     }
     if (out_info != nullptr) {
@@ -481,6 +505,7 @@ void Database::run_maintenance(std::stop_token stop) {
             }
         }
         if (Maintenance::Clock::now() < state.next_check) continue;
+        if (cluster_ && !wal_->is_poisoned()) (void)load_prepared_locked(); // Or gives back the locks, when this is not the main server any more
         state.next_check = Maintenance::Clock::now() + std::min<Maintenance::Clock::duration>(std::chrono::seconds(1), checkpoint_interval_);
         if (!archive_dir_.empty() && Maintenance::Clock::now() >= state.next_archive) {
             const std::unique_lock backup(backup_mu_, std::try_to_lock);
@@ -1342,10 +1367,14 @@ framework::Status Database::close() {
         return framework::Status::Ok();
     }
     const auto own = cluster_ ? cluster_->own_snapshots() : 0U;
-    if (store_ && store_->active_snapshot_count() > own) {
+    const std::lock_guard prepared(prepared_mu_);
+    if (store_ && store_->active_snapshot_count() > own + prepared_.size()) {
         return framework::Status::Error(UGARIT_ERR_WRITE_BUSY, framework::StatusDetail::NONE,
                                         "Finish active transactions before closing the database");
     }
+    for (auto &[_, tx] : prepared_) store_->abort(tx); // Their records stay for the next start.
+    prepared_.clear();
+    prepared_term_ = 0;
     if (cluster_) {
         cluster_->hand_over();
         cluster_->stop();
@@ -1417,6 +1446,12 @@ sql::QueryResult Database::health_locked() const {
         std::string names;
         for (const auto &[name, _] : view_errors_) names += (names.empty() ? " views=" : ",") + name;
         add("continuous_views", view_errors_.empty() ? "OK" : "FAILED", "failed=" + std::to_string(view_errors_.size()) + names);
+    }
+    {
+        const std::lock_guard errors(pipe_errors_mu_);
+        std::string names;
+        for (const auto &[name, _] : pipe_errors_) names += (names.empty() ? " pipes=" : ",") + name;
+        add("pipes", pipe_errors_.empty() ? "OK" : "FAILED", "failed=" + std::to_string(pipe_errors_.size()) + names);
     }
     add("memory", "OK", "statement_bytes=" + std::to_string(state.statement_memory) + " statement_limit=" +
                             std::to_string(memory_budget_ ? memory_budget_->total() : 0U) + " temp_bytes=" + std::to_string(state.temp_bytes) +

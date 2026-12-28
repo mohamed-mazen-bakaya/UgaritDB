@@ -40,6 +40,8 @@ final class UgaritConnection {
     private boolean autocommit = true;
     private boolean inTransaction;
     private int savepoints;
+    private boolean inBranch; // Of a transaction manager, which alone ends it
+    private boolean branchPaused;
     private Connection self;
 
     UgaritConnection(Wire wire, String url, String user) {
@@ -66,8 +68,11 @@ final class UgaritConnection {
         check();
         String command = Sql.command(sql);
         boolean begins = command.equals("begin") || command.equals("start");
-        boolean ends = command.equals("commit") || command.equals("rollback");
-        if (!autocommit && !inTransaction && !begins && !ends) {
+        boolean ends = command.equals("commit") || command.equals("rollback") || command.equals("prepare transaction");
+        boolean outside = command.equals("commit prepared") || command.equals("rollback prepared");
+        if (inBranch && (begins || ends)) throw branch();
+        if (branchPaused) throw new SQLException("The branch of the transaction has ended", "25000");
+        if (!autocommit && !inTransaction && !begins && !ends && !outside) {
             wire.query("BEGIN");
             inTransaction = true;
         }
@@ -77,8 +82,31 @@ final class UgaritConnection {
         return result;
     }
 
+    private static SQLException branch() {
+        return new SQLException("The transaction manager ends this transaction", "2D000");
+    }
+
+    /** False when the program has a transaction of its own open. */
+    synchronized boolean beginBranch() throws SQLException {
+        check();
+        if (inTransaction) return false;
+        wire.query("BEGIN");
+        inBranch = inTransaction = true;
+        return true;
+    }
+
+    synchronized void pauseBranch(boolean value) {
+        branchPaused = value;
+    }
+
+    synchronized void endBranch(String command) throws SQLException {
+        inBranch = inTransaction = branchPaused = false; // The server ends the transaction even if this fails.
+        wire.query(command);
+    }
+
     private synchronized void end(String command) throws SQLException {
         check();
+        if (inBranch) throw branch();
         if (autocommit) throw new SQLException("The connection commits by itself", "25000");
         if (!inTransaction) return;
         inTransaction = false; // The server ends the transaction even if COMMIT fails.
@@ -95,17 +123,18 @@ final class UgaritConnection {
 
     synchronized void setAutoCommit(boolean value) throws SQLException {
         check();
+        if (value && inBranch) throw branch();
         if (value && !autocommit) commit();
         autocommit = value;
     }
 
     boolean getAutoCommit() throws SQLException {
         check();
-        return autocommit;
+        return autocommit && !inBranch;
     }
 
     private synchronized Savepoint savepoint(String name) throws SQLException {
-        if (autocommit) throw new SQLException("Savepoints need setAutoCommit(false)", "25000");
+        if (autocommit && !inBranch) throw new SQLException("Savepoints need setAutoCommit(false)", "25000");
         Point point = new Point(++savepoints, name);
         run("SAVEPOINT " + point.sql());
         return point;

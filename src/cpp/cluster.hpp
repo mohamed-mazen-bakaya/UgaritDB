@@ -102,6 +102,7 @@ struct Host {
     std::function<void()> write_checkpoint;
     // Runs a part of a query for another server.
     std::function<Status(std::string_view body, const std::function<Status(std::string &&part)> &send, const std::function<bool()> &stopped)> run_fragment;
+    std::function<std::size_t()> running; // Statements that work now
     // Replaces all data by these rows, which belong to the entry with this index.
     std::function<Status(const framework::PageStore::ChangeSource &rows, std::uint64_t index, std::uint64_t term, const std::function<bool()> &stopped)> take_copy;
 };
@@ -131,6 +132,9 @@ public:
     [[nodiscard]] const std::string &name() const noexcept { return config_.name; }
     [[nodiscard]] std::uint64_t keep_log_bytes() const noexcept { return config_.keep_log_bytes; }
 
+    // Changes when the balancer begins and ends a transaction. Odd while one runs.
+    [[nodiscard]] std::uint64_t place_changes() const noexcept { return place_changes_; }
+
     // Commands. Each goes to the main server when this is not the one.
     [[nodiscard]] Status command(const std::vector<std::string> &words, std::string &answer);
     // Gives the role to another server that has everything, before this one stops
@@ -142,6 +146,9 @@ public:
     // Sends a part of a query to the servers with these rows. body: for those of the partitions with these prefixes
     [[nodiscard]] std::unique_ptr<RemoteParts> run_elsewhere(std::uint64_t snapshot, std::vector<Piece> pieces,
                                                              std::function<std::string(const std::vector<std::string> &prefixes)> body);
+    // For a query that another server can do. shared_ended must follow.
+    [[nodiscard]] std::optional<Member> less_busy(std::size_t here, bool in_turn);
+    void shared_ended(const std::string &name);
 
 private:
     struct Peer;
@@ -194,7 +201,7 @@ private:
     [[nodiscard]] Status forget_dropped(std::uint64_t term, const Plan &plan, bool &again);
     [[nodiscard]] Status prepare_to_leave(const std::string &name, bool lose_rows, bool &at_once);
     [[nodiscard]] bool is_clean(std::uint64_t table, std::optional<std::uint32_t> partition, bool hurry);
-    [[nodiscard]] std::vector<Member> order_holders(const std::vector<std::string> &servers, std::uint64_t snapshot);
+    [[nodiscard]] std::vector<Member> order_holders(const std::vector<std::string> &servers, std::uint64_t snapshot, std::size_t *answering = nullptr);
     [[nodiscard]] Status ask_holder(const Member &to, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer);
     // The same, and keeps the connection for more messages to that server
     [[nodiscard]] Status ask_with(const Member &to, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer, std::unique_ptr<net::Connection> &out);
@@ -249,6 +256,8 @@ private:
     std::uint64_t hold_ = 0;   // The oldest snapshot that any server uses. 0: no table is divided.
     std::uint64_t needed_ = 0; // The first entry of the log that any server with rows of its own needs
     std::string balance_problem_;
+    std::map<std::string, std::size_t> shared_; // Queries of this server that others work on
+    std::uint64_t next_shared_ = 0;
     std::uint64_t compared_ = 0;     // The last one that the main server compared with the others
 
     std::mutex members_mu_;  // One change after the other
@@ -266,6 +275,7 @@ private:
     std::map<std::string, std::vector<std::unique_ptr<net::Connection>>> pool_; // Idle ones for reading rows
     std::atomic<std::uint64_t> next_holder_{0};
     std::atomic<std::uint64_t> copies_{0}; // Changes when a copy takes the place of the data.
+    std::atomic<std::uint64_t> place_changes_{0};
     std::atomic<bool> clean_wanted_{false};
     Clock::time_point next_forget_{}; // Only used by balance()
 

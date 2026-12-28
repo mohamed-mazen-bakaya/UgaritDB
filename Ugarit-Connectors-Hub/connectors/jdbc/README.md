@@ -25,6 +25,13 @@ In DBeaver: Database > Driver Manager > New, class `ugarit.jdbc.Driver`, address
 `jdbc:ugarit://{host}[:{port}]`, port 5433, and all four jars under Libraries.
 Set `ca` in the driver properties of the connection.
 
+## Transactions over several systems
+
+`ugarit.jdbc.UgaritXADataSource` is for transaction managers, which commit the changes of several databases and message
+queues together or not at all. Set `url`, `user`, `password` and, with `setProperties`, the settings from above.
+A branch that is prepared stays on the server after a crash of either side, and `recover` finds it again.
+Users see only their own branches, administrators all.
+
 ## Limits
 
 - With a server from before December 2026, DECIMAL, DATE and TIMESTAMP columns of a

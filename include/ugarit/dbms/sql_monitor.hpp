@@ -29,6 +29,7 @@ struct MonitorMetricsSnapshot {
     std::uint64_t slow_queries_total = 0;
     std::uint64_t vacuum_runs = 0;
     std::uint64_t analyze_runs = 0;
+    std::uint64_t shared_queries = 0; // That other servers of the cluster ran
 };
 
 // L11 Monitoring, Metrics & Slow Query Logger.
@@ -50,6 +51,8 @@ public:
     void record_vacuum() noexcept { vacuum_runs_.fetch_add(1U, std::memory_order_relaxed); }
     void record_analyze() noexcept { analyze_runs_.fetch_add(1U, std::memory_order_relaxed); }
 
+    void record_shared_query() noexcept { shared_queries_.fetch_add(1U, std::memory_order_relaxed); }
+
     [[nodiscard]] MonitorMetricsSnapshot snapshot() const noexcept;
     [[nodiscard]] std::vector<SlowQueryRecord> slow_queries() const;
 
@@ -64,6 +67,7 @@ private:
     std::atomic<std::uint64_t> slow_queries_total_{0};
     std::atomic<std::uint64_t> vacuum_runs_{0};
     std::atomic<std::uint64_t> analyze_runs_{0};
+    std::atomic<std::uint64_t> shared_queries_{0};
 
     mutable std::mutex slow_mu_;
     std::uint64_t slow_seq_ = 0;

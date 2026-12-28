@@ -24,6 +24,11 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Objects;
 import java.util.Properties;
+import javax.sql.XAConnection;
+import javax.transaction.xa.XAException;
+import javax.transaction.xa.XAResource;
+import javax.transaction.xa.Xid;
+import ugarit.jdbc.UgaritXADataSource;
 
 /** The JDBC driver against a running server. Start it with tests/with_server.py. */
 public final class JdbcTest {
@@ -42,15 +47,20 @@ public final class JdbcTest {
     }
 
     static Connection open(String password, String url) throws SQLException {
-        Properties settings = new Properties();
+        Properties settings = settings();
         settings.setProperty("user", env("USER"));
         settings.setProperty("password", password);
+        return DriverManager.getConnection(url, settings);
+    }
+
+    static Properties settings() {
+        Properties settings = new Properties();
         settings.setProperty("ca", env("CA"));
         if (env("KEY") != null) {
             settings.setProperty("cert", env("CERT"));
             settings.setProperty("key", env("KEY"));
         }
-        return DriverManager.getConnection(url, settings);
+        return settings;
     }
 
     static void same(Object got, Object want) {
@@ -195,6 +205,91 @@ public final class JdbcTest {
         }
         same(fails(BatchUpdateException.class, batch::executeBatch).getUpdateCounts().length, 2);
         same(list(run.executeQuery("SELECT id FROM j_tx ORDER BY id"), "id"), "2 | 4 | 5 |");
+    }
+
+    record Id(int getFormatId, byte[] getGlobalTransactionId, byte[] getBranchQualifier) implements Xid {}
+
+    static XAException refused(int code, Code work) {
+        XAException error = fails(XAException.class, work);
+        same(error.errorCode, code);
+        return error;
+    }
+
+    /** As a transaction manager does it, also after it has lost its connection. */
+    static void branches(Connection db) throws Exception {
+        UgaritXADataSource source = new UgaritXADataSource();
+        fails(SQLException.class, source::getXAConnection);
+        source.setUrl(URL);
+        source.setUser(env("USER"));
+        source.setPassword(env("PASSWORD"));
+        source.setProperties(settings());
+        try (Statement run = db.createStatement()) {
+            run.execute("CREATE TABLE j_branches (id BIGINT PRIMARY KEY)");
+        }
+        Id one = new Id(7, new byte[] {1, 2, -3}, new byte[] {0}), two = new Id(7, new byte[] {1, 2, -3}, new byte[] {9}), three = new Id(0, new byte[64], new byte[64]);
+        XAConnection first = source.getXAConnection();
+        XAResource work = first.getXAResource();
+        Connection handle = first.getConnection();
+        same(handle.getAutoCommit(), true);
+        work.start(one, XAResource.TMNOFLAGS);
+        same(handle.getAutoCommit(), false);
+        handle.createStatement().execute("INSERT INTO j_branches VALUES (1)");
+        for (Code code : new Code[] {handle::commit, handle::rollback, () -> handle.setAutoCommit(true), () -> handle.createStatement().execute("COMMIT")}) {
+            same(fails(SQLException.class, code).getSQLState(), "2D000");
+        }
+        refused(XAException.XAER_PROTO, () -> work.start(two, XAResource.TMNOFLAGS));
+        refused(XAException.XAER_PROTO, () -> work.prepare(one));
+        work.end(one, XAResource.TMSUSPEND);
+        same(fails(SQLException.class, () -> handle.createStatement().execute("SELECT 1")).getSQLState(), "25000");
+        work.start(one, XAResource.TMRESUME);
+        handle.createStatement().execute("INSERT INTO j_branches VALUES (2)");
+        work.end(one, XAResource.TMSUCCESS);
+        refused(XAException.XAER_PROTO, () -> work.commit(one, false));
+        same(work.prepare(one), XAResource.XA_OK);
+        same(value(db, "SELECT COUNT(*) FROM j_branches"), 0L);
+        work.start(three, XAResource.TMNOFLAGS);
+        handle.createStatement().execute("INSERT INTO j_branches VALUES (3)");
+        work.end(three, XAResource.TMSUCCESS);
+        work.prepare(three);
+        // One phase, and a branch that is rolled back before it is prepared
+        work.start(two, XAResource.TMNOFLAGS);
+        handle.createStatement().execute("INSERT INTO j_branches VALUES (4)");
+        work.end(two, XAResource.TMSUCCESS);
+        work.commit(two, true);
+        work.start(two, XAResource.TMNOFLAGS);
+        handle.createStatement().execute("INSERT INTO j_branches VALUES (5)");
+        work.end(two, XAResource.TMFAIL);
+        work.rollback(two);
+        first.close();
+        refused(XAException.XAER_RMFAIL, () -> work.commit(one, false));
+
+        XAConnection second = source.getXAConnection();
+        XAResource again = second.getXAResource();
+        Xid[] open = again.recover(XAResource.TMSTARTRSCAN);
+        same(open.length, 2);
+        same(again.recover(XAResource.TMENDRSCAN).length, 0);
+        for (Xid id : open) {
+            if (id.getFormatId() == 7) again.commit(id, false);
+            else again.rollback(id);
+        }
+        refused(XAException.XAER_NOTA, () -> again.commit(one, false));
+        same(again.recover(XAResource.TMSTARTRSCAN | XAResource.TMENDRSCAN).length, 0);
+        same(value(db, "SELECT CAST(SUM(id) AS BIGINT) FROM j_branches"), 7L);
+        // A transaction of the program itself goes on as usual.
+        try (Connection own = second.getConnection()) {
+            own.setAutoCommit(false);
+            own.createStatement().execute("INSERT INTO j_branches VALUES (8)");
+            refused(XAException.XAER_OUTSIDE, () -> again.start(two, XAResource.TMNOFLAGS));
+            own.rollback();
+        }
+        second.close();
+        db.setAutoCommit(false);
+        db.createStatement().execute("INSERT INTO j_branches VALUES (9)");
+        db.createStatement().execute("PREPARE TRANSACTION 'by hand'");
+        db.createStatement().execute("COMMIT PREPARED 'by hand'");
+        same(value(db, "SELECT COUNT(*) FROM j_branches"), 4L);
+        db.commit();
+        db.setAutoCommit(true);
     }
 
     static void binary(Connection db) throws Exception {
@@ -410,6 +505,7 @@ public final class JdbcTest {
             values(db);
             parameters(db);
             transactions(db);
+            branches(db);
             binary(db);
             cancel(db);
             schemas(db);

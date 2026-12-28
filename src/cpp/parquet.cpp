@@ -1131,4 +1131,28 @@ Status read(const std::filesystem::path &path, const std::vector<std::string> &n
     return Status::Ok();
 }
 
+bool unpack_snappy(Bytes in, std::size_t most, std::string &out) {
+    std::size_t size = 0;
+    for (std::size_t i = 0;; ++i) {
+        if (i == in.size() || i > 4U) return false;
+        size |= static_cast<std::size_t>(in[i] & 0x7FU) << (7U * i);
+        if (in[i] < 0x80U) break;
+    }
+    if (size > most) return false;
+    std::vector<std::uint8_t> bytes(size);
+    if (!unpack_snappy(in, bytes)) return false;
+    out.assign(bytes.begin(), bytes.end());
+    return true;
+}
+
+bool unpack_gzip(Bytes in, std::size_t most, std::string &out) {
+    if (in.size() < 18U) return false;
+    const std::size_t size = little<std::uint32_t>(in.data() + in.size() - 4U); // Of the only member
+    if (size > most) return false;
+    std::vector<std::uint8_t> bytes(size);
+    if (!Inflate(in, bytes).gzip()) return false;
+    out.assign(bytes.begin(), bytes.end());
+    return true;
+}
+
 } // namespace ugarit::dbms::parquet

@@ -334,6 +334,9 @@ void transactions(SQLHDBC connection) {
     s.run("INSERT INTO odbc_tx VALUES (2)");
     OK(SQL_HANDLE_DBC, connection, SQLEndTran(SQL_HANDLE_DBC, connection, SQL_COMMIT));
     OK(SQL_HANDLE_DBC, connection, SQLEndTran(SQL_HANDLE_DBC, connection, SQL_ROLLBACK));
+    s.run("INSERT INTO odbc_tx VALUES (3)");
+    s.run("PREPARE TRANSACTION 'odbc one'");
+    s.run("ROLLBACK PREPARED 'odbc one'");
     autocommit(SQL_AUTOCOMMIT_ON);
     CHECK(s.value("SELECT id FROM odbc_tx") == "2");
     CHECK(SQLExecDirectA(s.handle, text("DELETE FROM odbc_tx WHERE id = 9"), SQL_NTS) == SQL_NO_DATA);

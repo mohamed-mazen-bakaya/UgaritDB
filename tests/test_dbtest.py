@@ -44,6 +44,15 @@ def check(server):
                  "Irmãos Conceição 16", "Toko Melati 17", "گلستان کتب خانہ 18"):
         assert rows(f"SELECT id FROM sales.customers WHERE name = '{name}'") == [[name.split()[-1]]], name
 
+    # The stores nearest to Berlin, documents that say the same as the tables, and sums of sums
+    assert rows("SELECT name, ROUND(ST_DISTANCE(place, (SELECT place FROM sales.stores WHERE id = 1)) / 1000) FROM sales.stores ORDER BY 2 LIMIT 3") == \
+        [["Berlin", "0"], ["Hamburg", "256"], ["Milano", "843"]]
+    assert rows("SELECT COUNT(*) FROM sales.web_orders") == [["200"]]
+    assert rows("SELECT SUM(t.quantity * t.price) FROM sales.web_orders w CROSS JOIN JSON_TABLE(w.document, '$.items[*]' COLUMNS (quantity BIGINT, price DECIMAL(10,2))) AS t") == \
+        rows("SELECT SUM(quantity * unit_price) FROM sales.order_items WHERE order_id > 800")
+    assert rows("SELECT revenue FROM sales.revenue WHERE year IS NULL AND category IS NULL") == [[REVENUE]]
+    assert len(rows("SELECT * FROM sales.revenue")) == 13
+
     server.run(READER, options=("--create-user", "reader"))
     server.run("GRANT dbtest_reader TO reader")
     reader = {"user": "reader", "password": READER}

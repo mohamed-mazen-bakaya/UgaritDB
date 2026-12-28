@@ -36,7 +36,7 @@ framework::PageValue shared(std::vector<std::uint8_t> bytes) { return std::make_
 
 // ---- Rows of other servers -------------------------------------------------------
 
-std::vector<Member> Cluster::order_holders(const std::vector<std::string> &servers, std::uint64_t snapshot) {
+std::vector<Member> Cluster::order_holders(const std::vector<std::string> &servers, std::uint64_t snapshot, std::size_t *answering) {
     std::vector<std::pair<int, Member>> known;
     const auto turn = static_cast<std::size_t>(next_holder_++);
     const std::lock_guard lock(mu_);
@@ -62,6 +62,7 @@ std::vector<Member> Cluster::order_holders(const std::vector<std::string> &serve
         known.emplace_back(rank, *member);
     }
     std::stable_sort(known.begin(), known.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    if (answering != nullptr) *answering = static_cast<std::size_t>(std::count_if(known.begin(), known.end(), [](const auto &one) { return one.first < 2; }));
     std::vector<Member> out;
     for (auto &[_, member] : known) out.push_back(std::move(member));
     return out;
@@ -288,10 +289,12 @@ void Cluster::list_servers(Plan &plan) const {
 Status Cluster::change_places(std::uint64_t term, const std::function<Status(MvccTransaction &)> &change) {
     if (writable_term() != term) return error(UGARIT_ERR_READ_ONLY, "This is not the main server any more");
     MvccTransaction tx;
+    ++place_changes_;
     auto status = host_.store->begin(&tx);
     if (status.ok()) status = change(tx);
     if (status.ok()) status = host_.store->commit(tx);
     if (tx.is_active()) host_.store->abort(tx);
+    ++place_changes_;
     return status;
 }
 

@@ -11,6 +11,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <functional>
 #include <limits>
 
 namespace ugarit::dbms::models {
@@ -150,8 +151,12 @@ Status number_of(const Value &value, const Port &port, double &out) {
 }
 
 // Missing: NULL in a value that must be there
-Status set_input(const Port &port, Tensor &to, std::size_t i, const Value &value, bool &missing) {
+Status set_input(const Port &port, bool trained_here, Tensor &to, std::size_t i, const Value &value, bool &missing) {
     const bool null = std::holds_alternative<std::monostate>(value);
+    if (port.type == Type::String && null && trained_here) {
+        std::get<std::vector<std::string>>(to.data)[i] = "\xff"; // No text of a table, so the model has never seen it.
+        return Status::Ok();
+    }
     if (port.type == Type::String) {
         missing = missing || null;
         if (null) return Status::Ok();
@@ -363,13 +368,29 @@ Status type_of(const Entry &entry, const sql::Expr &call, ColumnType &out) {
     return Status::Ok();
 }
 
-Status predict(const Entry &entry, const onnx::Model &model, const sql::Expr &call, const std::vector<Value> &inputs, Value &out) {
+Status predict(const Entry &entry, const onnx::Model &model, const sql::Expr &call, const std::vector<Value> &given, Value &out) {
     std::size_t output = 0;
     auto status = output_of(entry, call, output);
     if (!status.ok()) return status;
     std::uint64_t needed = 0;
     for (const auto &port : entry.inputs) needed += port.count;
     const bool open = entry.inputs.size() == 1U && entry.inputs[0].count == 0U;
+    // One JSON array can have all values, such as those of a picture.
+    std::vector<Value> unpacked;
+    const auto *list = given.size() == 1U && needed != 1U ? std::get_if<std::string>(&given[0]) : nullptr;
+    if (list != nullptr && list->starts_with('[')) {
+        json::Node node;
+        if (!json::parse(*list, node)) return refuse("The values of the model are no JSON array");
+        const std::function<bool(const json::Node &)> add = [&](const json::Node &one) {
+            using Kind = json::Node::Kind;
+            if (one.kind == Kind::Array) return std::all_of(one.arr.begin(), one.arr.end(), add);
+            if (one.kind == Kind::Object) return false;
+            unpacked.push_back(json::to_value(&one));
+            return true;
+        };
+        if (!add(node)) return refuse("The JSON array for the model can only have numbers, texts and arrays");
+    }
+    const auto &inputs = unpacked.empty() ? given : unpacked;
     if (open ? inputs.empty() : inputs.size() != needed) {
         return refuse("The model needs " + (open ? std::string("values") : std::to_string(needed) + " values") + " behind USING: " + to_text(entry.inputs));
     }
@@ -381,7 +402,7 @@ Status predict(const Entry &entry, const onnx::Model &model, const sql::Expr &ca
         const auto count = open ? inputs.size() : static_cast<std::size_t>(port.count);
         tensors.push_back(empty_input(port, dims_of(model.inputs()[p], port, count), count));
         for (std::size_t i = 0; i < count; ++i) {
-            status = set_input(port, tensors.back(), i, inputs[next++], missing);
+            status = set_input(port, model.trained_here(), tensors.back(), i, inputs[next++], missing);
             if (!status.ok()) return status;
         }
     }

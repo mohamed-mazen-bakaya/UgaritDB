@@ -22,6 +22,25 @@ struct Fragment {
     sql::Select select; // Without subqueries, WITH and UNION
 };
 
+// A query that another server runs alone
+struct Whole {
+    std::uint64_t snapshot = 0;
+    std::string user;
+    bool admin = false;
+    std::uint64_t time_ms = 0;
+    std::uint64_t result_budget = 0;
+    std::string text; // With the full names of all tables
+};
+
+[[nodiscard]] std::string encode(const Whole &whole);
+[[nodiscard]] bool is_whole(std::string_view bytes);
+[[nodiscard]] bool decode(std::string_view bytes, Whole &out);
+// The parts of its result: first the columns, then rows
+[[nodiscard]] std::string write_columns(const sql::QueryResult &result);
+[[nodiscard]] bool read_columns(std::string_view part, sql::QueryResult &out);
+[[nodiscard]] std::string write_rows(const sql::QueryResult &result, std::size_t from, std::size_t to);
+[[nodiscard]] bool read_rows(std::string_view part, sql::QueryResult &out); // Adds them
+
 [[nodiscard]] std::string encode(const Fragment &fragment);
 [[nodiscard]] bool decode(std::string_view bytes, Fragment &out);
 

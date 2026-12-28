@@ -1,6 +1,8 @@
 #include "ugarit/dbms/sql.hpp"
 
+#include "aggregates.hpp"
 #include "change_streams.hpp"
+#include "json.hpp"
 #include "xml.hpp"
 #include "recursion_guard.hpp"
 #include "sql_table_meta.hpp"
@@ -261,6 +263,39 @@ public:
     explicit Parser(std::string_view input, std::map<std::size_t, BareTableName> *bare_names = nullptr)
         : lexer_(input), current_(lexer_.next()), bare_names_(bare_names) {}
 
+    bool from_last() {
+        if (accept("last")) return true;
+        expect("first");
+        return false;
+    }
+
+    Statement create_pipe() {
+        CreatePipe create{declared_name(), {}, {}};
+        expect("from");
+        expect("server");
+        create.server = name();
+        expect("topic");
+        const auto topic = literal();
+        if (!std::holds_alternative<std::string>(topic.value)) expected("the name of a topic in quotes");
+        create.topic = std::get<std::string>(topic.value);
+        if (accept("start")) create.from_last = from_last();
+        if (accept("on")) {
+            expect("error");
+            create.skips_errors = accept("skip");
+            if (!create.skips_errors) expect("stop");
+        }
+        expect("as");
+        const auto start = current_.offset;
+        cte_names_.emplace_back("messages"); // No table to look for
+        const auto statement = this->statement();
+        cte_names_.pop_back();
+        const auto *insert = std::get_if<Insert>(&statement);
+        if (insert == nullptr || !insert->select_source) throw ParseError{start, "A pipe does INSERT ... SELECT ... FROM messages"};
+        create.statement = std::string(lexer_.input().substr(start, current_.offset - start));
+        create.statement.erase(create.statement.find_last_not_of(" \t\r\n;") + 1U);
+        return create;
+    }
+
     Statement statement() {
         Statement result = start_statement();
         (void)accept(Kind::Semicolon);
@@ -403,6 +438,10 @@ private:
             ext.logical_type = LogicalType::Xml;
             return ColumnType::TEXT;
         }
+        if (accept("json")) {
+            ext.logical_type = LogicalType::Json;
+            return ColumnType::TEXT;
+        }
         ext.logical_type = LogicalType::Native;
         return type();
     }
@@ -475,6 +514,11 @@ private:
         return parse_number_literal(offset, negative, take());
     }
 
+    TxControl prepared_transaction(TxControlKind kind) {
+        if (current_.kind != Kind::String) expected("the name of a transaction in quotes");
+        return {kind, take().text};
+    }
+
     Statement start_statement() {
         if (accept("begin")) {
             (void)accept("transaction");
@@ -485,10 +529,12 @@ private:
             return TxControl{TxControlKind::Begin, {}};
         }
         if (accept("commit")) {
+            if (accept("prepared")) return prepared_transaction(TxControlKind::CommitPrepared);
             (void)accept("transaction");
             return TxControl{TxControlKind::Commit, {}};
         }
         if (accept("rollback")) {
+            if (accept("prepared")) return prepared_transaction(TxControlKind::RollbackPrepared);
             (void)accept("transaction");
             if (accept("to")) {
                 (void)accept("savepoint");
@@ -619,6 +665,7 @@ private:
         }
         if (accept("prepare")) {
             auto pname = declared_name();
+            if (pname.text == "transaction" && current_.kind == Kind::String) return prepared_transaction(TxControlKind::Prepare);
             expect("as");
             if (current_.kind == Kind::End) expected("SQL statement");
             if (current_.kind == Kind::Word && (current_.text == "prepare" || current_.text == "execute" ||
@@ -697,6 +744,7 @@ private:
             if (accept("schema")) return DropSchema{name()};
             if (accept("sequence")) return DropSequence{name()};
             if (accept("stream")) return DropStream{name()};
+            if (accept("pipe")) return DropPipe{name()};
             if (accept("model")) return DropModel{name()};
             if (accept("server")) {
                 DropServer drop{name()};
@@ -779,6 +827,25 @@ private:
                     create.file = std::get<std::string>(file.value);
                     if (create.file.empty()) expected("the name of a file");
                 } else {
+                    if (accept("train")) {
+                        auto &training = create.training.emplace();
+                        training.kind = name().text;
+                        if (accept(Kind::Left)) {
+                            do {
+                                auto option = name().text;
+                                expect(Kind::Equal, "'='");
+                                const auto value = literal().value;
+                                double number = 0.0;
+                                if (const auto *whole = std::get_if<std::int64_t>(&value)) number = static_cast<double>(*whole);
+                                else if (const auto *real = std::get_if<double>(&value)) number = *real;
+                                else if (const auto *flag = std::get_if<bool>(&value)) number = *flag ? 1.0 : 0.0;
+                                else expected("a number");
+                                training.options.emplace_back(std::move(option), number);
+                            } while (accept(Kind::Comma));
+                            expect(Kind::Right, "')'");
+                        }
+                        if (accept("target")) training.target = name().text;
+                    }
                     expect("as");
                     create.query = std::make_shared<Select>(explain_target());
                 }
@@ -788,6 +855,7 @@ private:
                 throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, MATERIALIZED VIEW, MODEL, TRIGGER, and POLICY"};
             }
             if (accept("schema")) return CreateSchema{declared_name()};
+            if (accept("pipe")) return create_pipe();
             if (accept("stream")) {
                 CreateStream create{declared_name(), {}};
                 expect("on");
@@ -898,12 +966,23 @@ private:
             return create_table_or_partition(storage_kind);
         }
         if (accept("alter")) {
+            if (accept("pipe")) {
+                using Action = AlterPipe::Action;
+                auto pipe = name();
+                if (accept("pause")) return AlterPipe{std::move(pipe), Action::Pause};
+                if (accept("resume")) return AlterPipe{std::move(pipe), Action::Resume};
+                expect("start");
+                return AlterPipe{std::move(pipe), from_last() ? Action::StartLast : Action::StartFirst};
+            }
             if (accept("table")) {
                 auto table = object_name();
                 if (accept("add")) {
                     if (accept("partition")) {
                         auto partition = object_name(true);
                         return partition_values(std::move(partition), std::move(table));
+                    }
+                    if (current_.kind == Kind::Word && (current_.text == "constraint" || current_.text == "primary" || current_.text == "foreign" || current_.text == "check" || current_.text == "unique")) {
+                        return add_constraint(std::move(table));
                     }
                     (void)accept("column");
                     auto col = declared_name();
@@ -914,6 +993,21 @@ private:
                     std::optional<ForeignKeyDef> fk;
                     parse_column_modifiers(def, ext, fk, table.text);
                     return AlterTableAddColumn{std::move(table), std::move(def), std::move(ext), std::move(fk)};
+                }
+                if (accept("alter")) return alter_column(std::move(table));
+                if (accept("rename")) {
+                    AlterTableChange change{std::move(table)};
+                    if (accept("to")) {
+                        change.new_name = declared_name();
+                        return change;
+                    }
+                    const bool constraint = accept("constraint");
+                    change.kind = constraint ? AlterTableChange::Kind::RenameConstraint : AlterTableChange::Kind::RenameColumn;
+                    if (!constraint) (void)accept("column");
+                    change.name = name();
+                    expect("to");
+                    change.new_name = declared_name();
+                    return change;
                 }
                 if (accept("set")) {
                     if (accept("copies")) return AlterCopies{std::move(table), std::nullopt, copies()};
@@ -936,6 +1030,15 @@ private:
                 }
                 if (accept("drop")) {
                     if (accept("partition")) return AlterPartition{std::move(table), object_name(), false};
+                    if (accept("constraint")) {
+                        AlterTableChange change{std::move(table), AlterTableChange::Kind::DropConstraint};
+                        if (accept("if")) {
+                            expect("exists");
+                            change.if_exists = true;
+                        }
+                        change.name = name();
+                        return change;
+                    }
                     (void)accept("column");
                     return AlterTableDropColumn{std::move(table), name()};
                 }
@@ -943,7 +1046,7 @@ private:
                 expect("to");
                 if (accept("row")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Row};
                 if (accept("column")) return AlterTableStorage{std::move(table), ugarit::dbms::TableStorageKind::Column};
-                expected("ROW, COLUMN, ADD, DROP, DETACH, PARTITION, SET COPIES, or SET RETENTION");
+                expected("ROW, COLUMN, ADD, DROP, ALTER, RENAME, DETACH, PARTITION, SET COPIES, or SET RETENTION");
             }
             if (accept("database")) {
                 expect("change");
@@ -1036,6 +1139,126 @@ private:
         return ChangeTablePrivileges{std::move(table), name(), privileges, revoke, std::move(grant_cols)};
     }
 
+    // The rest of FOREIGN KEY (...) REFERENCES ...
+    ForeignKeyDef foreign_key(std::string constraint) {
+        ForeignKeyDef fk;
+        fk.name = std::move(constraint);
+        expect(Kind::Left, "'('");
+        do {
+            fk.columns.push_back(name().text);
+        } while (accept(Kind::Comma));
+        expect(Kind::Right, "')'");
+        expect("references");
+        fk.ref_table = object_name().text;
+        if (accept(Kind::Left)) {
+            do {
+                fk.ref_columns.push_back(name().text);
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        }
+        if (accept("on")) {
+            expect("delete");
+            if (accept("cascade")) fk.on_delete = OnDeleteAction::Cascade;
+            else {
+                expect("restrict");
+                fk.on_delete = OnDeleteAction::Restrict;
+            }
+        }
+        return fk;
+    }
+
+    // (expression), as it was written
+    std::string check_text() {
+        const auto start = current_.offset + 1U;
+        expect(Kind::Left, "'('");
+        (void)parse_expr();
+        if (current_.kind != Kind::Right) expected("')'");
+        const auto end = current_.offset;
+        (void)take();
+        return std::string(lexer_.input().substr(start, end - start));
+    }
+
+    // ALTER TABLE t ALTER COLUMN c ...
+    AlterTableChange alter_column(Name table) {
+        using Change = AlterTableChange::Kind;
+        (void)accept("column");
+        AlterTableChange out{std::move(table)};
+        out.name = name();
+        if (accept("drop")) {
+            if (accept("default")) out.kind = Change::DropDefault;
+            else {
+                expect("not");
+                expect("null");
+                out.kind = Change::DropNotNull;
+            }
+            return out;
+        }
+        if (accept("set")) {
+            if (accept("default")) {
+                out.kind = Change::SetDefault;
+                out.type_ext.default_value = literal();
+                return out;
+            }
+            if (accept("not")) {
+                expect("null");
+                out.kind = Change::SetNotNull;
+                return out;
+            }
+            expect("data");
+        }
+        expect("type");
+        out.kind = Change::SetType;
+        out.type.name = out.type_ext.name = out.name.text;
+        const auto start = current_.offset;
+        out.type.type = parse_column_type(out.type_ext);
+        const auto type = std::string(lexer_.input().substr(start, current_.offset - start));
+        out.using_sql = quoted_name(out.name.text);
+        if (accept("using")) {
+            const auto from = current_.offset;
+            (void)parse_expr();
+            out.using_sql = std::string(lexer_.input().substr(from, current_.offset - from));
+        }
+        // A comment can end the text.
+        if (out.type_ext.logical_type == LogicalType::Native) out.using_sql = "CAST((" + out.using_sql + "\n) AS " + type + "\n)";
+        return out;
+    }
+
+    std::vector<std::string> key_columns() {
+        std::vector<std::string> out;
+        expect(Kind::Left, "'('");
+        do {
+            const auto column = name();
+            if (std::find(out.begin(), out.end(), column.text) != out.end()) throw ParseError{column.offset, "Duplicate column " + column.text};
+            out.push_back(column.text);
+        } while (accept(Kind::Comma));
+        expect(Kind::Right, "')'");
+        return out;
+    }
+
+    // ALTER TABLE t ADD [CONSTRAINT name] ...
+    AlterTableChange add_constraint(Name table) {
+        using Change = AlterTableChange::Kind;
+        AlterTableChange out{std::move(table)};
+        if (accept("constraint")) out.name = declared_name();
+        if (accept("check")) {
+            out.kind = Change::AddCheck;
+            out.check = check_text();
+        } else if (accept("foreign")) {
+            expect("key");
+            out.kind = Change::AddForeignKey;
+            out.key = foreign_key(out.name.text);
+        } else if (accept("unique")) {
+            out.kind = Change::AddUnique;
+            out.columns = key_columns();
+        } else {
+            expect("primary");
+            expect("key");
+            out.kind = Change::AddPrimaryKey;
+            out.columns = key_columns();
+        }
+        return out;
+    }
+
     void parse_column_modifiers(framework::ColumnDef &def,
                                 ColumnExtDef &ext,
                                 std::optional<ForeignKeyDef> &fk_out,
@@ -1051,14 +1274,7 @@ private:
             } else if (accept("default")) {
                 ext.default_value = literal();
             } else if (accept("check")) {
-                const auto lp = current_.offset;
-                expect(Kind::Left, "'('");
-                const std::size_t expr_start = lp + 1U;
-                (void)parse_expr();
-                if (current_.kind != Kind::Right) expected("')'");
-                const std::size_t expr_end = current_.offset;
-                (void)take();
-                ext.check_sql = std::string(lexer_.input().substr(expr_start, expr_end - expr_start));
+                ext.check_sql = check_text();
             } else if (accept("references")) {
                 ForeignKeyDef fk;
                 fk.columns.push_back(def.name);
@@ -1157,39 +1373,10 @@ private:
                     }
                 } else if (accept("foreign")) {
                     expect("key");
-                    ForeignKeyDef fk;
-                    fk.name = std::move(cname);
-                    expect(Kind::Left, "'('");
-                    do {
-                        fk.columns.push_back(name().text);
-                    } while (accept(Kind::Comma));
-                    expect(Kind::Right, "')'");
-                    expect("references");
-                    fk.ref_table = object_name().text;
-                    if (accept(Kind::Left)) {
-                        do {
-                            fk.ref_columns.push_back(name().text);
-                        } while (accept(Kind::Comma));
-                        expect(Kind::Right, "')'");
-                    }
-                    if (accept("on")) {
-                        expect("delete");
-                        if (accept("cascade")) fk.on_delete = OnDeleteAction::Cascade;
-                        else {
-                            expect("restrict");
-                            fk.on_delete = OnDeleteAction::Restrict;
-                        }
-                    }
-                    result.foreign_keys.push_back(std::move(fk));
+                    result.foreign_keys.push_back(foreign_key(std::move(cname)));
                 } else if (accept("check")) {
-                    const auto lp = current_.offset;
-                    expect(Kind::Left, "'('");
-                    const std::size_t expr_start = lp + 1U;
-                    (void)parse_expr();
-                    if (current_.kind != Kind::Right) expected("')'");
-                    const std::size_t expr_end = current_.offset;
-                    (void)take();
-                    result.table_checks.push_back(std::string(lexer_.input().substr(expr_start, expr_end - expr_start)));
+                    result.table_checks.push_back(check_text());
+                    result.check_names.push_back(std::move(cname));
                 } else {
                     expected("PRIMARY KEY, FOREIGN KEY, or CHECK");
                 }
@@ -1705,6 +1892,21 @@ private:
 
         if (accept("is")) {
             const bool neg = accept("not");
+            if (accept("json")) {
+                auto node = std::make_shared<Expr>();
+                node->kind = Expr::Kind::FuncCall;
+                node->offset = left->offset;
+                node->func_name = "json_valid";
+                node->args = {std::move(left)};
+                node = measured(std::move(node));
+                if (!neg) return node;
+                auto no = std::make_shared<Expr>();
+                no->kind = Expr::Kind::Unary;
+                no->offset = node->offset;
+                no->unary_op = UnaryOp::Not;
+                no->lhs = std::move(node);
+                return measured(std::move(no));
+            }
             expect("null");
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Unary;
@@ -1879,9 +2081,39 @@ private:
 
     // value::type is CAST(value AS type).
     std::shared_ptr<Expr> parse_casts(std::shared_ptr<Expr> value) {
-        for (std::size_t casts = 0; accept(Kind::DoubleColon); ++casts) {
-            if (casts == 16U) throw ParseError{current_.offset, "Too many casts of one value"};
+        const auto arrow = [&] {
+            const auto next = current_.offset + 1U;
+            return current_.kind == Kind::Minus && next < lexer_.input().size() && lexer_.input()[next] == '>';
+        };
+        for (std::size_t casts = 0;; ++casts) {
             const auto off = value->offset;
+            if (arrow()) { // document -> member, and ->> for its text
+                if (casts == 16U) throw ParseError{current_.offset, "Too many steps into one document"};
+                (void)take();
+                expect(Kind::Greater, "'>'");
+                const bool as_text = accept(Kind::Greater);
+                const auto at = current_.offset;
+                const bool back = accept(Kind::Minus);
+                std::string path;
+                if (!back && current_.kind == Kind::String) {
+                    path = take().text;
+                    if (!path.starts_with('$')) path = "$." + json::quote(path);
+                } else if (current_.kind == Kind::Number) {
+                    const auto number = row_count("The place in an array");
+                    path = back ? "$[last-" + std::to_string(number == 0U ? 0U : number - 1U) + "]" : "$[" + std::to_string(number) + "]";
+                } else {
+                    throw ParseError{at, "Expected the name of a member in quotes, its path, or the place in an array"};
+                }
+                auto node = std::make_shared<Expr>();
+                node->kind = Expr::Kind::FuncCall;
+                node->offset = off;
+                node->func_name = as_text ? "json_value" : "json_query";
+                node->args = {std::move(value), text_literal(std::move(path), at)};
+                value = measured(std::move(node));
+                continue;
+            }
+            if (!accept(Kind::DoubleColon)) break;
+            if (casts == 16U) throw ParseError{current_.offset, "Too many casts of one value"};
             value = cast_node(off, std::move(value));
         }
         return value;
@@ -1894,6 +2126,10 @@ private:
             node->kind = Expr::Kind::FuncCall;
             node->func_name = "xmlparse";
             node->args = {std::move(inner), text_literal("content", off)};
+        } else if (accept("json")) {
+            node->kind = Expr::Kind::FuncCall;
+            node->func_name = "json_parse";
+            node->args = {std::move(inner)};
         } else {
             node->kind = Expr::Kind::Cast;
             node->cast_type = cast_type();
@@ -2046,9 +2282,25 @@ private:
             if (c.text == "predict") predict_arguments(*node);
             if (c.text == "predict" || (c.text.starts_with("xml") && xml_arguments(*node))) {
                 expect(Kind::Right, "')'");
+                aggregate_end(*node);
                 return measured(std::move(node));
             }
             if (accept("distinct")) node->distinct = true;
+            if (c.text.starts_with("json_") && json_arguments(*node)) {
+                expect(Kind::Right, "')'");
+                aggregate_end(*node);
+                if (c.text == "json_value" && node->third) { // RETURNING
+                    auto cast = std::move(node->third);
+                    cast->lhs = measured(std::move(node));
+                    return measured(std::move(cast));
+                }
+                return measured(std::move(node));
+            }
+            if (aggregate_arguments(*node)) {
+                expect(Kind::Right, "')'");
+                aggregate_end(*node);
+                return measured(std::move(node));
+            }
             if (accept(Kind::Star)) {
                 node->star_arg = true;
             } else if (!accept(Kind::Right)) {
@@ -2073,6 +2325,7 @@ private:
             }
             expect(Kind::Right, "')'");
         parsed_func_args:
+            aggregate_end(*node);
             if (accept("over")) {
                 expect(Kind::Left, "'('");
                 WindowSpec ws;
@@ -2100,6 +2353,150 @@ private:
         node->qualifier = std::move(q);
         node->column = std::move(c);
         return measured(std::move(node));
+    }
+
+    // The functions of SQL/JSON that have words between their arguments. False: call is another one.
+    bool json_arguments(Expr &call) {
+        auto &args = call.args;
+        const auto &function = call.func_name;
+        // Whether NULL is left out
+        const auto on_null = [&](bool usual) {
+            const auto offset = current_.offset;
+            auto out = std::make_shared<Expr>();
+            out->offset = offset;
+            out->literal = Literal{usual, offset};
+            const bool absent = accept("absent");
+            if (absent || accept("null")) {
+                expect("on");
+                expect("null");
+                out->literal.value = absent;
+            }
+            return out;
+        };
+        const auto pair = [&] { // KEY k VALUE v, k VALUE v, or k, v
+            (void)accept("key");
+            args.push_back(parse_expr());
+            if (!accept("value")) expect(Kind::Comma, "VALUE");
+            args.push_back(parse_expr());
+        };
+        const auto next_is_choice = [&] { return current_.kind == Kind::Word && (current_.text == "absent" || current_.text == "null"); };
+        if (function == "json_object" || function == "json_array") {
+            const bool object = function == "json_object";
+            args.push_back(nullptr);
+            if (current_.kind != Kind::Right && !(next_is_choice() && word_after("on"))) {
+                do {
+                    if (object) pair();
+                    else args.push_back(parse_expr());
+                } while (accept(Kind::Comma));
+            }
+            args.front() = on_null(!object);
+        } else if (function == "json_arrayagg" || function == "json_objectagg") {
+            if (function == "json_objectagg") pair();
+            else args.push_back(parse_expr());
+            if (accept("order")) {
+                expect("by");
+                parse_order_by_list(call.window.emplace().order_by);
+            }
+            args.push_back(on_null(function == "json_arrayagg"));
+        } else if (function == "json_value") {
+            args.push_back(parse_expr());
+            expect(Kind::Comma, "','");
+            args.push_back(parse_expr());
+            if (accept("returning")) {
+                call.third = std::make_shared<Expr>();
+                call.third->kind = Expr::Kind::Cast;
+                call.third->offset = call.offset;
+                call.third->cast_type = type();
+            }
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // Whether the word behind the current one is this
+    bool word_after(std::string_view word) const {
+        const auto input = lexer_.input();
+        auto at = input.find_first_not_of(" \t\r\n", current_.offset + current_.text.size());
+        if (at == std::string_view::npos || input.size() - at < word.size()) return false;
+        for (const char c : word) {
+            if ((input[at] >= 'A' && input[at] <= 'Z' ? static_cast<char>(input[at] - 'A' + 'a') : input[at]) != c) return false;
+            ++at;
+        }
+        return at == input.size() || !(name_start(input[at]) || digit(input[at]));
+    }
+
+    // The aggregate functions that can have words or an order between ( and ). False: call is another one.
+    bool aggregate_arguments(Expr &call) {
+        const auto function = aggregates::find(call.func_name);
+        if (function != AggregateFunc::StringAgg) return false;
+        call.args.push_back(parse_expr());
+        if (accept(Kind::Comma)) call.args.push_back(parse_expr());
+        else if (call.func_name == "string_agg") throw ParseError{current_.offset, "STRING_AGG needs a separator"};
+        else call.args.push_back(text_literal({}, current_.offset));
+        if (accept("order")) {
+            expect("by");
+            parse_order_by_list(call.window.emplace().order_by);
+        }
+        return true;
+    }
+
+    // WITHIN GROUP (ORDER BY ...) and FILTER (WHERE ...) behind an aggregate function
+    void aggregate_end(Expr &call) {
+        const auto function = aggregates::find(call.func_name);
+        if (function == AggregateFunc::None) return;
+        const bool percentile = call.func_name == "percentile_cont" || call.func_name == "percentile_disc";
+        const auto offset = current_.offset;
+        if ((percentile || (function == AggregateFunc::StringAgg && !call.window)) && accept("within")) {
+            expect("group");
+            expect(Kind::Left, "'('");
+            expect("order");
+            expect("by");
+            WindowSpec order;
+            parse_order_by_list(order.order_by);
+            expect(Kind::Right, "')'");
+            if (percentile) {
+                if (order.order_by.size() != 1U || call.args.size() != 1U || call.distinct) throw ParseError{offset, "A percentile takes one number from 0 to 1, and one key in ORDER BY"};
+                call.args.insert(call.args.begin(), order.order_by.front().expr);
+            }
+            call.window = std::move(order);
+        } else if (percentile) {
+            throw ParseError{offset, "A percentile needs WITHIN GROUP (ORDER BY value)"};
+        } else if (call.func_name == "median" && call.args.size() == 1U) {
+            auto half = std::make_shared<Expr>();
+            half->offset = offset;
+            half->literal = Literal{0.5, offset};
+            call.args.push_back(std::move(half));
+        }
+        if (current_.kind != Kind::Word || current_.text != "filter") return;
+        const auto next = lexer_.input().find_first_not_of(" \t\r\n", current_.offset + 6U);
+        if (next == std::string_view::npos || lexer_.input()[next] != '(') return; // A name of the column
+        (void)take();
+        expect(Kind::Left, "'('");
+        expect("where");
+        const auto condition = parse_expr();
+        expect(Kind::Right, "')'");
+        if (function == AggregateFunc::JsonArrayAgg || function == AggregateFunc::JsonObjectAgg) throw ParseError{offset, "FILTER goes with aggregate functions that leave out NULL"};
+        // All of them leave out NULL.
+        auto value = std::make_shared<Expr>();
+        value->kind = Expr::Kind::Case;
+        value->offset = offset;
+        CaseWhen when;
+        when.when_expr = condition;
+        if (call.star_arg) {
+            when.then_expr = std::make_shared<Expr>();
+            when.then_expr->offset = offset;
+            when.then_expr->literal = Literal{std::int64_t{1}, offset};
+            call.star_arg = false;
+        } else if (!call.args.empty()) {
+            when.then_expr = call.args.front();
+        } else {
+            throw ParseError{offset, "FILTER needs an aggregate function with a value"};
+        }
+        value->when_clauses.push_back(std::move(when));
+        value = measured(std::move(value));
+        if (call.args.empty()) call.args.push_back(std::move(value));
+        else call.args.front() = std::move(value);
     }
 
     static std::shared_ptr<Expr> text_literal(std::string text, std::size_t offset) {
@@ -2380,6 +2777,28 @@ private:
         passing(document);
         argument(std::move(document.front()));
         expect("columns");
+        table_columns(function, argument, false);
+    }
+
+    // JSON_TABLE(document, path COLUMNS (name type PATH '...', ...))
+    template <typename Argument>
+    void json_table(TableFunction &function, const Argument &argument) {
+        function.kind = TableFunction::Kind::JsonTable;
+        argument(parse_expr());
+        if (accept(Kind::Comma)) argument(parse_expr());
+        else argument(text_literal("$[*]", current_.offset));
+        expect("columns");
+        expect(Kind::Left, "'('");
+        table_columns(function, argument, true);
+        expect(Kind::Right, "')'");
+    }
+
+    template <typename Argument>
+    void table_columns(TableFunction &function, const Argument &argument, bool json) {
+        const auto text = [&](const char *what) {
+            if (current_.kind != Kind::String) expected(what);
+            return take().text;
+        };
         std::size_t items = 2;
         do {
             const auto column = declared_name();
@@ -2393,11 +2812,15 @@ private:
             }
             const auto offset = current_.offset;
             def.type = parse_column_type(type);
-            if (def.type == ColumnType::BLOB) throw ParseError{offset, "A column of XMLTABLE cannot be a BLOB"};
-            xml.path = column.text;
+            if (def.type == ColumnType::BLOB) throw ParseError{offset, std::string("A column of ") + (json ? "JSON_TABLE" : "XMLTABLE") + " cannot be a BLOB"};
+            xml.path = json ? "$." + json::quote(column.text) : column.text;
+            if (json && accept("exists")) xml.exists = true;
             for (;;) {
                 if (accept("path")) {
-                    xml.path = text("an XPath expression in quotes");
+                    const auto at = current_.offset;
+                    xml.path = text(json ? "a JSON path in quotes" : "an XPath expression in quotes");
+                    json::Path path;
+                    if (const auto good = json ? json::parse_path(xml.path, path) : framework::Status::Ok(); !good.ok()) throw ParseError{at, good.message};
                 } else if (accept("default")) {
                     argument(parse_expr());
                     xml.default_item = items++;
@@ -2510,6 +2933,8 @@ private:
             function.columns = {{table.text, function.of_times ? ColumnType::TEXT : ColumnType::INT64, false, false}};
         } else if (table.text == "xmltable") {
             xml_table(function, argument);
+        } else if (table.text == "json_table") {
+            json_table(function, argument);
         } else if (table.text == "stream_changes") {
             function.kind = TableFunction::Kind::Changes;
             function.stream = name().text;
@@ -2701,6 +3126,129 @@ private:
         throw ParseError{token.offset, std::string(clause) + " requires a nonnegative integer in range"};
     }
 
+    std::uint32_t group_key(Select &result) {
+        auto gex = parse_expr();
+        const auto *number = gex->kind == Expr::Kind::Literal ? std::get_if<std::int64_t>(&gex->literal.value) : nullptr;
+        if (number != nullptr) { // The number of an output column
+            const auto offset = gex->offset;
+            if (*number < 1 || static_cast<std::uint64_t>(*number) > result.items.size() || !result.items[static_cast<std::size_t>(*number) - 1U].expr) {
+                throw ParseError{offset, "GROUP BY has no such output column"};
+            }
+            gex = result.items[static_cast<std::size_t>(*number) - 1U].expr;
+        }
+        if (gex->kind == Expr::Kind::ColumnRef) {
+            SelectItem gi;
+            gi.qualifier = gex->qualifier;
+            gi.column = gex->column;
+            result.group_by.push_back(std::move(gi));
+        }
+        result.group_by_exprs.push_back(std::move(gex));
+        return static_cast<std::uint32_t>(result.group_by_exprs.size() - 1U);
+    }
+
+    using KeySet = std::vector<std::uint32_t>;
+
+    // Whether the word is followed by (. ROLLUP and CUBE can also be names.
+    bool calls(std::string_view word) const {
+        if (current_.kind != Kind::Word || current_.text != word) return false;
+        const auto next = lexer_.input().find_first_not_of(" \t\r\n", current_.offset + word.size());
+        return next != std::string_view::npos && lexer_.input()[next] == '(';
+    }
+
+    // Several keys in ( ), or one
+    KeySet key_set(Select &result) {
+        KeySet out;
+        if (current_.kind != Kind::Left) return {group_key(result)};
+        // (a + b) * 2 begins with ( too.
+        const auto start = current_.offset;
+        const auto keys = result.group_by_exprs.size(), columns = result.group_by.size();
+        (void)take();
+        if (accept(Kind::Right)) return out;
+        do {
+            out.push_back(group_key(result));
+        } while (accept(Kind::Comma));
+        expect(Kind::Right, "')'");
+        static const std::set<std::string_view> goes_on{"and", "or", "not", "is", "like", "between", "in"};
+        if (current_.kind == Kind::Comma || current_.kind == Kind::Right || current_.kind == Kind::End || current_.kind == Kind::Semicolon ||
+            (current_.kind == Kind::Word && !goes_on.contains(current_.text))) return out;
+        result.group_by_exprs.resize(keys);
+        result.group_by.resize(columns);
+        lexer_.reset_at(start);
+        current_ = lexer_.next();
+        return {group_key(result)};
+    }
+
+    static constexpr std::size_t max_group_sets = 4096U;
+
+    std::vector<KeySet> group_element(Select &result, std::size_t depth = 0U) {
+        const auto offset = current_.offset;
+        if (depth > 16U) throw ParseError{offset, "GROUPING SETS are nested too deeply"};
+        std::vector<KeySet> out;
+        const auto add = [&](const KeySet &one, KeySet &to) { to.insert(to.end(), one.begin(), one.end()); };
+        if (calls("rollup") || calls("cube")) {
+            const bool cube = take().text == "cube";
+            expect(Kind::Left, "'('");
+            std::vector<KeySet> parts;
+            do {
+                parts.push_back(key_set(result));
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+            if (cube && parts.size() > 12U) throw ParseError{offset, "CUBE takes up to 12 keys"};
+            const std::size_t count = cube ? std::size_t{1} << parts.size() : parts.size() + 1U;
+            for (std::size_t i = 0; i < count; ++i) {
+                KeySet set;
+                for (std::size_t k = 0; k < parts.size(); ++k) {
+                    // The sets with more keys come first.
+                    if (cube ? ((i >> (parts.size() - 1U - k)) & 1U) == 0U : k + i < parts.size()) add(parts[k], set);
+                }
+                out.push_back(std::move(set));
+            }
+            return out;
+        }
+        if (current_.kind == Kind::Word && current_.text == "grouping") {
+            const auto rest = lexer_.input().find_first_not_of(" \t\r\n", offset + 8U);
+            if (rest != std::string_view::npos && (lexer_.input()[rest] == 's' || lexer_.input()[rest] == 'S')) {
+                (void)take();
+                expect("sets");
+                expect(Kind::Left, "'('");
+                do {
+                    auto more = group_element(result, depth + 1U);
+                    std::move(more.begin(), more.end(), std::back_inserter(out));
+                    if (out.size() > max_group_sets) throw ParseError{offset, "GROUP BY has more than " + std::to_string(max_group_sets) + " sets"};
+                } while (accept(Kind::Comma));
+                expect(Kind::Right, "')'");
+                return out;
+            }
+        }
+        return {key_set(result)};
+    }
+
+    void group_by(Select &result) {
+        std::vector<KeySet> sets{{}};
+        do { // Each set of one element goes with each of the others.
+            const auto offset = current_.offset;
+            const auto more = group_element(result);
+            std::vector<KeySet> next;
+            if (sets.size() * more.size() > max_group_sets) throw ParseError{offset, "GROUP BY has more than " + std::to_string(max_group_sets) + " sets"};
+            for (const auto &a : sets) {
+                for (const auto &b : more) {
+                    next.push_back(a);
+                    next.back().insert(next.back().end(), b.begin(), b.end());
+                }
+            }
+            sets = std::move(next);
+        } while (accept(Kind::Comma));
+        if (accept("with")) { // As MySQL writes it
+            expect("rollup");
+            if (sets.size() != 1U) throw ParseError{current_.offset, "WITH ROLLUP goes with plain keys"};
+            while (!sets.back().empty()) {
+                sets.push_back(sets.back());
+                sets.back().pop_back();
+            }
+        }
+        if (sets.size() > 1U || sets.front().empty()) result.group_sets = std::move(sets);
+    }
+
     Select select_core() {
         Select result;
         result.distinct = accept("distinct");
@@ -2779,24 +3327,7 @@ private:
             }
             if (accept("group")) {
                 expect("by");
-                do {
-                    auto gex = parse_expr();
-                    const auto *number = gex->kind == Expr::Kind::Literal ? std::get_if<std::int64_t>(&gex->literal.value) : nullptr;
-                    if (number != nullptr) { // The number of an output column
-                        const auto offset = gex->offset;
-                        if (*number < 1 || static_cast<std::uint64_t>(*number) > result.items.size() || !result.items[static_cast<std::size_t>(*number) - 1U].expr) {
-                            throw ParseError{offset, "GROUP BY has no such output column"};
-                        }
-                        gex = result.items[static_cast<std::size_t>(*number) - 1U].expr;
-                    }
-                    if (gex->kind == Expr::Kind::ColumnRef) {
-                        SelectItem gi;
-                        gi.qualifier = gex->qualifier;
-                        gi.column = gex->column;
-                        result.group_by.push_back(std::move(gi));
-                    }
-                    result.group_by_exprs.push_back(std::move(gex));
-                } while (accept(Kind::Comma));
+                group_by(result);
             }
             if (accept("having")) {
                 result.having_expr = parse_expr();
@@ -3141,6 +3672,53 @@ private:
 };
 
 } // namespace
+
+std::string quoted_name(std::string_view name) {
+    std::string out = "\"";
+    for (const char c : name) out += c == '"' ? std::string("\"\"") : std::string(1U, c);
+    return out + '"';
+}
+
+namespace {
+
+// Calls found with the places of the name in the text, which are not names of functions.
+void find_name(std::string_view text, std::string_view name, const std::function<void(std::size_t, std::size_t)> &found) {
+    Lexer lexer(text);
+    try {
+        for (auto token = lexer.next(); token.kind != Kind::End;) {
+            auto next = lexer.next();
+            const bool word = token.kind == Kind::Word;
+            if ((word || token.kind == Kind::Identifier) && token.text == name && (!word || next.kind != Kind::Left)) {
+                auto end = token.offset + token.text.size();
+                if (!word) {
+                    for (end = token.offset + 1U; text[end] != '"' || (end + 1U < text.size() && text[end + 1U] == '"'); ++end) end += text[end] == '"' ? 1U : 0U;
+                    ++end;
+                }
+                found(token.offset, end);
+            }
+            token = std::move(next);
+        }
+    } catch (const ParseError &) { // It was accepted once, so this is the text of something that no longer runs.
+    }
+}
+
+} // namespace
+
+bool mentions(std::string_view text, std::string_view name) {
+    bool out = false;
+    find_name(text, name, [&](std::size_t, std::size_t) { out = true; });
+    return out;
+}
+
+std::string rename_column(std::string_view text, std::string_view column, std::string_view new_name) {
+    std::string out;
+    std::size_t done = 0;
+    find_name(text, column, [&](std::size_t start, std::size_t end) {
+        out += std::string(text.substr(done, start - done)) + quoted_name(new_name);
+        done = end;
+    });
+    return out + std::string(text.substr(done));
+}
 
 Status parse(std::string_view input, Statement &out, std::map<std::size_t, BareTableName> *bare_names) {
     constexpr std::size_t max_statement_bytes = 1024U * 1024U;

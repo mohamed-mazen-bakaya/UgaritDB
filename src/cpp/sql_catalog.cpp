@@ -6,12 +6,15 @@
 #include "foreign.hpp"
 #include "graphs.hpp"
 #include "models.hpp"
+#include "pipes.hpp"
 #include "sql_access.hpp"
+#include "sql_dependencies.hpp"
 #include "sql_partitions.hpp"
 #include "cluster.hpp"
 #include "sql_statistics.hpp"
 #include "sql_table_meta.hpp"
 #include "time_series.hpp"
+#include "training.hpp"
 #include "sql_storage_helpers.hpp"
 #include "storage_reclamation.hpp"
 
@@ -390,6 +393,7 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
         meta.composite_pk = create->composite_pk;
         meta.foreign_keys = std::move(resolved_fks);
         meta.table_checks = create->table_checks;
+        meta.check_names = create->check_names;
         status = sql_meta::save_table_meta(store, tx, create->table.text, meta);
         if (!status.ok()) return status;
 
@@ -430,6 +434,9 @@ Status refuse_foreign(const framework::MvccStore &store, const framework::MvccTr
         } else if constexpr (std::is_same_v<S, sql::AlterTableAddColumn>) {
             tables.push_back(change.table.text);
             if (change.fk) tables.push_back(change.fk->ref_table);
+        } else if constexpr (std::is_same_v<S, sql::AlterTableChange>) {
+            tables.push_back(change.table.text);
+            if (change.kind == sql::AlterTableChange::Kind::AddForeignKey) tables.push_back(change.key.ref_table);
         } else if constexpr (std::is_same_v<S, sql::CreatePartition>) {
             tables.push_back(change.parent_table.text);
         } else if constexpr (std::is_same_v<S, sql::AlterTableStorage> || std::is_same_v<S, sql::AlterTableDropColumn> || std::is_same_v<S, sql::CreateIndex> ||
@@ -584,6 +591,7 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::AlterTableStorage>(statement) &&
         !std::holds_alternative<sql::AlterTableAddColumn>(statement) &&
         !std::holds_alternative<sql::AlterTableDropColumn>(statement) &&
+        !std::holds_alternative<sql::AlterTableChange>(statement) &&
         !std::holds_alternative<sql::CreateIndex>(statement) &&
         !std::holds_alternative<sql::DropIndex>(statement) &&
         !std::holds_alternative<sql::CreateView>(statement) &&
@@ -595,6 +603,8 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         !std::holds_alternative<sql::CreateForeignTable>(statement) &&
         !std::holds_alternative<sql::CreateStream>(statement) &&
         !std::holds_alternative<sql::DropStream>(statement) &&
+        !std::holds_alternative<sql::AlterPipe>(statement) &&
+        !std::holds_alternative<sql::DropPipe>(statement) &&
         !std::holds_alternative<sql::DropModel>(statement) &&
         !std::holds_alternative<sql::CreateTrigger>(statement) &&
         !std::holds_alternative<sql::DropTrigger>(statement) &&
@@ -640,6 +650,8 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_alter_add_column(tx, *add_col);
     } else if (const auto *drop_col = std::get_if<sql::AlterTableDropColumn>(&statement)) {
         status = stage_alter_drop_column(tx, *drop_col);
+    } else if (const auto *change = std::get_if<sql::AlterTableChange>(&statement)) {
+        status = stage_alter_change(tx, *change);
     } else if (const auto *create = std::get_if<sql::CreateIndex>(&statement)) {
         status = stage_create_index(tx, *create);
     } else if (const auto *drop = std::get_if<sql::DropIndex>(&statement)) {
@@ -662,6 +674,10 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
         status = stage_create_stream(tx, *cstream);
     } else if (const auto *dstream = std::get_if<sql::DropStream>(&statement)) {
         status = streams::drop(*store_, tx, dstream->name.text);
+    } else if (const auto *apipe = std::get_if<sql::AlterPipe>(&statement)) {
+        status = pipes::alter(*store_, tx, *apipe);
+    } else if (const auto *dpipe = std::get_if<sql::DropPipe>(&statement)) {
+        status = pipes::drop(*store_, tx, dpipe->name.text);
     } else if (const auto *dmodel = std::get_if<sql::DropModel>(&statement)) {
         status = models::drop(*store_, tx, dmodel->name.text);
     } else if (const auto *ctrig = std::get_if<sql::CreateTrigger>(&statement)) {
@@ -932,6 +948,18 @@ Status Database::stage_drop_server(framework::MvccTransaction &tx, const sql::Dr
         if (!status.ok()) return status;
     }
     rows.clear();
+    status = store_->scan_prefix(tx, std::string(pipes::root), &rows);
+    for (const auto &row : rows) {
+        pipes::Pipe pipe;
+        if (status.ok()) status = pipes::decode(row.value, pipe);
+        if (!status.ok()) return status;
+        if (pipe.server != server.name.text) continue;
+        const auto name = row.key.substr(pipes::root.size());
+        if (!server.cascade) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "The pipe " + name + " uses this server. CASCADE drops it too");
+        status = pipes::drop(*store_, tx, name);
+    }
+    if (!status.ok()) return status;
+    rows.clear();
     status = store_->scan_prefix(tx, std::string(foreign::grants_root) + server.name.text + "/", &rows);
     for (const auto &row : rows) {
         if (status.ok()) status = store_->del(tx, row.key);
@@ -950,6 +978,11 @@ Status Database::stage_create_model(framework::MvccTransaction &tx, const sql::C
         sql::QueryResult result;
         status = execute_analytics_select_locked(tx, *create.query, result, result_budget, caller_user, caller_is_admin);
         if (!status.ok()) return status;
+        if (create.training) {
+            std::vector<std::uint8_t> file;
+            status = training::train(*create.training, result, file);
+            return status.ok() ? models::create(*store_, tx, create.name.text, file, create.replace) : status;
+        }
         if (result.rows.size() != 1U || result.rows[0].size() != 1U || !std::holds_alternative<std::string>(result.rows[0][0])) return refuse("CREATE MODEL needs a query with one row and one BLOB");
         bytes = std::move(std::get<std::string>(result.rows[0][0]));
     } else {
@@ -1114,7 +1147,8 @@ Status Database::store_rows_locked(framework::MvccTransaction &tx, const framewo
 
 Status Database::rebuild_table_locked(framework::MvccTransaction &tx, const framework::TableSchema &old_table,
                                       std::vector<framework::ColumnDef> columns, sql_meta::TableExtendedMeta meta,
-                                      std::map<std::string, std::vector<sql::Value>> rows, bool split_before) {
+                                      std::map<std::string, std::vector<sql::Value>> rows, bool split_before,
+                                      const std::string &new_name) {
     TableStorageKind kind = TableStorageKind::Row;
     auto st = get_table_storage_kind_locked(tx, old_table.name, kind);
     if (!st.ok()) return st;
@@ -1128,7 +1162,7 @@ Status Database::rebuild_table_locked(framework::MvccTransaction &tx, const fram
     if (!st.ok()) return st;
     st = store_->put(tx, std::string(storage::retired_tables) + std::to_string(old_table.table_id), {1});
     if (!st.ok()) return st;
-    st = catalog_->create_table(tx, old_table.name, columns, &table);
+    st = catalog_->create_table(tx, new_name.empty() ? old_table.name : new_name, columns, &table);
     if (st.ok()) st = cluster::move_table(*store_, tx, old_table.table_id, table.table_id);
     if (!st.ok()) return st;
     st = write_table_storage_kind_locked(tx, table.name, kind);
@@ -1356,6 +1390,502 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
     st = store_->del(tx, sql_meta::label_key(old_schema.name, alter.column.text));
     if (!st.ok()) return st;
     return rebuild_table_locked(tx, old_schema, std::move(new_cols), std::move(meta), std::move(rows), partitions.split());
+}
+
+// Everything that is stored under the name of the table moves. What reads the table by its name has to go first.
+Status Database::rename_table_locked(framework::MvccTransaction &tx, const framework::TableSchema &table, const std::string &new_name) {
+    const auto invalid = [](std::string text) { return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, std::move(text)); };
+    std::vector<streams::Follower> followers;
+    auto st = streams::followers_of(*store_, tx, table.name, followers);
+    if (!st.ok()) return st;
+    if (!followers.empty()) {
+        return invalid("Cannot rename a table that the " + std::string(followers.front().view ? "continuous materialized view " : "stream ") + followers.front().name + " follows");
+    }
+    bool found = false;
+    std::vector<std::uint8_t> data;
+    st = store_->get(tx, sql_meta::matview_key(table.name), &found, &data);
+    if (!st.ok()) return st;
+    if (found) return invalid(table.name + " is a materialized view");
+    for (const auto &key : {sql_meta::view_key(new_name), graphs::key_of(new_name)}) {
+        st = store_->get(tx, key, &found, &data);
+        if (!st.ok()) return st;
+        if (found) return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "A view or a property graph has this name already: " + new_name);
+    }
+    for (const std::string_view root : {std::string_view("__sys/views/"), std::string_view(graphs::root)}) {
+        std::vector<framework::MvccRow> readers;
+        st = store_->scan_prefix(tx, root, &readers);
+        if (!st.ok()) return st;
+        for (const auto &row : readers) {
+            const auto name = row.key.substr(root.size());
+            sql_meta::StoredView view;
+            if (root == graphs::root) view.select_sql = std::string(row.value.begin(), row.value.end());
+            else st = sql_meta::decode_view(row.value, name, view);
+            if (!st.ok()) return st;
+            if (sql_deps::query_sources(view.select_sql).contains(table.name)) {
+                return invalid("Cannot rename a table that the " + std::string(root == graphs::root ? "property graph " : "view ") + name + " reads. Drop it first, and create it again afterwards");
+            }
+        }
+    }
+
+    // Foreign keys, also those of other tables
+    std::vector<framework::MvccRow> metas;
+    st = store_->scan_prefix(tx, "__sys/table_meta/", &metas);
+    for (const auto &row : metas) {
+        sql_meta::TableExtendedMeta other;
+        if (st.ok()) st = sql_meta::decode_table_meta(row.value, other);
+        bool changes = false;
+        for (auto &key : other.foreign_keys) {
+            if (key.ref_table != table.name) continue;
+            key.ref_table = new_name;
+            changes = true;
+        }
+        if (st.ok() && changes) st = sql_meta::save_table_meta(*store_, tx, row.key.substr(std::string_view("__sys/table_meta/").size()), other);
+        if (!st.ok()) return st;
+    }
+    const auto move = [&](const std::string &from, const std::string &to) {
+        std::vector<framework::MvccRow> rows;
+        auto status = store_->scan_prefix(tx, from, &rows);
+        for (const auto &row : rows) {
+            if (status.ok()) status = store_->put(tx, to + row.key.substr(from.size()), row.value);
+            if (status.ok()) status = store_->del(tx, row.key);
+        }
+        return status;
+    };
+    for (const auto prefix : {sql_meta::trigger_prefix, sql_meta::rls_prefix, sql_meta::mask_prefix, sql_meta::label_prefix}) {
+        if (st.ok()) st = move(prefix(table.name), prefix(new_name));
+    }
+    if (st.ok()) st = store_->get(tx, sql_meta::partition_key(table.name), &found, &data);
+    if (st.ok() && found) st = store_->put(tx, sql_meta::partition_key(new_name), data);
+    if (st.ok() && found) st = store_->del(tx, sql_meta::partition_key(table.name));
+    std::vector<framework::MvccRow> audits;
+    if (st.ok()) st = store_->scan_prefix(tx, sql_meta::audit_policy_key({}), &audits);
+    for (const auto &row : audits) {
+        if (!st.ok() || std::string(row.value.begin(), row.value.end()) != table.name) continue;
+        st = store_->put(tx, row.key, std::vector<std::uint8_t>(new_name.begin(), new_name.end()));
+    }
+
+    sql_meta::TableExtendedMeta meta;
+    if (st.ok()) st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    std::map<std::string, std::vector<sql::Value>> rows;
+    if (st.ok()) st = read_rows_locked(tx, table, rows);
+    sql_partitions::Partitioning partitions;
+    framework::TableSchema renamed = table;
+    renamed.name = new_name;
+    if (st.ok()) st = sql_partitions::load(*store_, tx, renamed, partitions);
+    if (st.ok()) st = rebuild_table_locked(tx, table, table.columns, std::move(meta), std::move(rows), partitions.split(), new_name);
+    for (const auto &key : {sql_meta::table_meta_key(table.name), sql_meta::stats_key(table.name), table_storage_key(table.name)}) {
+        if (st.ok()) st = store_->del(tx, key);
+    }
+    return st;
+}
+
+Status Database::rename_column_locked(framework::MvccTransaction &tx, framework::TableSchema table, const std::string &column, const std::string &new_name) {
+    const auto invalid = [](std::string text) { return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, std::move(text)); };
+    std::vector<streams::Follower> followers;
+    auto st = streams::followers_of(*store_, tx, table.name, followers);
+    std::map<std::string, std::uint8_t, std::less<>> labels;
+    if (st.ok()) st = sql_meta::load_labels(*store_, tx, table.name, labels);
+    if (!st.ok()) return st;
+    for (const auto &follower : followers) {
+        // The stream keeps old changes, with the old name.
+        if (follower.view) return invalid("Cannot rename a column of the table that the continuous materialized view " + follower.name + " follows");
+        if (labels.contains(column)) return invalid("Cannot rename a column with a label while the stream " + follower.name + " keeps its values");
+    }
+    std::string graph;
+    st = graphs::find_reader(*store_, tx, table.name, column, graph);
+    if (!st.ok()) return st;
+    if (!graph.empty()) return invalid("Cannot rename the column that property graph " + graph + " uses");
+    std::vector<framework::MvccRow> found;
+    st = store_->scan_prefix(tx, "__sys/views/", &found);
+    for (const auto &row : found) {
+        const auto name = row.key.substr(std::string_view("__sys/views/").size());
+        sql_meta::StoredView view;
+        if (st.ok()) st = sql_meta::decode_view(row.value, name, view);
+        if (!st.ok()) return st;
+        if (sql::mentions(view.select_sql, column) && sql_deps::query_sources(view.select_sql).contains(table.name)) {
+            return invalid("Cannot rename a column that the view " + name + " uses. Drop it first, and create it again afterwards");
+        }
+    }
+    const auto triggers = sql_meta::trigger_prefix(table.name);
+    st = store_->scan_prefix(tx, triggers, &found);
+    for (const auto &row : found) {
+        const auto name = row.key.substr(triggers.size());
+        sql_meta::StoredTrigger trigger;
+        if (st.ok()) st = sql_meta::decode_trigger(row.value, table.name, name, trigger);
+        if (!st.ok()) return st;
+        if (sql::mentions(trigger.body, column)) return invalid("Cannot rename a column that the trigger " + name + " uses. Drop it first, and create it again afterwards");
+    }
+    const auto policies = sql_meta::rls_prefix(table.name);
+    st = store_->scan_prefix(tx, policies, &found);
+    for (const auto &row : found) {
+        const auto name = row.key.substr(policies.size());
+        sql_meta::StoredPolicy policy;
+        if (st.ok()) st = sql_meta::decode_rls_policy(row.value, table.name, name, policy);
+        if (!st.ok()) return st;
+        if (!sql::mentions(policy.using_sql, column)) continue;
+        // In a subquery the same name can be a column of another table.
+        if (sql::mentions(policy.using_sql, "select")) return invalid("Cannot rename a column that the row policy " + name + " uses with a subquery. Drop it first, and create it again afterwards");
+        policy.using_sql = sql::rename_column(policy.using_sql, column, new_name);
+        st = store_->put(tx, row.key, sql_meta::encode_rls_policy(policy));
+        if (!st.ok()) return st;
+    }
+    const auto masks = sql_meta::mask_prefix(table.name);
+    st = store_->scan_prefix(tx, masks, &found);
+    for (const auto &row : found) {
+        sql_meta::StoredMaskingPolicy mask;
+        if (st.ok()) st = sql_meta::decode_mask_policy(row.value, table.name, row.key.substr(masks.size()), mask);
+        if (!st.ok()) return st;
+        if (mask.column != column) continue;
+        mask.column = new_name;
+        st = store_->put(tx, row.key, sql_meta::encode_mask_policy(mask));
+        if (!st.ok()) return st;
+    }
+    if (const auto label = labels.find(column); label != labels.end()) {
+        st = store_->put(tx, sql_meta::label_key(table.name, new_name), sql_meta::encode_label(label->second));
+        if (st.ok()) st = store_->del(tx, sql_meta::label_key(table.name, column));
+        if (!st.ok()) return st;
+    }
+
+    const auto rename = [&](auto &names) { std::replace(names.begin(), names.end(), column, new_name); };
+    st = store_->scan_prefix(tx, "__sys/table_meta/", &found);
+    for (const auto &row : found) {
+        sql_meta::TableExtendedMeta other;
+        if (st.ok()) st = sql_meta::decode_table_meta(row.value, other);
+        bool changes = false;
+        for (auto &key : other.foreign_keys) {
+            if (key.ref_table != table.name || std::find(key.ref_columns.begin(), key.ref_columns.end(), column) == key.ref_columns.end()) continue;
+            rename(key.ref_columns);
+            changes = true;
+        }
+        if (st.ok() && changes) st = sql_meta::save_table_meta(*store_, tx, row.key.substr(std::string_view("__sys/table_meta/").size()), other);
+        if (!st.ok()) return st;
+    }
+    // Rights on single columns
+    const auto grants = sql_meta::col_grant_prefix(table.table_id);
+    st = store_->scan_prefix(tx, grants, &found);
+    for (const auto &row : found) {
+        std::vector<std::string> columns;
+        if (st.ok()) st = sql_meta::decode_col_grants(row.value, columns);
+        rename(columns);
+        if (st.ok()) st = store_->put(tx, row.key, sql_meta::encode_col_grants(columns));
+        if (!st.ok()) return st;
+    }
+
+    sql_meta::TableExtendedMeta meta;
+    st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    if (!st.ok()) return st;
+    rename(meta.composite_pk);
+    for (auto &key : meta.foreign_keys) rename(key.columns);
+    for (auto &index : meta.composite_indexes) rename(index.columns);
+    for (auto &check : meta.table_checks) check = sql::rename_column(check, column, new_name);
+    for (auto &ext : meta.columns) {
+        ext.check_sql = sql::rename_column(ext.check_sql, column, new_name);
+        if (ext.name == column) ext.name = new_name;
+    }
+    std::map<std::string, std::vector<sql::Value>> rows;
+    st = read_rows_locked(tx, table, rows);
+    sql_partitions::Partitioning partitions;
+    if (st.ok()) st = sql_partitions::load(*store_, tx, table, partitions);
+    if (!st.ok()) return st;
+    if (partitions.meta && partitions.meta->column == column) {
+        auto changed = *partitions.meta;
+        changed.column = new_name;
+        st = store_->put(tx, sql_meta::partition_key(table.name), sql_meta::encode_partition_meta(changed));
+        if (!st.ok()) return st;
+    }
+    for (auto &index : table.indexes) rename(index.column_names);
+    for (auto &one : table.columns) {
+        if (one.name == column) one.name = new_name;
+    }
+    st = store_->del(tx, sql_meta::stats_key(table.name));
+    return st.ok() ? rebuild_table_locked(tx, table, table.columns, std::move(meta), std::move(rows), partitions.split()) : st;
+}
+
+Status Database::stage_alter_change(framework::MvccTransaction &tx, const sql::AlterTableChange &alter) {
+    using Kind = sql::AlterTableChange::Kind;
+    const auto invalid = [](std::string text) { return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, std::move(text)); };
+    framework::TableSchema table;
+    auto st = catalog_->get_table(tx, alter.table.text, &table);
+    if (!st.ok()) return st;
+    if (alter.kind == Kind::RenameTable) {
+        if (alter.new_name.text.find('.') != std::string::npos) return invalid("RENAME TO takes a name without a schema");
+        const auto dot = table.name.find('.');
+        const auto name = dot == std::string::npos ? alter.new_name.text : table.name.substr(0U, dot + 1U) + alter.new_name.text;
+        return rename_table_locked(tx, table, name);
+    }
+    sql_meta::TableExtendedMeta meta;
+    st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    if (!st.ok()) return st;
+    if (meta.columns.empty()) {
+        for (const auto &c : table.columns) meta.columns.push_back({c.name, sql::LogicalType::Native, 0, 0, std::nullopt, {}});
+    }
+    const auto place_of = [&](const std::string &name) {
+        return static_cast<std::size_t>(std::find_if(table.columns.begin(), table.columns.end(), [&](const auto &c) { return c.name == name; }) - table.columns.begin());
+    };
+    const auto unknown = [&](const std::string &name) { return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Unknown column " + name); };
+    const auto at = place_of(alter.name.text);
+    const bool of_column = alter.kind == Kind::RenameColumn || alter.kind == Kind::SetType || alter.kind == Kind::SetDefault || alter.kind == Kind::DropDefault ||
+                           alter.kind == Kind::SetNotNull || alter.kind == Kind::DropNotNull;
+    if (of_column && at == table.columns.size()) return unknown(alter.name.text);
+
+    // The names of constraints are different from each other. An index is one when it is unique.
+    const auto named = [&](const std::string &name) {
+        for (std::size_t i = 0; i < meta.foreign_keys.size(); ++i) if (meta.key_name(i) == name) return true;
+        for (std::size_t i = 0; i < meta.table_checks.size(); ++i) if (meta.check_name(i) == name) return true;
+        for (const auto &column : meta.columns) if (!column.check_sql.empty() && "check_" + column.name == name) return true;
+        return std::any_of(table.indexes.begin(), table.indexes.end(), [&](const auto &index) { return index.name == name; }) ||
+               std::any_of(meta.composite_indexes.begin(), meta.composite_indexes.end(), [&](const auto &index) { return index.name == name; });
+    };
+    const auto taken = [&](const std::string &name) { return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Constraint already exists: " + name); };
+    // Writers of the table and a change without new rows exclude each other.
+    const auto save = [&] {
+        const auto status = lock_table_definition(*store_, tx, table.name);
+        return status.ok() ? sql_meta::save_table_meta(*store_, tx, table.name, meta) : status;
+    };
+    std::map<std::string, std::vector<sql::Value>> rows;
+    const auto rebuild = [&](std::vector<framework::ColumnDef> columns) {
+        sql_partitions::Partitioning partitions;
+        auto status = sql_partitions::load(*store_, tx, table, partitions);
+        if (status.ok()) status = store_->del(tx, sql_meta::stats_key(table.name));
+        return status.ok() ? rebuild_table_locked(tx, table, std::move(columns), meta, std::move(rows), partitions.split()) : status;
+    };
+    const auto check_rows = [&](const framework::TableSchema &of, const std::string &check, const std::string &name) {
+        return eval_for_rows_locked(tx, of, check, rows, [&](const std::string &, sql::Value &&value) {
+            const auto *no = std::get_if<bool>(&value);
+            const bool fails = no != nullptr ? !*no : value == sql::Value{std::int64_t{0}};
+            return fails ? invalid("A row of " + table.name + " does not fulfil the constraint " + name) : Status::Ok();
+        });
+    };
+    std::vector<streams::Follower> followers;
+    st = streams::followers_of(*store_, tx, table.name, followers);
+    if (!st.ok()) return st;
+    const auto view = std::find_if(followers.begin(), followers.end(), [](const auto &follower) { return follower.view; });
+
+    switch (alter.kind) {
+    case Kind::RenameTable: break;
+    case Kind::RenameColumn:
+        if (alter.name.text == alter.new_name.text) return Status::Ok();
+        if (place_of(alter.new_name.text) != table.columns.size()) return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE, "Column already exists: " + alter.new_name.text);
+        return rename_column_locked(tx, table, alter.name.text, alter.new_name.text);
+    case Kind::SetDefault: {
+        sql::Value value;
+        const auto &wanted = alter.type_ext.default_value->value;
+        if (std::holds_alternative<std::monostate>(wanted)) {
+            meta.columns[at].default_value.reset();
+            return save();
+        }
+        st = sql_meta::normalize_logical_value(meta.columns[at], wanted, value);
+        if (!st.ok()) return st;
+        const auto type = table.columns[at].type;
+        const bool fits = type == ColumnType::INT64 ? std::holds_alternative<std::int64_t>(value)
+                          : type == ColumnType::DOUBLE ? std::holds_alternative<double>(value) || std::holds_alternative<std::int64_t>(value)
+                          : type == ColumnType::BOOL ? std::holds_alternative<bool>(value) : std::holds_alternative<std::string>(value);
+        if (!fits) return invalid("The DEFAULT has another type than column " + alter.name.text);
+        meta.columns[at].default_value = alter.type_ext.default_value;
+        return save();
+    }
+    case Kind::DropDefault:
+        meta.columns[at].default_value.reset();
+        return save();
+    case Kind::SetNotNull:
+    case Kind::DropNotNull: {
+        const bool nullable = alter.kind == Kind::DropNotNull;
+        auto columns = table.columns;
+        if (columns[at].nullable == nullable) return Status::Ok();
+        if (columns[at].primary_key || std::find(meta.composite_pk.begin(), meta.composite_pk.end(), alter.name.text) != meta.composite_pk.end()) {
+            return invalid("A column of the PRIMARY KEY is always NOT NULL");
+        }
+        st = read_rows_locked(tx, table, rows);
+        if (!st.ok()) return st;
+        if (!nullable && std::any_of(rows.begin(), rows.end(), [&](const auto &row) { return std::holds_alternative<std::monostate>(row.second[at]); })) {
+            return invalid("Column " + alter.name.text + " has a NULL");
+        }
+        columns[at].nullable = nullable;
+        return rebuild(std::move(columns));
+    }
+    case Kind::SetType: {
+        if (view != followers.end()) return invalid("Cannot change a column of the table that the continuous materialized view " + view->name + " follows");
+        if (table.columns[at].primary_key) return invalid("Cannot change the type of the PRIMARY KEY");
+        sql_partitions::Partitioning partitions;
+        st = sql_partitions::load(*store_, tx, table, partitions);
+        if (!st.ok()) return st;
+        if (partitions.meta && partitions.column == at) return invalid("Cannot change the type of the column that the table is partitioned by");
+        std::vector<framework::MvccRow> metas;
+        st = store_->scan_prefix(tx, "__sys/table_meta/", &metas);
+        for (const auto &row : metas) {
+            sql_meta::TableExtendedMeta other;
+            if (st.ok()) st = sql_meta::decode_table_meta(row.value, other);
+            if (!st.ok()) return st;
+            const bool own = row.key == sql_meta::table_meta_key(table.name);
+            for (const auto &key : other.foreign_keys) {
+                const auto uses = [&](const auto &names) { return std::find(names.begin(), names.end(), alter.name.text) != names.end(); };
+                if ((own && uses(key.columns)) || (key.ref_table == table.name && uses(key.ref_columns))) return invalid("Cannot change the type of a column of a FOREIGN KEY. Drop the constraint first");
+            }
+        }
+        st = read_rows_locked(tx, table, rows);
+        if (!st.ok()) return st;
+        auto &ext = meta.columns[at];
+        const auto convert = [&](sql::Value &&value, sql::Value &out) {
+            if (std::holds_alternative<std::monostate>(value) || alter.type_ext.logical_type == sql::LogicalType::Native) {
+                out = std::move(value);
+                return Status::Ok();
+            }
+            auto status = sql_meta::normalize_logical_value(alter.type_ext, value, out);
+            // A timestamp has a date too.
+            if (const auto *text = std::get_if<std::string>(&value); !status.ok() && text != nullptr && ext.logical_type != alter.type_ext.logical_type) {
+                if (alter.type_ext.logical_type == sql::LogicalType::Date && ext.logical_type == sql::LogicalType::Timestamp) status = sql_meta::normalize_logical_value(alter.type_ext, text->substr(0U, 10U), out);
+                if (alter.type_ext.logical_type == sql::LogicalType::Timestamp && ext.logical_type == sql::LogicalType::Date) status = sql_meta::normalize_logical_value(alter.type_ext, *text + " 00:00:00", out);
+            }
+            return status;
+        };
+        std::map<std::string, sql::Value> values;
+        st = eval_for_rows_locked(tx, table, alter.using_sql, rows, [&](const std::string &id, sql::Value &&value) {
+            return convert(std::move(value), values[id]);
+        });
+        if (!st.ok()) return Status::Error(st.code, StatusDetail::NONE, "Column " + alter.name.text + ": " + st.message);
+        for (auto &[id, row] : rows) {
+            row[at] = std::move(values[id]);
+            if (std::holds_alternative<std::monostate>(row[at]) && !table.columns[at].nullable) return invalid("Column " + alter.name.text + " is NOT NULL, and a row has no value of the new type");
+        }
+        if (ext.default_value) {
+            sql::Value value;
+            std::vector<sql::Value> one(table.columns.size());
+            one[at] = ext.default_value->value;
+            st = eval_for_rows_locked(tx, table, alter.using_sql, {{std::string(), one}}, [&](const std::string &, sql::Value &&got) { return convert(std::move(got), value); });
+            if (!st.ok()) return invalid("The DEFAULT of column " + alter.name.text + " has no value of the new type. Drop it first");
+            ext.default_value->value = std::move(value);
+        }
+        ext.logical_type = alter.type_ext.logical_type;
+        ext.precision = alter.type_ext.precision;
+        ext.scale = alter.type_ext.scale;
+        auto columns = table.columns;
+        columns[at].type = alter.type.type;
+        st = rebuild(columns);
+        if (!st.ok()) return st;
+        framework::TableSchema changed;
+        st = catalog_->get_table(tx, table.name, &changed);
+        if (st.ok()) st = read_rows_locked(tx, changed, rows);
+        for (std::size_t i = 0; i < meta.table_checks.size() && st.ok(); ++i) st = check_rows(changed, meta.table_checks[i], meta.check_name(i));
+        for (const auto &column : meta.columns) {
+            if (st.ok() && !column.check_sql.empty()) st = check_rows(changed, column.check_sql, "check_" + column.name);
+        }
+        return st;
+    }
+    case Kind::AddCheck: {
+        if (!alter.name.text.empty() && named(alter.name.text)) return taken(alter.name.text);
+        meta.check_names.resize(meta.table_checks.size());
+        meta.table_checks.push_back(alter.check);
+        meta.check_names.push_back(alter.name.text);
+        st = read_rows_locked(tx, table, rows);
+        if (st.ok() && rows.empty()) { // Shows a name that does not exist
+            const std::map<std::string, std::vector<sql::Value>> none{{std::string(), std::vector<sql::Value>(table.columns.size())}};
+            st = eval_for_rows_locked(tx, table, alter.check, none, [](const std::string &, sql::Value &&) { return Status::Ok(); });
+        }
+        if (st.ok()) st = check_rows(table, alter.check, meta.check_name(meta.table_checks.size() - 1U));
+        return st.ok() ? save() : st;
+    }
+    case Kind::AddForeignKey: {
+        if (!alter.name.text.empty() && named(alter.name.text)) return taken(alter.name.text);
+        auto key = alter.key;
+        framework::TableSchema parent;
+        sql_meta::TableExtendedMeta parent_meta;
+        st = catalog_->get_table(tx, key.ref_table, &parent);
+        if (st.ok()) st = sql_meta::load_table_meta(*store_, tx, key.ref_table, parent_meta);
+        if (!st.ok()) return st;
+        if (key.ref_columns.empty()) key.ref_columns = parent_meta.composite_pk;
+        if (key.ref_columns.empty()) {
+            for (const auto &column : parent.columns) if (column.primary_key) key.ref_columns.push_back(column.name);
+        }
+        if (key.columns.size() != key.ref_columns.size()) return invalid("FOREIGN KEY column count mismatch referencing " + key.ref_table);
+        for (std::size_t i = 0; i < key.columns.size(); ++i) {
+            const auto own = place_of(key.columns[i]);
+            if (own == table.columns.size()) return unknown(key.columns[i]);
+            const auto other = std::find_if(parent.columns.begin(), parent.columns.end(), [&](const auto &c) { return c.name == key.ref_columns[i]; });
+            if (other == parent.columns.end()) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Unknown referenced column " + key.ref_columns[i] + " on " + key.ref_table);
+            if (other->type != table.columns[own].type) return invalid("Column " + key.columns[i] + " has another type than " + key.ref_table + "." + key.ref_columns[i]);
+        }
+        meta.foreign_keys.push_back(std::move(key));
+        st = save();
+        if (st.ok()) st = read_rows_locked(tx, table, rows);
+        for (auto row = rows.begin(); row != rows.end() && st.ok(); ++row) {
+            st = check_foreign_keys_locked(tx, table, row->second);
+            if (st.ok()) st = statement_limits.check();
+        }
+        return st;
+    }
+    case Kind::AddUnique: {
+        auto name = alter.name.text;
+        if (name.empty()) {
+            name = table.name.substr(table.name.find('.') + 1U);
+            for (const auto &column : alter.columns) name += "_" + column;
+            name += "_key";
+        }
+        if (named(name)) return taken(name);
+        for (const auto &column : alter.columns) if (place_of(column) == table.columns.size()) return unknown(column);
+        sql::CreateIndex index{{name}, {table.name}, {alter.columns.front()}, true};
+        for (const auto &column : alter.columns) index.columns.push_back({column});
+        return stage_create_index(tx, index);
+    }
+    case Kind::AddPrimaryKey: {
+        auto columns = table.columns;
+        if (!meta.composite_pk.empty() || std::any_of(columns.begin(), columns.end(), [](const auto &column) { return column.primary_key; })) return invalid("Table " + table.name + " has a PRIMARY KEY already");
+        st = read_rows_locked(tx, table, rows);
+        if (!st.ok()) return st;
+        for (const auto &name : alter.columns) {
+            const auto place = place_of(name);
+            if (place == columns.size()) return unknown(name);
+            columns[place].nullable = false;
+            if (std::any_of(rows.begin(), rows.end(), [&](const auto &row) { return std::holds_alternative<std::monostate>(row.second[place]); })) return invalid("Column " + name + " has a NULL");
+        }
+        meta.composite_pk = alter.columns;
+        st = rebuild(std::move(columns));
+        framework::TableSchema changed;
+        if (st.ok()) st = catalog_->get_table(tx, table.name, &changed);
+        bool found = false;
+        std::vector<std::uint8_t> complete;
+        if (st.ok()) st = store_->get(tx, sql_meta::composite_pk_marker(changed.table_id), &found, &complete);
+        if (st.ok() && (!found || complete != std::vector<std::uint8_t>{sql_meta::composite_pk_complete})) st = invalid("Two rows of " + table.name + " have the same values, so they cannot be the PRIMARY KEY");
+        return st;
+    }
+    case Kind::RenameConstraint:
+    case Kind::DropConstraint: {
+        const auto &name = alter.name.text;
+        const bool drop = alter.kind == Kind::DropConstraint;
+        if (!drop && named(alter.new_name.text)) return taken(alter.new_name.text);
+        for (std::size_t i = 0; i < meta.foreign_keys.size(); ++i) {
+            if (meta.key_name(i) != name) continue;
+            if (drop) meta.foreign_keys.erase(meta.foreign_keys.begin() + static_cast<std::ptrdiff_t>(i));
+            else meta.foreign_keys[i].name = alter.new_name.text;
+            return save();
+        }
+        meta.check_names.resize(meta.table_checks.size());
+        for (std::size_t i = 0; i < meta.table_checks.size(); ++i) {
+            if (meta.check_name(i) != name) continue;
+            if (drop) meta.table_checks.erase(meta.table_checks.begin() + static_cast<std::ptrdiff_t>(i));
+            if (drop) meta.check_names.erase(meta.check_names.begin() + static_cast<std::ptrdiff_t>(i));
+            else meta.check_names[i] = alter.new_name.text;
+            return save();
+        }
+        for (auto &column : meta.columns) {
+            if (column.check_sql.empty() || "check_" + column.name != name) continue;
+            if (!drop) { // From now on it is one of the table.
+                meta.table_checks.push_back(column.check_sql);
+                meta.check_names.push_back(alter.new_name.text);
+            }
+            column.check_sql.clear();
+            return save();
+        }
+        const auto is_it = [&](const auto &index) { return index.name == name && index.unique; };
+        if (std::any_of(table.indexes.begin(), table.indexes.end(), is_it) || std::any_of(meta.composite_indexes.begin(), meta.composite_indexes.end(), is_it)) {
+            if (!drop) return invalid(name + " is a unique index, which keeps its name");
+            return stage_drop_index(tx, sql::DropIndex{{name}, {table.name}});
+        }
+        if (name == "primary") return invalid("The PRIMARY KEY of a table stays");
+        if (drop && alter.if_exists) return Status::Ok();
+        return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Table " + table.name + " has no constraint " + name);
+    }
+    }
+    return Status::Ok();
 }
 
 Status Database::stage_create_policy(framework::MvccTransaction &tx, const sql::CreatePolicy &pol) {
@@ -1722,6 +2252,7 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
     create.composite_pk = meta.composite_pk;
     create.foreign_keys = meta.foreign_keys;
     create.table_checks = meta.table_checks;
+    create.check_names = meta.check_names;
     st = require_schema(*store_, tx, create.table.text);
     if (st.ok()) st = stage_ddl(*catalog_, *store_, tx, create);
     framework::TableSchema created;

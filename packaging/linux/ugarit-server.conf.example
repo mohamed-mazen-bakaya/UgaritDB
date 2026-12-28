@@ -69,7 +69,7 @@ temp_mb = 0
 #alert_system_log = yes
 #alert_rule = disk_free_mb < 1024
 
-# What foreign tables may read: csv, parquet, postgresql, odbc. Nothing here means that there are none.
+# What foreign tables may read: csv, parquet, postgresql, odbc. Pipes need kafka. Nothing here means that there are none.
 # The files of csv and parquet must be below foreign_dir.
 # foreign_sources = csv, parquet
 # foreign_dir = /var/lib/ugarit-dbms/foreign
@@ -92,3 +92,6 @@ temp_mb = 0
 # cluster_keep_log_mb = 256
 # How often all servers compare their data. 0 = only with ugarit-admin cluster check
 # cluster_check_hours = 24
+# From how many statements at a time on this server also gives queries to servers with less to do.
+# auto = the number of processors, 1 = always, off = never
+# cluster_share_queries = auto

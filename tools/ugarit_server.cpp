@@ -103,6 +103,8 @@ struct ServerOptions {
     std::string cluster_name, cluster_listen, cluster_address, cluster_client_address, cluster_key_file;
     std::uint32_t cluster_keep_log_mb = 256;
     std::uint32_t cluster_check_hours = 24; // 0 = only on command
+    bool cluster_share_queries = true;
+    std::uint32_t cluster_share_from = 0; // 0 = the number of processors
     KeystoreOptions keystore;
     std::string backup_key_file;
     std::string backup_key_id = "backup";
@@ -282,6 +284,14 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "cluster_keep_log_mb") {
             if (!parse_u32(val, opts.cluster_keep_log_mb)) {
                 std::cerr << "ERROR: invalid cluster_keep_log_mb in config line " << line_no << '\n';
+                return false;
+            }
+        }
+        else if (key == "cluster_share_queries") {
+            opts.cluster_share_queries = val != "off";
+            opts.cluster_share_from = 0;
+            if (val != "off" && val != "auto" && (!parse_u32(val, opts.cluster_share_from) || opts.cluster_share_from == 0U)) {
+                std::cerr << "ERROR: cluster_share_queries is auto, off or a number from 1 on, in config line " << line_no << '\n';
                 return false;
             }
         }
@@ -637,6 +647,8 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
         cluster.key_file = opts.cluster_key_file;
         cluster.keep_log_bytes = static_cast<std::uint64_t>(opts.cluster_keep_log_mb) * 1024U * 1024U;
         cluster.check_interval = std::chrono::hours(opts.cluster_check_hours);
+        cluster.share_queries = opts.cluster_share_queries;
+        cluster.share_from = opts.cluster_share_from;
     }
     Database db;
     auto st = db.open(db_cfg);

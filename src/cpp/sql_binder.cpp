@@ -1,7 +1,9 @@
 #include "models.hpp"
+#include "aggregates.hpp"
 #include "ugarit/dbms/sql_binder.hpp"
 #include "geometry.hpp"
 #include "graphs.hpp"
+#include "json.hpp"
 #include "time_series.hpp"
 #include "xml.hpp"
 #include "recursion_guard.hpp"
@@ -250,6 +252,25 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"last_change_id", ColumnType::TEXT, true, false}};
         return true;
     }
+    if (t == "information_schema.prepared_transactions") {
+        cols = {{"transaction_name", ColumnType::TEXT, false, false},
+                {"username", ColumnType::TEXT, false, false},
+                {"prepared_at", ColumnType::TEXT, false, false},
+                {"changes", ColumnType::INT64, false, false}};
+        return true;
+    }
+    if (t == "information_schema.pipes") {
+        cols = {{"pipe_name", ColumnType::TEXT, false, false},
+                {"server_name", ColumnType::TEXT, false, false},
+                {"topic", ColumnType::TEXT, false, false},
+                {"paused", ColumnType::BOOL, false, false},
+                {"messages", ColumnType::INT64, false, false},
+                {"skipped", ColumnType::INT64, false, false},
+                {"places", ColumnType::TEXT, false, false},
+                {"last_error", ColumnType::TEXT, true, false},
+                {"statement", ColumnType::TEXT, false, false}};
+        return true;
+    }
     if (t == "information_schema.continuous_views") {
         cols = {{"view_name", ColumnType::TEXT, false, false},
                 {"table_name", ColumnType::TEXT, false, false},
@@ -270,10 +291,15 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"event_manipulation", ColumnType::TEXT, false, false}};
         return true;
     }
+    if (t == "information_schema.spatial_ref_sys") {
+        cols = {{"srid", ColumnType::INT64, false, false}, {"name", ColumnType::TEXT, false, false}, {"unit", ColumnType::TEXT, false, false}};
+        return true;
+    }
     if (t == "information_schema.table_constraints") {
         cols = {{"table_name", ColumnType::TEXT, false, false},
                 {"constraint_type", ColumnType::TEXT, false, false},
-                {"detail", ColumnType::TEXT, false, false}};
+                {"detail", ColumnType::TEXT, false, false},
+                {"constraint_name", ColumnType::TEXT, false, false}};
         return true;
     }
     if (t == "information_schema.key_column_usage") {
@@ -369,7 +395,8 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"cluster_address", ColumnType::TEXT, false, false},
                 {"votes", ColumnType::BOOL, false, false},
                 {"applied_index", ColumnType::INT64, false, false},
-                {"delay_ms", ColumnType::INT64, true, false}};
+                {"delay_ms", ColumnType::INT64, true, false},
+                {"running_statements", ColumnType::INT64, true, false}};
         return true;
     }
     if (t == "information_schema.cluster_partitions") {
@@ -778,6 +805,10 @@ Status bind_expr_node(const Expr &expr,
         }
         if (const auto *spatial = geometry::find_function(fn)) {
             out_type = spatial->type;
+        } else if (const auto known = aggregates::type_of(fn)) {
+            out_type = *known;
+        } else if (fn == "grouping") {
+            out_type = ColumnType::INT64;
         } else if (fn == "predict") {
             models::Entry model;
             const auto *name = expr.args.empty() ? nullptr : std::get_if<std::string>(&expr.args[0]->literal.value);
@@ -788,6 +819,8 @@ Status bind_expr_node(const Expr &expr,
             out_type = times::type_of(fn, first);
         } else if (xml::is_function(fn)) {
             out_type = xml::type_of(fn);
+        } else if (json::is_function(fn)) {
+            out_type = json::type_of(fn);
         } else if (fn == "first_value" || fn == "last_value") {
             out_type = first;
         } else if (fn == "count" || fn == "row_number" || fn == "rank" || fn == "dense_rank" ||
@@ -827,7 +860,7 @@ bool is_builtin_scalar_function(std::string_view fn) {
     static const std::unordered_set<std::string_view> kScalarFns{
         "abs", "ascii", "ceil", "ceiling", "char_length", "chr", "coalesce", "concat", "concat_ws",
         "current_date", "current_timestamp", "current_user", "currval", "epoch_seconds", "exp",
-        "floor", "greatest", "hex", "ifnull", "instr", "json_array_length", "json_extract", "json_keys",
+        "floor", "greatest", "grouping", "hex", "ifnull", "instr", "json_array_length", "json_extract", "json_keys",
         "json_type", "json_valid", "lcase", "least", "left", "length", "ln", "log", "log10",
         "lower", "lpad", "ltrim", "mod", "nextval", "now", "nullif", "nvl", "octet_length", "pi", "pow", "power", "predict",
         "repeat", "replace", "reverse", "right", "round", "rpad", "rtrim", "sign", "sqrt",
@@ -835,21 +868,20 @@ bool is_builtin_scalar_function(std::string_view fn) {
         "upper", "version"
     };
     const auto name = lower_fn(fn);
-    return kScalarFns.contains(name) || geometry::find_function(name) != nullptr || times::is_function(name) || xml::is_function(name);
+    return kScalarFns.contains(name) || geometry::find_function(name) != nullptr || times::is_function(name) || xml::is_function(name) || json::is_function(name);
 }
 
 bool is_aggregate_function(std::string_view fn) {
-    static const std::unordered_set<std::string_view> kAggFns{
-        "count", "sum", "min", "max", "avg", "xmlagg"
-    };
-    return kAggFns.contains(lower_fn(fn));
+    return aggregates::find(lower_fn(fn)) != AggregateFunc::None;
 }
 
 bool is_window_function(std::string_view fn) {
     static const std::unordered_set<std::string_view> kWinFns{
-        "row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value", "interpolate", "count", "sum", "min", "max", "avg"
+        "row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value", "interpolate"
     };
-    return kWinFns.contains(lower_fn(fn));
+    const auto name = lower_fn(fn);
+    const auto function = aggregates::find(name);
+    return kWinFns.contains(name) || (function != AggregateFunc::None && function != AggregateFunc::XmlAgg && !aggregates::keeps_values(function));
 }
 
 Status bind_query(const Select &select,

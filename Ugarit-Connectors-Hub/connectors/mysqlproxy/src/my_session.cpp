@@ -818,6 +818,17 @@ private:
             in_transaction_ = r.ok();
             return without_count(std::move(r));
         }
+        const bool prepares = c == "prepare" && is(t, 1, "transaction");
+        if (prepares || ((c == "commit" || c == "rollback") && is(t, 1, "prepared"))) {
+            if (prepares) { // The server ends it even if this fails.
+                in_transaction_ = false;
+                savepoint_ = Savepoint::none;
+                user_savepoints_.clear();
+            }
+            Tokens raw = t;
+            put_values(raw, env_);
+            return without_count(run_upstream(client_, to_sql(raw)));
+        }
         if (c == "commit") return without_count(end_transaction("COMMIT"));
         if (c == "rollback") {
             const std::size_t to = find_top(t, {"to"});

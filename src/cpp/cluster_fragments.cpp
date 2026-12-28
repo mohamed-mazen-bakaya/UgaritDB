@@ -110,8 +110,11 @@ private:
         for (auto &piece : pieces) {
             const Member *best = nullptr;
             std::size_t least = 0;
-            const auto holders = cluster_.order_holders(piece.holders, snapshot_);
-            for (const auto &holder : holders) {
+            std::size_t answering = 0;
+            const auto holders = cluster_.order_holders(piece.holders, snapshot_, &answering);
+            for (std::size_t i = 0; i < holders.size(); ++i) {
+                if (i >= answering && best != nullptr) break; // The others do not answer, and waiting for them takes seconds.
+                const auto &holder = holders[i];
                 const auto name = holder.raft_name();
                 if (failed_.contains(name)) continue;
                 const auto known = work.find(name);

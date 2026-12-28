@@ -153,7 +153,8 @@ final class Sql {
                 while (i < sql.length() && Character.isLetterOrDigit(sql.charAt(i))) i++;
                 String word = sql.substring(start, i).toLowerCase(Locale.ROOT);
                 if (words++ == 0) out.append(word);
-                else if (word.equals("to")) out.append(" to");
+                else if (word.equals("to") || word.equals("prepared")) out.append(' ').append(word);
+                else if (word.equals("transaction") && out.toString().equals("prepare")) out.append(" transaction");
             } else {
                 break;
             }

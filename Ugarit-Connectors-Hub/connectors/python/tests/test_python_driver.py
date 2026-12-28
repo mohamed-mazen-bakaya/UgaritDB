@@ -120,6 +120,12 @@ class Driver(unittest.TestCase):
             self.assertTrue(self.db.in_transaction)
             self.db.commit()
             self.assertEqual(other.cursor().execute(count).fetchone(), (1,))
+            other.rollback()
+            self.cur.execute(f"INSERT INTO {self.table} VALUES (9)")
+            self.cur.execute("PREPARE TRANSACTION 'python one'")
+            self.assertFalse(self.db.in_transaction)
+            other.cursor().execute("ROLLBACK PREPARED 'python one'")
+            self.assertFalse(other.in_transaction)
         other.close()
         with self.assertRaises(ZeroDivisionError):
             with self.db:

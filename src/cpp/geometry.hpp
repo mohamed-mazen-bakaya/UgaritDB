@@ -1,6 +1,6 @@
 #pragma once
 
-// Points, lines and areas in a plane, as well-known text (WKT)
+// Points, lines and areas in a plane or on the earth, as well-known text (WKT)
 
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/framework/status.hpp"
@@ -29,6 +29,7 @@ struct Geometry {
     std::vector<Path> lines;
     std::vector<Area> areas;
     std::vector<Geometry> members;
+    int srid = 0; // The coordinate system, only of the whole. 0: a plane without one.
 
     [[nodiscard]] bool empty() const { return points.empty() && lines.empty() && areas.empty(); }
 };
@@ -43,6 +44,8 @@ struct Box {
 [[nodiscard]] framework::Status normalize(std::string_view text, std::string &out);
 
 [[nodiscard]] std::optional<Box> box_of(const Geometry &shape); // None when it is empty
+// The box with everything that is not farther away. On the earth the distance is in metres.
+[[nodiscard]] std::optional<Box> search_box(const Geometry &shape, double far);
 
 // ---- Functions of SQL ----
 
@@ -60,9 +63,6 @@ struct Function {
 // entries for up to four squares that cover it and are about as large as it is.
 
 [[nodiscard]] std::vector<std::string> squares_of(const Geometry &shape);
-
-// The box with everything that is not farther away from it
-[[nodiscard]] Box around(const Box &box, double far);
 
 // What a condition such as ST_INTERSECTS(column, geometry) looks for
 struct Search {

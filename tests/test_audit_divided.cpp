@@ -524,6 +524,7 @@ void rules(Fixture &f) {
         s.ok(0, "INSERT INTO " + name + " WITH RECURSIVE x (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM x WHERE i < 600) SELECT i, mod(i, 7), 'word' FROM x");
         CHECK(where(s, name).complete.empty()); // Without a rule
         const auto check = [&](const std::string &rows) {
+            s.all_there();
             for (std::size_t i = 0; i < 3U; ++i) {
                 const auto got = text(s.ok(i, "SELECT COUNT(*), SUM(n) FROM " + name)) + text(s.ok(i, "SELECT COUNT(*) FROM " + name + " WHERE n = 3"));
                 if (got != rows) std::cerr << s.nodes[i]->name << " has " << got;
@@ -549,7 +550,7 @@ void rules(Fixture &f) {
         s.ok(0, "ALTER TABLE " + name + " CONVERT TO " + (kind == "ROW" ? "COLUMN" : "ROW"));
         check(all);
         s.ok(0, "ALTER TABLE " + name + " CONVERT TO " + kind);
-        s.ok(0, "ALTER TABLE " + name + " SET COPIES 1");
+        s.ok(0, "ALTER TABLE " + name + " SET COPIES 1 ON SERVERS (a, c)"); // Without the servers, b would soon get some.
         until_even(s, name, 1U, 2U);
         s.ok(0, "ALTER TABLE " + name + " SET COPIES ALL");
         s.until("everything is on all servers", [&] {
@@ -570,10 +571,12 @@ void rules(Fixture &f) {
         return now.complete.size() == 5U && now.coming.empty() && std::all_of(now.complete.begin(), now.complete.end(), [](const auto &p) { return p.second.size() == 1U; });
     });
     s.ok(0, "ALTER TABLE days DROP PARTITION days_1");
+    s.all_there();
     for (std::size_t i = 0; i < 3U; ++i) CHECK(text(s.ok(i, "SELECT COUNT(*) FROM days")) == "299|\n");
     s.ok(0, "CREATE TABLE days_1 PARTITION OF days FOR VALUES FROM (100) TO (200)");
     s.ok(0, "INSERT INTO days VALUES (1000, 150)");
     s.ok(0, "ALTER TABLE days DETACH PARTITION days_2");
+    s.all_there();
     for (std::size_t i = 0; i < 3U; ++i) CHECK(text(s.ok(i, "SELECT COUNT(*) FROM days")) == "200|\n" && text(s.ok(i, "SELECT COUNT(*) FROM days_2")) == "100|\n");
 
     // A server that has the only copy does not leave alone, and gets no copy of everything.
@@ -606,6 +609,24 @@ void rules(Fixture &f) {
         CHECK(text(result.rows) == "600|1800|\n");
         CHECK(db.close().ok());
     }
+}
+
+// The only session changes tables while the balancer moves their partitions. Nothing it does is refused because of that.
+void meanwhile(Fixture &) {
+    Servers s(3);
+    for (int round = 0; round < 12; ++round) {
+        const std::string kind = round % 2 == 0 ? "ROW" : "COLUMN";
+        s.ok(0, "CREATE " + kind + " TABLE m (id BIGINT PRIMARY KEY, n BIGINT) PARTITION BY HASH (id) PARTITIONS 4 COPIES 1");
+        s.ok(0, "INSERT INTO m WITH RECURSIVE x (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM x WHERE i < 400) SELECT i, 0 FROM x");
+        for (int i = 1; i <= 8; ++i) {
+            if (i % 2 == 1) s.ok(0, "ALTER TABLE m SET COPIES " + std::string(i % 4 == 1 ? "ALL" : "1"));
+            s.ok(0, "UPDATE m SET n = n + 1");
+            s.ok(0, "UPDATE m SET n = n + 1 WHERE id = " + std::to_string(i));
+            CHECK(text(s.ok(0, "SELECT COUNT(*), SUM(n) FROM m")) == "400|" + std::to_string(401 * i) + "|\n");
+        }
+        s.ok(0, "DROP TABLE m");
+    }
+    s.all_same();
 }
 
 // A backup of any server has all rows, and can be opened alone.
@@ -646,6 +667,7 @@ void space(Fixture &) {
     for (int i = 0; i < 40; ++i) {
         s.ok(0, "INSERT INTO t WITH RECURSIVE x (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM x WHERE i < 500) SELECT i + " + std::to_string(i * 500) + ", concat('" + std::string(200, 'x') + "', i) FROM x");
     }
+    s.all_there();
     CHECK(own_rows(s, 0, "__row/") >= 20000U);
     for (std::size_t i = 0; i < 3U; ++i) CHECK(text(s.ok(i, "SELECT COUNT(*) FROM t")) == "20000|\n");
     std::vector<std::uint64_t> sizes;
@@ -750,6 +772,6 @@ int main(int argc, char **argv) {
         stress(static_cast<std::uint32_t>(std::stoul(argv[2])));
         return 0;
     }
-    return run_case(argc, argv, {{"dbtest", dbtest}, {"new_server", new_server}, {"joins", joins}, {"queries", queries}, {"stopped", stopped}, {"rules", rules}, {"space", space}, {"backup", backup},
+    return run_case(argc, argv, {{"dbtest", dbtest}, {"new_server", new_server}, {"joins", joins}, {"queries", queries}, {"stopped", stopped}, {"rules", rules}, {"meanwhile", meanwhile}, {"space", space}, {"backup", backup},
                                  {"stress_1", [](Fixture &) { stress(1); }}, {"stress_2", [](Fixture &) { stress(2); }}});
 }

@@ -95,6 +95,5 @@ work = helper.make_graph(
 onnx.save(helper.make_model(work, opset_imports=[helper.make_opsetid("", 18)], ir_version=8), "work.onnx")
 
 # An operator that is not supported
-loop = helper.make_graph([helper.make_node("Conv", ["x", "w"], ["y"])], "conv", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [None, 1, 5])],
-                         [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)], [numpy_helper.from_array(np.ones((1, 1, 3), np.float32), "w")])
-onnx.save(helper.make_model(loop, opset_imports=[helper.make_opsetid("", 18)], ir_version=8), "conv.onnx")
+other = helper.make_graph([helper.make_node("Det", ["x"], ["y"])], "other", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [None, 2, 2])], [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)])
+onnx.save(helper.make_model(other, opset_imports=[helper.make_opsetid("", 18)], ir_version=8), "other.onnx")

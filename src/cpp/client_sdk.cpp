@@ -997,7 +997,7 @@ uint8_t ugarit_result_column_logical_type(const ugarit_result_t *res, size_t col
     if (!res || col_idx >= res->columns.size()) return UGARIT_LOGICAL_NONE;
     const unsigned kind = res->columns[col_idx].flags >> 2U;
     if (kind >= ugarit::dbms::wire_kind_decimal) return UGARIT_LOGICAL_DECIMAL;
-    return kind == 1U ? UGARIT_LOGICAL_DATE : kind == 2U ? UGARIT_LOGICAL_TIMESTAMP : kind == 3U ? UGARIT_LOGICAL_GEOMETRY : kind == 4U ? UGARIT_LOGICAL_XML : UGARIT_LOGICAL_NONE;
+    return kind == 1U ? UGARIT_LOGICAL_DATE : kind == 2U ? UGARIT_LOGICAL_TIMESTAMP : kind == 3U ? UGARIT_LOGICAL_GEOMETRY : kind == 4U ? UGARIT_LOGICAL_XML : kind == 5U ? UGARIT_LOGICAL_JSON : UGARIT_LOGICAL_NONE;
 }
 
 uint8_t ugarit_result_column_scale(const ugarit_result_t *res, size_t col_idx) {

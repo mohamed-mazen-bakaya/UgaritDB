@@ -47,6 +47,7 @@ MonitorMetricsSnapshot SqlMonitor::snapshot() const noexcept {
     snap.plan_cache_hits = plan_cache_hits_.load(std::memory_order_relaxed);
     snap.plan_cache_misses = plan_cache_misses_.load(std::memory_order_relaxed);
     snap.slow_queries_total = slow_queries_total_.load(std::memory_order_relaxed);
+    snap.shared_queries = shared_queries_.load(std::memory_order_relaxed);
     snap.vacuum_runs = vacuum_runs_.load(std::memory_order_relaxed);
     snap.analyze_runs = analyze_runs_.load(std::memory_order_relaxed);
     return snap;

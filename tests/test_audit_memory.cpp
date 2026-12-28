@@ -189,12 +189,16 @@ void files(Fixture &) {
 
 // Many large queries at once stay under the common limit and all of them finish.
 void many_at_once(Fixture &) {
+    // One query alone needs more, so each of them uses files, however few run at the same moment.
     constexpr std::size_t limit = 32U * 1024U * 1024U;
     Fixture f(small(0U, limit));
     fill(f);
     const std::string query = "SELECT count(*), max(q.t) FROM (SELECT a.id, b.id AS i, a.t || b.t || s.t AS t FROM a JOIN b ON a.k = b.k "
-                              "JOIN skewed s ON s.id = b.id ORDER BY 3 DESC LIMIT 10000000 OFFSET 1) q";
+                              "JOIN skewed s ON s.id = b.id CROSS JOIN (SELECT id FROM b WHERE id < 5) m ORDER BY 3 DESC LIMIT 10000000 OFFSET 1) q";
     const auto expected = f.ok(query).rows;
+    const auto alone = f.db.stats().temp_bytes_written;
+    std::cerr << alone / 1024U << " KiB written by one query\n";
+    CHECK(alone > 0U);
     std::atomic<int> running = 0;
     std::atomic<std::uint64_t> most = 0;
     std::vector<std::thread> threads;
@@ -218,7 +222,7 @@ void many_at_once(Fixture &) {
     }
     for (auto &thread : threads) thread.join();
     std::cerr << most / 1024U << " KiB at most, " << f.db.stats().temp_bytes_written / 1024U << " KiB written\n";
-    CHECK(most <= limit && most > 0U && f.db.stats().temp_bytes_written > 0U);
+    CHECK(most <= limit && most > 0U && f.db.stats().temp_bytes_written > alone);
     CHECK(f.db.stats().statement_memory == 0U && f.db.stats().temp_bytes == 0U);
     CHECK(f.db.close().ok());
 }

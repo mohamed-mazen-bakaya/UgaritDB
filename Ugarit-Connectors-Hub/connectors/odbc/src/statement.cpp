@@ -238,8 +238,11 @@ Rows Connection::execute(const std::string &sql, SQLLEN *affected, const Stateme
     std::size_t end = 0;
     const auto word = first_word(sql, &end);
     const bool begins = word == "begin" || word == "start";
-    const bool ends = word == "commit" || (word == "rollback" && first_word(std::string_view(sql).substr(end)) != "to");
-    if (!begins && !ends && !autocommit && !in_transaction) {
+    const auto next = first_word(std::string_view(sql).substr(end));
+    // These end the transaction of a session that is gone, and not this one.
+    const bool outside = (word == "commit" || word == "rollback") && next == "prepared";
+    const bool ends = !outside && (word == "commit" || (word == "rollback" && next != "to") || (word == "prepare" && next == "transaction"));
+    if (!begins && !ends && !outside && !autocommit && !in_transaction) {
         (void)run("BEGIN");
         in_transaction = true;
     }

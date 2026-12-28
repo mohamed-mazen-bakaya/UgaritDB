@@ -229,7 +229,7 @@ appear in its own searches at once.
 
 A column of type `GEOMETRY` keeps points, lines and areas as text: `POINT(1 2)`, `LINESTRING(0 0,3 4)`,
 `POLYGON((0 0,4 0,4 4,0 0))` with holes as further rings, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON` and
-`GEOMETRYCOLLECTION`. Coordinates are those of a plane, without a coordinate system. The functions are:
+`GEOMETRYCOLLECTION`. The functions are:
 
 | Functions | For |
 |---|---|
@@ -237,10 +237,34 @@ A column of type `GEOMETRY` keeps points, lines and areas as text: `POINT(1 2)`,
 | `ST_INTERSECTS`, `ST_DISJOINT`, `ST_CONTAINS`, `ST_WITHIN`, `ST_COVERS`, `ST_DWITHIN(a, b, distance)` | Comparing two |
 | `ST_DISTANCE`, `ST_AREA`, `ST_LENGTH`, `ST_PERIMETER`, `ST_X`, `ST_Y`, `ST_NPOINTS` | Measuring |
 | `ST_DISTANCESPHERE` | Metres between two points of longitude and latitude, on a sphere |
+| `ST_SRID`, `ST_SETSRID(g, srid)`, `ST_TRANSFORM(g, srid)`, `ST_ASEWKT` | Coordinate systems |
 | `ST_CENTROID`, `ST_ENVELOPE`, `ST_ASTEXT`, `ST_ASGEOJSON`, `ST_GEOMETRYTYPE`, `ST_ISEMPTY`, `ST_ISVALID` | The rest |
 
 A spatial index serves `ST_INTERSECTS`, `ST_CONTAINS`, `ST_WITHIN`, `ST_COVERS`, `ST_DWITHIN` and
 `ST_DISTANCE(a, b) < number` when one side is the column and the other a constant geometry.
+
+A geometry can name its coordinate system in front: `SRID=4326;POINT(36.3 33.5)`. Without a number the coordinates are those of
+a plane. `ST_POINT`, `ST_MAKEENVELOPE` and `ST_GEOMFROMTEXT` take the number as a last argument.
+
+- `4326` (WGS 84, as in GPS) and `4258` have longitude and latitude in degrees. Distances, lengths and areas are then in metres and square
+  metres on the ellipsoid of the earth, also over the date line and around the poles, and with the index. A line between two
+  places is less than 0.2 % longer than the shortest way.
+- `3857` (maps in the web), `3395`, `3035` (Europe) and the UTM zones of WGS 84, ETRS89 and NAD83 are planes in metres.
+  `information_schema.spatial_ref_sys` lists all of them. `ST_TRANSFORM(g, 32637)` moves a geometry into another one.
+- Two geometries of different systems are refused. `CHECK (ST_SRID(place) = 4326)` keeps other systems out of a column.
+
+A column of type `JSON` takes only valid JSON and keeps it without spaces, with every digit of its numbers. Of two equal keys the last
+one stays. A `JSON` value inside of another one stays JSON, while a text becomes a string.
+
+| Function | Result |
+|---|---|
+| `doc -> 'key'`, `doc -> 0`, `doc ->> 'key'` | A part as JSON, and as text |
+| `JSON_VALUE(doc, path [RETURNING type])`, `JSON_QUERY(doc, path)`, `JSON_EXTRACT`, `JSON_EXISTS`, `JSON_CONTAINS(doc, part)` | Reading, with paths such as `$.items[0].name`, `$.items[last]` and `$.items[*]` |
+| `JSON_OBJECT('id', id, 'name', name)`, `JSON_ARRAY(1, 2)` | Making it from values. `ABSENT ON NULL` and `NULL ON NULL` decide about `NULL` |
+| `JSON_ARRAYAGG(x ORDER BY y)`, `JSON_OBJECTAGG(key, value)` | Making it from rows |
+| `JSON_SET(doc, path, value, ...)`, `JSON_INSERT`, `JSON_REPLACE`, `JSON_REMOVE`, `JSON_ARRAY_APPEND`, `JSON_MERGE_PATCH` | The document with a change |
+| `CAST(text AS JSON)`, `text IS JSON`, `JSON_PRETTY(doc)` | Texts into JSON and back |
+| `JSON_TABLE(doc, '$.items[*]' COLUMNS (nr FOR ORDINALITY, id BIGINT, name TEXT PATH '$.title'))` in `FROM` | Rows and columns |
 
 A column of type `XML` keeps well-formed XML as text. `XMLELEMENT`, `XMLATTRIBUTES`, `XMLFOREST`, `XMLCONCAT`, `XMLAGG(x ORDER BY y)`,
 `XMLCOMMENT` and `XMLPI` make it out of rows, and `XMLPARSE` and `XMLSERIALIZE` turn texts into XML and back. Searches are
@@ -306,6 +330,27 @@ GRANT USAGE ON FOREIGN SERVER files TO clerk; -- Beside SELECT on the table
 - The password of a server is stored in the encrypted database. `information_schema.foreign_servers`, the audit log and the
   list of slow queries do not show it.
 
+A pipe is the way in the other direction: it reads a topic of Apache Kafka all the time and writes the messages into a table. It is
+switched on with `kafka` in `foreign_sources`.
+
+```sql
+CREATE SERVER events FOREIGN DATA WRAPPER kafka
+  OPTIONS (brokers 'kafka1:9093,kafka2:9093', user 'ugarit', password '...', login 'scram', tls 'on', ca_file '/etc/ssl/kafka-ca.pem');
+CREATE PIPE new_orders FROM SERVER events TOPIC 'orders' START FIRST ON ERROR STOP AS
+  INSERT INTO web_orders SELECT JSON_VALUE(message, '$.id' RETURNING BIGINT), JSON_VALUE(message, '$.country'), sent_at FROM messages;
+ALTER PIPE new_orders PAUSE;   -- And RESUME, START FIRST, START LAST
+SELECT * FROM information_schema.pipes;
+```
+
+- The table `messages` has the columns `partition_number`, `message_offset`, `sent_at`, `message_key`, `message` (NULL when it is no
+  text) and `message_bytes`. The `SELECT` can filter, calculate, group, and join with tables of the database.
+- The rows and the place in the topic are written in one transaction. So each message is used exactly once, also after a crash of
+  the server. In a cluster the main server reads, and the next one goes on at the same place.
+- `ON ERROR STOP` waits with the message that does not fit, and `SHOW HEALTH` reports it. `ON ERROR SKIP` leaves it out and counts it.
+- A continuous view over the table gives sums by minute or hour that stay current, and a stream passes the rows on.
+- Messages of transactions that Kafka has not committed are not read. Compression with GZIP, Snappy and LZ4 works, Zstandard does not.
+- Only administrators create and see pipes.
+
 A stream gives other programs every change of some tables, in the order of the commits.
 
 ```sql
@@ -353,15 +398,38 @@ GRANT USAGE ON MODEL churn TO clerk;
 ```
 
 - `PREDICT(model, output, class USING values)` gives one value of an output: by the name of a class, or by its position from 1.
-  Without a class it gives the only value, or all values as a JSON text. Without an output it takes the first one.
+  Without a class it gives the only value, or all values as a JSON text. Without an output it takes the first one. An input with many
+  values, such as a picture or a series, is one JSON text with an array.
 - `information_schema.models` lists the inputs, in the order that `USING` needs, and the outputs with their classes.
 - `NULL` goes into the model as a missing number (NaN). When an input is a text or a whole number, the result is `NULL`.
-- Supported are linear models, decision trees and forests, boosted trees, support vector machines, neural networks of dense
-  layers, and what prepares their inputs. The tests compare the results with ONNX Runtime. Convolutions, recurrent layers,
-  attention, nearest neighbours, graphs inside of operators and values in other files are refused by `CREATE MODEL`.
+  Models that were trained in the database take `NULL` everywhere.
+- Supported are linear models, decision trees and forests, boosted trees, support vector machines, and neural networks with dense,
+  convolution, pooling, normalization, recurrent (RNN, LSTM, GRU) and attention layers, and what prepares their inputs. The tests compare
+  the results with ONNX Runtime. Nearest neighbours, graphs inside of operators and values in other files are refused by `CREATE MODEL`.
 - Models are read and calculated by code of UgaritDB itself, which cannot reach files or the network. A statement with
   `PREDICT` keeps its limits of time and memory, one row uses at most 256 MiB, and a file has at most 64 MiB.
 - Only administrators create models. They are stored in the encrypted database, so backups contain them.
+
+`CREATE MODEL ... TRAIN` makes a model from the rows of a query, inside of the database:
+
+```sql
+CREATE OR REPLACE MODEL stays TRAIN boosted_trees (trees = 200, depth = 4) TARGET stayed AS
+  SELECT age, country, orders, stayed FROM customers WHERE created_at < '2026-01-01';
+SELECT id, PREDICT(stays, 'probabilities', 'yes' USING age, country, orders) FROM customers WHERE created_at >= '2026-01-01';
+```
+
+| Kind | Options and their defaults |
+|---|---|
+| `linear_regression` | `l2` (0) |
+| `logistic_regression` | `l2` (1), `steps` (200) |
+| `decision_tree` | `depth` (6), `min_rows` (5), `classes` |
+| `random_forest` | `trees` (100), `depth` (12), `min_rows` (2), `columns` (for each division), `classes`, `seed` (1) |
+| `boosted_trees` | `trees` (100), `depth` (4), `min_rows` (5), `rate` (0.1), `l2` (1), `classes`, `seed` (1) |
+| `k_means`, without `TARGET` | `clusters` (3), `steps` (100), `seed` (1) |
+
+A target of numbers gives the output `value`, and one of texts or `BOOLEAN` the outputs `label` and `probabilities`; `classes = 1` takes numbers
+as classes too. `k_means` gives `cluster`, from 1, and `distances`. The same rows and options always give the same model. It is stored in the ONNX
+format like every other model.
 
 Rows that come one after the other in time are grouped and compared with:
 
@@ -384,6 +452,19 @@ SELECT at, avg(used) OVER (ORDER BY at RANGE INTERVAL '10 minutes' PRECEDING) FR
 `CHECK TABLE t` and `CHECK INDEX i ON t` compare the indexes with the rows and show missing and extra entries.
 `REINDEX TABLE t` and `REINDEX INDEX i ON t` build them again while other sessions read and write. All bitmap
 indexes of a table are built together, and `VACUUM t` does it too. Both statements need an administrator.
+
+`ALTER TABLE` changes a table with all its rows, in one transaction:
+
+```sql
+ALTER TABLE t RENAME TO u;
+ALTER TABLE u RENAME COLUMN a TO b;                       -- And RENAME CONSTRAINT x TO y
+ALTER TABLE u ALTER COLUMN b TYPE DECIMAL(10,2) USING b / 100.0;  -- Without USING the values are converted
+ALTER TABLE u ALTER COLUMN b SET NOT NULL;                -- DROP NOT NULL, SET DEFAULT 5, DROP DEFAULT
+ALTER TABLE u ADD CONSTRAINT positive CHECK (b > 0);      -- UNIQUE (...), PRIMARY KEY (...), FOREIGN KEY (...) REFERENCES ...
+ALTER TABLE u DROP CONSTRAINT IF EXISTS positive;
+```
+
+A new constraint checks the rows that are there. When one does not fit, nothing changes.
 
 `CREATE SCHEMA sales` allows tables and views named `sales.orders` in every
 statement. Names without a schema belong to `public`. `DROP SCHEMA` refuses a
@@ -408,6 +489,19 @@ in a `CHECK` and foreign keys need the level of the labelled columns that they a
 on all its columns, and an administrator can change it. Labels from versions before
 these levels stay notes that restrict nothing until they are set again.
 `information_schema.columns` and, for administrators, `information_schema.roles` show the labels.
+
+`GROUP BY ROLLUP (country, city)` adds the sums for each country and for everything, `CUBE (a, b)` those for every combination, and
+`GROUPING SETS ((a, b), (a), ())` exactly the named ones. `GROUPING(a)` is 1 in a row where `a` is NULL because it is a sum over all `a`.
+
+| Aggregate functions | |
+|---|---|
+| `STDDEV`, `STDDEV_POP`, `VARIANCE`, `VAR_POP` | Spread of a column |
+| `CORR(y, x)`, `COVAR_SAMP`, `COVAR_POP`, `REGR_SLOPE`, `REGR_INTERCEPT`, `REGR_R2` | Two columns together |
+| `MEDIAN(x)`, `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)`, `PERCENTILE_DISC` | Values at a place of the order |
+| `STRING_AGG(name, ', ' ORDER BY name)`, `LISTAGG` | All texts of a group |
+| `BOOL_AND`, `BOOL_OR` | Whether something is true for all or for one |
+
+The statistical functions work as window functions too, and give the same result for any order of the rows and any number of threads.
 
 `LAG(value, offset, default)` and `LEAD` read other rows of a window. In
 UgaritScript, `t = SELECT ...` fills a table variable, and `:t` can stand for a
@@ -472,6 +566,22 @@ When sessions wait for each other, the one that closes the circle gets the error
 "Deadlock detected; retry the transaction" and the others go on. `ROLLBACK`, or
 `ROLLBACK TO SAVEPOINT`, gives back the locks taken since.
 `information_schema.locks` shows administrators who holds and who waits for what.
+
+### Transactions over several databases
+
+A program that changes UgaritDB and another system together prepares the transaction in both, and commits when both have agreed:
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+PREPARE TRANSACTION 'transfer 4711';    -- From here on it can always be committed.
+COMMIT PREPARED 'transfer 4711';        -- Or ROLLBACK PREPARED, from any session
+```
+
+A prepared transaction is on disk with its locks. It outlives the session, a crash and a restart, and in a cluster the loss of the main
+server. `information_schema.prepared_transactions` shows users their own and administrators all. Only its user or an administrator ends it.
+One that is forgotten keeps its locks, so end it when the program does not come back. The JDBC driver has an `XADataSource`,
+so that transaction managers of Java do all this by themselves.
 
 ### Notes on SQL
 
@@ -771,6 +881,12 @@ A server that was away gets the changes that it missed. If they are no longer in
 When the main server stops, its connections break, as with one server. A program that connects again, or a connection pool, reaches the
 new main server. A statement whose answer did not arrive may have been done, so check it before you repeat it.
 
+**Queries on the server with time.** Whatever server a program is connected to, a larger query runs on another one when that has less to do.
+The other server first waits until it has every change that the session can see, so the result is the same as before. This holds for queries
+outside of transactions that only read. If the other server does not answer, the query runs where it was asked.
+`cluster_share_queries = off` switches this off, and a number instead of `auto` says how many statements a server runs itself before it asks another.
+`running_statements` in `information_schema.cluster_servers` shows the load, and the metric `shared_queries` how many went away.
+
 **Good to know**
 
 - A standby can be some milliseconds behind the main server (`delay_ms`). Read from the main server what must include the last change.
@@ -846,7 +962,8 @@ pin, pass the versions.json from the published commit to the verifier with
 
 ## DBTEST, the sample database
 Every version contains DBTEST, a small made-up company to try and test UgaritDB with: 7 departments, 60 employees,
-200 customers, 120 products and 1,000 orders in the schemas `hr` and `sales`, with foreign keys, views, a
+200 customers, 120 products, 1,000 orders, 7 stores with their places on the earth and 200 orders as JSON
+in the schemas `hr` and `sales`, with foreign keys, views, a
 materialized view, a sequence, a trigger, a function, a procedure and the role `dbtest_reader`. The products have names in
 the ten languages with the most speakers (`sales.product_names`): English, Chinese, Hindi, Spanish, Arabic, French, Bengali,
 Portuguese, Indonesian and Urdu. The names of the customers are in these languages and in German. A version always

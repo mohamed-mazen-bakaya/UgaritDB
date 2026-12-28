@@ -746,6 +746,7 @@ private:
             }
         }
         if (PgCatalog::handles(stmt)) {
+            if (low.find("pg_prepared_xacts") != std::string::npos) catalog_.invalidate(); // Other sessions change it.
             SearchPath &path = catalog_.path();
             path.wanted.reset();
             out = catalog_.query(stmt);
@@ -756,6 +757,24 @@ private:
         }
 
         const bool is_begin = (command == "begin" || command == "start");
+        const auto second = [&](std::string_view word) { // The word after the command
+            const auto at = low.find_first_not_of(" \t\r\n", low.find(command) + command.size());
+            return at != std::string::npos && low.compare(at, word.size(), word) == 0;
+        };
+        if (command == "prepare" && second("transaction")) {
+            out = run_upstream(client_, stmt);
+            tx_status_ = 'I'; // The server rolls it back when it cannot prepare it.
+            catalog_.invalidate();
+            if (out.error.empty()) out.tag = "PREPARE TRANSACTION";
+            return out;
+        }
+        if ((command == "commit" || command == "rollback") && second("prepared")) {
+            out = run_upstream(client_, stmt);
+            catalog_.invalidate();
+            if (out.error.empty()) out.tag = command == "commit" ? "COMMIT PREPARED" : "ROLLBACK PREPARED";
+            else if (tx_status_ == 'T') tx_status_ = 'E';
+            return out;
+        }
         const bool is_commit = (command == "commit" || command == "end");
         const bool is_rollback_to = (command == "rollback" && low.find(" to ") != std::string::npos);
         const bool is_rollback = (!is_rollback_to && (command == "rollback" || command == "abort"));

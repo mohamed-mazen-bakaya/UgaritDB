@@ -467,6 +467,21 @@ def main(admin_bin: str, server_bin: str, pgproxy_bin: str) -> int:
                 _, rows, err = pg_simple_query(s, "SELECT dept FROM depts ORDER BY dept ASC")
                 assert err is None and rows == [["10"], ["20"]], (err, rows)
 
+                # Another session ends a transaction that this one has prepared.
+                for stmt in ("BEGIN", "INSERT INTO depts VALUES (40, 'Prepared')", "PREPARE TRANSACTION 'pg one'"):
+                    _, _, err = pg_simple_query(s, stmt)
+                    assert err is None, (stmt, err)
+                s2 = pg_connect(px_port, "operator", pw)
+                try:
+                    _, rows, err = pg_simple_query(s2, "SELECT gid, owner, transaction FROM pg_prepared_xacts WHERE database = current_database()")
+                    assert err is None and rows == [["pg one", "operator", "1"]], (err, rows)
+                    _, _, err = pg_simple_query(s2, "ROLLBACK PREPARED 'pg one'")
+                    assert err is None, err
+                    _, rows, err = pg_simple_query(s2, "SELECT gid FROM pg_prepared_xacts")
+                    assert err is None and rows == [], (err, rows)
+                finally:
+                    s2.close()
+
                 s2 = pg_connect(px_port, "operator", pw)
                 try:
                     _, _, err = pg_simple_query(s2, "BEGIN")

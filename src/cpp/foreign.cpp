@@ -309,16 +309,19 @@ std::string to_text(const ForeignOptions &options) {
 Status check(const Server &server) {
     static constexpr std::array<Known, 7> postgres{{{"host", true}, {"port"}, {"dbname", true}, {"user", true}, {"password"}, {"tls"}, {"ca_file"}}};
     static constexpr std::array<Known, 1> odbc{{{"connection", true}}};
+    static constexpr std::array<Known, 6> kafka{{{"brokers", true}, {"user"}, {"password"}, {"login"}, {"tls"}, {"ca_file"}}};
     if (is_file(server.source)) return check_options(server.options, {}, "A server for " + server.source);
     if (server.source == "odbc") return check_options(server.options, odbc, "A server for odbc");
-    if (server.source != "postgresql") return invalid("FOREIGN DATA WRAPPER is csv, parquet, postgresql or odbc");
-    const auto status = check_options(server.options, postgres, "A server for postgresql");
+    const bool topics = server.source == "kafka";
+    if (!topics && server.source != "postgresql") return invalid("FOREIGN DATA WRAPPER is csv, parquet, postgresql, odbc or kafka");
+    const auto status = topics ? check_options(server.options, kafka, "A server for kafka") : check_options(server.options, postgres, "A server for postgresql");
     if (!status.ok()) return status;
     if (const auto *port = find(server.options, "port")) {
         unsigned number = 0;
         const auto read = std::from_chars(port->data(), port->data() + port->size(), number);
         if (read.ec != std::errc{} || read.ptr != port->data() + port->size() || number == 0U || number > 65535U) return invalid("The option port is a number up to 65535");
     }
+    if (const auto *login = find(server.options, "login"); login != nullptr && *login != "scram" && *login != "plain") return invalid("The option login is scram or plain");
     if (!is_choice(find(server.options, "tls"))) return invalid("The option tls is on or off");
     for (const auto &[name, value] : server.options) {
         if (value.find('\0') != std::string::npos) return invalid("The option " + name + " has a zero byte");
@@ -330,6 +333,7 @@ Status check(const Server &server, const Table &table) {
     static constexpr std::array<Known, 4> csv{{{"filename", true}, {"header"}, {"delimiter"}, {"null"}}};
     static constexpr std::array<Known, 1> parquet{{{"filename", true}}};
     static constexpr std::array<Known, 2> database{{{"schema_name"}, {"table_name", true}}};
+    if (server.source == "kafka") return invalid("A topic of Kafka comes into a table with CREATE PIPE");
     const auto what = "A foreign table from " + server.source;
     auto status = server.source == "csv" ? check_options(table.options, csv, what) : server.source == "parquet" ? check_options(table.options, parquet, what) : check_options(table.options, database, what);
     if (!status.ok()) return status;

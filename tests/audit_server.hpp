@@ -28,7 +28,7 @@ struct Server {
     std::unique_ptr<Database> db;
     SqlSession admin;
 
-    Server() {
+    explicit Server(DatabaseConfig with = {}) : cfg(std::move(with)) {
         cfg.data_dir = "/server";
         cfg.filesystem = &fs;
         cfg.keystore_protection = fw::KeyStoreProtection::FILE_0600;
@@ -78,6 +78,14 @@ struct Server {
             for (const auto &value : row) std::cerr << show(value) << " ";
             std::cerr << "\n";
             CHECK(false);
+        }
+    }
+    // The sample database, one statement in each line
+    void load(std::string_view script) {
+        while (!script.empty()) {
+            const auto line = script.substr(0U, script.find('\n'));
+            script.remove_prefix(std::min(line.size() + 1U, script.size()));
+            if (!line.empty() && !line.starts_with("--")) (void)ok(line);
         }
     }
     void restart(bool clean) {

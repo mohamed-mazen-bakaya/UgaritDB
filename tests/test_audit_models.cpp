@@ -107,6 +107,117 @@ void same_as_onnxruntime(Fixture &) {
     CHECK(s.ok("SELECT id FROM answers ORDER BY chance DESC, id LIMIT 5").size() == 5U);
 }
 
+// networks.txt has small networks with the operators for pictures, sound and texts.
+void networks(Fixture &) {
+    Server s;
+    open(s);
+    std::ifstream file(kFiles / "networks.txt");
+    std::size_t count = 0;
+    for (std::string line; std::getline(file, line); ++count) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::vector<std::string> parts;
+        std::istringstream in(line);
+        for (std::string part; std::getline(in, part, '|');) parts.push_back(part);
+        CHECK(parts.size() == 4U);
+        const auto made = message(s, "CREATE OR REPLACE MODEL net AS SELECT X'" + parts[1] + "'");
+        if (!made.empty()) std::cerr << parts[0] << ": " << made << "\n";
+        CHECK(made.empty());
+        const auto rows = s.ok("SELECT w.k, w.v, g.v FROM JSON_TABLE('" + parts[3] + "', '$[*]' COLUMNS (k FOR ORDINALITY, v DOUBLE PATH '$')) w LEFT JOIN JSON_TABLE(PREDICT(net USING '" + parts[2] +
+                               "'), '$[*]' COLUMNS (k FOR ORDINALITY, v DOUBLE PATH '$')) g ON g.k = w.k ORDER BY w.k");
+        CHECK(!rows.empty());
+        bool good = true;
+        for (const auto &row : rows) good = good && std::holds_alternative<double>(row[2]) && std::fabs(std::get<double>(row[1]) - std::get<double>(row[2])) < 2e-5 * std::max(1.0, std::fabs(std::get<double>(row[1])));
+        if (!good) std::cerr << parts[0] << ": " << show(s.ok("SELECT PREDICT(net USING '" + parts[2] + "')")[0][0]) << "\nand not " << parts[3] << "\n";
+        CHECK(good);
+    }
+    CHECK(count == 49U);
+    s.refused("SELECT PREDICT(net USING '[1, 2]')", UGARIT_ERR_INVALID_ARG);
+    s.refused("SELECT PREDICT(net USING '[1, {}]')", UGARIT_ERR_INVALID_ARG);
+    s.refused("SELECT PREDICT(net USING '[1, 2')", UGARIT_ERR_INVALID_ARG);
+}
+
+double number(const Rows &rows) { return std::get<double>(rows.at(0).at(0)); }
+
+void training(Fixture &) {
+    Server s;
+    open(s);
+    s.ok("CREATE TABLE t (id BIGINT PRIMARY KEY, a DOUBLE, b BIGINT, city TEXT, y DOUBLE, big BOOLEAN, kind TEXT, n BIGINT)");
+    std::mt19937_64 random(43);
+    std::string values;
+    for (int i = 0; i < 2000; ++i) {
+        const double a = static_cast<double>(random() % 2000U) / 100.0;
+        const auto b = static_cast<std::int64_t>(random() % 50U);
+        const auto place = random() % 3U;
+        const double y = 2.0 * a - 3.0 * static_cast<double>(b) + (place == 1U ? 40.0 : 0.0) + 7.0;
+        const std::string kind = y > 10.0 ? "high" : y < -60.0 ? "low" : "it's";
+        values += (i == 0 ? "" : ", ") + ("(" + std::to_string(i) + ", " + std::to_string(a)) + ", " + std::to_string(b) + ", '" + std::vector<std::string>{"Aleppo", "Homs", "Hama"}[place] + "', " + std::to_string(y) + ", " +
+                  (y > 0.0 ? "TRUE" : "FALSE") + ", '" + (kind == "it's" ? "it''s" : kind) + "', " + std::to_string(y > 0.0 ? 7 : -7) + ")";
+    }
+    s.ok("INSERT INTO t VALUES " + values);
+    const std::string columns = "a, b, city", train = " AS SELECT a, b, city, ", odd = " FROM t WHERE id % 2 = 1", even = " FROM t WHERE id % 2 = 0";
+
+    // A number: the mean mistake with rows that the model has not seen
+    const auto mistake = [&](const std::string &how) {
+        s.ok("CREATE OR REPLACE MODEL m TRAIN " + how + " TARGET y" + train + "y" + odd);
+        return number(s.ok("SELECT AVG(ABS(PREDICT(m USING " + columns + ") - y))" + even));
+    };
+    CHECK(mistake("linear_regression") < 1e-6);
+    CHECK(mistake("decision_tree (depth = 12)") < 8.0);
+    CHECK(mistake("random_forest (trees = 30, seed = 5)") < 8.0);
+    CHECK(mistake("boosted_trees") < 3.0);
+    // The same rows and the same seed give the same model.
+    const auto one = s.ok("SELECT PREDICT(m USING a, b, city) FROM t ORDER BY id LIMIT 50");
+    CHECK(mistake("boosted_trees") < 3.0);
+    CHECK(s.ok("SELECT PREDICT(m USING a, b, city) FROM t ORDER BY id LIMIT 50") == one);
+
+    // Classes: how many of the other rows are right
+    const auto right = [&](const std::string &how, const std::string &target) {
+        s.ok("CREATE OR REPLACE MODEL m TRAIN " + how + " TARGET " + target + train + target + odd);
+        return number(s.ok("SELECT AVG(CASE WHEN PREDICT(m USING " + columns + ") = " + target + " THEN 1.0 ELSE 0.0 END)" + even));
+    };
+    for (const std::string how : {"logistic_regression", "decision_tree (depth = 10)", "random_forest (trees = 30)", "boosted_trees (trees = 50)"}) {
+        for (const std::string target : {"kind", "big"}) {
+            const double part = right(how, target);
+            if (part < 0.9) std::cerr << how << " " << target << ": " << part << "\n";
+            CHECK(part > 0.9);
+        }
+        const auto chances = s.ok("SELECT PREDICT(m, 'probabilities', 'true' USING a, b, city), PREDICT(m, 'probabilities', 'false' USING a, b, city), PREDICT(m USING a, b, city) FROM t LIMIT 100");
+        for (const auto &row : chances) {
+            const double yes = std::get<double>(row[0]), no = std::get<double>(row[1]);
+            CHECK(yes >= 0.0 && no >= 0.0 && std::fabs(yes + no - 1.0) < 1e-5 && row[2] == (sql::Value{yes > no}));
+        }
+    }
+    // Whole numbers are amounts for trees, or classes when the statement says so.
+    CHECK(right("random_forest (trees = 10, classes = TRUE)", "n") > 0.9);
+    CHECK(s.ok("SELECT DISTINCT ABS(PREDICT(m USING a, b, city)) FROM t") == (Rows{{std::int64_t{7}}}));
+
+    // Groups
+    s.ok("CREATE TABLE p (id BIGINT, x DOUBLE, y DOUBLE)");
+    for (int i = 0; i < 300; ++i) s.ok("INSERT INTO p VALUES (" + std::to_string(i % 3) + ", " + std::to_string(i % 3 * 10 + static_cast<int>(random() % 3U)) + ", " + std::to_string(i % 2 + (i % 3 == 1 ? 50 : 0)) + ")");
+    s.ok("CREATE MODEL groups TRAIN k_means (clusters = 3) AS SELECT x, y FROM p");
+    CHECK(s.ok("SELECT COUNT(DISTINCT PREDICT(groups USING x, y)) FROM p GROUP BY id ORDER BY id") == (Rows{{std::int64_t{1}}, {std::int64_t{1}}, {std::int64_t{1}}}));
+    CHECK(s.ok("SELECT COUNT(DISTINCT PREDICT(groups USING x, y)) FROM p") == (Rows{{std::int64_t{3}}}));
+
+    // NULL and texts that were not there before
+    s.ok("INSERT INTO t VALUES (9001, NULL, 5, 'Homs', 5, TRUE, NULL, 1), (9002, 3, NULL, NULL, 5, NULL, 'high', NULL), (9003, 3, 4, 'Homs', NULL, NULL, NULL, NULL)");
+    s.ok("CREATE OR REPLACE MODEL m TRAIN boosted_trees (trees = 20) TARGET kind AS SELECT a, b, city, kind FROM t");
+    CHECK(s.ok("SELECT PREDICT(m USING NULL, NULL, NULL) IS NOT NULL, PREDICT(m USING 1, 2, 'Rome') IS NOT NULL") == (Rows{{true, true}}));
+
+    for (const auto &[statement, wanted] : std::vector<std::pair<std::string, std::string>>{
+             {"CREATE MODEL x TRAIN magic TARGET y AS SELECT a, y FROM t", "Unknown kind"}, {"CREATE MODEL x TRAIN decision_tree (trees = 5) TARGET y AS SELECT a, y FROM t", "option"},
+             {"CREATE MODEL x TRAIN decision_tree (depth = 0) TARGET y AS SELECT a, y FROM t", "cannot have this value"}, {"CREATE MODEL x TRAIN decision_tree AS SELECT a, y FROM t", "TARGET"},
+             {"CREATE MODEL x TRAIN decision_tree TARGET z AS SELECT a, y FROM t", "z"}, {"CREATE MODEL x TRAIN decision_tree TARGET y AS SELECT y FROM t", "column"},
+             {"CREATE MODEL x TRAIN decision_tree TARGET y AS SELECT a, y FROM t WHERE id < 0", "rows"}, {"CREATE MODEL x TRAIN k_means TARGET y AS SELECT a, y FROM t", "TARGET"},
+             {"CREATE MODEL x TRAIN linear_regression TARGET kind AS SELECT a, kind FROM t", "number"}, {"CREATE MODEL m TRAIN k_means AS SELECT x FROM p", "already exists"}}) {
+        CHECK(has(message(s, statement), wanted));
+    }
+    // The statement is cancelled at its limits, and leaves nothing.
+    s.cfg.statement_timeout = std::chrono::milliseconds(300);
+    s.restart(true);
+    s.refused("CREATE MODEL x TRAIN boosted_trees (trees = 5000, depth = 10) TARGET y AS SELECT a, b, city, y FROM t", UGARIT_ERR_LIMIT_EXCEEDED);
+    CHECK(s.ok("SELECT COUNT(*) FROM information_schema.models WHERE model_name = 'x'") == (Rows{{std::int64_t{0}}}));
+}
+
 void dbtest(Fixture &) {
     Server s;
     open(s);
@@ -150,7 +261,7 @@ void rules(Fixture &) {
              {"SELECT PREDICT(line, 'z' USING 1, 2)", "no output with this name"}, {"SELECT PREDICT(line, 'y', 2 USING 1, 2)", "positions 1 to 1"}, {"SELECT PREDICT(line, 'y', 'a' USING 1, 2)", "have no names"},
              {"SELECT PREDICT(customers, 'output_probability', 'perhaps' USING 1, 2, 'x', 3)", "no class with this name"}, {"SELECT PREDICT(customers USING 1, 2, 'x', 1.5)", "whole number"},
              {"SELECT PREDICT(customers USING 1, 2, 3, 1)", "needs a text"}, {"SELECT PREDICT(nothing USING 1)", "Unknown model"}, {"SELECT PREDICT(line)", "using"}, {"SELECT PREDICT(line, 1 USING 1, 2)", "in quotes"},
-             {"CREATE MODEL x FROM 'conv.onnx'", "Conv is not supported"}, {"CREATE MODEL x FROM 'customers.csv'", "ONNX"}, {"CREATE MODEL x FROM 'none.onnx'", "no file"}, {"CREATE MODEL x FROM '../test_audit_models.cpp'", "no file"},
+             {"CREATE MODEL x FROM 'other.onnx'", "Det is not supported"}, {"CREATE MODEL x FROM 'customers.csv'", "ONNX"}, {"CREATE MODEL x FROM 'none.onnx'", "no file"}, {"CREATE MODEL x FROM '../test_audit_models.cpp'", "no file"},
              {"CREATE MODEL x AS SELECT 1", "one BLOB"}, {"CREATE MODEL x AS SELECT X''", "ONNX"}, {"CREATE MODEL line FROM 'line.onnx'", "already exists"}, {"DROP MODEL x", "Unknown model"},
              {"CREATE MATERIALIZED VIEW w CONTINUOUS AS SELECT PREDICT(line USING a, a) AS y, COUNT(*) AS n FROM p GROUP BY PREDICT(line USING a, a)", "predict"}}) {
         CHECK(has(message(s, statement), wanted));
@@ -259,5 +370,5 @@ void limits(Fixture &) {
 } // namespace
 
 int main(int argc, char **argv) {
-    return run_case(argc, argv, {{"same_as_onnxruntime", same_as_onnxruntime}, {"dbtest", dbtest}, {"rules", rules}, {"limits", limits}});
+    return run_case(argc, argv, {{"same_as_onnxruntime", same_as_onnxruntime}, {"networks", networks}, {"training", training}, {"dbtest", dbtest}, {"rules", rules}, {"limits", limits}});
 }

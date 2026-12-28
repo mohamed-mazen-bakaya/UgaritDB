@@ -187,6 +187,16 @@ struct Servers {
             for (const auto &row : node->db->health().rows) {
                 if (std::get<std::string>(row[0]) == "cluster") std::cerr << "    health: " << std::get<std::string>(row[2]) << '\n';
             }
+            const auto stats = node->db->stats();
+            std::cerr << "    " << stats.active_snapshots << " snapshots, " << stats.total_versions << " versions in memory, log " << stats.applied_wal_lsn << ", checkpoint " << stats.checkpoint_lsn << '\n';
+            SqlSession session;
+            sql::QueryResult result;
+            if (!node->db->authenticate("operator", kPassword, session).ok() || !node->db->execute_sql(session, "SELECT * FROM information_schema.cluster_partitions", result).ok()) continue;
+            for (const auto &row : result.rows) {
+                std::cerr << "    ";
+                for (const auto &value : row) std::cerr << show_cell(value) << " ";
+                std::cerr << '\n';
+            }
         }
     }
 
@@ -261,6 +271,13 @@ struct Servers {
         std::map<std::string, std::vector<std::uint8_t>> out;
         for (auto &row : rows) out[row.key] = std::move(row.value);
         return out;
+    }
+    // Until every server has what the main server has committed. The others are a moment behind.
+    void all_there() {
+        const auto newest = nodes[main()]->db->stats().committed_ts;
+        until("all servers have the newest changes", [&] {
+            return std::all_of(nodes.begin(), nodes.end(), [&](const auto &node) { return !node->db || node->db->stats().committed_ts >= newest; });
+        });
     }
     void all_same() {
         std::uint64_t index = 0;

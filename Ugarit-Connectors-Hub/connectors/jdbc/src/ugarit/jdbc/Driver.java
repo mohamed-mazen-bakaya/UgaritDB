@@ -51,7 +51,13 @@ public final class Driver implements java.sql.Driver {
 
     @Override
     public Connection connect(String url, Properties given) throws SQLException {
-        if (!acceptsURL(url)) return null;
+        UgaritConnection made = open(url, given);
+        return made == null ? null : made.self();
+    }
+
+    /** Null for the address of another driver. */
+    static UgaritConnection open(String url, Properties given) throws SQLException {
+        if (url == null || !url.startsWith(PREFIX)) return null;
         URI address;
         Properties settings = new Properties();
         try {
@@ -69,7 +75,7 @@ public final class Driver implements java.sql.Driver {
         if (given != null) {
             for (String name : given.stringPropertyNames()) settings.setProperty(name, given.getProperty(name));
         }
-        return new UgaritConnection(Wire.connect(servers(address), settings), url, settings.getProperty("user")).self();
+        return new UgaritConnection(Wire.connect(servers(address), settings), url, settings.getProperty("user"));
     }
 
     private static List<Wire.Address> servers(URI address) throws SQLException {

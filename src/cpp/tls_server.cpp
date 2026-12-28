@@ -567,6 +567,7 @@ unsigned wire_kind(const sql::ColumnKind &kind) {
     case sql::LogicalType::Timestamp: return 2U;
     case sql::LogicalType::Geometry: return 3U;
     case sql::LogicalType::Xml: return 4U;
+    case sql::LogicalType::Json: return 5U;
     case sql::LogicalType::Native: break;
     }
     return 0U;

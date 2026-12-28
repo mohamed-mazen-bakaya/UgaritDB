@@ -20,7 +20,7 @@ using framework::StatusDetail;
 
 namespace {
 
-constexpr std::uint64_t protocol = 1U;
+constexpr std::uint64_t protocol = 2U;
 constexpr std::size_t part_bytes = std::size_t{1} << 20U;
 constexpr std::uint64_t most_bytes = std::uint64_t{1} << 40U; // Of a message, which holds at least one whole transaction
 constexpr std::uint64_t most_hello = 65536U;
@@ -113,7 +113,7 @@ private:
 void write_servers(Writer &out, const std::vector<ServerInfo> &servers) {
     out.number(servers.size());
     for (const auto &s : servers) {
-        out.text(s.name).text(s.role).text(s.state).text(s.address).text(s.client_address).yes(s.votes).number(s.applied_index).number(static_cast<std::uint64_t>(s.delay_ms));
+        out.text(s.name).text(s.role).text(s.state).text(s.address).text(s.client_address).yes(s.votes).number(s.applied_index).number(static_cast<std::uint64_t>(s.delay_ms)).number(static_cast<std::uint64_t>(s.running));
     }
 }
 
@@ -129,6 +129,7 @@ std::vector<ServerInfo> read_servers(Reader &in) {
         s.votes = in.yes();
         s.applied_index = in.number();
         s.delay_ms = static_cast<std::int64_t>(in.number());
+        s.running = static_cast<std::int64_t>(in.number());
         out.push_back(std::move(s));
     }
     return out;
@@ -616,6 +617,7 @@ void Cluster::beats(Peer &peer) {
             const auto check_index = in.number();
             const auto check_sum = in.text();
             const auto oldest = in.number();
+            const auto running = static_cast<std::int64_t>(in.number());
             std::map<std::string, std::string> parts;
             for (auto count = in.number(); count > 0U && in.good; --count) {
                 auto name = in.text();
@@ -627,6 +629,7 @@ void Cluster::beats(Peer &peer) {
                 peer.problem.clear();
                 peer.applied = applied;
                 peer.oldest = oldest;
+                peer.running = running;
                 peer.caught_up = std::max(peer.caught_up, applied >= commit ? sent : complete_until_locked(applied));
                 if (check_index != peer.check_index) {
                     peer.check_index = check_index;
@@ -934,8 +937,10 @@ void Cluster::serve(net::Connection &connection) {
             asked.planned = in.yes();
             if (!in.ended()) return;
             const std::lock_guard lock(mu_);
-            // A server with a new data folder has forgotten what it had promised.
-            const auto got = raft_->has_vote() ? raft_->on_vote(from, asked, last) : framework::RaftVoteAnswer{raft_->term(), false};
+            // A server votes even if it does not know yet that it has a vote: the list that says so may be what
+            // waits for a main server. One with a new data folder, which has forgotten what it had promised, is
+            // not asked, because whoever asks compares the ID first.
+            const auto got = raft_->on_vote(from, asked, last);
             answer.number(got.term).yes(got.granted);
             publish_locked(last);
             changed_.notify_all();
@@ -956,7 +961,7 @@ void Cluster::serve(net::Connection &connection) {
                 hold_locked(hold);
                 needed_ = needed;
             }
-            answer.number(got.term).yes(got.accepted).number(got.common).number(host_.store->committed_ts()).number(check_index_).text(check_sum_).number(host_.store->oldest_snapshot());
+            answer.number(got.term).yes(got.accepted).number(got.common).number(host_.store->committed_ts()).number(check_index_).text(check_sum_).number(host_.store->oldest_snapshot()).number(host_.running ? host_.running() : 0U);
             if (known_check == check_index_) {
                 answer.number(0U);
             } else {
@@ -1356,6 +1361,7 @@ std::vector<ServerInfo> Cluster::list_locked(Clock::time_point now) const {
             s.role = "main";
             s.applied_index = applied;
             s.delay_ms = 0;
+            s.running = static_cast<std::int64_t>(host_.running ? host_.running() : 0U);
             if (!raft_->is_main(now)) s.state = "without a majority";
             else if (handing_over_ == raft_->term()) s.state = "gives its role away";
             else if (m.leaving) s.state = "gives its rows to the others";
@@ -1367,6 +1373,7 @@ std::vector<ServerInfo> Cluster::list_locked(Clock::time_point now) const {
         const auto &peer = **it;
         s.applied_index = peer.applied;
         const bool heard = peer.contact != Clock::time_point{} && now - peer.contact < 2 * config_.election_time;
+        if (heard) s.running = peer.running;
         if (peer.contact != Clock::time_point{}) s.delay_ms = peer.applied >= commit && heard ? 0 : milliseconds(now - peer.caught_up);
         if (peer.copying || peer.needs_copy) s.state = "gets a copy";
         else if (m.leaving) s.state = "gives its rows to the others";

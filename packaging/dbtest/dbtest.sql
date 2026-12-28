@@ -33,6 +33,16 @@ INSERT INTO sales.orders WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 
 CREATE COLUMN TABLE sales.order_items (order_id BIGINT NOT NULL REFERENCES sales.orders(id) ON DELETE CASCADE, line BIGINT NOT NULL, product_id BIGINT NOT NULL REFERENCES sales.products(id) ON DELETE RESTRICT, quantity BIGINT NOT NULL CHECK (quantity > 0), unit_price DECIMAL(10,2) NOT NULL, PRIMARY KEY (order_id, line));
 INSERT INTO sales.order_items SELECT x.order_id, x.line, x.product_id, x.quantity, p.price FROM (SELECT o.id AS order_id, l.line AS line, 1 + mod(o.id * 13 + l.line * 29, 120) AS product_id, 1 + mod(o.id + l.line, 5) AS quantity FROM sales.orders o CROSS JOIN (SELECT 1 AS line UNION ALL SELECT 2 UNION ALL SELECT 3) l WHERE l.line <= 1 + mod(o.id, 3)) x JOIN sales.products p ON p.id = x.product_id;
 
+-- Places on the earth, as longitude and latitude
+CREATE ROW TABLE sales.stores (id BIGINT PRIMARY KEY, name TEXT NOT NULL, country TEXT NOT NULL, place GEOMETRY NOT NULL CHECK (ST_SRID(place) = 4326));
+INSERT INTO sales.stores VALUES (1, 'Berlin', 'Germany', 'SRID=4326;POINT(13.405 52.52)'), (2, 'Hamburg', 'Germany', 'SRID=4326;POINT(9.9937 53.5511)'), (3, 'Latakia', 'Syria', 'SRID=4326;POINT(35.7797 35.5317)'), (4, 'Lyon', 'France', 'SRID=4326;POINT(4.8357 45.764)'), (5, 'Milano', 'Italy', 'SRID=4326;POINT(9.19 45.4642)'), (6, 'Beirut', 'Lebanon', 'SRID=4326;POINT(35.5018 33.8938)'), (7, 'Madrid', 'Spain', 'SRID=4326;POINT(-3.7038 40.4168)');
+CREATE INDEX stores_place ON sales.stores USING SPATIAL (place);
+
+-- Orders as the web shop sends them
+CREATE ROW TABLE sales.web_orders (id BIGINT PRIMARY KEY, document JSON NOT NULL);
+INSERT INTO sales.web_orders SELECT o.id, JSON_OBJECT('order', o.id, 'customer', JSON_OBJECT('id', o.customer_id, 'country', c.country), 'ordered', o.ordered, 'items', JSON_ARRAYAGG(JSON_OBJECT('product', i.product_id, 'quantity', i.quantity, 'price', i.unit_price) ORDER BY i.line)) FROM sales.orders o JOIN sales.customers c ON c.id = o.customer_id JOIN sales.order_items i ON i.order_id = o.id WHERE o.id > 800 GROUP BY o.id, o.customer_id, c.country, o.ordered;
+
+CREATE VIEW sales.revenue AS SELECT substr(o.ordered, 1, 4) AS year, p.category, SUM(i.quantity * i.unit_price) AS revenue, STDDEV(i.quantity * i.unit_price) AS spread FROM sales.orders o JOIN sales.order_items i ON i.order_id = o.id JOIN sales.products p ON p.id = i.product_id GROUP BY ROLLUP (substr(o.ordered, 1, 4), p.category);
 CREATE VIEW hr.staff AS SELECT e.id, e.name, d.name AS department, d.city, m.name AS manager, e.hired FROM hr.employees e JOIN hr.departments d ON d.id = e.department_id LEFT JOIN hr.employees m ON m.id = e.manager_id WHERE e.active = TRUE;
 CREATE VIEW sales.order_totals AS SELECT o.id, o.customer_id, o.ordered, o.status, SUM(i.quantity * i.unit_price) AS total FROM sales.orders o JOIN sales.order_items i ON i.order_id = o.id GROUP BY o.id, o.customer_id, o.ordered, o.status;
 CREATE MATERIALIZED VIEW sales.units_by_country AS SELECT c.country, COUNT(*) AS items, SUM(i.quantity) AS units FROM sales.order_items i JOIN sales.orders o ON o.id = i.order_id JOIN sales.customers c ON c.id = o.customer_id WHERE o.status <> 'cancelled' GROUP BY c.country;
@@ -53,3 +63,5 @@ GRANT SELECT ON sales.product_names TO dbtest_reader;
 GRANT SELECT ON sales.orders TO dbtest_reader;
 GRANT SELECT ON sales.order_items TO dbtest_reader;
 GRANT SELECT ON sales.units_by_country TO dbtest_reader;
+GRANT SELECT ON sales.stores TO dbtest_reader;
+GRANT SELECT ON sales.web_orders TO dbtest_reader;

@@ -1,6 +1,8 @@
 #include "change_streams.hpp"
 
 #include "json.hpp"
+#include "prepared.hpp"
+#include "statement_context.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "sql_table_meta.hpp"
 #include "storage_reclamation.hpp"
@@ -269,6 +271,14 @@ Status Recorder::open(std::string_view table) {
     return status;
 }
 
+namespace {
+Status append(MvccStore &store, MvccTransaction &tx, std::uint64_t number, const Change &change) {
+    auto value = encode(change);
+    if (statement_context.appended != nullptr) statement_context.appended->push_back({records_of(number), value});
+    return store.append(tx, records_of(number), std::move(value));
+}
+} // namespace
+
 Status Recorder::add(const framework::TableSchema &table, const Row *before, const Row *after) {
     if (!used()) return Status::Ok();
     Change change{before == nullptr ? Change::Kind::Insert : after == nullptr ? Change::Kind::Delete : Change::Kind::Update, 0U, times::now().micros, table.name, table.columns, {}, {}};
@@ -276,13 +286,13 @@ Status Recorder::add(const framework::TableSchema &table, const Row *before, con
     if (after != nullptr) change.after = *after;
     for (const auto &[number, table_number] : streams_) {
         change.table_number = table_number;
-        const auto status = store_.append(tx_, records_of(number), encode(change));
+        const auto status = append(store_, tx_, number, change);
         if (!status.ok()) return status;
     }
     return Status::Ok();
 }
 
-Status Recorder::start(std::uint64_t number) { return store_.append(tx_, records_of(number), encode(Change{Change::Kind::Start, 0U, times::now().micros, {}, {}, {}, {}})); }
+Status Recorder::start(std::uint64_t number) { return append(store_, tx_, number, Change{Change::Kind::Start, 0U, times::now().micros, {}, {}, {}, {}}); }
 
 std::string to_text(const Position &position) {
     std::array<char, 9> check{};

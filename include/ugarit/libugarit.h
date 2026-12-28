@@ -47,7 +47,8 @@ typedef enum ugarit_logical_type {
     UGARIT_LOGICAL_DATE = 2,      /* 2026-01-31 */
     UGARIT_LOGICAL_TIMESTAMP = 3, /* 2026-01-31 23:59:59.123456 */
     UGARIT_LOGICAL_GEOMETRY = 4,  /* POINT (1 2) */
-    UGARIT_LOGICAL_XML = 5
+    UGARIT_LOGICAL_XML = 5,
+    UGARIT_LOGICAL_JSON = 6
 } ugarit_logical_type_t;
 
 typedef enum ugarit_value_type {

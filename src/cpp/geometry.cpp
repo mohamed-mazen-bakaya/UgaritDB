@@ -1,5 +1,6 @@
 #include "geometry.hpp"
 
+#include "earth.hpp"
 #include "exact_sum.hpp"
 #include "json.hpp"
 #include "statement_context.hpp"
@@ -646,17 +647,137 @@ bool is_valid(const Geometry &shape, Status &limit) {
     return true;
 }
 
+// ---- On the earth ------------------------------------------------------
+
+Status different_systems(const Geometry &a, const Geometry &b) {
+    return invalid("The geometries have different coordinate systems: " + std::to_string(a.srid) + " and " + std::to_string(b.srid));
+}
+constexpr double most_angle = 1.53; // Nearly a quarter of the way around the earth
+Status too_large() { return invalid("The geometry reaches over more than half of the earth"); }
+
+struct Part {
+    Geometry shape;
+    earth::Cap cap;
+};
+// Lines in shorter pieces when they are long
+std::vector<Part> parts_of(const Geometry &shape, bool pieces) {
+    std::vector<Part> out;
+    const auto add = [&](Geometry &&one) {
+        const auto cap = earth::cap_of(one);
+        out.push_back({std::move(one), cap});
+    };
+    for (const auto &point : shape.points) add({Type::Point, {point}, {}, {}, {}});
+    for (const auto &line : shape.lines) {
+        add({Type::LineString, {}, {line}, {}, {}});
+        if (!pieces || out.back().cap.angle < 1.0) continue;
+        out.pop_back();
+        (void)any_line(line, [&](const Line &one) {
+            add({Type::LineString, {}, {{one.a, one.b}}, {}, {}});
+            return false;
+        });
+    }
+    for (const auto &area : shape.areas) add({Type::Polygon, {}, {}, {area}, {}});
+    return out;
+}
+
+// Both in one plane, where that is exact enough
+bool in_one_plane(const Geometry &one, const Geometry &two, Geometry &a, Geometry &b) {
+    const auto cap = earth::join(earth::cap_of(one), earth::cap_of(two));
+    if (cap.angle > 1.0) return false;
+    a = earth::flat(one, cap.middle);
+    b = earth::flat(two, cap.middle);
+    return true;
+}
+
+bool earth_intersects(const Geometry &one, const Geometry &two, Status &status) {
+    if (one.empty() || two.empty()) return false;
+    Geometry a, b;
+    if (in_one_plane(one, two, a, b)) return intersects(a, b, status);
+    const auto others = parts_of(two, true);
+    for (const auto &part : parts_of(one, true)) {
+        if (status.ok()) status = statement_limits.check();
+        for (const auto &other : others) {
+            if (status.ok() && std::max(part.cap.angle, other.cap.angle) > most_angle) status = too_large();
+            if (!status.ok()) return false;
+            if (earth::apart(part.cap, other.cap)) continue;
+            const auto cap = earth::join(part.cap, other.cap);
+            if (cap.angle > most_angle) status = too_large();
+            else if (intersects(earth::flat(part.shape, cap.middle), earth::flat(other.shape, cap.middle), status)) return true;
+        }
+    }
+    return false;
+}
+
+bool earth_contains(const Geometry &outer, const Geometry &inner, bool boundary_counts, Status &status) {
+    if (outer.empty() || inner.empty()) return false;
+    Geometry a, b;
+    if (in_one_plane(outer, inner, a, b)) return contains(a, b, boundary_counts, status);
+    const auto others = parts_of(outer, false);
+    bool inside = boundary_counts;
+    for (const auto &part : parts_of(inner, true)) {
+        auto cap = part.cap;
+        Geometry near;
+        near.type = Type::GeometryCollection;
+        for (const auto &other : others) {
+            if (earth::apart(part.cap, other.cap)) continue;
+            cap = earth::join(cap, other.cap);
+            near.points.insert(near.points.end(), other.shape.points.begin(), other.shape.points.end());
+            near.lines.insert(near.lines.end(), other.shape.lines.begin(), other.shape.lines.end());
+            near.areas.insert(near.areas.end(), other.shape.areas.begin(), other.shape.areas.end());
+        }
+        if (near.empty()) return false;
+        if (cap.angle > most_angle) status = too_large();
+        if (!status.ok()) return false;
+        a = earth::flat(near, cap.middle);
+        b = earth::flat(part.shape, cap.middle);
+        if (!contains(a, b, true, status)) return false;
+        inside = inside || contains(a, b, false, status);
+    }
+    return inside;
+}
+
+double earth_distance(const Geometry &one, const Geometry &two, bool sphere, Status &status) {
+    if (!sphere && one.type == Type::Point && two.type == Type::Point) return earth::distance(one.points[0], two.points[0]);
+    if (earth_intersects(one, two, status) || !status.ok()) return 0.0;
+    return earth::distance(one, two, sphere, status);
+}
+
+bool earth_is_valid(const Geometry &shape, Status &status) {
+    for (const auto &member : shape.members) if (!earth_is_valid(member, status)) return false;
+    if (shape.type == Type::GeometryCollection) return true;
+    const auto valid = [&](const Geometry &one, const earth::Cap &cap) {
+        if (cap.angle > most_angle) status = too_large();
+        return status.ok() && is_valid(earth::flat(one, cap.middle), status);
+    };
+    if (shape.empty()) return true;
+    if (const auto cap = earth::cap_of(shape); cap.angle < 1.0) return valid(shape, cap);
+    const auto parts = parts_of(shape, false);
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (parts[i].shape.type == Type::LineString) {
+            const auto &line = parts[i].shape.lines[0];
+            if (std::all_of(line.begin(), line.end(), [&](const Point &p) { return p == line.front(); })) return false;
+        } else if (!valid(parts[i].shape, parts[i].cap)) return false;
+        for (std::size_t j = 0; j < i && shape.type == Type::MultiPolygon; ++j) {
+            if (earth::apart(parts[i].cap, parts[j].cap)) continue;
+            Geometry both{Type::MultiPolygon, {}, {}, {parts[i].shape.areas[0], parts[j].shape.areas[0]}, {}};
+            if (!valid(both, earth::join(parts[i].cap, parts[j].cap))) return false;
+        }
+    }
+    return true;
+}
+
 // ---- Functions ---------------------------------------------------------
 
 constexpr std::array functions{
-    Function{"st_area", ColumnType::DOUBLE},           Function{"st_asgeojson", ColumnType::TEXT},      Function{"st_astext", ColumnType::TEXT},
+    Function{"st_area", ColumnType::DOUBLE},           Function{"st_asewkt", ColumnType::TEXT},         Function{"st_asgeojson", ColumnType::TEXT},      Function{"st_astext", ColumnType::TEXT},
     Function{"st_centroid", ColumnType::TEXT},         Function{"st_contains", ColumnType::BOOL},       Function{"st_covers", ColumnType::BOOL},
     Function{"st_disjoint", ColumnType::BOOL},         Function{"st_distance", ColumnType::DOUBLE},     Function{"st_distancesphere", ColumnType::DOUBLE},
     Function{"st_dwithin", ColumnType::BOOL},          Function{"st_envelope", ColumnType::TEXT},       Function{"st_geometrytype", ColumnType::TEXT},
     Function{"st_geomfromgeojson", ColumnType::TEXT},  Function{"st_geomfromtext", ColumnType::TEXT},   Function{"st_intersects", ColumnType::BOOL},
     Function{"st_isempty", ColumnType::BOOL},          Function{"st_isvalid", ColumnType::BOOL},        Function{"st_length", ColumnType::DOUBLE},
     Function{"st_makeenvelope", ColumnType::TEXT},     Function{"st_makeline", ColumnType::TEXT},       Function{"st_npoints", ColumnType::INT64},
-    Function{"st_perimeter", ColumnType::DOUBLE},      Function{"st_point", ColumnType::TEXT},          Function{"st_within", ColumnType::BOOL},
+    Function{"st_perimeter", ColumnType::DOUBLE},      Function{"st_point", ColumnType::TEXT},          Function{"st_setsrid", ColumnType::TEXT},
+    Function{"st_srid", ColumnType::INT64},            Function{"st_transform", ColumnType::TEXT},      Function{"st_within", ColumnType::BOOL},
     Function{"st_x", ColumnType::DOUBLE},              Function{"st_y", ColumnType::DOUBLE}};
 
 std::string upper(std::string_view text) {
@@ -673,6 +794,27 @@ Status number_of(const Value &value, double &out) {
         if (read.ec != std::errc{} || read.ptr != s->data() + s->size()) return invalid("A number is needed, not '" + s->substr(0, 40) + "'");
     } else return invalid("A number is needed");
     return std::isfinite(out) ? Status::Ok() : invalid("A coordinate must be finite");
+}
+
+Status system_of(const Value &value, int &out) {
+    const auto *number = std::get_if<std::int64_t>(&value);
+    if (number == nullptr) return invalid("The number of a coordinate system is needed, such as 4326");
+    out = *number >= 0 && *number <= 999999 ? static_cast<int>(*number) : -1;
+    if (out == 0 || earth::find_system(out)) return Status::Ok();
+    return Status::Error(UGARIT_ERR_NOT_FOUND, framework::StatusDetail::NONE, "Unknown coordinate system " + std::to_string(*number) + ". information_schema.spatial_ref_sys has all");
+}
+Status check_places(const Geometry &shape) {
+    if (!earth::in_degrees(shape.srid)) return Status::Ok();
+    bool good = true;
+    each_point(shape, [&](const Point &p) { good = good && std::fabs(p.x) <= 180.0 && std::fabs(p.y) <= 90.0; });
+    return good ? Status::Ok() : invalid("A longitude is from -180 to 180 and a latitude from -90 to 90 degrees, in this order");
+}
+template <typename Visit>
+void change_points(Geometry &shape, const Visit &visit) {
+    for (auto &point : shape.points) visit(point);
+    for (auto &line : shape.lines) for (auto &point : line) visit(point);
+    for (auto &area : shape.areas) for (auto &ring : area) for (auto &point : ring) visit(point);
+    for (auto &member : shape.members) change_points(member, visit);
 }
 
 // Often one geometry stays the same for all rows.
@@ -745,14 +887,29 @@ std::vector<std::string> cover(const Box &box, std::uint64_t most) {
 } // namespace
 
 Status parse(std::string_view text, Geometry &out) {
-    Reader reader(text);
     out = {};
-    if (reader.geometry(out, 0U) && reader.at_end()) return Status::Ok();
+    int srid = 0;
+    auto rest = text;
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\n')) rest.remove_prefix(1);
+    if (rest.size() > 5U && upper(rest.substr(0, 5)) == "SRID=") {
+        const auto read = std::from_chars(rest.data() + 5, rest.data() + rest.size(), srid);
+        const auto status = read.ec == std::errc{} ? system_of(std::int64_t{srid}, srid) : invalid("SRID= needs a number");
+        if (!status.ok()) return status;
+        rest.remove_prefix(static_cast<std::size_t>(read.ptr - rest.data()));
+        if (!rest.starts_with(';')) return invalid("A semicolon is needed after SRID=" + std::to_string(srid));
+        text = rest.substr(1);
+    }
+    Reader reader(text);
+    if (reader.geometry(out, 0U) && reader.at_end()) {
+        out.srid = srid;
+        return check_places(out);
+    }
     return invalid("Not a geometry, such as POINT(1 2) or POLYGON((0 0,4 0,4 4,0 0)): '" + std::string(text.substr(0, 60)) + "'");
 }
 
 std::string to_text(const Geometry &shape) {
     std::string out;
+    if (shape.srid != 0) out = "SRID=" + std::to_string(shape.srid) + ";";
     write(out, shape);
     return out;
 }
@@ -776,6 +933,20 @@ std::optional<Box> box_of(const Geometry &shape) {
     return out;
 }
 
+std::optional<Box> search_box(const Geometry &shape, double far) {
+    // A little more, because a distance is rounded
+    if (earth::in_degrees(shape.srid)) {
+        auto box = earth::box_of(shape, std::max(0.0, far));
+        if (box) *box = {box->x1 - 1e-9, box->y1 - 1e-9, box->x2 + 1e-9, box->y2 + 1e-9};
+        return box;
+    }
+    const auto box = box_of(shape);
+    if (!box || far == 0.0) return box;
+    constexpr double more = std::numeric_limits<double>::infinity();
+    far = std::max(0.0, far) * (1.0 + 1e-12);
+    return Box{std::nextafter(box->x1 - far, -more), std::nextafter(box->y1 - far, -more), std::nextafter(box->x2 + far, more), std::nextafter(box->y2 + far, more)};
+}
+
 const Function *find_function(std::string_view name) {
     const auto found = std::lower_bound(functions.begin(), functions.end(), name, [](const Function &one, std::string_view wanted) { return one.name < wanted; });
     return found != functions.end() && found->name == name ? &*found : nullptr;
@@ -783,36 +954,46 @@ const Function *find_function(std::string_view name) {
 
 Status call(std::string_view name, const std::vector<Value> &args, Value &out) {
     out = std::monostate{};
+    // These can have the number of a coordinate system as the last argument.
+    const bool with_system = (name == "st_point" && args.size() == 3U) || (name == "st_makeenvelope" && args.size() == 5U) ||
+                             ((name == "st_geomfromtext" || name == "st_geomfromgeojson") && args.size() == 2U);
     const auto wants = [&](std::size_t count) {
-        return args.size() == count ? Status::Ok() : invalid(upper(name) + " takes " + std::to_string(count) + (count == 1U ? " argument" : " arguments"));
+        return args.size() == count + (with_system ? 1U : 0U) ? Status::Ok() : invalid(upper(name) + " takes " + std::to_string(count) + (count == 1U ? " argument" : " arguments"));
     };
     const bool two = name == "st_contains" || name == "st_covers" || name == "st_disjoint" || name == "st_distance" || name == "st_distancesphere" || name == "st_intersects" ||
-                     name == "st_makeline" || name == "st_point" || name == "st_within";
+                     name == "st_makeline" || name == "st_point" || name == "st_setsrid" || name == "st_transform" || name == "st_within";
     auto status = wants(name == "st_makeenvelope" ? 4U : name == "st_dwithin" ? 3U : two ? 2U : 1U);
     if (!status.ok()) return status;
     if (std::any_of(args.begin(), args.end(), [](const Value &value) { return std::holds_alternative<std::monostate>(value); })) return status;
 
+    int srid = 0;
+    if (with_system || name == "st_setsrid" || name == "st_transform") status = system_of(args.back(), srid);
+    if (!status.ok()) return status;
+    const auto give = [&](Geometry &&shape, int system) {
+        shape.srid = system;
+        const auto good = check_places(shape);
+        if (good.ok()) out = to_text(shape);
+        return good;
+    };
     if (name == "st_point" || name == "st_makeenvelope") {
         std::array<double, 4> n{};
-        for (std::size_t i = 0; i < args.size() && status.ok(); ++i) status = number_of(args[i], n[i]);
+        for (std::size_t i = 0; i < args.size() - (with_system ? 1U : 0U) && status.ok(); ++i) status = number_of(args[i], n[i]);
         if (!status.ok()) return status;
         for (double &one : n) one += 0.0;
         if (name == "st_point") n[2] = n[0], n[3] = n[1];
-        out = to_text(rectangle({std::min(n[0], n[2]), std::min(n[1], n[3]), std::max(n[0], n[2]), std::max(n[1], n[3])}));
-        return status;
+        return give(rectangle({std::min(n[0], n[2]), std::min(n[1], n[3]), std::max(n[0], n[2]), std::max(n[1], n[3])}), srid);
     }
     if (name == "st_geomfromgeojson") {
         const auto *text = std::get_if<std::string>(&args[0]);
         Node node;
         Geometry shape;
         if (text == nullptr || !json::parse(*text, node) || !json_to_geometry(node, shape, 0U)) return invalid("Not a geometry in GeoJSON");
-        std::string written;
-        status = normalize(to_text(shape), written);
-        if (status.ok()) out = std::move(written);
-        return status;
+        Geometry read;
+        status = parse(to_text(shape), read);
+        return status.ok() ? give(std::move(read), srid) : status;
     }
     std::array<const Geometry *, 2> shapes{};
-    for (std::size_t i = 0; i < (two || name == "st_dwithin" ? 2U : 1U); ++i) {
+    for (std::size_t i = 0; i < ((two && name != "st_setsrid" && name != "st_transform") || name == "st_dwithin" ? 2U : 1U); ++i) {
         const auto *text = std::get_if<std::string>(&args[i]);
         if (text == nullptr) return invalid(upper(name) + " takes a geometry");
         shapes[i] = known_geometry(i, *text, status);
@@ -820,14 +1001,34 @@ Status call(std::string_view name, const std::vector<Value> &args, Value &out) {
     }
     const auto &a = *shapes[0];
 
-    if (name == "st_astext" || name == "st_geomfromtext") out = to_text(a);
+    const bool on_earth = earth::in_degrees(a.srid);
+    if (shapes[1] != nullptr && shapes[1]->srid != a.srid) return different_systems(a, *shapes[1]);
+    // The way around an area is only clear when it is smaller than half of the earth.
+    if (on_earth && !a.areas.empty() && (name == "st_area" || name == "st_centroid")) {
+        for (const auto &area : a.areas) if (earth::cap_of({Type::Polygon, {}, {}, {area}, {}}).angle > most_angle) return too_large();
+    }
+    if (name == "st_astext") {
+        std::string text;
+        write(text, a);
+        out = std::move(text);
+    } else if (name == "st_asewkt") out = to_text(a);
+    else if (name == "st_geomfromtext" || name == "st_setsrid") return give(Geometry(a), with_system || name == "st_setsrid" ? srid : a.srid);
+    else if (name == "st_srid") out = std::int64_t{a.srid};
+    else if (name == "st_transform") {
+        if (a.srid == 0 || srid == 0) return invalid("ST_TRANSFORM needs a geometry with a coordinate system. ST_SETSRID gives it one");
+        auto changed = a;
+        bool good = true;
+        change_points(changed, [&](Point &p) { good = good && earth::transform(a.srid, srid, p); });
+        if (!good) return invalid("Coordinate system " + std::to_string(srid) + " has no place for a point of the geometry, or it is no place on the earth");
+        return give(std::move(changed), srid);
+    }
     else if (name == "st_asgeojson") {
         std::string text;
         write_json(text, a);
         out = std::move(text);
     } else if (name == "st_geometrytype") out = std::string(type_names[static_cast<std::size_t>(a.type)]);
     else if (name == "st_isempty") out = a.empty();
-    else if (name == "st_isvalid") out = is_valid(a, status);
+    else if (name == "st_isvalid") out = on_earth ? earth_is_valid(a, status) : is_valid(a, status);
     else if (name == "st_npoints") {
         std::int64_t count = 0;
         each_point(a, [&](const Point &) { ++count; });
@@ -835,24 +1036,28 @@ Status call(std::string_view name, const std::vector<Value> &args, Value &out) {
     } else if (name == "st_x" || name == "st_y") {
         if (a.type != Type::Point) return invalid(upper(name) + " takes a POINT");
         if (!a.empty()) out = name == "st_x" ? a.points[0].x : a.points[0].y;
-    } else if (name == "st_area") out = area_of(a);
+    } else if (name == "st_area") out = on_earth ? earth::area_of(a) : area_of(a);
     else if (name == "st_length") {
         double sum = 0.0;
-        for (const auto &line : a.lines) sum += length_of(line);
+        for (const auto &line : a.lines) sum += on_earth ? earth::length_of(line) : length_of(line);
         out = sum;
     } else if (name == "st_perimeter") {
         double sum = 0.0;
-        for (const auto &area : a.areas) for (const auto &ring : area) sum += length_of(ring);
+        for (const auto &area : a.areas) for (const auto &ring : area) sum += on_earth ? earth::length_of(ring) : length_of(ring);
         out = sum;
     } else if (name == "st_centroid") {
         Geometry point;
-        if (const auto middle = middle_of(a)) point.points = {*middle};
+        if (const auto middle = on_earth ? earth::middle_of(a) : middle_of(a)) point.points = {*middle};
+        point.srid = a.srid;
         out = to_text(point);
     } else if (name == "st_envelope") {
-        const auto box = box_of(a);
-        out = to_text(box ? rectangle(*box) : a);
+        const auto box = on_earth ? earth::box_of(a, 0.0) : box_of(a);
+        auto around = box ? rectangle(*box) : a;
+        around.srid = a.srid;
+        out = to_text(around);
     } else if (name == "st_makeline") {
         Geometry line;
+        line.srid = a.srid;
         line.type = Type::LineString;
         auto &path = line.lines.emplace_back();
         for (const auto *shape : shapes) {
@@ -864,20 +1069,19 @@ Status call(std::string_view name, const std::vector<Value> &args, Value &out) {
         out = to_text(line);
     } else {
         const auto &b = *shapes[1];
-        if (name == "st_intersects") out = intersects(a, b, status);
-        else if (name == "st_disjoint") out = !intersects(a, b, status);
-        else if (name == "st_contains" || name == "st_covers" || name == "st_within") {
-            out = name == "st_within" ? contains(b, a, false, status) : contains(a, b, name == "st_covers", status);
-        } else if (name == "st_distancesphere") {
-            if (a.type != Type::Point || b.type != Type::Point) return invalid("ST_DISTANCESPHERE takes two points of longitude and latitude in degrees");
+        const auto meet = [&] { return on_earth ? earth_intersects(a, b, status) : intersects(a, b, status); };
+        const auto has = [&](const Geometry &outer, const Geometry &inner, bool boundary) { return on_earth ? earth_contains(outer, inner, boundary, status) : contains(outer, inner, boundary, status); };
+        if (name == "st_intersects") out = meet();
+        else if (name == "st_disjoint") out = !meet();
+        else if (name == "st_contains" || name == "st_covers") out = has(a, b, name == "st_covers");
+        else if (name == "st_within") out = has(b, a, false);
+        else if (name == "st_distancesphere") {
+            if (!on_earth && a.srid != 0) return invalid("ST_DISTANCESPHERE takes longitudes and latitudes in degrees");
             if (a.empty() || b.empty()) return status;
-            const auto radians = [](double degrees) { return degrees * (std::numbers::pi / 180.0); };
-            const double y1 = radians(a.points[0].y), y2 = radians(b.points[0].y);
-            const double up = std::sin((y2 - y1) / 2.0), across = std::sin(radians(b.points[0].x - a.points[0].x) / 2.0);
-            out = 2.0 * 6371008.8 * std::asin(std::min(1.0, std::sqrt(up * up + std::cos(y1) * std::cos(y2) * across * across)));
+            out = earth_distance(a, b, true, status);
         } else {
             if (a.empty() || b.empty()) return status; // No distance
-            const double far = distance(a, b, status);
+            const double far = on_earth ? earth_distance(a, b, false, status) : distance(a, b, status);
             double most = 0.0;
             if (name == "st_dwithin") {
                 if (status.ok()) status = number_of(args[2], most);
@@ -889,15 +1093,8 @@ Status call(std::string_view name, const std::vector<Value> &args, Value &out) {
 }
 
 std::vector<std::string> squares_of(const Geometry &shape) {
-    const auto box = box_of(shape);
+    const auto box = search_box(shape, 0.0);
     return box ? cover(*box, 2U) : std::vector<std::string>{};
-}
-
-Box around(const Box &box, double far) {
-    // A little more, because a distance is rounded
-    constexpr double more = std::numeric_limits<double>::infinity();
-    far = std::max(0.0, far) * (1.0 + 1e-12);
-    return {std::nextafter(box.x1 - far, -more), std::nextafter(box.y1 - far, -more), std::nextafter(box.x2 + far, more), std::nextafter(box.y2 + far, more)};
 }
 
 Search search_of(const Box &box) {
