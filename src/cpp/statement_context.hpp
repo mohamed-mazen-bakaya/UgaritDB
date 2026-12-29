@@ -18,13 +18,14 @@
 #include <variant>
 #include <vector>
 
+namespace ugarit::framework::prepared {
+struct Appended;
+}
+
 namespace ugarit::dbms {
 
 namespace sql_planner {
 struct Trace;
-}
-namespace prepared {
-struct Appended;
 }
 
 struct AuditEvent {
@@ -47,7 +48,7 @@ struct StatementContext {
     // Set by EXPLAIN, and filled by the first query that is planned.
     sql_planner::Trace *trace = nullptr;
     // In a transaction block: what it adds to the ends of lists, for PREPARE TRANSACTION
-    std::vector<prepared::Appended> *appended = nullptr;
+    std::vector<framework::prepared::Appended> *appended = nullptr;
 };
 
 inline thread_local StatementContext statement_context;

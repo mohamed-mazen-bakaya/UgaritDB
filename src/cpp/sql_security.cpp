@@ -12,7 +12,6 @@
 #include "sql_indexes.hpp"
 #include "sql_partitions.hpp"
 #include "sql_table_meta.hpp"
-#include "prepared.hpp"
 #include "password_rules.hpp"
 #include "ugarit/framework/scram.hpp"
 #include "ugarit/framework/scheduler.hpp"
@@ -1131,7 +1130,7 @@ struct SessionTxState {
     framework::MvccTransaction tx;
     bool fresh = false; // Nothing has used its snapshot yet
     std::vector<std::string> savepoints; // The names of the savepoints of tx, by their number
-    std::vector<prepared::Appended> appended;     // For PREPARE TRANSACTION
+    std::vector<framework::prepared::Appended> appended;     // For PREPARE TRANSACTION
     std::vector<std::size_t> appended_before;     // How many of them there were at each savepoint
     std::chrono::milliseconds lock_timeout{0};
     std::optional<std::size_t> parallel_workers; // Else as many as the server allows

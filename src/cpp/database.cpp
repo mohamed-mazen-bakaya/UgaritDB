@@ -51,7 +51,6 @@ void Database::release_locked() noexcept {
     }
     cluster_.reset();
     prepared_.clear();
-    prepared_term_ = 0;
     schema_index_ = 0;
     audit_term_ = 0;
     reclamation_status_ = UGARIT_OK;
@@ -76,11 +75,7 @@ std::optional<framework::StorageEngine::LogToKeep> Database::log_to_keep() const
 
 framework::Status Database::finish_locked() {
     const auto own = cluster_ ? cluster_->own_snapshots() : 0U;
-    const std::lock_guard prepared(prepared_mu_);
-    if (store_->active_snapshot_count() > own + prepared_.size()) return StorageEngine::finish_locked();
-    for (auto &[_, tx] : prepared_) store_->abort(tx); // Their records stay for the next start.
-    prepared_.clear();
-    prepared_term_ = 0;
+    if (!prepared_.release(*store_, own)) return StorageEngine::finish_locked();
     if (cluster_) {
         cluster_->hand_over();
         cluster_->stop();

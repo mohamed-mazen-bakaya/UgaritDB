@@ -1,8 +1,8 @@
 #include "change_streams.hpp"
 
 #include "json.hpp"
-#include "prepared.hpp"
 #include "statement_context.hpp"
+#include "ugarit/framework/prepared.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "sql_table_meta.hpp"
 #include "storage_reclamation.hpp"

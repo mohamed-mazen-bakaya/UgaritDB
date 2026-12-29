@@ -4,6 +4,7 @@
 #include "ugarit/dbms/sql_monitor.hpp"
 #include "ugarit/dbms/sql_optimizer.hpp"
 #include "ugarit/framework/catalog.hpp"
+#include "ugarit/framework/prepared.hpp"
 #include "ugarit/framework/status.hpp"
 #include "ugarit/framework/storage_engine.hpp"
 #include "ugarit/framework/ugarit_abi.h"
@@ -46,9 +47,6 @@ struct DividedTable;
 }
 namespace models {
 class Cache;
-}
-namespace prepared {
-struct Appended;
 }
 namespace sql_codec {
 struct Fragment;
@@ -390,7 +388,7 @@ private:
     framework::Status run_whole_locked(framework::MvccTransaction &tx, const sql_codec::Whole &whole, const std::function<framework::Status(std::string &&part)> &send);
     // Transactions that wait for COMMIT PREPARED or ROLLBACK PREPARED
     framework::Status load_prepared_locked();
-    framework::Status prepare_locked(framework::MvccTransaction &tx, const std::string &name, const std::string &owner, const std::vector<prepared::Appended> &appended);
+    framework::Status prepare_locked(framework::MvccTransaction &tx, const std::string &name, const std::string &owner, const std::vector<framework::prepared::Appended> &appended);
     framework::Status finish_prepared_locked(const std::string &name, const std::string &user, bool admin, bool commits);
     void run_pipe(std::stop_token stop, const std::string &name, const std::vector<std::uint8_t> &definition);
     framework::Status stage_create_foreign_table(framework::MvccTransaction &tx, const sql::CreateForeignTable &create);
@@ -621,9 +619,7 @@ private:
     bool shares_queries_ = true;
     std::size_t share_from_ = 0;
     mutable std::atomic<std::size_t> running_{0}; // Statements that this server works on itself
-    std::mutex prepared_mu_;
-    std::map<std::string, framework::MvccTransaction> prepared_; // By name. They hold their locks.
-    std::atomic<std::uint64_t> prepared_term_{0};                // Of the cluster when they were loaded, 0 for not yet
+    framework::prepared::Transactions prepared_;
     std::jthread pipe_worker_;
     std::chrono::milliseconds pipe_interval_{};
     mutable std::mutex pipe_errors_mu_;

@@ -18,7 +18,6 @@
 #include "row_set.hpp"
 #include "cluster.hpp"
 #include "pipes.hpp"
-#include "prepared.hpp"
 #include "sql_access.hpp"
 #include "sql_codec.hpp"
 #include "sql_access_path.hpp"
@@ -2634,8 +2633,8 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             {"prepared_at", ColumnType::TEXT, false, false},
             {"changes", ColumnType::INT64, false, false},
         };
-        std::vector<prepared::Entry> entries;
-        const auto st = prepared::list(qctx.store, qctx.tx, entries);
+        std::vector<framework::prepared::Entry> entries;
+        const auto st = framework::prepared::list(qctx.store, qctx.tx, entries);
         for (const auto &one : entries) src.rows.push_back({one.name, one.owner, times::to_text({one.micros, false}), static_cast<std::int64_t>(one.changes)});
         return st;
     }
