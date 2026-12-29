@@ -3,15 +3,10 @@
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/sql_monitor.hpp"
 #include "ugarit/dbms/sql_optimizer.hpp"
-#include "ugarit/framework/backup_store.hpp"
 #include "ugarit/framework/catalog.hpp"
-#include "ugarit/framework/checkpoint.hpp"
-#include "ugarit/framework/filesystem.hpp"
-#include "ugarit/framework/keystore.hpp"
-#include "ugarit/framework/mvcc.hpp"
 #include "ugarit/framework/status.hpp"
+#include "ugarit/framework/storage_engine.hpp"
 #include "ugarit/framework/ugarit_abi.h"
-#include "ugarit/framework/wal.hpp"
 
 #include <array>
 #include <atomic>
@@ -108,30 +103,11 @@ struct ClusterServer {
     std::int64_t running = -1;  // Statements that it works on. -1: not known
 };
 
-struct DatabaseConfig {
-    std::string data_dir;
-    framework::WalConfig wal_config{};
-    framework::KeyStoreProtection keystore_protection = framework::KeyStoreProtection::AUTO;
-    // Encrypts the key store too, for example with a PKCS#11 device. A key store without this
-    // protection gets it when the database is opened.
-    std::shared_ptr<framework::KeyProvider> keystore_protector;
-    std::string keystore_protector_id = "keystore";
-    framework::FileSystem *filesystem = nullptr; // optional non-owning override; uses HostFileSystem when null
-    bool sweep_orphans_on_open = true;
-    std::size_t mvcc_auto_prune_threshold = 1024U;
-    // Of a new database. 2: data on encrypted and compressed pages that are read when they
-    // are needed. 1: as in older versions, all data in memory. An existing database keeps
-    // its format until convert_storage.
-    std::uint32_t storage_format = 2U;
-    std::size_t page_cache_bytes = 256ULL * 1024ULL * 1024ULL;
-    // With format 2: a checkpoint also starts when changes since the last one need this much memory.
-    std::size_t checkpoint_memory_bytes = 128ULL * 1024ULL * 1024ULL;
+struct DatabaseConfig : framework::StorageConfig {
     // Default on for host storage. Custom filesystems must opt in to concurrent callbacks.
     std::optional<bool> automatic_reclamation;
     // Checkpoints by log size and by time. On or off like automatic_reclamation.
     std::optional<bool> automatic_checkpoints;
-    std::uint64_t checkpoint_log_bytes = 256ULL * 1024ULL * 1024ULL;
-    std::chrono::milliseconds checkpoint_interval{std::chrono::minutes{5}}; // When there is something new
     // What VACUUM does, by itself: changes of column tables move into their blocks, and the
     // file gets smaller when half of it and at least vacuum_free_bytes are free. On or off like
     // automatic_reclamation.
@@ -147,18 +123,7 @@ struct DatabaseConfig {
     // Brings messages from Kafka into tables. On or off like automatic_reclamation.
     std::optional<bool> automatic_pipes;
     std::chrono::milliseconds pipe_interval{200}; // How soon a new pipe begins
-    // Statements that write fail while the log is larger. 0 = the smaller of 32 GiB
-    // and a quarter of the disk. Used unless wal_config sets a limit of its own.
-    std::uint64_t max_log_bytes = 0U;
-    // The keys of backups and of the log archive are wrapped by this provider.
-    // BACKUP DATABASE and the archive need it.
-    std::shared_ptr<framework::KeyProvider> backup_keys;
-    std::string backup_key_id = "backup";
     bool compress_backups = true; // BACKUP DATABASE, with Zstandard
-    // Copies the log here, at the latest this long after a change, so that a backup
-    // can be restored up to any later moment. Empty = no archive.
-    std::string archive_dir;
-    std::chrono::milliseconds archive_interval{std::chrono::minutes{1}};
     std::size_t provisioning_queue_capacity = 16;
     std::uint64_t slow_query_threshold_ms = 100U;
     std::size_t max_query_rows = 0U; // 0 = unlimited (Resource Governor)
@@ -183,54 +148,19 @@ struct DatabaseConfig {
     bool leave_cluster = false; // The database goes on alone, with all data that it has.
 };
 
-struct DatabaseOpenInfo {
-    ugarit_uuid_t db_uuid{};
-    std::uint64_t generation_id = 0;
-    std::uint64_t checkpoint_lsn = 0;
-    std::uint64_t last_lsn = 0;
-    std::size_t replayed_wal_records = 0;
-    bool clean_prior_shutdown = false;
-    framework::OrphanSweepResult startup_sweep{};
-};
+using DatabaseOpenInfo = framework::StorageOpenInfo;
+using framework::CheckpointResult;
 
-struct CheckpointResult {
-    framework::CheckpointMeta meta{};
-    std::uint64_t snapshot_ts = 0;
-    bool was_noop = false;
-    framework::OrphanSweepResult sweep{};
-};
-
-struct DatabaseStats {
-    bool is_open = false;
-    bool is_poisoned = false;
-    ugarit_uuid_t db_uuid{};
-    std::uint64_t generation_id = 0;
-    std::uint64_t checkpoint_lsn = 0;
-    std::uint64_t last_lsn = 0;
-    std::uint64_t applied_wal_lsn = 0;
-    std::uint32_t active_key_id = 0;
-    std::uint64_t committed_ts = 0;
-    std::size_t active_snapshots = 0;
-    std::size_t total_versions = 0;
+struct DatabaseStats : framework::StorageStats {
     ugarit_status_t reclamation_status = UGARIT_OK;
-    ugarit_status_t checkpoint_status = UGARIT_OK; // Of the last automatic checkpoint
-    std::uint64_t automatic_checkpoints = 0;
     ugarit_status_t vacuum_status = UGARIT_OK; // Of the last automatic one
     std::uint64_t automatic_merges = 0;        // Of the changes of one table
     std::uint64_t automatic_shrinks = 0;
     ugarit_status_t retention_status = UGARIT_OK; // Of the last search for old partitions
     std::uint64_t removed_partitions = 0;
-    bool archives_log = false;
-    ugarit_status_t archive_status = UGARIT_OK; // Of the last copy to the archive
-    std::uint64_t archived_lsn = 0;             // All log up to here is in the archive
-    std::uint64_t log_bytes = 0;     // Size of the finished log files that are still needed
-    std::uint64_t max_log_bytes = 0; // 0 = left to wal_config
-    std::uint32_t storage_format = 0;
     std::uint64_t statement_memory = 0;   // Of the statements that run now
     std::uint64_t temp_bytes = 0;         // In temporary files now
     std::uint64_t temp_bytes_written = 0; // Since the start
-    std::size_t version_bytes = 0;       // Memory for changes that are not on pages yet
-    framework::PageStoreStats pages{};   // With format 2
 };
 
 struct NativeFilterDiagnostics {
@@ -244,28 +174,20 @@ struct NativeFilterDiagnostics {
 struct StatisticsCache;
 std::shared_ptr<StatisticsCache> make_statistics_cache();
 
-class Database {
+// The files, the log and the transactions are the work of the engine of the framework.
+class Database : private framework::StorageEngine {
 public:
     Database();
-    ~Database();
+    ~Database() override;
 
     Database(const Database &) = delete;
     Database &operator=(const Database &) = delete;
     Database(Database &&) = delete;
     Database &operator=(Database &&) = delete;
 
-    [[nodiscard]] static framework::Status init_fresh(
-        const DatabaseConfig &cfg,
-        ugarit_uuid_t *out_uuid = nullptr,
-        const ugarit_uuid_t *explicit_uuid = nullptr);
-
-    [[nodiscard]] static framework::Status restore_from_backup(
-        framework::FileSystem *fs,
-        const std::string &backup_dir,
-        const std::string &target_data_dir,
-        framework::KeyProvider *kek_provider,
-        const framework::RestoreOptions &opts,
-        framework::RestoreResult *out_result);
+    [[nodiscard]] static framework::Status init_fresh(const DatabaseConfig &cfg, ugarit_uuid_t *out_uuid = nullptr,
+                                                      const ugarit_uuid_t *explicit_uuid = nullptr);
+    using StorageEngine::restore_from_backup;
 
     [[nodiscard]] framework::Status open(
         const DatabaseConfig &cfg,
@@ -285,22 +207,13 @@ public:
     // Whether this server is the main one now. Always true without a cluster
     [[nodiscard]] bool takes_changes() const;
 
-    [[nodiscard]] framework::Status checkpoint(
-        CheckpointResult *out_result = nullptr,
-        std::uint64_t now_epoch_s = 0,
-        bool sweep_after = true);
-
-    // Moves a database with format 1 to format 2. It needs a moment without transactions.
-    // Older versions cannot open it afterwards, so make a backup first.
-    [[nodiscard]] framework::Status convert_storage();
-
-    // Moves data to free places in the page file, and gives the rest back to the disk.
-    // Statements go on meanwhile. Does nothing with format 1.
-    [[nodiscard]] framework::Status shrink_storage();
-
-    [[nodiscard]] framework::Status sweep_orphans(
-        std::uint64_t now_epoch_s,
-        framework::OrphanSweepResult *out_result);
+    using StorageEngine::checkpoint;
+    using StorageEngine::close;
+    using StorageEngine::convert_storage;
+    using StorageEngine::protect_keystore;
+    using StorageEngine::rotate_wal_key;
+    using StorageEngine::shrink_storage;
+    using StorageEngine::sweep_orphans;
 
     // Other sessions go on reading and writing. The files are checked after writing.
     [[nodiscard]] framework::Status create_backup(
@@ -310,16 +223,9 @@ public:
         const framework::BackupOptions &opts,
         framework::BackupManifest *out_manifest);
 
-    [[nodiscard]] framework::Status rotate_wal_key(std::uint32_t *out_new_key_id = nullptr);
     // Writes all data again with a new key, while other sessions go on, and deletes the old
     // keys. They stay when the archive does not have the old log yet; call it again then.
     [[nodiscard]] framework::Status change_key(std::uint32_t *out_new_key_id = nullptr, bool *out_old_deleted = nullptr);
-    // Replaces what protects the key store. Null removes it.
-    [[nodiscard]] framework::Status protect_keystore(std::shared_ptr<framework::KeyProvider> protector, const std::string &key_id);
-
-    // Returns WRITE_BUSY while transactions are active. Finish them and retry.
-    [[nodiscard]] framework::Status close();
-
     // Reclaim retired table and index data in at most max_batches durable WAL transactions.
     [[nodiscard]] framework::Status reclaim_dropped_tables(std::size_t max_batches,
                                                            std::size_t *out_batches = nullptr);
@@ -335,10 +241,9 @@ public:
                                                sql::QueryResult &out, std::string_view new_user_password = {});
 
     // The following transaction primitives are for trusted embedded callers.
-    [[nodiscard]] framework::Status begin_transaction(framework::MvccTransaction &tx);
-    [[nodiscard]] framework::Status commit_transaction(framework::MvccTransaction &tx,
-                                                       std::uint64_t *out_commit_ts = nullptr);
-    void abort_transaction(framework::MvccTransaction &tx);
+    using StorageEngine::abort_transaction;
+    using StorageEngine::begin_transaction;
+    using StorageEngine::commit_transaction;
 
     // Stages one table, index, or routine DDL statement in tx. A staging failure aborts tx.
     // The caller commits successful changes with commit_transaction().
@@ -377,23 +282,20 @@ public:
                                                  const std::vector<sql::Value> &args,
                                                  sql::QueryResult &out);
 
-    [[nodiscard]] bool is_open() const;
-    [[nodiscard]] bool is_poisoned() const;
+    using StorageEngine::is_open;
+    using StorageEngine::is_poisoned;
     [[nodiscard]] DatabaseStats stats() const;
     [[nodiscard]] sql::QueryResult health() const; // The rows of SHOW HEALTH
     [[nodiscard]] NativeFilterDiagnostics native_filter_diagnostics() const;
 
     // Borrowed embedding interfaces. Keep the Database alive and open, and
     // synchronize these accesses with any concurrent open, close or destruction.
-    [[nodiscard]] framework::MvccStore *store() noexcept { return store_.get(); }
-    [[nodiscard]] const framework::MvccStore *store() const noexcept { return store_.get(); }
+    using StorageEngine::data_dir;
+    using StorageEngine::lease_manager;
+    using StorageEngine::store;
+    using StorageEngine::wal;
     [[nodiscard]] framework::Catalog *catalog() noexcept { return catalog_.get(); }
     [[nodiscard]] const framework::Catalog *catalog() const noexcept { return catalog_.get(); }
-    [[nodiscard]] framework::WalEngine *wal() noexcept { return wal_.get(); }
-    [[nodiscard]] const framework::WalEngine *wal() const noexcept { return wal_.get(); }
-    [[nodiscard]] framework::CheckpointLeaseManager &lease_manager() noexcept { return leases_; }
-    [[nodiscard]] const framework::CheckpointLeaseManager &lease_manager() const noexcept { return leases_; }
-    [[nodiscard]] const std::string &data_dir() const noexcept { return data_dir_; }
     [[nodiscard]] SqlMonitor &monitor() noexcept { return monitor_; }
     [[nodiscard]] const SqlMonitor &monitor() const noexcept { return monitor_; }
 
@@ -408,7 +310,11 @@ private:
     framework::Status execute_sql_bounded(const SqlSession &session, std::string_view input,
                                            sql::QueryResult &out, std::string_view new_user_password,
                                            std::size_t result_budget);
-    void reset_components_locked() noexcept;
+    // What the engine asks
+    [[nodiscard]] framework::Status clean_locked() override;
+    [[nodiscard]] std::optional<LogToKeep> log_to_keep() const override;
+    [[nodiscard]] framework::Status finish_locked() override;
+    void release_locked() noexcept override;
     framework::Status execute_ddl_locked(framework::MvccTransaction &tx, const sql::Statement &statement);
     framework::Status execute_dml_locked(framework::MvccTransaction &tx, const sql::Statement &statement,
                                         sql::QueryResult &out,
@@ -626,20 +532,6 @@ private:
     void discard_locked(framework::MvccTransaction &tx);
 
     framework::Status reclaim_dropped_tables_locked(std::size_t max_batches, std::size_t *out_batches);
-    [[nodiscard]] framework::Status checkpoint_locked(CheckpointResult *out_result, std::uint64_t now_epoch_s,
-                                                      bool sweep_after);
-    // For a database with pages. Needs backup_mu_, which keeps the database open, and not
-    // lifecycle_mu_, so statements go on.
-    [[nodiscard]] framework::Status checkpoint_pages(CheckpointResult *out_result, std::uint64_t now_epoch_s,
-                                                     bool sweep_after,
-                                                     framework::PageRewrite rewrite = framework::PageRewrite::None);
-    [[nodiscard]] framework::Status attach_pages(const framework::Manifest &manifest,
-                                                 const framework::PageCheckpoint *checkpoint);
-    [[nodiscard]] framework::Status data_key(std::uint32_t id, std::string_view purpose, framework::PageKey *out);
-    // Deletes the parts of the log that the last checkpoint covers.
-    [[nodiscard]] framework::Status remove_old_log_locked(bool also_for_cluster = false);
-    std::uint64_t measure_log(); // Returns the part that a checkpoint would make superfluous
-    void archive_log_locked(bool now); // Needs backup_mu_
     [[nodiscard]] framework::Status backup_statement(const SqlSession &session, const sql::BackupDatabase &backup,
                                                      sql::QueryResult &out);
     [[nodiscard]] framework::Status change_key_statement(const SqlSession &session, sql::QueryResult &out);
@@ -684,20 +576,9 @@ private:
     void run_maintenance(std::stop_token stop);
     void remove_old_partitions(std::stop_token stop);
     void remove_old_changes(std::stop_token stop);
-    void maintain_log(Maintenance &state, std::stop_token stop);
     void vacuum_by_itself(Maintenance &state, std::stop_token stop);
     [[nodiscard]] framework::Status merge_column_table_locked(std::string_view table_name);
-    [[nodiscard]] framework::Status shrink_storage_locked(); // Needs backup_mu_
 
-    // Held while files of the log and of checkpoints are copied, and to remove
-    // them, to rotate keys and to close. Locked before lifecycle_mu_.
-    std::mutex backup_mu_;
-    [[nodiscard]] framework::Status write_backup(
-        const std::string &backup_dir,
-        framework::KeyProvider *kek_provider,
-        const std::string &kek_id,
-        const framework::BackupOptions &opts,
-        framework::BackupManifest *out_manifest);
     // The backup of a server with only some of the rows: it gets the others first, into a database beside its own.
     [[nodiscard]] framework::Status back_up_divided(
         const std::string &backup_dir,
@@ -706,37 +587,19 @@ private:
         const framework::BackupOptions &opts,
         framework::BackupManifest *out_manifest);
     std::mutex divided_backup_mu_; // One after the other
-    framework::KeyStoreProtection keystore_protection_ = framework::KeyStoreProtection::AUTO;
     void note_backup(const framework::Status &status);
     // Of the last backup since the database was opened
     std::atomic<ugarit_status_t> backup_status_{UGARIT_OK};
     std::atomic<std::int64_t> backup_time_{0}; // 0: none
-    mutable std::shared_mutex lifecycle_mu_;
-    // Statements pass through before they lock lifecycle_mu_. Whoever holds it
-    // gets the exclusive lock once the running statements end.
-    std::mutex gate_;
-    framework::WalConfig wal_config_{};
-    std::string data_dir_;
-    framework::CheckpointLeaseManager leases_;
-    bool open_ = false;
     std::shared_ptr<const int> session_scope_;
 
-    // Destruction order is reverse of declaration:
-    // catalog_ -> store_ -> wal_ -> ks_ -> owned_fs_
-    std::unique_ptr<framework::HostFileSystem> owned_fs_;
-    framework::FileSystem *fs_ = nullptr;
-    std::unique_ptr<framework::LocalKeyStore> ks_;
-    std::unique_ptr<framework::WalEngine> wal_;
     std::unique_ptr<cluster::Places> places_; // Null without other servers
-    std::unique_ptr<framework::MvccStore> store_;
     std::unique_ptr<framework::Catalog> catalog_;
     std::unique_ptr<cluster::Cluster> cluster_; // Null without other servers
     std::string left_cluster_as_; // While the database is opened to leave its cluster
     // The last commit that changed a schema, by which the plans of all servers know that they are old
     std::atomic<std::uint64_t> schema_index_{0};
     ugarit_status_t reclamation_status_ = UGARIT_OK;
-    std::atomic<ugarit_status_t> checkpoint_status_{UGARIT_OK};
-    std::atomic<std::uint64_t> automatic_checkpoints_{0};
     bool vacuums_ = false;
     bool retains_ = false; // Removes old partitions
     std::chrono::milliseconds retention_interval_{};
@@ -746,27 +609,7 @@ private:
     std::uint64_t vacuum_free_bytes_ = 0;
     std::atomic<ugarit_status_t> vacuum_status_{UGARIT_OK};
     std::atomic<std::uint64_t> automatic_merges_{0}, automatic_shrinks_{0};
-    std::atomic<std::uint64_t> log_bytes_{0}; // Kept current by the worker and by checkpoints
-    std::mutex log_sizes_mu_;
-    std::map<std::uint64_t, std::uint64_t> log_sizes_; // By segment number
-    std::shared_ptr<framework::KeyProvider> backup_keys_;
-    std::string backup_key_id_;
     bool compress_backups_ = true;
-    std::string archive_dir_;
-    std::chrono::milliseconds archive_interval_{0};
-    std::chrono::steady_clock::time_point last_seal_{};
-    std::atomic<std::uint64_t> archived_segment_{0};
-    std::atomic<std::uint64_t> archived_lsn_{0};
-    std::atomic<ugarit_status_t> archive_status_{UGARIT_OK};
-    std::uint64_t checkpoint_log_bytes_ = 0;
-    std::size_t checkpoint_memory_bytes_ = 0;
-    std::size_t page_cache_bytes_ = 0;
-    ugarit_uuid_t db_uuid_{};
-    std::atomic<std::uint32_t> active_key_{0};
-    std::mutex data_keys_mu_;
-    std::map<std::pair<std::uint32_t, std::string>, framework::PageKey, std::less<>> data_keys_;
-    std::chrono::milliseconds checkpoint_interval_{0};
-    std::uint64_t max_log_bytes_ = 0;
     bool reclaims_ = false;
     bool checkpoints_ = false;
     std::shared_ptr<framework::PasswordDerivationQueue> provisioning_;

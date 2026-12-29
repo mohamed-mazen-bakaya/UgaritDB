@@ -296,7 +296,7 @@ Status Database::back_up_divided(const std::string &backup_dir, framework::KeyPr
         if (status.ok()) status = framework::CheckpointStore::create_checkpoint(*fs_, cfg.data_dir, made.wal_lsn, made.encode(), &meta, copy.wal_.get());
         if (status.ok()) {
             copy.store_->install_copy(made);
-            status = copy.write_backup(backup_dir, kek_provider, kek_id, opts, out_manifest);
+            status = copy.create_backup(backup_dir, kek_provider, kek_id, opts, out_manifest);
         }
         const auto ended = copy.close();
         return status.ok() ? ended : status;
