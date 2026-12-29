@@ -173,6 +173,7 @@ struct CreatePipe {
     std::string statement{}; // INSERT ... SELECT, which reads the table messages
     bool from_last = false;  // Only messages from now on
     bool skips_errors = false;
+    std::string stream{};    // Instead of the statement: its changes go to the topic
 };
 
 struct AlterPipe {

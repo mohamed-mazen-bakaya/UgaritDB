@@ -82,11 +82,12 @@ struct Change {
     std::uint32_t table_number = 0;
     std::int64_t micros = 0; // When, since 1970
     std::string table;
-    std::vector<framework::ColumnDef> columns; // Names and types
+    std::vector<framework::ColumnDef> columns; // Names and types, and what is in the primary key
     std::optional<Row> before, after;
 };
 
 [[nodiscard]] std::string to_json(const Change &change, const Row &row);
+[[nodiscard]] std::string_view to_text(Change::Kind kind);
 
 // Values of any kind, for the groups of a view
 [[nodiscard]] Bytes encode(const Row &values);
@@ -107,6 +108,7 @@ private:
     MvccStore &store_;
     MvccTransaction &tx_;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> streams_; // With the number of the table in them
+    std::vector<std::string> composite_key_; // Of the table, if it has several columns
 };
 
 // The place of a record, such as 1234.0.8f3a21bc. The end proves that it is a place of this stream.
@@ -119,9 +121,11 @@ struct Position {
 
 using Visit = std::function<Status(const Position &position, Change &&change, bool &done)>;
 // The records behind after, or all that are left without it. An error if records behind it are gone.
-[[nodiscard]] Status read(const MvccStore &store, const MvccTransaction &tx, std::uint64_t number, const std::optional<std::string> &after, const Visit &visit);
+// including: also the one at after
+[[nodiscard]] Status read(const MvccStore &store, const MvccTransaction &tx, std::uint64_t number, const std::optional<std::string> &after, const Visit &visit, bool including = false);
 // The same behind a key, for a view. The key goes on with the records.
 [[nodiscard]] Status read_from(const MvccStore &store, const MvccTransaction &tx, std::uint64_t number, std::string &key, const Visit &visit);
+[[nodiscard]] Status first_position(const MvccStore &store, const MvccTransaction &tx, std::uint64_t number, std::optional<Position> &out);
 [[nodiscard]] Status last_position(const MvccStore &store, const MvccTransaction &tx, std::uint64_t number, std::optional<Position> &out);
 // Removes up to limit records from before a moment. The newest of them stays, because a client can go on behind it.
 [[nodiscard]] Status remove_old(MvccStore &store, MvccTransaction &tx, std::uint64_t number, std::int64_t before, std::size_t limit, std::size_t &removed);

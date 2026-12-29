@@ -272,6 +272,11 @@ public:
     Statement create_pipe() {
         CreatePipe create{declared_name(), {}, {}};
         expect("from");
+        const bool sends = accept("stream");
+        if (sends) {
+            create.stream = name().text;
+            expect("to");
+        }
         expect("server");
         create.server = name();
         expect("topic");
@@ -284,6 +289,7 @@ public:
             create.skips_errors = accept("skip");
             if (!create.skips_errors) expect("stop");
         }
+        if (sends) return create;
         expect("as");
         const auto start = current_.offset;
         cte_names_.emplace_back("messages"); // No table to look for

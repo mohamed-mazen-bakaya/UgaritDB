@@ -1,4 +1,4 @@
-// Pipes from Kafka: each message has its effect exactly once, also after broken connections and crashes
+// Pipes from and to Kafka: each message has its effect exactly once, also after broken connections and crashes
 #include "ugarit/framework/network.hpp"
 #include "audit_server.hpp"
 #include "dbtest_sql.hpp"
@@ -11,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <thread>
 
 namespace {
@@ -52,6 +53,21 @@ struct Reader {
         const auto size = static_cast<std::size_t>(get<std::int16_t>());
         std::string out(rest.substr(0, size));
         rest.remove_prefix(size);
+        return out;
+    }
+    std::int64_t varying() {
+        std::uint64_t out = 0;
+        for (unsigned shift = 0;; shift += 7U) {
+            const auto byte = get<std::uint8_t>();
+            out |= static_cast<std::uint64_t>(byte & 0x7fU) << shift;
+            if (byte < 128U) return static_cast<std::int64_t>(out >> 1U) ^ -static_cast<std::int64_t>(out & 1U);
+        }
+    }
+    std::optional<std::string> varying_bytes() {
+        const auto size = varying();
+        if (size < 0) return std::nullopt;
+        std::string out(rest.substr(0, static_cast<std::size_t>(size)));
+        rest.remove_prefix(static_cast<std::size_t>(size));
         return out;
     }
 };
@@ -139,6 +155,22 @@ public:
     std::atomic<bool> only_newer{false}; // As a topic that is set to Zstandard: requests before version 10 get an error.
     std::atomic<unsigned> newer{0};      // Requests with version 10
 
+    struct Sent {
+        std::size_t partition = 0;
+        std::int64_t millis = 0;
+        std::optional<std::string> key, value;
+    };
+    std::vector<Sent> sent() { // What pipes wrote, in order
+        const std::lock_guard lock(mu_);
+        return sent_;
+    }
+    void forget_writers() {
+        const std::lock_guard lock(mu_);
+        for (auto &log : logs_) for (auto &[_, writer] : log.writers) writer.batches.assign(1U, {1'000'000, 1'000'000});
+    }
+    std::atomic<std::size_t> largest{1'000'000}; // A batch
+    std::atomic<unsigned> again{0};              // Batches that came twice
+
 private:
     struct Aborted {
         std::int64_t first = 0, writer = 0, last = 0;
@@ -148,6 +180,10 @@ private:
         std::vector<std::pair<std::int64_t, std::string>> batches;
         std::vector<Aborted> aborted;
         std::optional<std::int64_t> open; // The first message of a transaction
+        struct Writer {
+            std::vector<std::pair<std::int32_t, std::int32_t>> batches; // The first and the last number of the newest five
+        };
+        std::map<std::int64_t, Writer> writers;
     };
 
     void serve(net::Connection &line) {
@@ -161,7 +197,7 @@ private:
             const auto version = in.get<std::int16_t>();
             const auto number = in.get<std::int32_t>();
             (void)in.text();
-            auto out = big(number) + (kind == 3 ? metadata() : kind == 2 ? offsets(in) : kind == 1 ? fetch(in, version) : std::string{});
+            auto out = big(number) + (kind == 3 ? metadata() : kind == 2 ? offsets(in) : kind == 1 ? fetch(in, version) : kind == 0 ? produce(in, version) : kind == 22 ? new_writer() : std::string{});
             out = big(static_cast<std::int32_t>(out.size())) + out;
             const auto every = breaks.load();
             if (every != 0U && ++answers_ % every == 0U) {
@@ -177,6 +213,64 @@ private:
                    text("orders") + '\0' + big(static_cast<std::int32_t>(logs_.size()));
         for (std::int32_t i = 0; i < static_cast<std::int32_t>(logs_.size()); ++i) out += big(std::int16_t{0}) + big(i) + big(std::int32_t{5}) + big(std::int32_t{1}) + big(std::int32_t{5}) + big(std::int32_t{0});
         return out;
+    }
+    std::string new_writer() { return big(std::int32_t{0}) + big(std::int16_t{0}) + big(std::int64_t{++writers_}) + big(std::int16_t{0}); }
+    // As Kafka does: a batch that came before is not written again, and one that does not follow the last one is refused.
+    std::string produce(Reader &in, std::int16_t version) {
+        CHECK(version == 3 && in.get<std::int16_t>() == -1 && in.get<std::int16_t>() == -1);
+        (void)in.get<std::int32_t>();
+        CHECK(in.get<std::int32_t>() == 1 && in.text() == "orders");
+        const auto parts = in.get<std::int32_t>();
+        auto out = big(std::int32_t{1}) + text("orders") + big(parts);
+        const std::lock_guard lock(mu_);
+        for (std::int32_t i = 0; i < parts; ++i) {
+            const auto partition = in.get<std::int32_t>();
+            const auto size = static_cast<std::size_t>(in.get<std::int32_t>());
+            auto &log = logs_.at(static_cast<std::size_t>(partition));
+            const std::string bytes(in.rest.substr(0, size));
+            in.rest.remove_prefix(size);
+            out += big(partition) + big(static_cast<std::int16_t>(size > largest ? 10 : append(log, static_cast<std::size_t>(partition), bytes))) + big(log.end) + big(std::int64_t{-1});
+        }
+        CHECK(in.rest.empty());
+        return out + big(std::int32_t{0});
+    }
+    int append(Log &log, std::size_t partition, const std::string &bytes) {
+        Reader batch{bytes};
+        CHECK(batch.get<std::int64_t>() == 0 && batch.get<std::int32_t>() == static_cast<std::int32_t>(bytes.size()) - 12);
+        (void)batch.get<std::int32_t>();
+        CHECK(batch.get<std::int8_t>() == 2);
+        const auto crc = batch.get<std::uint32_t>();
+        CHECK(crc == ugarit_crc32c(0U, reinterpret_cast<const std::uint8_t *>(batch.rest.data()), batch.rest.size()));
+        CHECK(batch.get<std::int16_t>() == 0);
+        const auto last = batch.get<std::int32_t>();
+        const auto start = batch.get<std::int64_t>(), newest = batch.get<std::int64_t>(), who = batch.get<std::int64_t>();
+        CHECK(batch.get<std::int16_t>() == 0 && who > 0 && newest >= start);
+        const auto first = batch.get<std::int32_t>();
+        CHECK(batch.get<std::int32_t>() == last + 1);
+        auto &known = log.writers[who].batches;
+        if (std::ranges::find(known, std::pair(first, first + last)) != known.end()) {
+            ++again;
+            return 0;
+        }
+        if (!known.empty() && first != known.back().second + 1) return 45;
+        known.emplace_back(first, first + last);
+        if (known.size() > 5U) known.erase(known.begin());
+        for (std::int32_t i = 0; i <= last; ++i) {
+            const auto size = static_cast<std::size_t>(batch.varying());
+            const auto before = batch.rest.size();
+            Sent one{partition, 0, {}, {}};
+            CHECK(batch.get<std::int8_t>() == 0);
+            one.millis = start + batch.varying();
+            CHECK(batch.varying() == i);
+            one.key = batch.varying_bytes();
+            one.value = batch.varying_bytes();
+            CHECK(batch.varying() == 0 && before - batch.rest.size() == size);
+            sent_.push_back(std::move(one));
+        }
+        CHECK(batch.rest.empty());
+        log.batches.push_back({log.end, big(log.end) + bytes.substr(8U)});
+        log.end += last + 1;
+        return 0;
     }
     std::string offsets(Reader &in) {
         (void)in.get<std::int32_t>();
@@ -246,6 +340,8 @@ private:
     std::int32_t port_ = 0;
     std::mutex mu_;
     std::vector<Log> logs_{3};
+    std::vector<Sent> sent_;
+    std::int64_t writers_ = 100;
     std::atomic<bool> stops_{false};
     std::atomic<unsigned> answers_{0};
     std::list<std::jthread> clients_;
@@ -419,6 +515,249 @@ void dbtest(Fixture &) {
     CHECK((s.ok("SELECT page, visits FROM sales.visits_by_hour ORDER BY page") == Rows{{std::string("cart"), std::int64_t{90}}, {std::string("home"), std::int64_t{90}}}));
 }
 
+std::string part(Server &s, const std::string &document, const std::string &path) {
+    std::string quoted;
+    for (const char c : document) quoted += c == '\'' ? "''" : std::string(1U, c);
+    return show(s.ok("SELECT JSON_EXTRACT('" + quoted + "', '" + path + "')")[0][0]);
+}
+void wait_for(Broker &broker, Server &s, std::size_t count) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (broker.sent().size() < count && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (broker.sent().size() != count) {
+        for (const auto &row : s.ok("SELECT * FROM information_schema.pipes")) for (const auto &value : row) std::cerr << show(value) << "\n";
+        std::cerr << broker.sent().size() << " messages instead of " << count << "\n";
+    }
+    CHECK(broker.sent().size() == count);
+}
+
+void sending(Fixture &) {
+    Server s(config());
+    Broker broker;
+    s.ok("CREATE SERVER events FOREIGN DATA WRAPPER kafka OPTIONS (brokers '" + broker.address() + "')");
+    s.ok("CREATE SERVER files FOREIGN DATA WRAPPER kafka OPTIONS (brokers 'localhost:1')");
+    s.ok("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)");
+    s.ok("CREATE COLUMN TABLE pairs (a BIGINT, b TEXT, n BIGINT, PRIMARY KEY (a, b))");
+    s.ok("CREATE TABLE plain (n BIGINT)");
+    s.ok("CREATE STREAM changes ON t, pairs, plain");
+    s.ok("INSERT INTO t VALUES (1, 'it''s \"one\"')");
+    s.refused("CREATE PIPE out FROM STREAM none TO SERVER events TOPIC 'orders'", UGARIT_ERR_NOT_FOUND);
+    s.refused("CREATE PIPE out FROM STREAM changes TO SERVER none TOPIC 'orders'", UGARIT_ERR_NOT_FOUND);
+    s.refused("CREATE PIPE out FROM STREAM changes TO SERVER events TOPIC 'or ders'", UGARIT_ERR_INVALID_ARG);
+    s.refused("CREATE PIPE out FROM STREAM changes TO SERVER events TOPIC 'orders' AS INSERT INTO t SELECT 1 FROM messages", UGARIT_ERR_INVALID_ARG);
+    s.ok("CREATE PIPE out FROM STREAM changes TO SERVER events TOPIC 'orders';");
+    s.refused("CREATE PIPE out FROM STREAM changes TO SERVER events TOPIC 'orders'", UGARIT_ERR_ALREADY_EXISTS);
+    wait_for(broker, s, 1U);
+    const auto first = broker.sent()[0];
+    CHECK(first.key == "{\"table_name\":\"t\",\"key\":{\"id\":1}}");
+    CHECK(part(s, *first.value, "$.new_row.name") == "it's \"one\"" && part(s, *first.value, "$.operation") == "INSERT" && part(s, *first.value, "$.old_row") == "NULL");
+    const auto known = s.ok("SELECT change_id, commit_number, changed_at, table_name FROM STREAM_CHANGES(changes)")[0];
+    CHECK(part(s, *first.value, "$.change_id") == show(known[0]) && part(s, *first.value, "$.commit_number") == show(known[1]) && part(s, *first.value, "$.changed_at") == show(known[2]) && part(s, *first.value, "$.table_name") == show(known[3]));
+
+    // Another key is another row. A transaction that is rolled back sends nothing.
+    s.ok("UPDATE t SET name = 'x' WHERE id = 1");
+    s.ok("BEGIN");
+    s.ok("INSERT INTO t VALUES (9, 'no')");
+    s.ok("ROLLBACK");
+    s.ok("INSERT INTO pairs VALUES (1, 'a', 5)");
+    s.ok("UPDATE pairs SET n = 6");
+    s.ok("INSERT INTO plain VALUES (1), (2)");
+    s.ok("DELETE FROM t");
+    wait_for(broker, s, 7U);
+    auto sent = broker.sent();
+    CHECK(std::ranges::count_if(sent, [](const auto &one) { return one.key == "{\"table_name\":\"pairs\",\"key\":{\"a\":1,\"b\":\"a\"}}"; }) == 2);
+    std::set<std::size_t> places;
+    for (const auto &one : sent) if (!one.key) places.insert(one.partition);
+    CHECK(places.size() == 1U && std::ranges::count_if(sent, [](const auto &one) { return !one.key; }) == 2);
+    s.ok("INSERT INTO t VALUES (1, 'a')");
+    s.ok("UPDATE t SET id = 2");
+    wait_for(broker, s, 10U);
+    sent = broker.sent();
+    std::set<std::string> last_ones; // In any order, because they can be in different partitions
+    for (std::size_t i = 7; i < 10U; ++i) last_ones.insert(part(s, *sent[i].value, "$.operation") + *sent[i].key);
+    CHECK((last_ones == std::set<std::string>{"INSERT{\"table_name\":\"t\",\"key\":{\"id\":1}}", "DELETE{\"table_name\":\"t\",\"key\":{\"id\":1}}", "INSERT{\"table_name\":\"t\",\"key\":{\"id\":2}}"}));
+    wait(s, "SELECT COUNT(*) FROM information_schema.pipes p JOIN information_schema.streams s ON s.stream_name = p.stream_name WHERE p.places = s.last_change_id AND p.messages = 10 AND p.statement IS NULL AND p.last_error IS NULL", one(1));
+
+    // Pauses, and the places to begin at
+    s.ok("ALTER PIPE out PAUSE");
+    s.ok("INSERT INTO t VALUES (3, 'c')");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(broker.sent().size() == 10U);
+    s.ok("ALTER PIPE out RESUME");
+    wait_for(broker, s, 11U);
+    s.ok("ALTER PIPE out START LAST");
+    s.ok("INSERT INTO t VALUES (4, 'd')");
+    wait_for(broker, s, 12U);
+    s.ok("ALTER PIPE out START FIRST");
+    wait_for(broker, s, 24U);
+
+    // Kafka forgets the writer.
+    broker.forget_writers();
+    s.ok("INSERT INTO t VALUES (5, 'e')");
+    wait_for(broker, s, 25U);
+
+    // Batches that are too large are divided, and one message that is too large waits or is left out.
+    broker.largest = 3'000;
+    s.ok("INSERT INTO t SELECT id * 100 + n, REPEAT('x', 200) FROM t, (SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9 UNION ALL SELECT 10) k");
+    wait_for(broker, s, 65U);
+    s.ok("INSERT INTO t VALUES (6, REPEAT('y', 5000))");
+    wait(s, "SELECT COUNT(*) FROM information_schema.pipes WHERE last_error LIKE '%max.message.bytes%'", one(1));
+    CHECK(s.ok("SELECT status FROM information_schema.health WHERE component = 'pipes'") == (Rows{{std::string("FAILED")}}));
+    broker.largest = 1'000'000;
+    wait_for(broker, s, 66U);
+    // The one that is too large is at the end of many others. They do not come again while it waits.
+    s.ok("ALTER PIPE out PAUSE");
+    s.ok("ALTER PIPE out START LAST");
+    broker.largest = 3'000;
+    s.ok("BEGIN");
+    s.ok("INSERT INTO plain SELECT * FROM GENERATE_SERIES(1, 1000)");
+    s.ok("ALTER TABLE plain ADD COLUMN word TEXT");
+    s.ok("INSERT INTO plain VALUES (0, REPEAT('y', 5000))");
+    s.ok("COMMIT");
+    s.ok("ALTER PIPE out RESUME");
+    wait_for(broker, s, 1'066U);
+    wait(s, "SELECT COUNT(*) FROM information_schema.pipes WHERE last_error LIKE '%max.message.bytes%'", one(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2'000));
+    CHECK(broker.sent().size() == 1'066U);
+    s.restart(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1'000));
+    CHECK(broker.sent().size() == 1'066U);
+    broker.largest = 1'000'000;
+    wait_for(broker, s, 1'067U);
+    s.ok("DROP PIPE out");
+    broker.largest = 3'000;
+    s.ok("CREATE PIPE out FROM STREAM changes TO SERVER events TOPIC 'orders' START LAST ON ERROR SKIP");
+    s.ok("INSERT INTO t VALUES (7, REPEAT('y', 5000)), (8, 'h')");
+    wait_for(broker, s, 1'068U);
+    wait(s, "SELECT messages, skipped FROM information_schema.pipes WHERE last_error LIKE 'Skipped%'", {{std::int64_t{1}, std::int64_t{1}}});
+
+    // The way back: the topic that this database fills comes into a table of it.
+    s.ok("CREATE TABLE copies (word TEXT, id BIGINT)");
+    s.ok("CREATE PIPE back FROM SERVER events TOPIC 'orders' AS INSERT INTO copies SELECT message_key, message_offset FROM messages");
+    wait(s, "SELECT COUNT(*) FROM copies", one(1'068));
+
+    // What a pipe needs stays.
+    s.refused("DROP STREAM changes", UGARIT_ERR_INVALID_ARG);
+    s.refused("DROP SERVER events", UGARIT_ERR_INVALID_ARG);
+    sql::QueryResult result;
+    CHECK(s.db->execute_sql(s.admin, "CREATE USER ann", result, "AnnaPassword-1").ok());
+    SqlSession ann;
+    CHECK(s.db->authenticate("ann", "AnnaPassword-1", ann).ok());
+    CHECK(s.db->execute_sql(ann, "CREATE PIPE q FROM STREAM changes TO SERVER events TOPIC 'orders'", result).code == UGARIT_ERR_PERMISSION_DENIED);
+    s.ok("DROP TABLE pairs CASCADE");
+    s.ok("DROP TABLE plain CASCADE");
+    CHECK(s.ok("SELECT COUNT(*) FROM information_schema.pipes") == one(2));
+    s.ok("DROP TABLE t CASCADE"); // The last table takes the stream and its pipe with it.
+    CHECK(s.ok("SELECT pipe_name FROM information_schema.pipes") == (Rows{{std::string("back")}}));
+    s.ok("DROP SERVER events CASCADE");
+    CHECK(s.ok("SELECT * FROM information_schema.pipes").empty());
+}
+
+// While connections break and the database crashes, each change is in the topic once, and those of a row are in order.
+void sending_once(Fixture &) {
+    Server s(config());
+    Broker broker;
+    s.ok("CREATE SERVER events FOREIGN DATA WRAPPER kafka OPTIONS (brokers '" + broker.address() + "')");
+    s.ok("CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)");
+    s.ok("CREATE STREAM changes ON t");
+    s.ok("CREATE PIPE out FROM STREAM changes TO SERVER events TOPIC 'orders'");
+    broker.breaks = 5;
+    std::mt19937_64 random(47);
+    for (int round = 0; round < 150; ++round) {
+        const auto id = std::to_string(random() % 40U);
+        s.ok("BEGIN");
+        s.ok("DELETE FROM t WHERE id = " + id);
+        s.ok("INSERT INTO t VALUES (" + id + ", " + std::to_string(round) + ")");
+        s.ok("UPDATE t SET n = n + 1 WHERE id % 7 = " + std::to_string(random() % 7U));
+        s.ok("COMMIT");
+        std::this_thread::sleep_for(std::chrono::milliseconds(random() % 40U));
+        if (round % 15 == 14) s.restart(round % 2 == 0);
+    }
+    const auto changes = s.ok("SELECT change_id FROM STREAM_CHANGES(changes)");
+    broker.breaks = 0;
+    wait(s, "SELECT COUNT(*) FROM information_schema.pipes p JOIN information_schema.streams s ON s.last_change_id = p.places WHERE p.last_error IS NULL AND p.messages = " + std::to_string(changes.size()), one(1));
+    const auto sent = broker.sent();
+    CHECK(sent.size() == changes.size() && broker.again > 0U);
+    std::set<std::string> ids;
+    std::map<std::string, std::string> rows; // The table, as a reader of the topic builds it
+    std::map<std::string, std::size_t> places;
+    for (const auto &one : sent) {
+        const auto &value = *one.value;
+        const auto from = value.find(':') + 2U;
+        ids.insert(value.substr(from, value.find('"', from) - from));
+        CHECK(places.emplace(*one.key, one.partition).first->second == one.partition);
+        const auto row = value.substr(value.find("\"new_row\":") + 10U);
+        const auto old = value.substr(value.find("\"old_row\":") + 10U);
+        CHECK(rows.contains(*one.key) ? old.starts_with(rows[*one.key].substr(0, rows[*one.key].size() - 1U)) : old.starts_with("null"));
+        if (row == "null}") rows.erase(*one.key);
+        else rows[*one.key] = row;
+    }
+    for (const auto &row : changes) CHECK(ids.contains(show(row[0])));
+    std::set<std::string> wanted, got;
+    for (const auto &row : s.ok("SELECT id, n FROM t")) wanted.insert("{\"id\":" + show(row[0]) + ",\"n\":" + show(row[1]) + "}}");
+    for (const auto &[_, row] : rows) got.insert(row);
+    CHECK(wanted == got);
+}
+
+// What KEEP removed before it was sent is an error and no silent gap, also for a pipe that never sent anything.
+void sending_gap(Fixture &) {
+    auto cfg = config();
+    cfg.automatic_retention = true;
+    cfg.retention_interval = std::chrono::milliseconds(100);
+    Server s(cfg);
+    Broker broker;
+    s.ok("CREATE SERVER events FOREIGN DATA WRAPPER kafka OPTIONS (brokers '" + broker.address() + "')");
+    s.ok("CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    s.ok("CREATE STREAM changes ON t KEEP '1 second'");
+    s.ok("BEGIN");
+    s.ok("CREATE PIPE out FROM STREAM changes TO SERVER events TOPIC 'orders'");
+    s.ok("ALTER PIPE out PAUSE");
+    s.ok("COMMIT");
+    const auto shrink = [&] {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (s.ok("SELECT change_id FROM STREAM_CHANGES(changes)").size() > 1U) {
+            CHECK(std::chrono::steady_clock::now() < until);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    };
+    s.ok("INSERT INTO t VALUES (1), (2), (3)");
+    shrink();
+    s.ok("ALTER PIPE out RESUME");
+    wait(s, "SELECT COUNT(*) FROM information_schema.pipes WHERE last_error LIKE '%START FIRST%'", one(1));
+    CHECK(broker.sent().empty());
+    s.ok("ALTER PIPE out START FIRST");
+    wait_for(broker, s, 1U);
+    // A pipe that has sent everything goes on without an error.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    s.ok("INSERT INTO t VALUES (4)");
+    wait_for(broker, s, 2U);
+    s.ok("ALTER PIPE out PAUSE");
+    s.ok("INSERT INTO t VALUES (5), (6)");
+    shrink();
+    s.ok("ALTER PIPE out RESUME");
+    wait(s, "SELECT COUNT(*) FROM information_schema.pipes WHERE last_error LIKE '%START FIRST%'", one(1));
+    CHECK(broker.sent().size() == 2U);
+}
+
+// The orders of the sample database go to a topic, and a pipe brings them back as a copy.
+void sending_dbtest(Fixture &) {
+    Server s(config());
+    s.load(kDbtestSql);
+    Broker broker;
+    s.ok("CREATE SERVER events FOREIGN DATA WRAPPER kafka OPTIONS (brokers '" + broker.address() + "')");
+    s.ok("CREATE STREAM order_changes ON sales.orders, sales.order_items KEEP '7 days'");
+    s.ok("CREATE PIPE to_mesh FROM STREAM order_changes TO SERVER events TOPIC 'orders'");
+    s.ok("CREATE TABLE sales.seen (change_id TEXT, table_name TEXT, operation TEXT, order_id BIGINT)");
+    s.ok("CREATE PIPE from_mesh FROM SERVER events TOPIC 'orders' AS INSERT INTO sales.seen SELECT JSON_VALUE(message, '$.change_id'), JSON_VALUE(message, '$.table_name'), JSON_VALUE(message, '$.operation'), "
+         "COALESCE(JSON_VALUE(message, '$.new_row.id' RETURNING BIGINT), JSON_VALUE(message, '$.old_row.order_id' RETURNING BIGINT)) FROM messages");
+    s.ok("UPDATE sales.orders SET status = 'shipped' WHERE status = 'paid'");
+    s.ok("DELETE FROM sales.order_items WHERE order_id = 1");
+    const auto changes = s.sorted("SELECT change_id, table_name, operation FROM STREAM_CHANGES(order_changes)");
+    CHECK(changes.size() > 10U);
+    wait(s, "SELECT COUNT(*) FROM sales.seen", one(static_cast<std::int64_t>(changes.size())));
+    CHECK(s.sorted("SELECT change_id, table_name, operation FROM sales.seen") == changes);
+    CHECK(s.ok("SELECT COUNT(*) FROM sales.seen v WHERE v.order_id IS NULL OR v.order_id NOT IN (SELECT id FROM sales.orders)") == one(0));
+}
+
 } // namespace
 
-int main(int argc, char **argv) { return run_case(argc, argv, {{"rules", rules}, {"once", once}, {"dbtest", dbtest}}); }
+int main(int argc, char **argv) { return run_case(argc, argv, {{"rules", rules}, {"once", once}, {"dbtest", dbtest}, {"sending", sending}, {"sending_once", sending_once}, {"sending_gap", sending_gap}, {"sending_dbtest", sending_dbtest}}); }

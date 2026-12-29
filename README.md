@@ -356,6 +356,32 @@ SELECT * FROM information_schema.pipes;
   and Zstandard works.
 - Only administrators create and see pipes.
 
+A pipe from a stream sends the changes of tables to a topic, and Kafka passes them on to the other systems:
+
+```sql
+CREATE STREAM order_changes ON sales.orders, sales.order_items KEEP '7 days';
+CREATE PIPE orders_out FROM STREAM order_changes TO SERVER events TOPIC 'erp.orders' START FIRST ON ERROR STOP;
+```
+
+- Each change is one message, about a tenth of a second after the commit. Its text is JSON:
+  `{"change_id":"1234.0.8f3a21bc","commit_number":1234,"changed_at":"...","table_name":"sales.orders","operation":"UPDATE","old_row":{...},"new_row":{...}}`.
+  Changes that are rolled back are never sent.
+- The key of a message is the table and its primary key, `{"table_name":"sales.orders","key":{"id":7}}`, and it chooses the partition as
+  in the Java client. So the changes of a row stay in order. The changes of a table without a primary key have no key and are all in
+  one partition. When an `UPDATE` changes the primary key, two messages come: `DELETE` with the old key and `INSERT` with the new
+  one, with the same `change_id`.
+- Each change is in the topic once, also after a crash of the database or of Kafka and after broken connections: a batch that is sent
+  again has the same numbers, and Kafka leaves it out. Kafka forgets these numbers after a day, or when it loses data. If a batch
+  was on its way then, it can come twice, and readers see that by its `change_id`.
+- When Kafka cannot be reached, the changes wait in the stream. If `KEEP` removes some before they were sent, the pipe stops with an
+  error. `START FIRST` begins with the oldest change that is left, and `START LAST` with the next one.
+- The topic has to be there. The user needs the right to write to it, and `IdempotentWrite` on the cluster with Kafka before 3.0.
+- `ON ERROR SKIP` leaves out a change that is larger than `max.message.bytes` of the topic. `ON ERROR STOP` waits until that is raised.
+- The messages show all columns, whatever policies and masks say. Who may read the topic is decided in Kafka.
+- In `information_schema.pipes`, `places` is the last change that was sent. It is `last_change_id` in `information_schema.streams` when
+  nothing waits. `DROP STREAM` is refused while a pipe sends it.
+- A copy of the database that is restored from a backup sends too. Without `kafka` in `foreign_sources` it sends nothing.
+
 A stream gives other programs every change of some tables, in the order of the commits.
 
 ```sql

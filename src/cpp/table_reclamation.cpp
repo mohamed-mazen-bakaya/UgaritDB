@@ -1,6 +1,7 @@
 #include "governance/governance.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "change_streams.hpp"
+#include "pipes.hpp"
 #include "foreign.hpp"
 #include "graphs.hpp"
 #include "ugarit/framework/placement.hpp"
@@ -111,6 +112,16 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
         }
         if (follower.view) status = stage_drop_materialized_view(tx, sql::DropMaterializedView{{follower.name}, true});
         else status = streams::remove_table(*store_, tx, follower.name, drop.table.text);
+        streams::Stream left;
+        if (!status.ok() || follower.view || streams::load(*store_, tx, follower.name, left).code != UGARIT_ERR_NOT_FOUND) {
+            if (!status.ok()) return status;
+            continue;
+        }
+        std::vector<std::string> senders; // It was the last table of the stream.
+        status = pipes::senders_of(*store_, tx, follower.name, senders);
+        for (const auto &sender : senders) {
+            if (status.ok()) status = pipes::drop(*store_, tx, sender);
+        }
         if (!status.ok()) return status;
     }
     status = streams::drop_view(*store_, tx, drop.table.text);

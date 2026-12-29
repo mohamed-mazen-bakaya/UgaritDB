@@ -70,7 +70,7 @@ temp_mb = 0
 #alert_system_log = yes
 #alert_rule = disk_free_mb < 1024
 
-# What foreign tables may read: csv, parquet, postgresql, odbc. Pipes need kafka. Nothing here means that there are none.
+# What foreign tables may read: csv, parquet, postgresql, odbc. Pipes from and to Kafka need kafka. Nothing here means that there are none.
 # The files of csv and parquet must be below foreign_dir.
 # foreign_sources = csv, parquet
 # foreign_dir = /usr/local/var/ugarit-dbms/foreign

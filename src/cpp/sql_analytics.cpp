@@ -2075,11 +2075,10 @@ Status stream_rows(QueryContext &qctx, const std::string &name, const std::vecto
     return streams::read(qctx.store, qctx.tx, stream.number, after, [&](const streams::Position &position, streams::Change &&change, bool &done) -> Status {
         // Not those of a table that was dropped
         if (std::none_of(stream.tables.begin(), stream.tables.end(), [&](const auto &table) { return table.number == change.table_number; })) return statement_limits.check();
-        const std::string_view operation = change.kind == streams::Change::Kind::Insert ? "INSERT" : change.kind == streams::Change::Kind::Update ? "UPDATE" : "DELETE";
         const auto json = [&](const std::optional<Row> &row) { return row ? Value{streams::to_json(change, *row)} : Value{}; };
         done = ++found == most;
         return visit({streams::to_text(position), static_cast<std::int64_t>(position.commit), times::to_text({change.micros, false}), change.table,
-                      std::string(operation), json(change.before), json(change.after)}, done);
+                      std::string(streams::to_text(change.kind)), json(change.before), json(change.after)}, done);
     });
 }
 
@@ -2647,7 +2646,8 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         src.schema.columns = {
             {"pipe_name", ColumnType::TEXT, false, false},   {"server_name", ColumnType::TEXT, false, false}, {"topic", ColumnType::TEXT, false, false},
             {"paused", ColumnType::BOOL, false, false},      {"messages", ColumnType::INT64, false, false},   {"skipped", ColumnType::INT64, false, false},
-            {"places", ColumnType::TEXT, false, false},      {"last_error", ColumnType::TEXT, true, false},   {"statement", ColumnType::TEXT, false, false},
+            {"places", ColumnType::TEXT, false, false},      {"last_error", ColumnType::TEXT, true, false},   {"statement", ColumnType::TEXT, true, false},
+            {"stream_name", ColumnType::TEXT, true, false},
         };
         std::vector<MvccRow> rows;
         auto st = qctx.store.scan_prefix(qctx.tx, std::string(pipes::root), &rows);
@@ -2656,10 +2656,11 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             std::map<std::int32_t, pipes::Place> places;
             const auto name = r.key.substr(pipes::root.size());
             if (st.ok()) st = pipes::decode(r.value, pipe);
-            if (st.ok()) st = pipes::load_places(qctx.store, qctx.tx, name, places);
+            pipes::Sent sent;
+            if (st.ok()) st = pipe.sends() ? pipes::load_sent(qctx.store, qctx.tx, name, sent) : pipes::load_places(qctx.store, qctx.tx, name, places);
             if (!st.ok()) return st;
-            std::uint64_t messages = 0, skipped = 0;
-            std::string where; // The next offset of each partition
+            std::uint64_t messages = sent.messages, skipped = sent.skipped;
+            std::string where = sent.position; // Or the next offset of each partition
             for (const auto &[partition, place] : places) {
                 messages += place.messages;
                 skipped += place.skipped;
@@ -2667,7 +2668,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             }
             auto problem = SqlAccess::pipe_error(qctx.db, name);
             src.rows.push_back({name, pipe.server, pipe.topic, pipe.paused, static_cast<std::int64_t>(messages), static_cast<std::int64_t>(skipped), std::move(where),
-                                problem.empty() ? Value{} : Value{std::move(problem)}, pipe.statement});
+                                problem.empty() ? Value{} : Value{std::move(problem)}, pipe.sends() ? Value{} : Value{pipe.statement}, pipe.sends() ? Value{pipe.stream} : Value{}});
         }
         return st;
     }

@@ -276,7 +276,8 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"skipped", ColumnType::INT64, false, false},
                 {"places", ColumnType::TEXT, false, false},
                 {"last_error", ColumnType::TEXT, true, false},
-                {"statement", ColumnType::TEXT, false, false}};
+                {"statement", ColumnType::TEXT, true, false},
+                {"stream_name", ColumnType::TEXT, true, false}};
         return true;
     }
     if (t == "information_schema.continuous_views") {

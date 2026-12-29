@@ -8,6 +8,7 @@
 #include "storage_reclamation.hpp"
 #include "time_series.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 
@@ -24,6 +25,7 @@ using sql_meta::write_u32;
 using sql_meta::write_u64;
 
 constexpr std::uint8_t format = 1U;
+constexpr std::uint8_t in_key = 0x80U; // Beside the type of a column. Older records do not have it.
 constexpr std::size_t page_rows = 256U;
 constexpr std::string_view tables_root = "__sys/stream_tables/";
 constexpr std::string_view last_number = "__sys/dbms/last_stream";
@@ -63,7 +65,7 @@ Bytes encode(const Change &change) {
     write_u32(out, static_cast<std::uint32_t>(change.columns.size()));
     for (const auto &column : change.columns) {
         write_str(out, column.name);
-        out.push_back(static_cast<std::uint8_t>(column.type));
+        out.push_back(static_cast<std::uint8_t>(static_cast<unsigned>(column.type) | (column.primary_key ? in_key : 0U)));
     }
     write_row(out, change.before);
     write_row(out, change.after);
@@ -80,8 +82,11 @@ bool decode(const Bytes &bytes, Change &out) {
     out.micros = static_cast<std::int64_t>(micros);
     out.columns.assign(count, {});
     for (auto &column : out.columns) {
-        if (!read_str(bytes, at, column.name) || at >= bytes.size() || bytes[at] < static_cast<std::uint8_t>(ColumnType::INT64) || bytes[at] > static_cast<std::uint8_t>(ColumnType::BOOL)) return false;
-        column.type = static_cast<ColumnType>(bytes[at++]);
+        if (!read_str(bytes, at, column.name) || at >= bytes.size()) return false;
+        column.primary_key = (bytes[at] & in_key) != 0U;
+        const auto type = static_cast<std::uint8_t>(bytes[at++] & ~in_key);
+        if (type < static_cast<std::uint8_t>(ColumnType::INT64) || type > static_cast<std::uint8_t>(ColumnType::BOOL)) return false;
+        column.type = static_cast<ColumnType>(type);
     }
     return read_row(bytes, at, count, out.before) && read_row(bytes, at, count, out.after) && at == bytes.size();
 }
@@ -258,15 +263,25 @@ std::string to_json(const Change &change, const Row &row) {
     return out + "}";
 }
 
+std::string_view to_text(Change::Kind kind) { return kind == Change::Kind::Insert ? "INSERT" : kind == Change::Kind::Update ? "UPDATE" : "DELETE"; }
+
 Status Recorder::open(std::string_view table) {
     streams_.clear();
+    composite_key_.clear();
     const auto prefix = table_key(table, {}).substr(0, tables_root.size() + table.size() + 1U);
     std::vector<MvccRow> rows;
-    const auto status = store_.scan_prefix(tx_, prefix, &rows);
+    auto status = store_.scan_prefix(tx_, prefix, &rows);
+    bool streamed = false;
     for (const auto &row : rows) {
         std::size_t at = 0;
+        streamed = streamed || (row.key.size() > prefix.size() && row.key[prefix.size()] == 's');
         auto &[number, table_number] = streams_.emplace_back();
         if (!read_u64(row.value, at, number) || !read_u32(row.value, at, table_number)) return corruption();
+    }
+    if (status.ok() && streamed) {
+        sql_meta::TableExtendedMeta meta;
+        status = sql_meta::load_table_meta(store_, tx_, std::string(table), meta);
+        composite_key_ = std::move(meta.composite_pk);
     }
     return status;
 }
@@ -282,6 +297,7 @@ Status append(MvccStore &store, MvccTransaction &tx, std::uint64_t number, const
 Status Recorder::add(const framework::TableSchema &table, const Row *before, const Row *after) {
     if (!used()) return Status::Ok();
     Change change{before == nullptr ? Change::Kind::Insert : after == nullptr ? Change::Kind::Delete : Change::Kind::Update, 0U, times::now().micros, table.name, table.columns, {}, {}};
+    for (auto &column : change.columns) column.primary_key = column.primary_key || std::ranges::find(composite_key_, column.name) != composite_key_.end();
     if (before != nullptr) change.before = *before;
     if (after != nullptr) change.after = *after;
     for (const auto &[number, table_number] : streams_) {
@@ -321,7 +337,7 @@ Status read_from(const MvccStore &store, const MvccTransaction &tx, std::uint64_
     return Status::Ok();
 }
 
-Status read(const MvccStore &store, const MvccTransaction &tx, std::uint64_t number, const std::optional<std::string> &after, const Visit &visit) {
+Status read(const MvccStore &store, const MvccTransaction &tx, std::uint64_t number, const std::optional<std::string> &after, const Visit &visit, bool including) {
     std::string key;
     if (after) {
         std::string_view text = *after;
@@ -338,8 +354,20 @@ Status read(const MvccStore &store, const MvccTransaction &tx, std::uint64_t num
             return error(UGARIT_ERR_NOT_FOUND, "The stream does not have this change any more, so later ones can be gone too. Read the tables again and go on "
                                                "from last_change_id in information_schema.streams");
         }
+        if (including) key.back() = static_cast<char>(key.back() - 1); // It begins strictly behind the key.
     }
     return read_from(store, tx, number, key, visit);
+}
+
+Status first_position(const MvccStore &store, const MvccTransaction &tx, std::uint64_t number, std::optional<Position> &out) {
+    out.reset();
+    const auto prefix = records_of(number);
+    std::vector<MvccRow> rows;
+    const auto status = store.scan_prefix_page(tx, prefix, {}, 1U, &rows);
+    if (!status.ok() || rows.empty()) return status;
+    if (!take_position(rows.front().key, prefix.size(), out.emplace())) return corruption();
+    out->check = check_of(rows.front().value);
+    return status;
 }
 
 Status last_position(const MvccStore &store, const MvccTransaction &tx, std::uint64_t number, std::optional<Position> &out) {

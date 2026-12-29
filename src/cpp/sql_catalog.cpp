@@ -677,7 +677,10 @@ Status Database::execute_ddl_locked(framework::MvccTransaction &tx, const sql::S
     } else if (const auto *cstream = std::get_if<sql::CreateStream>(&statement)) {
         status = stage_create_stream(tx, *cstream);
     } else if (const auto *dstream = std::get_if<sql::DropStream>(&statement)) {
-        status = streams::drop(*store_, tx, dstream->name.text);
+        std::vector<std::string> senders;
+        status = pipes::senders_of(*store_, tx, dstream->name.text, senders);
+        if (status.ok() && !senders.empty()) status = Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "The pipe " + senders.front() + " sends this stream. Drop the pipe first");
+        if (status.ok()) status = streams::drop(*store_, tx, dstream->name.text);
     } else if (const auto *apipe = std::get_if<sql::AlterPipe>(&statement)) {
         status = pipes::alter(*store_, tx, *apipe);
     } else if (const auto *dpipe = std::get_if<sql::DropPipe>(&statement)) {
