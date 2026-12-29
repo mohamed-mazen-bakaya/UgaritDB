@@ -69,22 +69,22 @@ std::vector<Member> Cluster::order_holders(const std::vector<std::string> &serve
 }
 
 Status Cluster::ask_holder(const Member &to, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer) {
-    std::unique_ptr<net::Connection> connection;
+    std::unique_ptr<framework::net::Connection> connection;
     auto status = ask_with(to, kind, body, limit, answer, connection);
     if (status.ok()) give_back(to, std::move(connection));
     return status;
 }
 
-void Cluster::give_back(const Member &to, std::unique_ptr<net::Connection> connection) {
+void Cluster::give_back(const Member &to, std::unique_ptr<framework::net::Connection> connection) {
     const std::lock_guard lock(pool_mu_);
     auto &idle = pool_[to.raft_name()];
     if (idle.size() < idle_connections && !stop_) idle.push_back(std::move(connection));
 }
 
-Status Cluster::ask_with(const Member &to, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer, std::unique_ptr<net::Connection> &out) {
+Status Cluster::ask_with(const Member &to, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer, std::unique_ptr<framework::net::Connection> &out) {
     const auto name = to.raft_name();
     for (;;) {
-        std::unique_ptr<net::Connection> connection;
+        std::unique_ptr<framework::net::Connection> connection;
         {
             const std::lock_guard lock(pool_mu_);
             auto &idle = pool_[name];

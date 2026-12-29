@@ -4,7 +4,7 @@
 // the place in a topic is kept by the caller and not in Kafka.
 
 #include "foreign.hpp"
-#include "network.hpp"
+#include "ugarit/framework/network.hpp"
 
 #include <chrono>
 #include <cstdint>

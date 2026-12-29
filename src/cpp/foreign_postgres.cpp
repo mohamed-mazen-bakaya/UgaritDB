@@ -1,7 +1,7 @@
 // A small client for the protocol of PostgreSQL, version 3. It only reads.
 
 #include "foreign.hpp"
-#include "network.hpp"
+#include "ugarit/framework/network.hpp"
 #include "ugarit/framework/scram.hpp"
 #include "text_functions.hpp"
 
@@ -41,7 +41,7 @@ public:
             const auto *value = find(server_.options, name);
             return value != nullptr ? *value : std::string{};
         };
-        net::Address address{option("host"), option("port"), {}};
+        framework::net::Address address{option("host"), option("port"), {}};
         if (address.port.empty()) address.port = "5432";
         auto status = line_.connect(address);
         if (!status.ok()) return status;
@@ -176,7 +176,7 @@ private:
     }
 
     const Server &server_;
-    net::Connection line_;
+    framework::net::Connection line_;
     bool secure_ = false;
 };
 

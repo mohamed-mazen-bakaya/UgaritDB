@@ -1,5 +1,5 @@
 // Pipes from Kafka: each message has its effect exactly once, also after broken connections and crashes
-#include "../src/cpp/network.hpp"
+#include "ugarit/framework/network.hpp"
 #include "audit_server.hpp"
 #include "dbtest_sql.hpp"
 #include "ugarit/framework/crypto_openssl.h"
@@ -15,7 +15,7 @@
 
 namespace {
 
-namespace net = ugarit::dbms::net;
+namespace net = ugarit::framework::net;
 using sql::Value;
 
 template <typename Number>

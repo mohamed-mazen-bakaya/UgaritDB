@@ -166,7 +166,7 @@ private:
     }
 
     Status run(const Member &member, const std::string &body, bool &began) {
-        std::unique_ptr<net::Connection> connection;
+        std::unique_ptr<framework::net::Connection> connection;
         std::string answer;
         auto status = cluster_.ask_with(member, Kind::Run, body, 10s, answer, connection);
         while (status.ok()) {

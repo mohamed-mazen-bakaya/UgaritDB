@@ -178,7 +178,7 @@ std::string why(std::int16_t code) {
 
 struct Consumer::State {
     struct Line {
-        std::unique_ptr<net::Connection> connection;
+        std::unique_ptr<framework::net::Connection> connection;
         std::int32_t number = 0; // Of the last request
     };
 
@@ -250,10 +250,10 @@ struct Consumer::State {
             out = &known->second;
             return Status::Ok();
         }
-        net::Address address;
-        if (!net::parse_address(where, "9092", address)) return error(UGARIT_ERR_INVALID_ARG, "Not an address of a Kafka server: " + where);
+        framework::net::Address address;
+        if (!framework::net::parse_address(where, "9092", address)) return error(UGARIT_ERR_INVALID_ARG, "Not an address of a Kafka server: " + where);
         Line line;
-        line.connection = std::make_unique<net::Connection>("The Kafka server at " + where, answer_time, interrupted);
+        line.connection = std::make_unique<framework::net::Connection>("The Kafka server at " + where, answer_time, interrupted);
         auto status = line.connection->connect(address);
         const auto tls = option("tls");
         const bool secure = tls.empty() ? !address.local() : tls == "on" || tls == "true" || tls == "yes" || tls == "1";

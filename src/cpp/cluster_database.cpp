@@ -80,7 +80,7 @@ Status Database::cluster_command(const std::vector<std::string> &words, std::str
 
 Status Database::ask_cluster(const std::string &address, const std::string &key_file, const std::vector<std::string> &words, std::string &answer,
                              std::vector<ClusterServer> *servers) {
-    net::SharedKey key{};
+    framework::net::SharedKey key{};
     auto status = cluster::load_key(key_file, {}, key);
     if (status.ok()) status = cluster::ask(address, key, words, answer);
     ugarit_crypto_cleanse(key.data(), key.size());
@@ -92,7 +92,7 @@ Status Database::create_cluster(const DatabaseConfig &cfg) {
     if (!cfg.cluster) return error(UGARIT_ERR_INVALID_ARG, "The configuration has no cluster");
     framework::HostFileSystem host;
     auto &fs = cfg.filesystem != nullptr ? *cfg.filesystem : host;
-    net::SharedKey key{};
+    framework::net::SharedKey key{};
     auto status = cluster::check_config(*cfg.cluster);
     if (status.ok()) status = cluster::load_key(cfg.cluster->key_file, cfg.filesystem != nullptr ? std::string() : cfg.data_dir, key);
     ugarit_crypto_cleanse(key.data(), key.size());
@@ -158,7 +158,7 @@ Status Database::join_cluster_locked(const DatabaseConfig &cfg, bool has_data, b
         if (!status.ok()) return status;
     }
     joins = true;
-    net::SharedKey key{};
+    framework::net::SharedKey key{};
     status = cluster::load_key(cfg.cluster->key_file, cfg.filesystem != nullptr ? std::string() : data_dir_, key);
     if (!status.ok()) return status;
     cluster::Host host;

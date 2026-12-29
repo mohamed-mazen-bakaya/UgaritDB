@@ -33,7 +33,7 @@ Status wrong_message() { return error(UGARIT_ERR_IO, "Another server of the clus
 // Slow lines get enough time for large messages.
 std::chrono::milliseconds time_for(std::uint64_t bytes) { return 10s + std::chrono::milliseconds(bytes / 256U); }
 
-Status send(net::Connection &connection, Kind kind, std::string_view body) {
+Status send(framework::net::Connection &connection, Kind kind, std::string_view body) {
     Writer head;
     head.number(body.size() + 1U);
     head.out.push_back(static_cast<char>(kind));
@@ -42,7 +42,7 @@ Status send(net::Connection &connection, Kind kind, std::string_view body) {
     return status.ok() ? connection.send(body) : status;
 }
 
-Status receive(net::Connection &connection, Kind &kind, std::string &body, std::uint64_t most, bool extend) {
+Status receive(framework::net::Connection &connection, Kind &kind, std::string &body, std::uint64_t most, bool extend) {
     std::string head;
     auto status = connection.receive(9U, head);
     if (!status.ok()) return status;
@@ -55,7 +55,7 @@ Status receive(net::Connection &connection, Kind &kind, std::string &body, std::
 
 } // namespace
 
-Status call(net::Connection &connection, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer) {
+Status call(framework::net::Connection &connection, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer) {
     connection.extend(limit);
     auto status = send(connection, kind, body);
     Kind got{};
@@ -142,16 +142,16 @@ bool valid_name(std::string_view name) {
 }
 
 Status valid_address(const std::string &address) {
-    net::Address parsed;
-    if (address.find(':') != std::string::npos && address.size() <= 255U && net::parse_address(address, "", parsed) && parsed.path == "/" && !address.ends_with('/')) return Status::Ok();
+    framework::net::Address parsed;
+    if (address.find(':') != std::string::npos && address.size() <= 255U && framework::net::parse_address(address, "", parsed) && parsed.path == "/" && !address.ends_with('/')) return Status::Ok();
     return error(UGARIT_ERR_INVALID_ARG, "The address of a server has the form host:port, not " + address);
 }
 
 // The first messages of every connection. found gets who has answered.
-Status greet(net::Connection &connection, const net::SharedKey &key, const std::string &address, const std::string &cluster, const std::string &from,
+Status greet(framework::net::Connection &connection, const framework::net::SharedKey &key, const std::string &address, const std::string &cluster, const std::string &from,
              const std::string &to, Member &found) {
-    net::Address where;
-    if (!net::parse_address(address, "", where)) return valid_address(address);
+    framework::net::Address where;
+    if (!framework::net::parse_address(address, "", where)) return valid_address(address);
     auto status = connection.connect(where);
     if (status.ok()) status = connection.secure_with_key(key, false);
     Writer hello;
@@ -246,7 +246,7 @@ Status check_config(const ClusterConfig &config) {
     return status.ok() ? valid_address(config.address) : status;
 }
 
-Status load_key(const std::string &file, const std::string &data_dir, net::SharedKey &out) {
+Status load_key(const std::string &file, const std::string &data_dir, framework::net::SharedKey &out) {
     const framework::KekFileKeyProvider key(file, data_dir);
     std::size_t at = 0;
     for (const std::string_view purpose : {"UGARIT-CLUSTER-1", "UGARIT-CLUSTER-2"}) {
@@ -263,7 +263,7 @@ Status load_key(const std::string &file, const std::string &data_dir, net::Share
 
 // ---- The cluster ---------------------------------------------------------------
 
-Cluster::Cluster(ClusterConfig config, net::SharedKey key, State state, Host host)
+Cluster::Cluster(ClusterConfig config, framework::net::SharedKey key, State state, Host host)
     : config_(std::move(config)), key_(key), host_(std::move(host)), state_(std::move(state)) {
     log_.store = host_.store;
 }
@@ -276,8 +276,8 @@ Cluster::~Cluster() {
 Status Cluster::stopped_status() const { return stop_ ? error(UGARIT_ERR_IO, "The server stops") : Status::Ok(); }
 
 Status Cluster::start() {
-    net::Address where;
-    if (!net::parse_address(config_.listen, "", where) || config_.listen.find(':') == std::string::npos) return valid_address(config_.listen);
+    framework::net::Address where;
+    if (!framework::net::parse_address(config_.listen, "", where) || config_.listen.find(':') == std::string::npos) return valid_address(config_.listen);
     host_.store->join_log(this, config_.memory_log_bytes);
     auto status = host_.store->read_history();
     if (!status.ok()) return status;
@@ -534,7 +534,7 @@ void Cluster::read_members() {
     changed_.notify_all();
 }
 
-Status Cluster::open_connection(const Member &to, std::chrono::milliseconds limit, bool as_admin, std::unique_ptr<net::Connection> &out, Member &found) {
+Status Cluster::open_connection(const Member &to, std::chrono::milliseconds limit, bool as_admin, std::unique_ptr<framework::net::Connection> &out, Member &found) {
     if (!reaches(to.name)) return error(UGARIT_ERR_IO, "The server " + to.name + ": cannot be reached");
     std::string cluster, from;
     {
@@ -542,7 +542,7 @@ Status Cluster::open_connection(const Member &to, std::chrono::milliseconds limi
         cluster = state_.cluster;
         from = as_admin ? std::string() : config_.name + "#" + state_.id;
     }
-    auto connection = std::make_unique<net::Connection>("The server " + to.name, limit, [this] { return stopped_status(); });
+    auto connection = std::make_unique<framework::net::Connection>("The server " + to.name, limit, [this] { return stopped_status(); });
     const auto status = greet(*connection, key_, to.address, cluster, from, to.name, found);
     if (status.ok()) out = std::move(connection);
     return status;
@@ -550,7 +550,7 @@ Status Cluster::open_connection(const Member &to, std::chrono::milliseconds limi
 
 // Votes, and the signs of life of the main server
 void Cluster::beats(Peer &peer) {
-    std::unique_ptr<net::Connection> connection;
+    std::unique_ptr<framework::net::Connection> connection;
     Member found;
     auto next_try = Clock::now();
     const auto gone = [&] { return stop_ || peer.stop; };
@@ -650,7 +650,7 @@ void Cluster::beats(Peer &peer) {
 
 // Sends the log, or a copy of all data when the log does not go back so far
 void Cluster::entries(Peer &peer) {
-    std::unique_ptr<net::Connection> connection;
+    std::unique_ptr<framework::net::Connection> connection;
     std::unique_ptr<framework::LogReader> reader;
     Member found;
     auto last_use = Clock::now();
@@ -745,7 +745,7 @@ void Cluster::entries(Peer &peer) {
     }
 }
 
-Status Cluster::send_copy(Peer &peer, net::Connection &connection, std::uint64_t term) {
+Status Cluster::send_copy(Peer &peer, framework::net::Connection &connection, std::uint64_t term) {
     auto snapshot = std::make_unique<Snapshot>(*this);
     auto &tx = snapshot->tx;
     auto status = host_.store->begin(&tx);
@@ -870,7 +870,7 @@ void Cluster::listen() {
         auto &added = *visitor;
         visitors_.push_back(std::move(visitor));
         try {
-            added.thread = std::jthread([this, &added, shared = std::shared_ptr<net::Connection>(std::move(connection))] {
+            added.thread = std::jthread([this, &added, shared = std::shared_ptr<framework::net::Connection>(std::move(connection))] {
                 serve(*shared);
                 added.done = true;
             });
@@ -880,7 +880,7 @@ void Cluster::listen() {
     }
 }
 
-void Cluster::serve(net::Connection &connection) {
+void Cluster::serve(framework::net::Connection &connection) {
     if (!connection.secure_with_key(key_, true).ok()) return;
     Kind kind{};
     std::string body;
@@ -1091,7 +1091,7 @@ std::string Cluster::receive_entries(const std::string &from, std::string_view b
     return result(true, false, last, {});
 }
 
-Status Cluster::receive_copy(net::Connection &connection, const std::string &from, std::string_view body) {
+Status Cluster::receive_copy(framework::net::Connection &connection, const std::string &from, std::string_view body) {
     Reader in{body};
     const auto term = in.number(), index = in.number(), index_term = in.number();
     if (!in.ended()) return wrong_message();
@@ -1444,7 +1444,7 @@ Status Cluster::promote(const std::string &name, bool check) {
     raft_->resign(Clock::now());
     publish_locked(Clock::now());
     lock.unlock();
-    std::unique_ptr<net::Connection> connection;
+    std::unique_ptr<framework::net::Connection> connection;
     Member found;
     std::string answer;
     auto status = open_connection(to, 2s, false, connection, found);
@@ -1492,7 +1492,7 @@ Status Cluster::run_command(const std::vector<std::string> &words, std::string &
             }
         }
         if (!main || words.back() == "forwarded") return error(UGARIT_ERR_READ_ONLY, "The cluster has no main server at this moment");
-        std::unique_ptr<net::Connection> connection;
+        std::unique_ptr<framework::net::Connection> connection;
         Member found;
         auto status = open_connection(*main, 5s, true, connection, found);
         Writer body;
@@ -1570,8 +1570,8 @@ Status Cluster::run_command(const std::vector<std::string> &words, std::string &
     return status;
 }
 
-Status ask(const std::string &address, const net::SharedKey &key, const std::vector<std::string> &words, std::string &answer) {
-    net::Connection connection("The server " + address, 10s);
+Status ask(const std::string &address, const framework::net::SharedKey &key, const std::vector<std::string> &words, std::string &answer) {
+    framework::net::Connection connection("The server " + address, 10s);
     Member found;
     auto status = greet(connection, key, address, {}, {}, {}, found);
     Writer body;

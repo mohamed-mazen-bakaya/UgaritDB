@@ -1,7 +1,7 @@
 #include "foreign.hpp"
 
 #include "csv.hpp"
-#include "network.hpp"
+#include "ugarit/framework/network.hpp"
 #include "parquet.hpp"
 #include "sql_table_meta.hpp"
 #include "text_functions.hpp"

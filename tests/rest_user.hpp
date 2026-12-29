@@ -85,9 +85,9 @@ private:
     dbms::rest::Response send(const std::string &line, const std::string &authorization, const std::string &body) {
         std::string bytes = line + " HTTP/1.1\r\nHost: test\r\nAuthorization: " + authorization + "\r\nContent-Type: application/json\r\nContent-Length: " +
                             std::to_string(body.size()) + "\r\n\r\n" + body;
-        dbms::rest::Reader reader;
+        ugarit::framework::http::Reader reader;
         dbms::rest::Request request;
-        if (reader.read(bytes, 1U << 24U, request) != dbms::rest::Reader::State::done || !bytes.empty()) return {.status = 0, .body = {}, .challenge = {}};
+        if (reader.read(bytes, 1U << 24U, request) != ugarit::framework::http::Reader::State::done || !bytes.empty()) return {.status = 0, .body = {}, .challenge = {}};
         return api_.handle(request, "127.0.0.1").response;
     }
 

@@ -6,7 +6,7 @@
 #endif
 
 #include "json.hpp"
-#include "network.hpp"
+#include "ugarit/framework/network.hpp"
 #include "ugarit/dbms/alerts.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/text.hpp"
@@ -28,10 +28,10 @@ constexpr std::chrono::seconds time_limit{10}; // For one message
 Status error(ugarit_status_t code, std::string message) { return Status::Error(code, framework::StatusDetail::NONE, std::move(message)); }
 Status invalid(std::string message) { return error(UGARIT_ERR_INVALID_ARG, std::move(message)); }
 
-using net::Address;
-using net::parse_address;
-using net::printable;
-using Line = net::Connection;
+using framework::net::Address;
+using framework::net::parse_address;
+using framework::net::printable;
+using Line = framework::net::Connection;
 constexpr const char *receiver_name = "The receiver of the alert";
 
 std::tm utc(std::int64_t time) {

@@ -1,14 +1,14 @@
 #pragma once
 
-// The REST interface without its transport: HTTP/1.1 messages, logins, tokens and JSON
+// The REST interface without its transport: logins, tokens and JSON
 
 #include "ugarit/dbms/database.hpp"
+#include "ugarit/framework/http.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,37 +17,8 @@
 
 namespace ugarit::dbms::rest {
 
-struct Request {
-    std::string method, path;
-    std::map<std::string, std::string, std::less<>> headers; // With names in lower case
-    std::string body;
-    bool keep_alive = true;
-
-    ~Request();
-};
-
-// Takes the bytes of a connection as they come.
-class Reader {
-public:
-    enum class State { more, done, wants_continue, bad, too_large };
-
-    // Afterwards bytes holds what belongs to the next request.
-    State read(std::string &bytes, std::size_t body_limit, Request &out);
-
-private:
-    bool head_done_ = false;
-    std::size_t body_bytes_ = 0;
-};
-
-struct Response {
-    int status = 200;
-    std::string body;
-    std::string type = "application/json";
-    std::string challenge; // The header WWW-Authenticate
-    unsigned retry_after = 0;
-};
-
-[[nodiscard]] std::string http_text(const Response &response, bool keep_alive);
+using framework::http::Request;
+using framework::http::Response;
 
 class Api {
 public:

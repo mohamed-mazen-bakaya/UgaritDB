@@ -5,7 +5,7 @@
 // brings the time, the connections and the threads.
 
 #include "cluster_messages.hpp"
-#include "network.hpp"
+#include "ugarit/framework/network.hpp"
 #include "placement.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/framework/raft.hpp"
@@ -60,7 +60,7 @@ struct State {
 [[nodiscard]] Status load_state(framework::FileSystem &fs, const std::string &data_dir, bool &found, State &out);
 [[nodiscard]] Status save_state(framework::FileSystem &fs, const std::string &data_dir, const State &state);
 [[nodiscard]] Status check_config(const ClusterConfig &config);
-[[nodiscard]] Status load_key(const std::string &file, const std::string &data_dir, net::SharedKey &out);
+[[nodiscard]] Status load_key(const std::string &file, const std::string &data_dir, framework::net::SharedKey &out);
 
 using ServerInfo = ClusterServer; // A row of the list of servers
 
@@ -111,7 +111,7 @@ class Cluster final : public framework::CommonLog {
 public:
     using Clock = std::chrono::steady_clock;
 
-    Cluster(ClusterConfig config, net::SharedKey key, State state, Host host);
+    Cluster(ClusterConfig config, framework::net::SharedKey key, State state, Host host);
     ~Cluster() override;
     Cluster(const Cluster &) = delete;
     Cluster &operator=(const Cluster &) = delete;
@@ -170,7 +170,7 @@ private:
     void work();
     void after_change();
     void listen();
-    void serve(net::Connection &connection);
+    void serve(framework::net::Connection &connection);
     void beats(Peer &peer);
     void entries(Peer &peer);
     void check_rows(std::stop_token stop);
@@ -180,7 +180,7 @@ private:
     void care_for_members();
     [[nodiscard]] Status change_members(const std::function<Status(std::vector<Member> &)> &change);
     [[nodiscard]] Status append_own(std::uint64_t term, std::vector<framework::LogWrite> writes, std::uint64_t *index);
-    [[nodiscard]] Status send_copy(Peer &peer, net::Connection &connection, std::uint64_t term);
+    [[nodiscard]] Status send_copy(Peer &peer, framework::net::Connection &connection, std::uint64_t term);
     [[nodiscard]] Status promote(const std::string &name, bool check = false);
     [[nodiscard]] Status order_check(std::uint64_t *index);
     void compare_checks_locked(Clock::time_point now);
@@ -204,8 +204,8 @@ private:
     [[nodiscard]] std::vector<Member> order_holders(const std::vector<std::string> &servers, std::uint64_t snapshot, std::size_t *answering = nullptr);
     [[nodiscard]] Status ask_holder(const Member &to, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer);
     // The same, and keeps the connection for more messages to that server
-    [[nodiscard]] Status ask_with(const Member &to, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer, std::unique_ptr<net::Connection> &out);
-    void give_back(const Member &to, std::unique_ptr<net::Connection> connection);
+    [[nodiscard]] Status ask_with(const Member &to, Kind kind, std::string_view body, std::chrono::milliseconds limit, std::string &answer, std::unique_ptr<framework::net::Connection> &out);
+    void give_back(const Member &to, std::unique_ptr<framework::net::Connection> connection);
     [[nodiscard]] std::string serve_read(std::string_view body);
     [[nodiscard]] std::unique_ptr<Running> start_fragment(std::string body);
     void fetch_part(Running &running, Writer &answer) const;
@@ -215,13 +215,13 @@ private:
 
     void read_members();
     void publish_locked(Clock::time_point now);
-    [[nodiscard]] Status open_connection(const Member &to, std::chrono::milliseconds limit, bool as_admin, std::unique_ptr<net::Connection> &out, Member &found);
+    [[nodiscard]] Status open_connection(const Member &to, std::chrono::milliseconds limit, bool as_admin, std::unique_ptr<framework::net::Connection> &out, Member &found);
     [[nodiscard]] std::string receive_entries(const std::string &from, std::string_view body);
-    [[nodiscard]] Status receive_copy(net::Connection &connection, const std::string &from, std::string_view body);
+    [[nodiscard]] Status receive_copy(framework::net::Connection &connection, const std::string &from, std::string_view body);
     [[nodiscard]] Status run_command(const std::vector<std::string> &words, std::string &answer);
 
     ClusterConfig config_;
-    net::SharedKey key_;
+    framework::net::SharedKey key_;
     Host host_;
 
     struct Log : framework::RaftLog {
@@ -272,7 +272,7 @@ private:
     std::unique_ptr<Snapshot> check_tx_;
 
     std::mutex pool_mu_;
-    std::map<std::string, std::vector<std::unique_ptr<net::Connection>>> pool_; // Idle ones for reading rows
+    std::map<std::string, std::vector<std::unique_ptr<framework::net::Connection>>> pool_; // Idle ones for reading rows
     std::atomic<std::uint64_t> next_holder_{0};
     std::atomic<std::uint64_t> copies_{0}; // Changes when a copy takes the place of the data.
     std::atomic<std::uint64_t> place_changes_{0};
@@ -280,7 +280,7 @@ private:
     Clock::time_point next_forget_{}; // Only used by balance()
 
     std::atomic<bool> stop_{false};
-    net::Listener listener_;
+    framework::net::Listener listener_;
     std::vector<std::jthread> threads_;
     struct Visitor {
         std::jthread thread;
@@ -293,7 +293,7 @@ private:
 [[nodiscard]] std::string only_on(const std::vector<std::string> &servers, const std::string &why);
 
 // For ugarit-admin: asks one server of a cluster.
-[[nodiscard]] Status ask(const std::string &address, const net::SharedKey &key, const std::vector<std::string> &words, std::string &answer);
+[[nodiscard]] Status ask(const std::string &address, const framework::net::SharedKey &key, const std::vector<std::string> &words, std::string &answer);
 [[nodiscard]] bool read_status(std::string_view answer, std::vector<ServerInfo> &out); // Of the command status
 
 } // namespace ugarit::dbms::cluster
