@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 
-TEXT_EXTS = {".c", ".h", ".cpp", ".hpp", ".py", ".txt", ".json", ".yml", ".yaml", ".md", ".dict", ".svg", ".ai"}
+TEXT_EXTS = {".c", ".h", ".cpp", ".hpp", ".py", ".sh", ".txt", ".json", ".yml", ".yaml", ".md", ".dict", ".svg", ".ai"}
 TEXT_NAMES = {"CMakeLists.txt", "CMakePresets.json", ".clang-tidy", ".gitignore", ".gitmodules"}
 LEGACY_TREE_FORMAT = "legacy-v1"
 LF_TREE_FORMAT = "lf-v2"

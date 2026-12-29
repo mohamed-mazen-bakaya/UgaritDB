@@ -1,0 +1,4 @@
+# These files need the same line ends on every system.
+*.sh text eol=lf
+packaging/linux/* text eol=lf
+tests/foreign/rows.csv text eol=lf
