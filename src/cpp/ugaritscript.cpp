@@ -591,7 +591,7 @@ private:
         if (is_word("select")) {
             return parse_select_or_into();
         }
-        if (is_word("insert") || is_word("update") || is_word("delete")) {
+        if (is_word("insert") || is_word("update") || is_word("delete") || (is_word("merge") && decltype(lexer_)(lexer_).next().text == "into")) {
             auto s = std::make_shared<Stmt>();
             s->kind = Stmt::Kind::ExecSql;
             s->raw_sql = capture_raw_until_semi();
@@ -1963,8 +1963,9 @@ Status attach_table_variables(sql::Statement &statement, const std::vector<sql::
     if (table_variables.empty()) return Status::Ok();
     auto *select = std::get_if<sql::Select>(&statement);
     if (auto *insert = std::get_if<sql::Insert>(&statement)) select = insert->select_source.get();
+    if (auto *merge = std::get_if<sql::Merge>(&statement)) select = merge->source.get();
     if (select == nullptr) {
-        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Only SELECT and INSERT ... SELECT can read a table variable");
+        return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Only SELECT, INSERT ... SELECT and the source of MERGE can read a table variable");
     }
     // Columns can be named after the variable, as in t.id for a source :t.
     const auto name_source = [](const sql::Name &table, std::optional<sql::Name> &alias) {

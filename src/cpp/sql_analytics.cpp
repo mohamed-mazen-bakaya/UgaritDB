@@ -7727,6 +7727,31 @@ Status Database::keep_view_locked(MvccTransaction &tx, const std::string &name, 
     return status;
 }
 
+namespace {
+
+// The caller would store the mask, not the value it hides.
+bool reads_masked(const Expr *expr, const std::vector<CombinedCol> &cols, const RowSecurity &security) {
+    if (!expr || security.masks.empty()) return false;
+    if (expr->kind == Expr::Kind::ColumnRef) {
+        std::size_t column = 0;
+        return resolve_combined_column(cols, expr->qualifier, expr->column, column).ok() && security.masked(column);
+    }
+    const auto reads = [&](const std::shared_ptr<Expr> &part) { return reads_masked(part.get(), cols, security); };
+    return reads(expr->lhs) || reads(expr->rhs) || reads(expr->third) || std::any_of(expr->args.begin(), expr->args.end(), reads) ||
+           std::any_of(expr->when_clauses.begin(), expr->when_clauses.end(), [&](const auto &branch) { return reads(branch.when_expr) || reads(branch.then_expr); });
+}
+
+// The ID of a changed row, which has its partition and its key
+template <typename Change>
+Status place_changed_row(const sql_partitions::Partitioning &partitions, std::optional<std::size_t> pk, Change &change) {
+    const bool new_key = pk && change.after[*pk] != change.before[*pk];
+    const auto status = partitions.place(change.before, change.after, change.rid, change.new_rid);
+    if (status.ok()) change.new_rid += new_key ? sql_storage::key_suffix(change.after[*pk]) : change.rid.substr(change.new_rid.size());
+    return status;
+}
+
+} // namespace
+
 Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                                               const sql::Statement &statement,
                                               QueryResult &out,
@@ -7787,24 +7812,9 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     RowSecurity security;
     status = load_row_security(qctx, table, security);
     if (!status.ok()) return status;
-    if (is_update && !security.masks.empty()) {
-        // The caller would store the mask, not the value it hides.
-        std::function<bool(const Expr *)> reads_masked = [&](const Expr *expr) -> bool {
-            if (!expr) return false;
-            if (expr->kind == Expr::Kind::ColumnRef) {
-                std::size_t column = 0;
-                return resolve_combined_column(cols, expr->qualifier, expr->column, column).ok() && security.masked(column);
-            }
-            return reads_masked(expr->lhs.get()) || reads_masked(expr->rhs.get()) || reads_masked(expr->third.get()) ||
-                   std::any_of(expr->args.begin(), expr->args.end(), [&](const auto &arg) { return reads_masked(arg.get()); }) ||
-                   std::any_of(expr->when_clauses.begin(), expr->when_clauses.end(), [&](const auto &branch) {
-                       return reads_masked(branch.when_expr.get()) || reads_masked(branch.then_expr.get());
-                   });
-        };
+    if (is_update) {
         for (const auto &assignment : std::get<sql::Update>(statement).assignments) {
-            if (reads_masked(assignment.expr.get())) {
-                return error(UGARIT_ERR_PERMISSION_DENIED, "UPDATE cannot copy from a masked column");
-            }
+            if (reads_masked(assignment.expr.get(), cols, security)) return error(UGARIT_ERR_PERMISSION_DENIED, "UPDATE cannot copy from a masked column");
         }
     }
 
@@ -7813,16 +7823,10 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     if (!status.ok()) return status;
 
     // Read everything first: no expression sees a row this statement changed.
-    struct Change {
-        std::string rid;
-        std::string new_rid;
-        std::vector<Value> before;
-        std::vector<Value> after; // Empty for DELETE
-    };
     const auto primary = std::find_if(table.columns.begin(), table.columns.end(),
                                       [](const auto &col) { return col.primary_key; });
     const auto pk = static_cast<std::size_t>(primary - table.columns.begin());
-    std::vector<Change> changes;
+    std::vector<RowChange> changes;
     const auto visit = [&](std::string rid, std::vector<Value> cells) -> Status {
         if (security.filters()) {
             bool visible = false;
@@ -7839,7 +7843,7 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
             bool b = false;
             if (is_null_val(cond) || !to_bool(cond, b).ok() || !b) return Status::Ok();
         }
-        Change change{rid, rid, cells, {}};
+        RowChange change{rid, rid, cells, {}};
         if (is_update) {
             const auto &assignments = std::get<sql::Update>(statement).assignments;
             change.after = cells;
@@ -7865,18 +7869,14 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
                     return error(UGARIT_ERR_PERMISSION_DENIED, "A row policy on " + table.name + " refuses the new row");
                 }
             }
-            const bool new_key = primary != table.columns.end() && change.after[pk] != cells[pk];
-            auto st = partitions.place(cells, change.after, rid, change.new_rid);
+            const auto st = place_changed_row(partitions, primary == table.columns.end() ? std::nullopt : std::optional(pk), change);
             if (!st.ok()) return st;
-            change.new_rid += new_key ? sql_storage::key_suffix(change.after[pk]) : rid.substr(change.new_rid.size());
         }
         changes.push_back(std::move(change));
         return statement_limits.charge(row_bytes(changes.back().before) + row_bytes(changes.back().after));
     };
 
     const bool columnar = kind == TableStorageKind::Column;
-    ColumnStore col_store(*store_, *catalog_);
-    const std::string row_pfx = "__row/" + std::to_string(table.table_id) + "/r/";
     std::vector<sql_access_path::Comparison> wanted;
     if (security.masks.empty()) { // WHERE sees the masks and not the values.
         Select conditions;
@@ -7891,7 +7891,31 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     });
     if (!status.ok()) return status;
     out = QueryResult{{}, {}, 0U};
+    return change_rows_locked(tx, table, kind, changes, is_update, targets, false, caller_user, caller_is_admin, out.affected_rows);
+}
+
+Status Database::change_rows_locked(MvccTransaction &tx, const TableSchema &table, TableStorageKind kind, std::vector<RowChange> &changes, bool is_update,
+                                    const std::vector<std::size_t> &targets, bool may_be_gone, std::string_view caller_user, bool caller_is_admin,
+                                    std::size_t &affected) {
     if (changes.empty()) return Status::Ok();
+    sql_meta::TableExtendedMeta tmeta;
+    auto status = sql_meta::load_table_meta(*store_, tx, table.name, tmeta);
+    if (!status.ok()) return status;
+    sql_partitions::Partitioning partitions;
+    status = sql_partitions::load(*store_, tx, table, partitions);
+    if (!status.ok()) return status;
+    const auto primary = std::find_if(table.columns.begin(), table.columns.end(),
+                                      [](const auto &col) { return col.primary_key; });
+    const bool columnar = kind == TableStorageKind::Column;
+    ColumnStore col_store(*store_, *catalog_);
+    const std::string row_pfx = "__row/" + std::to_string(table.table_id) + "/r/";
+
+    for (auto change = changes.begin(); may_be_gone && change != changes.end();) {
+        bool found = false;
+        status = row_exists_locked(tx, table, change->rid, columnar, found);
+        if (!status.ok()) return status;
+        change = found ? std::next(change) : changes.erase(change);
+    }
 
     std::vector<sql_storage::IndexedColumn> indexes;
     if (!columnar) {
@@ -7922,14 +7946,14 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     const bool together = is_update ? moves_unique || triggers.empty() : triggers.empty() && referenced.empty();
     const std::size_t step = together ? changes.size() : 1U;
 
-    const auto fire = [&](sql::TriggerTiming timing, const Change &change) {
+    const auto fire = [&](sql::TriggerTiming timing, const RowChange &change) {
         if (triggers.empty()) return Status::Ok();
         return fire_triggers_locked(tx, table.name, timing,
                                     is_update ? sql::TriggerEvent::Update : sql::TriggerEvent::Delete, table,
                                     &change.before, is_update ? &change.after : nullptr,
                                     caller_user, caller_is_admin, 0U);
     };
-    const auto same_entry = [&](const Change &change, std::size_t column) {
+    const auto same_entry = [&](const RowChange &change, std::size_t column) {
         return is_update && change.rid == change.new_rid && change.before[column] == change.after[column];
     };
     const auto index_key = [&](const sql_storage::IndexedColumn &index, const Value &value, const std::string &rid) {
@@ -7937,7 +7961,7 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
         return framework::Catalog::encode_index_key(table.table_id, index.physical_name, sql_storage::key_suffix(value),
                                                     index.index.unique ? std::string_view{} : std::string_view(row_key));
     };
-    const auto erase_row = [&](const Change &change) -> Status {
+    const auto erase_row = [&](const RowChange &change) -> Status {
         for (const auto &index : indexes) {
             const auto &value = change.before[index.column];
             if (is_null_val(value) || same_entry(change, index.column)) continue;
@@ -7951,7 +7975,7 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
         }
         return store_->del(tx, row_pfx + change.rid);
     };
-    const auto store_row = [&](const Change &change) -> Status {
+    const auto store_row = [&](const RowChange &change) -> Status {
         const std::string row_key = row_pfx + change.new_rid;
         bool found = false;
         Bytes existing;
@@ -7984,8 +8008,7 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     streams::Recorder recorder(*store_, tx);
     status = recorder.open(table.name);
     if (!status.ok()) return status;
-    std::size_t affected = 0;
-    const auto apply = [&](std::span<Change> group) -> Status {
+    const auto apply = [&](std::span<RowChange> group) -> Status {
         if (!is_update && !referenced.empty()) {
             // An earlier row of this statement may have deleted this one by CASCADE.
             bool found = false;
@@ -8060,12 +8083,465 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
     for (std::size_t next = 0; status.ok() && next < changes.size(); next += step) {
         status = apply(std::span(changes).subspan(next, step));
     }
-    if (!status.ok()) {
-        discard_locked(tx);
-        return status;
+    if (!status.ok()) discard_locked(tx);
+    return status;
+}
+
+// INSERT ... ON CONFLICT is a MERGE whose condition is a key of the table. Everything is read and
+// calculated first: no expression sees a row that this statement changes. Then rows are deleted,
+// changed and added with the code of DELETE, UPDATE and INSERT.
+Status Database::execute_merge_locked(MvccTransaction &tx, const sql::Statement &statement, QueryResult &out, std::string_view caller_user, bool caller_is_admin) {
+    using Action = sql::MergeAction;
+    const auto *merge = std::get_if<sql::Merge>(&statement);
+    const auto *insert = std::get_if<sql::Insert>(&statement);
+    const auto *conflict = insert ? insert->on_conflict.get() : nullptr;
+    const std::string what = merge ? "MERGE" : "ON CONFLICT";
+    const sql::Name &tname = merge ? merge->table : insert->table;
+
+    TableSchema table;
+    auto status = catalog_->get_table(tx, tname.text, &table);
+    TableStorageKind kind = TableStorageKind::Row;
+    if (status.ok()) status = get_table_storage_kind_locked(tx, table.name, kind);
+    sql_meta::TableExtendedMeta meta;
+    if (status.ok()) status = sql_meta::load_table_meta(*store_, tx, table.name, meta);
+    sql_partitions::Partitioning partitions;
+    if (status.ok()) status = sql_partitions::load(*store_, tx, table, partitions);
+    if (!status.ok()) return status;
+    const bool columnar = kind == TableStorageKind::Column;
+    const std::size_t width = table.columns.size();
+    auto exts = columns_of(table, meta);
+    exts.resize(width);
+
+    // The new rows
+    std::vector<Row> source;
+    std::vector<ColumnDef> source_columns;
+    std::vector<sql::ColumnExtDef> source_exts;
+    std::vector<std::size_t> given; // Of ON CONFLICT: the columns of the table that the new rows have
+    const auto *query = merge ? merge->source.get() : insert->select_source.get();
+    if (query) {
+        QueryResult read;
+        status = execute_analytics_select_locked(tx, *query, read, std::numeric_limits<std::size_t>::max(), caller_user, caller_is_admin, &source_exts);
+        if (!status.ok()) return status;
+        source_columns = std::move(read.columns);
+        source = std::move(read.rows);
     }
-    out.affected_rows = affected;
-    return Status::Ok();
+    source_exts.resize(source_columns.size());
+    if (insert) {
+        for (const auto &name : insert->columns) {
+            const auto column = std::find_if(table.columns.begin(), table.columns.end(), [&](const auto &one) { return one.name == name.text; });
+            if (column == table.columns.end()) return error(UGARIT_ERR_NOT_FOUND, "Unknown column " + name.text);
+            given.push_back(static_cast<std::size_t>(column - table.columns.begin()));
+            if (std::count(given.begin(), given.end(), given.back()) > 1) return error(UGARIT_ERR_INVALID_ARG, "Duplicate INSERT column " + name.text);
+        }
+        if (insert->columns.empty()) {
+            given.resize(width);
+            std::iota(given.begin(), given.end(), std::size_t{0});
+        }
+        for (const auto &literals : insert->rows) {
+            auto &row = source.emplace_back();
+            for (std::size_t i = 0; i < literals.size(); ++i) {
+                if (i < given.size()) {
+                    const auto &column = table.columns[given[i]];
+                    if (literals[i].rounded && exts[given[i]].logical_type == sql::LogicalType::Decimal) {
+                        return error(UGARIT_ERR_INVALID_ARG, "A number with more than 15 digits for column " + column.name + " must be in quotes");
+                    }
+                    if (literals[i].binary && column.type != ColumnType::BLOB) return error(UGARIT_ERR_INVALID_ARG, "Literal type does not match column " + column.name);
+                }
+                row.push_back(literals[i].value);
+            }
+        }
+        const auto wrong = [&](const Row &row) { return row.size() != given.size(); };
+        if ((query && source_columns.size() != given.size()) || std::any_of(source.begin(), source.end(), wrong)) {
+            return error(UGARIT_ERR_INVALID_ARG, "INSERT value count does not match the target columns");
+        }
+    }
+
+    const auto bare_name = table.name.substr(table.name.find('.') + 1U);
+    const auto target_name = merge && merge->alias ? merge->alias->text : bare_name;
+    const std::string source_name = merge ? merge->source_name : "excluded";
+    if (target_name == source_name) return error(UGARIT_ERR_INVALID_ARG, what + " needs different names for the table and the new rows: " + target_name);
+    std::vector<CombinedCol> target_cols, new_cols;
+    for (std::size_t c = 0; c < width; ++c) target_cols.push_back({target_name, table.name, table.columns[c], exts[c]});
+    if (merge) {
+        for (std::size_t c = 0; c < source_columns.size(); ++c) new_cols.push_back({source_name, source_name, source_columns[c], source_exts[c]});
+    } else {
+        for (std::size_t c = 0; c < width; ++c) new_cols.push_back({source_name, source_name, table.columns[c], exts[c]});
+    }
+    auto both_cols = target_cols;
+    both_cols.insert(both_cols.end(), new_cols.begin(), new_cols.end());
+
+    CteEnv empty_ctes;
+    SubqueryCache subqueries;
+    QueryContext qctx{
+        *this, *store_, *catalog_, tx, caller_user, caller_is_admin, std::numeric_limits<std::size_t>::max(), empty_ctes,
+        [&](std::string_view name, TableStorageKind &found) { return get_table_storage_kind_locked(tx, name, found); },
+        [&](std::string_view name, const std::vector<Value> &args, QueryResult &result) -> Status {
+            if (!caller_is_admin) {
+                const auto st = authorize_routine_execute_locked(tx, caller_user, sql::RoutineKind::Function, name);
+                if (!st.ok()) return st;
+            }
+            return call_routine_as(tx, sql::RoutineKind::Function, name, args, caller_user, caller_is_admin, 0U, result, std::numeric_limits<std::size_t>::max());
+        }, &subqueries};
+    qctx.type_of_call = [&](const Expr &call) { return type_of_call_locked(tx, call); };
+    RowSecurity security;
+    status = load_row_security(qctx, table, security);
+    if (!status.ok()) return status;
+
+    // What happens with a row that is there, and with a new one
+    std::vector<sql::MergeWhen> whens;
+    if (merge) {
+        whens = merge->whens;
+    } else {
+        whens.push_back({true, conflict->where, conflict->update ? Action::Update : Action::Nothing, conflict->assignments, {}, {}});
+    }
+    std::vector<std::vector<std::size_t>> assigned(whens.size()); // The columns that each one sets
+    std::vector<std::size_t> changed; // By any WHEN
+    for (std::size_t w = 0; w < whens.size(); ++w) {
+        const auto &when = whens[w];
+        const auto add = [&](const sql::Name &name) -> Status {
+            std::size_t column = 0;
+            const auto st = resolve_combined_column(target_cols, std::nullopt, name, column);
+            if (!st.ok()) return st;
+            auto &columns = assigned[w];
+            if (std::find(columns.begin(), columns.end(), column) != columns.end()) return error(UGARIT_ERR_INVALID_ARG, what + " sets the column " + name.text + " twice");
+            columns.push_back(column);
+            return st;
+        };
+        for (const auto &assignment : when.assignments) {
+            status = add(assignment.column);
+            if (!status.ok()) return status;
+            changed.push_back(assigned[w].back());
+            if (reads_masked(assignment.expr.get(), both_cols, security)) return error(UGARIT_ERR_PERMISSION_DENIED, what + " cannot copy from a masked column");
+        }
+        for (const auto &name : when.columns) {
+            status = add(name);
+            if (!status.ok()) return status;
+        }
+        if (when.action == Action::Insert) {
+            if (when.columns.empty()) {
+                assigned[w].resize(width);
+                std::iota(assigned[w].begin(), assigned[w].end(), std::size_t{0});
+            }
+            if (assigned[w].size() != when.values.size()) return error(UGARIT_ERR_INVALID_ARG, "INSERT value count does not match the target columns");
+        }
+    }
+
+    const auto holds_for = [&](const std::vector<CombinedCol> &cols, const Row &row, const std::shared_ptr<Expr> &condition, bool &yes) -> Status {
+        yes = true;
+        if (!condition) return Status::Ok();
+        const EvalScope scope{&cols, &row, nullptr, nullptr, nullptr};
+        Value value;
+        const auto st = eval_expr(qctx, scope, *condition, 0U, value);
+        yes = false;
+        return !st.ok() || is_null_val(value) ? st : to_bool(value, yes);
+    };
+    const auto calculate = [&](const std::vector<CombinedCol> &cols, const Row &row, const Expr &expr, std::size_t column, Value &result) -> Status {
+        const EvalScope scope{&cols, &row, nullptr, nullptr, nullptr};
+        Value value;
+        const auto st = eval_expr(qctx, scope, expr, 0U, value);
+        if (!st.ok()) return st;
+        if (expr.kind == Expr::Kind::Literal && expr.literal.rounded && exts[column].logical_type == sql::LogicalType::Decimal) {
+            return error(UGARIT_ERR_INVALID_ARG, "A number with more than 15 digits for column " + table.columns[column].name + " must be in quotes");
+        }
+        return coerce_cell(table.columns[column], exts[column], value, result);
+    };
+    // A row with the defaults of the columns that it does not get
+    const auto new_row = [&](const std::vector<std::size_t> &columns, const std::function<Status(std::size_t place, Value &value)> &value_of, Row &row) -> Status {
+        row.assign(width, Value{});
+        std::vector<bool> has(width);
+        for (std::size_t i = 0; i < columns.size(); ++i) {
+            has[columns[i]] = true;
+            const auto st = value_of(i, row[columns[i]]);
+            if (!st.ok()) return st;
+        }
+        for (std::size_t c = 0; c < width; ++c) {
+            if (has[c]) continue;
+            const auto st = coerce_cell(table.columns[c], exts[c], exts[c].default_value ? exts[c].default_value->value : Value{}, row[c]);
+            if (!st.ok()) return st;
+        }
+        return Status::Ok();
+    };
+
+    std::vector<Row> inserts;
+    std::vector<RowChange> updates, deletes;
+    std::unordered_set<std::string> touched;
+    // The first WHEN that fits a row that is there
+    const auto change = [&](std::string rid, Row cells, const Row &shown, const Row &fresh) -> Status {
+        auto both = shown;
+        both.insert(both.end(), fresh.begin(), fresh.end());
+        for (std::size_t w = 0; w < whens.size(); ++w) {
+            const auto &when = whens[w];
+            if (!when.matched) continue;
+            bool yes = false;
+            auto st = holds_for(both_cols, both, when.condition, yes);
+            if (!st.ok()) return st;
+            if (!yes) continue;
+            if (when.action == Action::Nothing) return Status::Ok();
+            if (!touched.insert(rid).second) {
+                return error(UGARIT_ERR_INVALID_ARG, what + " cannot change a row of " + table.name + " twice. Two of the new rows fit the same one");
+            }
+            RowChange one{rid, rid, std::move(cells), {}};
+            if (when.action == Action::Delete) {
+                deletes.push_back(std::move(one));
+                return statement_limits.charge(row_bytes(deletes.back().before));
+            }
+            one.after = one.before;
+            for (std::size_t i = 0; i < when.assignments.size() && st.ok(); ++i) {
+                st = calculate(both_cols, both, *when.assignments[i].expr, assigned[w][i], one.after[assigned[w][i]]);
+            }
+            if (st.ok() && security.filters()) {
+                bool visible = false;
+                st = row_visible(qctx, security, target_cols, one.after, 0U, visible);
+                if (st.ok() && !visible) st = error(UGARIT_ERR_PERMISSION_DENIED, "A row policy on " + table.name + " refuses the new row");
+            }
+            if (!st.ok()) return st;
+            const auto primary = std::find_if(table.columns.begin(), table.columns.end(), [](const auto &column) { return column.primary_key; });
+            st = place_changed_row(partitions, primary == table.columns.end() ? std::nullopt : std::optional(static_cast<std::size_t>(primary - table.columns.begin())), one);
+            updates.push_back(std::move(one));
+            return st.ok() ? statement_limits.charge(row_bytes(updates.back().before) + row_bytes(updates.back().after)) : st;
+        }
+        return Status::Ok();
+    };
+
+    using Stored = std::pair<std::string, Row>;
+    // Few rows are looked up one by one, and many with one reading of the table.
+    constexpr std::size_t few = 64;
+    // Whether an index of a row table has the rows with these values. DOUBLE is left out,
+    // because 0.0 and -0.0 are equal but have two keys.
+    const auto indexed = [&](const std::vector<std::size_t> &columns, bool &yes) -> Status {
+        yes = false;
+        std::vector<sql_access_path::Comparison> wanted;
+        for (const auto column : columns) {
+            if (table.columns[column].type == ColumnType::DOUBLE) return Status::Ok();
+            wanted.push_back({column, BinaryOp::Eq, table.columns[column].type == ColumnType::INT64 ? Value{std::int64_t{0}} : Value{std::string{}}});
+        }
+        if (columnar || wanted.empty()) return Status::Ok();
+        sql_access_path::Path path;
+        const auto st = sql_access_path::choose(*store_, tx, table, meta, wanted, path);
+        yes = !path.name.empty();
+        return st;
+    };
+
+    if (insert) {
+        // The keys that a new row can hit
+        std::vector<std::vector<std::size_t>> keys;
+        const auto add_key = [&](const std::vector<std::string> &names) {
+            std::vector<std::size_t> key;
+            for (const auto &name : names) {
+                for (std::size_t c = 0; c < width; ++c) if (table.columns[c].name == name) key.push_back(c);
+            }
+            if (!key.empty()) keys.push_back(std::move(key));
+        };
+        for (const auto &column : table.columns) if (column.primary_key) add_key({column.name});
+        add_key(meta.composite_pk);
+        for (const auto &index : table.indexes) if (index.unique) add_key(index.column_names);
+        for (const auto &index : meta.composite_indexes) if (index.unique) add_key(index.columns);
+        if (!conflict->columns.empty()) {
+            std::vector<std::size_t> named;
+            for (const auto &name : conflict->columns) {
+                status = resolve_combined_column(target_cols, std::nullopt, name, named.emplace_back());
+                if (!status.ok()) return status;
+            }
+            std::sort(named.begin(), named.end());
+            const auto found = std::find_if(keys.begin(), keys.end(), [&](auto key) {
+                std::sort(key.begin(), key.end());
+                return key == named;
+            });
+            if (found == keys.end()) return error(UGARIT_ERR_INVALID_ARG, "ON CONFLICT needs the columns of a primary key or of a unique index of " + table.name);
+            keys = {*found};
+        }
+
+        std::vector<Row> fresh(source.size());
+        for (std::size_t n = 0; n < source.size(); ++n) {
+            status = new_row(given, [&](std::size_t i, Value &value) {
+                if (query && source_columns[i].type == ColumnType::BLOB && table.columns[given[i]].type != ColumnType::BLOB && !is_null_val(source[n][i])) {
+                    return error(UGARIT_ERR_INVALID_ARG, "Literal type does not match column " + table.columns[given[i]].name);
+                }
+                return coerce_cell(table.columns[given[i]], exts[given[i]], source[n][i], value);
+            }, fresh[n]);
+            if (status.ok()) status = statement_limits.charge(row_bytes(fresh[n]));
+            if (!status.ok()) return status;
+            source[n].clear();
+        }
+        // A key with a NULL never hits another one.
+        const auto key_of = [](const std::vector<std::size_t> &key, const Row &row) {
+            std::optional<Row> values(std::in_place);
+            for (const auto column : key) {
+                if (is_null_val(row[column])) return std::optional<Row>{};
+                values->push_back(row[column]);
+            }
+            return values;
+        };
+        std::vector<std::map<Row, std::optional<Stored>>> there(keys.size()); // By their key: what is in the table
+        for (std::size_t k = 0; k < keys.size(); ++k) {
+            for (const auto &row : fresh) {
+                if (auto values = key_of(keys[k], row)) there[k].try_emplace(std::move(*values));
+            }
+            bool one_by_one = false;
+            status = indexed(keys[k], one_by_one);
+            if (!status.ok()) return status;
+            if (one_by_one || there[k].size() <= few) {
+                for (auto &[values, stored] : there[k]) {
+                    std::vector<Stored> found;
+                    status = find_rows_locked(tx, table, columnar, keys[k], values, found);
+                    if (status.ok()) status = statement_limits.check();
+                    if (!status.ok()) return status;
+                    if (!found.empty()) stored = std::move(found.front());
+                }
+            } else {
+                status = read_stored_rows(*store_, *catalog_, tx, table, meta, columnar, {}, [&](std::string &&rid, Row &&cells, bool &) {
+                    const auto values = key_of(keys[k], cells);
+                    const auto wanted = values ? there[k].find(*values) : there[k].end();
+                    if (wanted == there[k].end()) return Status::Ok();
+                    wanted->second.emplace(std::move(rid), std::move(cells));
+                    return statement_limits.charge(row_bytes(wanted->second->second));
+                });
+                if (!status.ok()) return status;
+            }
+        }
+        std::vector<std::set<Row>> added(keys.size());
+        for (auto &row : fresh) {
+            const Stored *stored = nullptr;
+            bool again = false; // An earlier new row has the same key
+            for (std::size_t k = 0; k < keys.size() && stored == nullptr && !again; ++k) {
+                const auto values = key_of(keys[k], row);
+                if (!values) continue;
+                const auto &found = there[k].at(*values);
+                if (found) stored = &*found;
+                else again = added[k].contains(*values);
+            }
+            if (again && conflict->update) return error(UGARIT_ERR_INVALID_ARG, "ON CONFLICT cannot change a row of " + table.name + " twice. Two of the new rows have the same key");
+            if (again) continue;
+            if (stored != nullptr) {
+                if (!conflict->update) continue;
+                if (security.filters()) {
+                    bool visible = false;
+                    status = row_visible(qctx, security, target_cols, stored->second, 0U, visible);
+                    if (status.ok() && !visible) status = error(UGARIT_ERR_PERMISSION_DENIED, "A row policy on " + table.name + " hides the row with this key");
+                    if (!status.ok()) return status;
+                }
+                auto shown = stored->second;
+                security.mask(shown);
+                status = change(stored->first, stored->second, shown, row);
+                if (!status.ok()) return status;
+                continue;
+            }
+            for (std::size_t k = 0; k < keys.size(); ++k) {
+                if (auto values = key_of(keys[k], row)) added[k].insert(std::move(*values));
+            }
+            inserts.push_back(std::move(row));
+        }
+    } else {
+        // Equal columns of both sides find the pairs, and the whole condition decides.
+        std::vector<std::size_t> left, right;
+        const std::function<void(const Expr *)> equal = [&](const Expr *expr) {
+            if (!expr || expr->kind != Expr::Kind::Binary) return;
+            if (expr->binary_op == BinaryOp::And) {
+                equal(expr->lhs.get());
+                equal(expr->rhs.get());
+            }
+            if (expr->binary_op != BinaryOp::Eq || expr->lhs->kind != Expr::Kind::ColumnRef || expr->rhs->kind != Expr::Kind::ColumnRef) return;
+            std::size_t a = 0, b = 0;
+            if (!resolve_combined_column(both_cols, expr->lhs->qualifier, expr->lhs->column, a).ok() || !resolve_combined_column(both_cols, expr->rhs->qualifier, expr->rhs->column, b).ok()) return;
+            if (a > b) std::swap(a, b);
+            if (a >= width || b < width || security.masked(a)) return;
+            // Other types can be equal although their values are stored in different ways.
+            const auto &x = both_cols[a], &y = both_cols[b];
+            const bool plain = x.ext_def.logical_type == sql::LogicalType::Native && y.ext_def.logical_type == sql::LogicalType::Native;
+            const bool decimal = x.ext_def.logical_type == sql::LogicalType::Decimal && y.ext_def.logical_type == sql::LogicalType::Decimal && x.ext_def.scale == y.ext_def.scale;
+            const bool date = x.ext_def.logical_type == sql::LogicalType::Date && y.ext_def.logical_type == sql::LogicalType::Date;
+            if (x.def.type != y.def.type || x.def.type == ColumnType::DOUBLE || !(plain || decimal || date) || std::find(left.begin(), left.end(), a) != left.end()) return;
+            left.push_back(a);
+            right.push_back(b - width);
+        };
+        equal(merge->on.get());
+
+        const auto values_of = [](const std::vector<std::size_t> &columns, const Row &row) {
+            Row values;
+            for (const auto column : columns) values.push_back(row[column]);
+            return values;
+        };
+        const auto has_null = [](const Row &values) { return std::any_of(values.begin(), values.end(), [](const auto &value) { return is_null_val(value); }); };
+        std::map<Row, std::vector<std::size_t>> by_key; // Without equal columns all are under one empty key
+        for (std::size_t n = 0; n < source.size(); ++n) {
+            auto values = values_of(right, source[n]);
+            if (!has_null(values)) by_key[std::move(values)].push_back(n);
+        }
+        std::vector<bool> matched(source.size());
+        const auto meet = [&](std::string &&rid, Row &&cells) -> Status {
+            const auto rows = by_key.find(values_of(left, cells));
+            if (rows == by_key.end()) return Status::Ok();
+            if (security.filters()) {
+                bool visible = false;
+                const auto st = row_visible(qctx, security, target_cols, cells, 0U, visible);
+                if (!st.ok() || !visible) return st;
+            }
+            auto shown = cells;
+            security.mask(shown);
+            for (const auto n : rows->second) {
+                auto both = shown;
+                both.insert(both.end(), source[n].begin(), source[n].end());
+                bool yes = false;
+                auto st = holds_for(both_cols, both, merge->on, yes);
+                if (st.ok()) st = statement_limits.check();
+                if (st.ok() && yes) {
+                    matched[n] = true;
+                    st = change(rid, cells, shown, source[n]);
+                }
+                if (!st.ok()) return st;
+            }
+            return Status::Ok();
+        };
+        bool one_by_one = false;
+        status = indexed(left, one_by_one);
+        if (!status.ok()) return status;
+        if (source.empty()) {
+        } else if (one_by_one || (!left.empty() && by_key.size() <= few)) {
+            for (const auto &[values, rows] : by_key) {
+                std::vector<Stored> found;
+                status = find_rows_locked(tx, table, columnar, left, values, found);
+                for (auto &[rid, cells] : found) if (status.ok()) status = meet(std::move(rid), std::move(cells));
+                if (status.ok()) status = statement_limits.check();
+                if (!status.ok()) return status;
+            }
+        } else {
+            status = read_stored_rows(*store_, *catalog_, tx, table, meta, columnar, {}, [&](std::string &&rid, Row &&cells, bool &) { return meet(std::move(rid), std::move(cells)); });
+            if (!status.ok()) return status;
+        }
+        for (std::size_t n = 0; n < source.size(); ++n) {
+            if (matched[n]) continue;
+            for (std::size_t w = 0; w < whens.size(); ++w) {
+                const auto &when = whens[w];
+                if (when.matched) continue;
+                bool yes = false;
+                status = holds_for(new_cols, source[n], when.condition, yes);
+                if (!status.ok()) return status;
+                if (!yes) continue;
+                if (when.action != Action::Insert) break;
+                Row row;
+                status = new_row(assigned[w], [&](std::size_t i, Value &value) { return calculate(new_cols, source[n], *when.values[i], assigned[w][i], value); }, row);
+                if (status.ok()) status = statement_limits.charge(row_bytes(row));
+                if (!status.ok()) return status;
+                inserts.push_back(std::move(row));
+                break;
+            }
+        }
+    }
+
+    out = QueryResult{{}, {}, 0U};
+    status = change_rows_locked(tx, table, kind, deletes, false, {}, false, caller_user, caller_is_admin, out.affected_rows);
+    if (status.ok()) status = change_rows_locked(tx, table, kind, updates, true, changed, !deletes.empty(), caller_user, caller_is_admin, out.affected_rows);
+    if (!status.ok() || inserts.empty()) return status;
+    sql::Insert rest;
+    rest.table = tname;
+    for (auto &row : inserts) {
+        auto &literals = rest.rows.emplace_back();
+        for (std::size_t c = 0; c < width; ++c) literals.push_back({std::move(row[c]), tname.offset, table.columns[c].type == ColumnType::BLOB});
+    }
+    QueryResult inserted;
+    status = execute_dml_locked(tx, sql::Statement{std::move(rest)}, inserted, std::numeric_limits<std::size_t>::max(), caller_user, caller_is_admin);
+    out.affected_rows += inserted.affected_rows;
+    return status;
 }
 
 } // namespace ugarit::dbms

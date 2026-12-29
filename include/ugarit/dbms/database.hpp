@@ -301,6 +301,23 @@ private:
                                                    std::size_t result_budget,
                                                    std::string_view caller_user = {},
                                                    bool caller_is_admin = true);
+    // MERGE and INSERT ... ON CONFLICT
+    framework::Status execute_merge_locked(framework::MvccTransaction &tx,
+                                           const sql::Statement &statement,
+                                           sql::QueryResult &out,
+                                           std::string_view caller_user = {},
+                                           bool caller_is_admin = true);
+    struct RowChange {
+        std::string rid;
+        std::string new_rid;
+        std::vector<sql::Value> before;
+        std::vector<sql::Value> after; // Empty for DELETE
+    };
+    // Stores the changes of UPDATE, or deletes the rows, with all that hangs on them. targets: the
+    // changed columns. may_be_gone: the statement has already deleted other rows. Adds to affected.
+    framework::Status change_rows_locked(framework::MvccTransaction &tx, const framework::TableSchema &table, TableStorageKind kind,
+                                         std::vector<RowChange> &changes, bool is_update, const std::vector<std::size_t> &targets, bool may_be_gone,
+                                         std::string_view caller_user, bool caller_is_admin, std::size_t &affected);
     framework::Status authorize_routine_execute_locked(const framework::MvccTransaction &tx,
                                                        std::string_view username,
                                                        sql::RoutineKind kind,

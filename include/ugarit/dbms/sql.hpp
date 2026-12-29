@@ -680,18 +680,48 @@ struct Select {
     std::shared_ptr<const GraphTable> graph{}; // Then all the rest is empty.
 };
 
+struct Assignment {
+    Name column;
+    Literal value;
+    std::shared_ptr<Expr> expr;
+};
+
+// ON CONFLICT (columns) DO NOTHING, or DO UPDATE SET ... WHERE ...
+struct OnConflict {
+    std::vector<Name> columns; // Of a unique key. Empty: any of them, for DO NOTHING
+    bool update = false;
+    std::vector<Assignment> assignments; // excluded is the new row.
+    std::shared_ptr<Expr> where;
+};
+
 struct Insert {
     Name table;
     // An empty list means the schema's column order.
     std::vector<Name> columns;
     std::vector<std::vector<Literal>> rows;
     std::shared_ptr<Select> select_source;
+    std::shared_ptr<OnConflict> on_conflict{};
 };
 
-struct Assignment {
-    Name column;
-    Literal value;
-    std::shared_ptr<Expr> expr;
+enum class MergeAction : std::uint8_t { Nothing, Update, Delete, Insert };
+
+// WHEN [NOT] MATCHED [AND condition] THEN ...
+struct MergeWhen {
+    bool matched = true;
+    std::shared_ptr<Expr> condition;
+    MergeAction action = MergeAction::Nothing;
+    std::vector<Assignment> assignments;
+    std::vector<Name> columns; // Of INSERT. Empty: all of them
+    std::vector<std::shared_ptr<Expr>> values;
+};
+
+struct Merge {
+    Name table;
+    std::optional<Name> alias;
+    std::shared_ptr<Select> source; // SELECT * FROM what stands after USING
+    std::string source_name;
+    std::shared_ptr<Expr> on;
+    std::vector<MergeWhen> whens;
 };
 
 struct Update {
@@ -856,7 +886,7 @@ struct ChangeServerPrivilege {
     bool revoke = false;
 };
 
-using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select, Insert, RoutineSignature, DropRoutine,
+using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select, Insert, Merge, RoutineSignature, DropRoutine,
                                CallRoutine, ChangeRoutinePrivilege, Update, Delete, CreateIndex, DropIndex, CreateUser,
                                CreateRole, ChangeMembership, ChangeTablePrivileges, AlterUserPassword, DropUser, DropRole,
                                Explain, AlterTableAddColumn, AlterTableDropColumn, AlterTableChange, CreateView, DropView,

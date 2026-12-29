@@ -516,7 +516,7 @@ const sql::Select *copied_to_client(const sql::Statement &statement) {
 
 bool is_data_statement(const sql::Statement &statement) {
     return std::holds_alternative<sql::Select>(statement) || std::holds_alternative<sql::Explain>(statement) ||
-           std::holds_alternative<sql::Insert>(statement) || std::holds_alternative<sql::Update>(statement) ||
+           std::holds_alternative<sql::Insert>(statement) || std::holds_alternative<sql::Merge>(statement) || std::holds_alternative<sql::Update>(statement) ||
            std::holds_alternative<sql::Delete>(statement) || std::holds_alternative<sql::LockTable>(statement) || copied_to_client(statement) != nullptr;
 }
 
@@ -556,7 +556,15 @@ public:
         if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
             out_.push_back({insert->table.text, static_cast<std::uint8_t>(TablePrivilege::Insert), true, insert->columns.empty()});
             for (const auto &column : insert->columns) out_.back().written.push_back(column.text);
-            return insert->select_source ? select(*insert->select_source, {}) : Status::Ok();
+            const auto status = insert->select_source ? select(*insert->select_source, {}) : Status::Ok();
+            if (!status.ok() || !insert->on_conflict) return status;
+            const auto &conflict = *insert->on_conflict;
+            return change_or_add(insert->table, bare(insert->table), {{}, "excluded"}, conflict.columns, {conflict.where.get()},
+                                 {{true, {}, conflict.update ? sql::MergeAction::Update : sql::MergeAction::Nothing, conflict.assignments, {}, {}}});
+        }
+        if (const auto *merge = std::get_if<sql::Merge>(&statement)) {
+            const auto status = select(*merge->source, {});
+            return status.ok() ? change_or_add(merge->table, merge->alias ? merge->alias->text : bare(merge->table), {{}, merge->source_name}, {}, {merge->on.get()}, merge->whens) : status;
         }
         if (const auto *update = std::get_if<sql::Update>(&statement)) {
             return change(update->table.text, TablePrivilege::Update, update->where, update->where_expr.get(),
@@ -700,6 +708,43 @@ private:
         if (!query) return error(UGARIT_ERR_CORRUPTION, "Invalid view definition: " + item.name);
         // A view sees neither the names nor the rows of the query around it.
         return AccessCollector(store_, tx_, catalog_, out_, depth_ + 1U).select(*query, {});
+    }
+
+    static std::string bare(const sql::Name &table) { return table.text.substr(table.text.find('.') + 1U); }
+
+    // What MERGE and ON CONFLICT do with their table. They always read it. The new rows come from a
+    // query, whose own tables are already in the list.
+    Status change_or_add(const sql::Name &table, const std::string &alias, Source fresh, const std::vector<sql::Name> &key,
+                         std::vector<const sql::Expr *> read, const std::vector<sql::MergeWhen> &whens) {
+        using Action = sql::MergeAction;
+        for (const auto &[action, privilege] : {std::pair{Action::Insert, TablePrivilege::Insert}, std::pair{Action::Update, TablePrivilege::Update}, std::pair{Action::Delete, TablePrivilege::Delete}}) {
+            if (std::ranges::none_of(whens, [&](const auto &when) { return when.action == action; })) continue;
+            auto &access = out_.emplace_back(RowAccess{table.text, static_cast<std::uint8_t>(privilege)});
+            access.inserting = action == Action::Insert;
+            for (const auto &when : whens) {
+                if (when.action != action) continue;
+                for (const auto &assignment : when.assignments) access.written.push_back(assignment.column.text);
+                for (const auto &name : when.columns) access.written.push_back(name.text);
+            }
+        }
+        for (const auto &when : whens) {
+            read.push_back(when.condition.get());
+            for (const auto &assignment : when.assignments) read.push_back(assignment.expr.get());
+            for (const auto &value : when.values) read.push_back(value.get());
+        }
+        Source target{table.text, alias};
+        auto status = source(target);
+        if (!status.ok()) return status;
+        Scope scope;
+        scope.push_back(std::move(target));
+        scope.push_back(std::move(fresh));
+        scopes_.push_back(std::move(scope));
+        for (const auto &name : key) column(sql::Name{alias}, name.text);
+        for (const auto *expr : read) {
+            if (status.ok()) status = expression(expr, {});
+        }
+        scopes_.pop_back();
+        return status;
     }
 
     Status change(const std::string &table, TablePrivilege privilege, const std::optional<sql::Predicate> &where,

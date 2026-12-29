@@ -792,7 +792,7 @@ private:
         }
         if (is_begin || is_rollback_to) tx_status_ = 'T';
         else if (is_commit || is_rollback) tx_status_ = 'I';
-        if (command != "select" && command != "insert" && command != "update" && command != "delete") catalog_.invalidate();
+        if (command != "select" && command != "insert" && command != "update" && command != "delete" && command != "merge") catalog_.invalidate();
 
         if (out.has_rows) {
             out.tag = "SELECT " + std::to_string(out.rows.size());
@@ -804,6 +804,7 @@ private:
             else if (command == "insert") out.tag = "INSERT 0 " + affected;
             else if (command == "update") out.tag = "UPDATE " + affected;
             else if (command == "delete") out.tag = "DELETE " + affected;
+            else if (command == "merge") out.tag = "MERGE " + affected;
             else if (command == "savepoint" || command == "release" || command == "create" || command == "drop" || command == "alter" || command == "call") {
                 out.tag = command;
                 for (char &c : out.tag) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));

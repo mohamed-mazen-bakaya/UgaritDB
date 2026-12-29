@@ -602,6 +602,42 @@ so that transaction managers of Java do all this by themselves.
 - **Cancel:** Ctrl+C in `ugarit-cli` stops the running statement and keeps the connection. Programs call
   `ugarit_client_cancel()` from another thread. The cancelled statement changes nothing.
 
+## Principled data management
+
+### Change or add: `ON CONFLICT` and `MERGE`
+
+`INSERT ... ON CONFLICT` says what happens with a new row whose key is in the table:
+
+```sql
+INSERT INTO sales.customers VALUES (7, 'Anna Weber', 'anna@example.com', 'Germany', 'Berlin', '2026-12-29 10:00:00')
+  ON CONFLICT (id) DO UPDATE SET email = excluded.email, city = excluded.city;
+INSERT INTO sales.customers SELECT * FROM incoming ON CONFLICT DO NOTHING;
+```
+
+- The columns after `ON CONFLICT` are those of the primary key or of a unique index, in any order.
+  `DO NOTHING` can leave them out, and then every key counts.
+- `excluded` is the new row with its default values, and the name of the table is the row that is there. A
+  `WHERE` at the end can leave a row as it is.
+- A `NULL` in a key is equal to nothing, so such a row is always added.
+
+`MERGE` brings the rows of a table, a view or a query into a table:
+
+```sql
+MERGE INTO sales.products AS p USING new_prices AS n ON p.id = n.id
+  WHEN MATCHED AND n.price IS NULL THEN DELETE
+  WHEN MATCHED THEN UPDATE SET price = n.price, stock = n.stock
+  WHEN NOT MATCHED THEN INSERT (id, name, category, price) VALUES (n.id, n.name, n.category, n.price);
+```
+
+- The first `WHEN` that fits a row decides. `DO NOTHING` leaves the row out.
+- Both statements calculate everything before the first change. If two new rows would change the same
+  row, the statement gives an error and changes nothing.
+- Constraints, foreign keys, triggers, row policies, masks and the audit log work as for `INSERT`, `UPDATE` and
+  `DELETE`. A user needs the right for each action that the statement names, and `SELECT`. The count of the
+  result has all added, changed and deleted rows.
+- `ON CONFLICT` works for two sessions with the same new key: the second one waits, and then changes the
+  row. With `lock_timeout` 0 it gets an error, like `UPDATE`.
+
 ## D4 authentication and roles
 
 An operator calls `Database::bootstrap_admin(username, password)` once per

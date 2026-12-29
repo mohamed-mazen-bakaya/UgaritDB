@@ -711,7 +711,12 @@ private:
         }
         if (accept("with")) return with_locks(with_select());
         if (accept("select")) return with_locks(select());
-        if (accept("insert")) return insert();
+        if (accept("insert")) {
+            auto result = insert();
+            if (accept("on")) result.on_conflict = on_conflict();
+            return result;
+        }
+        if (accept("merge")) return merge();
         if (accept("update")) return update();
         if (accept("delete")) {
             expect("from");
@@ -3405,8 +3410,8 @@ private:
 
     static constexpr std::size_t max_wait_ms = std::numeric_limits<std::int32_t>::max();
 
-    Update update() {
-        Update result{object_name(), {}, {}, {}};
+    std::vector<Assignment> assignments() {
+        std::vector<Assignment> out;
         expect("set");
         do {
             auto column = name();
@@ -3414,8 +3419,82 @@ private:
             auto ex = parse_expr();
             Literal lit{};
             if (ex->kind == Expr::Kind::Literal) lit = ex->literal;
-            result.assignments.push_back({std::move(column), std::move(lit), std::move(ex)});
+            out.push_back({std::move(column), std::move(lit), std::move(ex)});
         } while (accept(Kind::Comma));
+        return out;
+    }
+
+    std::shared_ptr<OnConflict> on_conflict() {
+        auto out = std::make_shared<OnConflict>();
+        expect("conflict");
+        if (accept(Kind::Left)) {
+            do {
+                out->columns.push_back(name());
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        }
+        expect("do");
+        if (accept("nothing")) return out;
+        const auto offset = current_.offset;
+        expect("update");
+        if (out->columns.empty()) throw ParseError{offset, "ON CONFLICT DO UPDATE needs the columns of the key, as in ON CONFLICT (id)"};
+        out->update = true;
+        out->assignments = assignments();
+        if (accept("where")) out->where = parse_expr();
+        return out;
+    }
+
+    Merge merge() {
+        expect("into");
+        Merge out;
+        out.table = object_name();
+        out.alias = optional_alias(true);
+        expect("using");
+        out.source = std::make_shared<Select>();
+        out.source->all_columns = true;
+        from_source(out.source->table, out.source->table_alias, out.source->from_subquery);
+        out.source_name = out.source->table_alias ? out.source->table_alias->text : out.source->table.text;
+        expect("on");
+        out.on = parse_expr();
+        while (accept("when")) {
+            auto &when = out.whens.emplace_back();
+            when.matched = !accept("not");
+            expect("matched");
+            if (!when.matched && accept("by")) expect("target");
+            if (accept("and")) when.condition = parse_expr();
+            expect("then");
+            if (accept("do")) {
+                expect("nothing");
+            } else if (when.matched && accept("delete")) {
+                when.action = MergeAction::Delete;
+            } else if (when.matched && accept("update")) {
+                when.action = MergeAction::Update;
+                when.assignments = assignments();
+            } else if (!when.matched && accept("insert")) {
+                when.action = MergeAction::Insert;
+                if (accept(Kind::Left)) {
+                    do {
+                        when.columns.push_back(name());
+                    } while (accept(Kind::Comma));
+                    expect(Kind::Right, "')'");
+                }
+                expect("values");
+                expect(Kind::Left, "'('");
+                do {
+                    when.values.push_back(parse_expr());
+                } while (accept(Kind::Comma));
+                expect(Kind::Right, "')'");
+            } else {
+                expected(when.matched ? "UPDATE, DELETE or DO NOTHING" : "INSERT or DO NOTHING");
+            }
+        }
+        if (out.whens.empty()) expected("WHEN MATCHED or WHEN NOT MATCHED");
+        return out;
+    }
+
+    Update update() {
+        Update result{object_name(), {}, {}, {}};
+        result.assignments = assignments();
         if (accept("where")) {
             result.where_expr = parse_expr();
             extract_simple_predicate(result.where_expr, result.where);

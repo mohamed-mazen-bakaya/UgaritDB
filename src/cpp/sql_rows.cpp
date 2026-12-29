@@ -1270,9 +1270,10 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
         return Status::Ok();
     }
     const auto *into = std::get_if<sql::Insert>(&statement);
+    const auto *merged = std::get_if<sql::Merge>(&statement);
     const auto *updated = std::get_if<sql::Update>(&statement);
     const auto *deleted = std::get_if<sql::Delete>(&statement);
-    if (const auto *target = into ? &into->table : updated ? &updated->table : deleted ? &deleted->table : nullptr) {
+    if (const auto *target = into ? &into->table : merged ? &merged->table : updated ? &updated->table : deleted ? &deleted->table : nullptr) {
         std::string server;
         status = foreign::server_of(*store_, tx, target->text, server);
         if (!status.ok()) return status;
@@ -1341,6 +1342,11 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
     }
     if (const auto *select = std::get_if<sql::Select>(&statement)) {
         return sql::SqlExecutor::execute_select(*this, tx, *select, out, result_budget, caller_user, caller_is_admin, raw_sql);
+    }
+    if (merged || (into && into->on_conflict)) {
+        status = execute_merge_locked(tx, statement, out, caller_user, caller_is_admin);
+        if (!status.ok()) discard_locked(tx);
+        return status;
     }
     if (const auto *insert = std::get_if<sql::Insert>(&statement)) {
         sql::Insert materialized;
@@ -1538,7 +1544,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
     } else if (const auto *remove = std::get_if<sql::Delete>(&statement)) {
         status = sql::bind_delete(*remove, *catalog_, tx, bound);
     } else {
-        return error(UGARIT_ERR_INVALID_ARG, "Expected SELECT, INSERT, UPDATE, or DELETE");
+        return error(UGARIT_ERR_INVALID_ARG, "Expected SELECT, INSERT, UPDATE, DELETE, or MERGE");
     }
     if (!status.ok()) return status;
     TableStorageKind kind;
