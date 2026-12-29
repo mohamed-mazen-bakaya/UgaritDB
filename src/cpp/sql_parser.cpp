@@ -226,7 +226,7 @@ private:
         if (end == std::string_view::npos) throw ParseError{start, "Unterminated binary value"};
         pos_ = end + 1U;
         std::string bytes;
-        if (!text::from_hex(input_.substr(digits, end - digits), bytes)) {
+        if (!framework::text::from_hex(input_.substr(digits, end - digits), bytes)) {
             throw ParseError{digits, "A binary value needs pairs of hexadecimal digits"};
         }
         return {Kind::Binary, start, std::move(bytes)};

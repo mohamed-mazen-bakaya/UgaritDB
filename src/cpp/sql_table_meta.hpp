@@ -4,6 +4,7 @@
 #include "geometry.hpp"
 #include "json.hpp"
 #include "xml.hpp"
+#include "ugarit/framework/bytes.hpp"
 #include "ugarit/framework/catalog.hpp"
 #include "ugarit/framework/mvcc.hpp"
 #include "ugarit/framework/status.hpp"
@@ -96,40 +97,12 @@ inline std::string trigger_key(std::string_view table_name, std::string_view tri
     return trigger_prefix(table_name) + std::string(trigger_name);
 }
 
-inline void write_u32(Bytes &b, std::uint32_t v) {
-    for (unsigned s = 0; s < 32; s += 8) b.push_back(static_cast<std::uint8_t>(v >> s));
-}
-
-inline void write_u64(Bytes &b, std::uint64_t v) {
-    for (unsigned s = 0; s < 64; s += 8) b.push_back(static_cast<std::uint8_t>(v >> s));
-}
-
-inline void write_str(Bytes &b, std::string_view s) {
-    write_u32(b, static_cast<std::uint32_t>(s.size()));
-    b.insert(b.end(), s.begin(), s.end());
-}
-
-inline bool read_u32(const Bytes &b, std::size_t &pos, std::uint32_t &v) {
-    if (b.size() - pos < 4U) return false;
-    v = 0;
-    for (unsigned s = 0; s < 32; s += 8) v |= static_cast<std::uint32_t>(b[pos++]) << s;
-    return true;
-}
-
-inline bool read_u64(const Bytes &b, std::size_t &pos, std::uint64_t &v) {
-    if (b.size() - pos < 8U) return false;
-    v = 0;
-    for (unsigned s = 0; s < 64; s += 8) v |= static_cast<std::uint64_t>(b[pos++]) << s;
-    return true;
-}
-
-inline bool read_str(const Bytes &b, std::size_t &pos, std::string &s) {
-    std::uint32_t len = 0;
-    if (!read_u32(b, pos, len) || len > b.size() - pos) return false;
-    s.assign(reinterpret_cast<const char *>(b.data() + pos), len);
-    pos += len;
-    return true;
-}
+using framework::bytes::read_str;
+using framework::bytes::read_u32;
+using framework::bytes::read_u64;
+using framework::bytes::write_str;
+using framework::bytes::write_u32;
+using framework::bytes::write_u64;
 
 inline void write_literal(Bytes &b, const std::optional<sql::Literal> &lit) {
     if (!lit) {

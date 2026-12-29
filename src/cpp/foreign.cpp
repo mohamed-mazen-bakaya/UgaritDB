@@ -109,7 +109,7 @@ Status from_value(const Request &request, std::size_t column, Value &&value, Val
     case ColumnType::TEXT:
         if (logical == sql::LogicalType::Decimal && !std::holds_alternative<bool>(value)) break;
         if (const auto *text = std::get_if<std::string>(&value); text == nullptr) return wrong();
-        else if (!text::valid_utf8(*text)) return invalid("The column " + definition.name + " of the foreign table is no UTF-8 text");
+        else if (!framework::text::valid_utf8(*text)) return invalid("The column " + definition.name + " of the foreign table is no UTF-8 text");
         break;
     case ColumnType::BLOB:
         if (!std::holds_alternative<std::string>(value)) return wrong();
@@ -402,7 +402,7 @@ Status from_text(const Request &request, std::size_t column, std::string &&text,
             return Status::Ok();
         }
         std::string bytes;
-        if (!text::from_hex(std::string_view(text).substr(2U), bytes)) return wrong("BLOB");
+        if (!framework::text::from_hex(std::string_view(text).substr(2U), bytes)) return wrong("BLOB");
         out = std::move(bytes);
         return Status::Ok();
     }

@@ -37,7 +37,7 @@ void append_pack(Bytes &out, const std::vector<std::uint64_t> &values) {
     const auto [low, high] = std::minmax_element(values.begin(), values.end());
     const std::uint64_t base = values.empty() ? 0U : *low;
     const auto width = values.empty() ? 0U : static_cast<unsigned>(std::bit_width(*high - *low));
-    append_u64(out, base);
+    write_u64(out, base);
     out.push_back(static_cast<std::uint8_t>(width));
     const auto start = out.size();
     out.resize(start + pack_bytes(values.size(), width));
@@ -70,7 +70,7 @@ bool append_numbers(Bytes &out, const std::vector<std::uint64_t> &values) {
     }
     if (run_values.size() * 2U <= values.size()) {
         Bytes runs;
-        append_u32(runs, static_cast<std::uint32_t>(run_values.size()));
+        write_u32(runs, static_cast<std::uint32_t>(run_values.size()));
         append_pack(runs, run_values);
         append_pack(runs, run_ends);
         if (runs.size() < packed.size()) {
@@ -95,12 +95,12 @@ void append_texts(Bytes &out, const std::vector<std::string_view> &texts) {
 
 void append_value(Bytes &out, const Value &value) {
     if (const auto *text = std::get_if<std::string>(&value)) {
-        append_u64(out, text->size());
+        write_u64(out, text->size());
         out.insert(out.end(), text->begin(), text->end());
     } else if (const auto *number = std::get_if<double>(&value)) {
-        append_u64(out, std::bit_cast<std::uint64_t>(*number));
+        write_u64(out, std::bit_cast<std::uint64_t>(*number));
     } else {
-        append_u64(out, to_number(value));
+        write_u64(out, to_number(value));
     }
 }
 
@@ -132,14 +132,6 @@ std::map<Key, std::uint64_t> find_dictionary(std::size_t count, Get get) {
 }
 
 } // namespace
-
-void append_u32(Bytes &out, std::uint32_t value) {
-    for (unsigned shift = 0; shift < 32U; shift += 8U) out.push_back(static_cast<std::uint8_t>(value >> shift));
-}
-
-void append_u64(Bytes &out, std::uint64_t value) {
-    for (unsigned shift = 0; shift < 64U; shift += 8U) out.push_back(static_cast<std::uint8_t>(value >> shift));
-}
 
 bool Reader::bytes(std::uint64_t size, const std::uint8_t *&out) {
     if (size > left()) {
@@ -292,9 +284,9 @@ bool ChunkInfo::may_pass(const Filter &filter) const {
 
 void ChunkInfo::append(Bytes &out) const {
     out.push_back(static_cast<std::uint8_t>(encoding));
-    append_u32(out, bytes);
-    append_u64(out, raw_bytes);
-    append_u32(out, nulls);
+    write_u32(out, bytes);
+    write_u64(out, raw_bytes);
+    write_u32(out, nulls);
     out.push_back(static_cast<std::uint8_t>((low ? 1U : 0U) | (high ? 2U : 0U) | (low_exact ? 4U : 0U)));
     if (low) append_value(out, *low);
     if (high) append_value(out, *high);
@@ -372,7 +364,7 @@ Bytes encode(const std::vector<Value> &values, ColumnType type, ChunkInfo &info)
             for (const auto &[number, place] : places) entries.push_back(number);
             for (auto &number : numbers) number = places.at(number);
             Bytes listed;
-            append_u32(listed, static_cast<std::uint32_t>(entries.size()));
+            write_u32(listed, static_cast<std::uint32_t>(entries.size()));
             append_numbers(listed, entries);
             append_numbers(listed, numbers);
             if (listed.size() < direct.size()) {
@@ -388,10 +380,10 @@ Bytes encode(const std::vector<Value> &values, ColumnType type, ChunkInfo &info)
     Bytes listed, direct;
     if (type == ColumnType::DOUBLE) {
         const auto bits = [&](std::size_t i) { return std::bit_cast<std::uint64_t>(std::get<double>(*filled[i])); };
-        for (std::size_t i = 0; i < rows; ++i) append_u64(direct, bits(i));
+        for (std::size_t i = 0; i < rows; ++i) write_u64(direct, bits(i));
         if (const auto places = find_dictionary<std::uint64_t>(rows, bits); !places.empty()) {
-            append_u32(listed, static_cast<std::uint32_t>(places.size()));
-            for (const auto &[number, place] : places) append_u64(listed, number);
+            write_u32(listed, static_cast<std::uint32_t>(places.size()));
+            for (const auto &[number, place] : places) write_u64(listed, number);
             for (std::size_t i = 0; i < rows; ++i) numbers[i] = places.at(bits(i));
             append_numbers(listed, numbers);
         }
@@ -401,7 +393,7 @@ Bytes encode(const std::vector<Value> &values, ColumnType type, ChunkInfo &info)
         for (std::size_t i = 0; i < rows; ++i) texts[i] = is_null_value(values[i]) ? std::string_view{} : text(i);
         append_texts(direct, texts);
         if (const auto places = find_dictionary<std::string_view>(rows, text); !places.empty()) {
-            append_u32(listed, static_cast<std::uint32_t>(places.size()));
+            write_u32(listed, static_cast<std::uint32_t>(places.size()));
             texts.clear();
             for (const auto &[entry, place] : places) texts.push_back(entry);
             append_texts(listed, texts);

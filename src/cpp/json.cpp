@@ -680,7 +680,7 @@ void add_value(std::string &out, const sql::Value &value, bool binary) {
         }
     } else {
         const auto &text = std::get<std::string>(value);
-        out += quote(binary ? text::to_base64(text) : text);
+        out += quote(binary ? framework::text::to_base64(text) : text);
     }
 }
 

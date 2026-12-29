@@ -1,6 +1,6 @@
 #include "batch.hpp"
 
-#include "checked_arithmetic.hpp"
+#include "ugarit/framework/checked_arithmetic.hpp"
 #include "sql_table_meta.hpp"
 #include "text_functions.hpp"
 #include "ugarit/framework/cpu_features.h"
@@ -941,8 +941,8 @@ bool Program::arithmetic(Node &node, const std::uint8_t *on) {
             for (std::size_t i = 0; i < rows; ++i) {
                 if (used[i] == 0U) continue;
                 const auto x = a->whole[i], y = b->whole[i];
-                const bool fits = op == BinaryOp::Mul ? checked_mul(x, y, out.whole[i])
-                                                      : y != 0 && (op == BinaryOp::Div ? checked_div(x, y, out.whole[i]) : checked_mod(x, y, out.whole[i]));
+                const bool fits = op == BinaryOp::Mul ? framework::checked_mul(x, y, out.whole[i])
+                                                      : y != 0 && (op == BinaryOp::Div ? framework::checked_div(x, y, out.whole[i]) : framework::checked_mod(x, y, out.whole[i]));
                 if (!fits) return false;
             }
         }

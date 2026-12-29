@@ -1,7 +1,7 @@
 #include "ugarit/dbms/ugaritscript.hpp"
 #include "text_functions.hpp"
 #include "ugarit/dbms/database.hpp"
-#include "checked_arithmetic.hpp"
+#include "ugarit/framework/checked_arithmetic.hpp"
 #include "recursion_guard.hpp"
 
 #include <algorithm>
@@ -1055,7 +1055,7 @@ private:
             if (const auto *i = std::get_if<std::int64_t>(&val)) return *i;
             if (const auto *d = std::get_if<double>(&val)) {
                 std::int64_t whole = 0;
-                if (!checked_from_double(*d, whole)) {
+                if (!framework::checked_from_double(*d, whole)) {
                     throw ScriptError(UGARIT_ERR_INVALID_ARG, "DOUBLE value is outside BIGINT range");
                 }
                 return whole;
@@ -1398,7 +1398,7 @@ private:
                 const auto b = std::get<std::int64_t>(av[1]);
                 if (b == 0) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Division by zero in MOD");
                 std::int64_t remainder = 0;
-                if (!checked_mod(std::get<std::int64_t>(av[0]), b, remainder)) {
+                if (!framework::checked_mod(std::get<std::int64_t>(av[0]), b, remainder)) {
                     throw ScriptError(UGARIT_ERR_INVALID_ARG, "Integer overflow in MOD");
                 }
                 return remainder;
@@ -1582,10 +1582,10 @@ private:
                     throw ScriptError(UGARIT_ERR_INVALID_ARG, "Division by zero in UgaritScript");
                 }
                 std::int64_t exact = 0;
-                const bool fits = e.op == Expr::Op::Add ? checked_add(a, b, exact) :
-                                  e.op == Expr::Op::Sub ? checked_sub(a, b, exact) :
-                                  e.op == Expr::Op::Mul ? checked_mul(a, b, exact) :
-                                  e.op == Expr::Op::Div ? checked_div(a, b, exact) : checked_mod(a, b, exact);
+                const bool fits = e.op == Expr::Op::Add ? framework::checked_add(a, b, exact) :
+                                  e.op == Expr::Op::Sub ? framework::checked_sub(a, b, exact) :
+                                  e.op == Expr::Op::Mul ? framework::checked_mul(a, b, exact) :
+                                  e.op == Expr::Op::Div ? framework::checked_div(a, b, exact) : framework::checked_mod(a, b, exact);
                 if (!fits) throw ScriptError(UGARIT_ERR_INVALID_ARG, "Integer overflow in UgaritScript arithmetic");
                 return exact;
             }

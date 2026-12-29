@@ -239,7 +239,7 @@ Status Api::log_in(std::string_view credentials, const std::string &source, SqlS
     too_many = place.before >= limits_.logins;
     if (too_many) return error(UGARIT_ERR_LIMIT_EXCEEDED, "Too many logins at the same time");
     std::string text;
-    if (!text::from_base64(credentials, text)) return error(UGARIT_ERR_PERMISSION_DENIED, "Authentication failed");
+    if (credentials.empty() || !framework::text::from_base64(credentials, text)) return error(UGARIT_ERR_PERMISSION_DENIED, "Authentication failed");
     const auto colon = std::min(text.find(':'), text.size());
     auto password = text.substr(std::min(colon + 1U, text.size()));
     const auto status = backend_.login(text.substr(0, colon), password, source, out);
@@ -412,7 +412,7 @@ Api::Outcome Api::handle(const Request &request, const std::string &source) {
         out.response = failure(500, error(UGARIT_ERR_IO, "No random numbers"));
         return out;
     }
-    const auto token = text::to_hex({reinterpret_cast<const char *>(random.data()), random.size()});
+    const auto token = framework::text::to_hex({reinterpret_cast<const char *>(random.data()), random.size()});
     auto made = std::make_shared<Session>();
     made->session = std::move(session);
     made->used = Clock::now();

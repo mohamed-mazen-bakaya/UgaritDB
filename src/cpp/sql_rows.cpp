@@ -1,6 +1,7 @@
 #include "change_streams.hpp"
 #include "csv.hpp"
 #include "foreign.hpp"
+#include "ugarit/framework/bytes.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/sql_executor.hpp"
@@ -46,20 +47,8 @@ Status error(ugarit_status_t code, std::string message) {
     return Status::Error(code, framework::StatusDetail::NONE, std::move(message));
 }
 
-void append_u64(Bytes &bytes, std::uint64_t value) {
-    for (unsigned shift = 0; shift < 64; shift += 8) {
-        bytes.push_back(static_cast<std::uint8_t>(value >> shift));
-    }
-}
-
-bool read_u64(const Bytes &bytes, std::size_t &pos, std::uint64_t &value) {
-    if (bytes.size() - pos < 8) return false;
-    value = 0;
-    for (unsigned shift = 0; shift < 64; shift += 8) {
-        value |= static_cast<std::uint64_t>(bytes[pos++]) << shift;
-    }
-    return true;
-}
+using framework::bytes::read_u64;
+using framework::bytes::write_u64;
 
 std::string table_prefix(const framework::TableSchema &table) {
     return "__row/" + std::to_string(table.table_id) + "/";
@@ -85,11 +74,11 @@ Bytes encode_row(const std::vector<Value> &cells) {
         if (const auto *boolean = std::get_if<bool>(&cell)) {
             bytes.push_back(*boolean ? 1 : 0);
         } else if (const auto *integer = std::get_if<std::int64_t>(&cell)) {
-            append_u64(bytes, std::bit_cast<std::uint64_t>(*integer));
+            write_u64(bytes, std::bit_cast<std::uint64_t>(*integer));
         } else if (const auto *number = std::get_if<double>(&cell)) {
-            append_u64(bytes, std::bit_cast<std::uint64_t>(*number));
+            write_u64(bytes, std::bit_cast<std::uint64_t>(*number));
         } else if (const auto *str = std::get_if<std::string>(&cell)) {
-            append_u64(bytes, str->size());
+            write_u64(bytes, str->size());
             bytes.insert(bytes.end(), str->begin(), str->end());
         }
     }
@@ -1112,7 +1101,7 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
     auto format_csv_cell = [](const Value &v, ColumnType type) -> std::string {
         if (std::holds_alternative<std::monostate>(v)) return "";
         std::string s;
-        if (const auto *sv = std::get_if<std::string>(&v)) s = type == ColumnType::BLOB ? "\\x" + text::to_hex(*sv) : *sv;
+        if (const auto *sv = std::get_if<std::string>(&v)) s = type == ColumnType::BLOB ? "\\x" + framework::text::to_hex(*sv) : *sv;
         else if (const auto *iv = std::get_if<std::int64_t>(&v)) s = std::to_string(*iv);
         else if (const auto *dv = std::get_if<double>(&v)) { // The shortest text that reads back as the same DOUBLE
             std::array<char, 32> digits{};
@@ -1248,7 +1237,7 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
                 else return error(UGARIT_ERR_INVALID_ARG, "Invalid BOOLEAN in CSV");
             } else if (col.type == ColumnType::BLOB && field.starts_with("\\x")) {
                 std::string bytes;
-                if (!text::from_hex(std::string_view(field).substr(2U), bytes)) return error(UGARIT_ERR_INVALID_ARG, "Invalid BLOB in CSV");
+                if (!framework::text::from_hex(std::string_view(field).substr(2U), bytes)) return error(UGARIT_ERR_INVALID_ARG, "Invalid BLOB in CSV");
                 row_lits.push_back({std::move(bytes), 0U, true});
             } else {
                 row_lits.push_back({field, 0U});

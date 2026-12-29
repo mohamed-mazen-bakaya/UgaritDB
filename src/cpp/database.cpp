@@ -3,7 +3,7 @@
 #include "ugarit/dbms/database.hpp"
 #include "models.hpp"
 #include "row_set.hpp"
-#include "scheduler.hpp"
+#include "ugarit/framework/scheduler.hpp"
 #include "sql_indexes.hpp"
 #include "sql_table_meta.hpp"
 #include "statement_context.hpp"
@@ -356,11 +356,11 @@ framework::Status Database::open(
     spill_.reset();
     if (cfg.filesystem == nullptr || !cfg.temp_dir.empty()) {
         const auto folder = cfg.temp_dir.empty() ? data_dir_ + "/temp" : cfg.temp_dir;
-        spill_ = std::make_shared<SpillSpace>(*fs_, folder, cfg.max_temp_bytes);
+        spill_ = std::make_shared<framework::SpillSpace>(*fs_, folder, cfg.max_temp_bytes);
     }
     const auto cores = std::clamp<std::size_t>(cfg.query_threads != 0U ? cfg.query_threads : std::thread::hardware_concurrency(), 1U, 1024U);
     try {
-        scheduler_ = std::make_shared<Scheduler>(cores - 1U);
+        scheduler_ = std::make_shared<framework::Scheduler>(cores - 1U);
     } catch (const std::system_error &) {
         reset_components_locked();
         return framework::Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, "Could not start the threads for queries");

@@ -2,7 +2,7 @@
 // they can be stopped. Small queries stay on one thread.
 #include "audit_fixture.hpp"
 #include "../src/cpp/batch.hpp"
-#include "../src/cpp/scheduler.hpp"
+#include "ugarit/framework/scheduler.hpp"
 #include "../src/cpp/statement_context.hpp"
 
 #include <algorithm>
@@ -214,7 +214,7 @@ void stops(Fixture &) {
         const ugarit::dbms::CancelRequestScope scope(request);
         const auto start = Clock::now();
         const auto status = s.run(s.many, slow);
-        CHECK(status.code == UGARIT_ERR_LIMIT_EXCEEDED && status.detail == ugarit::dbms::cancelled_detail);
+        CHECK(status.code == UGARIT_ERR_LIMIT_EXCEEDED && status.detail == ugarit::framework::StatusDetail::CANCELLED);
         CHECK(Clock::now() - start < std::chrono::seconds(20));
     }
     // An error of one thread ends the others, and is the one that the client gets.
@@ -246,7 +246,7 @@ void settings(Fixture &) {
 
 // While a long job runs, short ones get their turn.
 void scheduler(Fixture &) {
-    ugarit::dbms::Scheduler shared(2U);
+    ugarit::framework::Scheduler shared(2U);
     std::atomic<bool> stop{false};
     std::atomic<int> pieces{0};
     std::thread large([&] {

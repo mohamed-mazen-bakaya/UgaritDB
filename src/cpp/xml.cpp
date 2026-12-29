@@ -83,7 +83,7 @@ std::size_t name_length(std::string_view text, std::size_t at) {
 }
 
 bool only_characters(std::string_view text) {
-    if (!text::valid_utf8(text)) return false;
+    if (!framework::text::valid_utf8(text)) return false;
     for (std::size_t i = 0, length = 0; i < text.size(); i += length) {
         if (!is_character(character_at(text, i, length))) return false;
     }
@@ -95,7 +95,7 @@ bool only_space(std::string_view text) { return std::all_of(text.begin(), text.e
 } // namespace
 
 bool is_name(std::string_view text, bool with_prefix) {
-    if (!text::valid_utf8(text)) return false;
+    if (!framework::text::valid_utf8(text)) return false;
     const auto first = name_length(text, 0);
     if (first == 0U || first == text.size()) return first != 0U;
     return with_prefix && text[first] == ':' && first + 1U < text.size() && name_length(text, first + 1U) == text.size() - first - 1U;
@@ -141,7 +141,7 @@ public:
 
     Status run(bool whole) {
         if (text_.size() > std::numeric_limits<std::uint32_t>::max() / 2U) return invalid("The XML is too large");
-        if (!text::valid_utf8(text_)) return invalid("XML must be UTF-8 text");
+        if (!framework::text::valid_utf8(text_)) return invalid("XML must be UTF-8 text");
         if (text_.starts_with("\xEF\xBB\xBF")) at_ = 3U;
         if (rest().starts_with("<?xml") && text_.size() > at_ + 5U && is_space(text_[at_ + 5U])) {
             const auto end = text_.find("?>", at_);
@@ -1179,7 +1179,7 @@ Path::Path(Path &&) noexcept = default;
 Path &Path::operator=(Path &&) noexcept = default;
 
 Status Path::parse(std::string_view text) {
-    if (!text::valid_utf8(text)) return invalid("XPath must be UTF-8 text");
+    if (!framework::text::valid_utf8(text)) return invalid("XPath must be UTF-8 text");
     try {
         root_ = PathReader(text).run();
     } catch (const Wrong &wrong) {

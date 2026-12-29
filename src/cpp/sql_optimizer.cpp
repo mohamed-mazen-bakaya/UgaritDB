@@ -1,5 +1,5 @@
 #include "ugarit/dbms/sql_optimizer.hpp"
-#include "checked_arithmetic.hpp"
+#include "ugarit/framework/checked_arithmetic.hpp"
 #include "sql_table_meta.hpp"
 #include "text_functions.hpp"
 
@@ -147,7 +147,7 @@ std::shared_ptr<Expr> fold_expr(const std::shared_ptr<Expr> &e, bool &folded) {
             return make_lit_expr(std::monostate{}, cur->offset);
         }
         if (cur->unary_op == UnaryOp::Neg) {
-            if (const auto *iv = std::get_if<std::int64_t>(&v); iv && *iv != bigint_min) {
+            if (const auto *iv = std::get_if<std::int64_t>(&v); iv && *iv != framework::bigint_min) {
                 folded = true;
                 return make_lit_expr(static_cast<std::int64_t>(-(*iv)), cur->offset);
             }
@@ -214,27 +214,27 @@ std::shared_ptr<Expr> fold_expr(const std::shared_ptr<Expr> &e, bool &folded) {
                 std::int64_t exact = 0;
                 switch (cur->binary_op) {
                 case BinaryOp::Add:
-                    if (ints && !checked_add(liv, riv, exact)) return cur;
+                    if (ints && !framework::checked_add(liv, riv, exact)) return cur;
                     folded = true;
                     return make_lit_expr(ints ? Value(exact) : Value(ld + rd), cur->offset);
                 case BinaryOp::Sub:
-                    if (ints && !checked_sub(liv, riv, exact)) return cur;
+                    if (ints && !framework::checked_sub(liv, riv, exact)) return cur;
                     folded = true;
                     return make_lit_expr(ints ? Value(exact) : Value(ld - rd), cur->offset);
                 case BinaryOp::Mul:
-                    if (ints && !checked_mul(liv, riv, exact)) return cur;
+                    if (ints && !framework::checked_mul(liv, riv, exact)) return cur;
                     folded = true;
                     return make_lit_expr(ints ? Value(exact) : Value(ld * rd), cur->offset);
                 case BinaryOp::Div:
                     if (rd != 0.0) {
-                        if (ints && !checked_div(liv, riv, exact)) return cur;
+                        if (ints && !framework::checked_div(liv, riv, exact)) return cur;
                         folded = true;
                         return make_lit_expr(ints ? Value(exact) : Value(ld / rd), cur->offset); // As with columns
                     }
                     break;
                 case BinaryOp::Mod:
                     if (ints && riv != 0) {
-                        if (!checked_mod(liv, riv, exact)) return cur;
+                        if (!framework::checked_mod(liv, riv, exact)) return cur;
                         folded = true;
                         return make_lit_expr(exact, cur->offset);
                     }
@@ -274,7 +274,7 @@ std::shared_ptr<Expr> fold_expr(const std::shared_ptr<Expr> &e, bool &folded) {
             }
         }
         if (const auto *iv = std::get_if<std::int64_t>(&av)) {
-            if (fn == "abs" && *iv != bigint_min) {
+            if (fn == "abs" && *iv != framework::bigint_min) {
                 folded = true;
                 return make_lit_expr(*iv < 0 ? -(*iv) : *iv, cur->offset);
             }

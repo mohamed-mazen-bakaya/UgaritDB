@@ -2,7 +2,7 @@
 
 // The aggregate functions by name, and what the statistical ones need to know about their values.
 
-#include "exact_sum.hpp"
+#include "ugarit/framework/exact_sum.hpp"
 #include "ugarit/dbms/sql.hpp"
 
 #include <algorithm>
@@ -58,7 +58,7 @@ using sql::AggregateFunc;
 // Exact sums, so that the result does not depend on the order of the rows and on how many threads and servers read them.
 struct Moments {
     std::int64_t count = 0;
-    ExactSum x, y, xx, yy, xy;
+    framework::ExactSum x, y, xx, yy, xy;
     std::int64_t special = 0; // Infinities, NaN, and values whose square is too large
 
     // sign: -1 takes a value back.
@@ -122,18 +122,18 @@ struct Moments {
 
 private:
     // a * b without an error: what rounding takes away is added too.
-    static void product(ExactSum &to, double a, double b) {
+    static void product(framework::ExactSum &to, double a, double b) {
         const double all = a * b;
         to.add(all);
         to.add(std::fma(a, b, -all));
     }
-    static void product(ExactSum &to, double a, double b, double c) {
+    static void product(framework::ExactSum &to, double a, double b, double c) {
         const double all = a * b;
         product(to, all, c);
         product(to, std::fma(a, b, -all), c);
     }
     // The sum of (a - mean of a) * (b - mean of b)
-    [[nodiscard]] double spread(const ExactSum &products, const ExactSum &a, const ExactSum &b) const {
+    [[nodiscard]] double spread(const framework::ExactSum &products, const framework::ExactSum &a, const framework::ExactSum &b) const {
         const auto n = static_cast<double>(count);
         const double mean_a = a.value() / n, mean_b = b.value() / n;
         auto all = products;

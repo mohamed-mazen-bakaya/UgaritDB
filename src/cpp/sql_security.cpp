@@ -13,11 +13,12 @@
 #include "sql_partitions.hpp"
 #include "sql_table_meta.hpp"
 #include "prepared.hpp"
-#include "scram_verifier.hpp"
-#include "scheduler.hpp"
+#include "password_rules.hpp"
+#include "ugarit/framework/scram.hpp"
+#include "ugarit/framework/scheduler.hpp"
 #include "parameters.hpp"
 #include "statement_context.hpp"
-#include "checked_arithmetic.hpp"
+#include "ugarit/framework/checked_arithmetic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -61,7 +62,7 @@ constexpr std::uint32_t legacy_verifier_iterations = 600000U;
 constexpr std::size_t legacy_verifier_size = 82U;
 constexpr std::uint8_t all_table_privileges = 15;
 
-struct UserRecord : scram::Verifier {
+struct UserRecord : framework::scram::Verifier {
     bool admin = false;
     ~UserRecord() {
         ugarit_crypto_cleanse(stored_key.data(), stored_key.size());
@@ -96,7 +97,7 @@ std::string user_key(std::string_view username) {
 }
 
 Status derive_verifier(std::string_view password, UserRecord &record) {
-    return scram::derive(password, record) ? Status::Ok() : error(UGARIT_ERR_IO, "Could not derive password verifier");
+    return framework::scram::derive(password, record) ? Status::Ok() : error(UGARIT_ERR_IO, "Could not derive password verifier");
 }
 
 Status read_user(const MvccStore &store, const MvccTransaction &tx, std::string_view username,
@@ -142,7 +143,7 @@ Status read_session_user(const MvccStore &store, const MvccTransaction &tx, std:
 }
 
 Status prepare_user(framework::PasswordDerivationQueue &queue, std::string_view username, std::string_view password, UserRecord &record) {
-    if (!valid_name(username) || password.size() < scram::min_password_bytes || password.size() > scram::max_password_bytes) {
+    if (!valid_name(username) || password.size() < min_password_bytes || password.size() > max_password_bytes) {
         return error(UGARIT_ERR_INVALID_ARG, "Provide a valid username and a password of 12 to 1024 bytes");
     }
     std::future<Status> result;
@@ -1316,7 +1317,7 @@ Status SqlAccess::sequence_value(Database &db, MvccTransaction &tx, const std::s
         live = {current, record.current_value, record.increment_by, record.initialized, false};
     }
     if (advance) {
-        if (live.started && !checked_add(live.value, live.increment, live.value)) {
+        if (live.started && !framework::checked_add(live.value, live.increment, live.value)) {
             return error(UGARIT_ERR_LIMIT_EXCEEDED, "Sequence " + name + " is exhausted");
         }
         live.started = true;
@@ -1847,7 +1848,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 std::chrono::steady_clock::now() - q_start)
                 .count());
         // A verifier is a secret, also in a statement that failed.
-        auto secret = input.find(scram::verifier_prefix);
+        auto secret = input.find(framework::scram::verifier_prefix);
         // So can be the options of a foreign server.
         constexpr std::string_view wrapper = "wrapper";
         const auto options = std::search(input.begin(), input.end(), wrapper.begin(), wrapper.end(), [](char a, char b) { return (a >= 'A' && a <= 'Z' ? a - 'A' + 'a' : a) == b; });
@@ -2121,7 +2122,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                                                          "ugarit-cli --create-user and --change-password do this");
                 }
                 st = prepare_user(*queue, account->text, new_user_password, record);
-            } else if (!new_user_password.empty() || !valid_name(account->text) || !scram::from_text(verifier, record)) {
+            } else if (!new_user_password.empty() || !valid_name(account->text) || !framework::scram::from_text(verifier, record)) {
                 st = error(UGARIT_ERR_INVALID_ARG, "Provide a valid username and a verifier of the form "
                                                    "SCRAM-SHA-256$<iterations>:<salt>$<stored key>:<server key>");
             }

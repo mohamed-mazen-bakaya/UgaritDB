@@ -30,7 +30,7 @@ inline std::string literal_text(const sql::Literal &literal) {
         return (std::signbit(*d) ? " " : "") + number;
     }
     const auto &s = std::get<std::string>(literal.value);
-    if (literal.binary) return "X'" + text::to_hex(s) + "'";
+    if (literal.binary) return "X'" + framework::text::to_hex(s) + "'";
     std::string out = "'";
     for (const char c : s) out.append(c == '\'' ? 2U : 1U, c);
     return out + "'";

@@ -1,7 +1,7 @@
 #include "kafka.hpp"
 
 #include "parquet.hpp"
-#include "scram_client.hpp"
+#include "ugarit/framework/scram.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/zstd.hpp"
 
@@ -235,7 +235,7 @@ struct Consumer::State {
         };
         std::string got, message;
         if (plain) return say(std::string(1U, '\0') + user + std::string(1U, '\0') + password, got);
-        ScramClient scram;
+        framework::scram::PasswordClient scram;
         if (!scram.begin(user, message)) return error(UGARIT_ERR_IO, "No random numbers");
         status = say(message, got);
         if (!status.ok()) return status;

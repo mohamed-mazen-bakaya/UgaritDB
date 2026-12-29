@@ -109,7 +109,6 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_planner.cpp
     src/cpp/sql_indexes.cpp
     src/cpp/sql_reindex.cpp
-    src/cpp/scheduler.cpp
     src/cpp/text_search.cpp
     src/cpp/earth.cpp
     src/cpp/geometry.cpp

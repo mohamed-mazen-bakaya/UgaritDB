@@ -1,7 +1,7 @@
 #include "geometry.hpp"
 
 #include "earth.hpp"
-#include "exact_sum.hpp"
+#include "ugarit/framework/exact_sum.hpp"
 #include "json.hpp"
 #include "statement_context.hpp"
 #include "text_functions.hpp"
@@ -260,7 +260,7 @@ int side(const Point &a, const Point &b, const Point &p) {
     const double left = (a.x - p.x) * (b.y - p.y), right = (a.y - p.y) * (b.x - p.x);
     const double turn = left - right;
     if (std::fabs(turn) > 4e-16 * (std::fabs(left) + std::fabs(right)) && std::isfinite(turn)) return turn > 0.0 ? 1 : -1;
-    ExactSum sum;
+    framework::ExactSum sum;
     const auto add = [&](double x, double y) {
         const double product = x * y;
         sum.add(product);

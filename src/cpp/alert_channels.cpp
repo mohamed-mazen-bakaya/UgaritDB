@@ -9,8 +9,7 @@
 #include "network.hpp"
 #include "ugarit/dbms/alerts.hpp"
 #include "ugarit/framework/crypto_openssl.h"
-
-#include <openssl/evp.h>
+#include "ugarit/framework/text.hpp"
 
 #include <algorithm>
 #include <array>
@@ -56,12 +55,7 @@ std::string subject(const AlertMessage &message) {
     return std::string(message.over ? "[over] " : "[alert] ") + "UgaritDB on " + message.host + ": " + message.name;
 }
 
-std::string base64(std::string_view text) {
-    std::string out((text.size() + 2U) / 3U * 4U + 1U, '\0');
-    const auto size = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(out.data()), reinterpret_cast<const unsigned char *>(text.data()), static_cast<int>(text.size()));
-    out.resize(static_cast<std::size_t>(size));
-    return out;
-}
+using framework::text::to_base64;
 
 bool mail_address(std::string_view text) {
     const auto at = text.find('@');
@@ -105,7 +99,7 @@ Status send_mail(const MailAccount &account, const Address &server, bool tls, co
     }
     if (status.ok() && !account.user.empty()) {
         auto secret = std::string(1, '\0') + account.user + '\0' + account.password;
-        auto command = "AUTH PLAIN " + base64(secret);
+        auto command = "AUTH PLAIN " + to_base64(secret);
         ugarit_crypto_cleanse(secret.data(), secret.size());
         status = say(command, '2');
         ugarit_crypto_cleanse(command.data(), command.size());
@@ -132,13 +126,13 @@ Status send_mail(const MailAccount &account, const Address &server, bool tls, co
     while (title.size() > 42U) {
         auto cut = std::size_t{42};
         while (cut > 38U && (static_cast<unsigned char>(title[cut]) & 0xC0U) == 0x80U) --cut;
-        text += base64(title.substr(0, cut)) + "?=\r\n =?UTF-8?B?";
+        text += to_base64(title.substr(0, cut)) + "?=\r\n =?UTF-8?B?";
         title.erase(0, cut);
     }
-    text += base64(title) + "?=\r\nDate: " + days[static_cast<std::size_t>(parts.tm_wday)] + time_text(now, ", %d ") + months[static_cast<std::size_t>(parts.tm_mon)] +
+    text += to_base64(title) + "?=\r\nDate: " + days[static_cast<std::size_t>(parts.tm_wday)] + time_text(now, ", %d ") + months[static_cast<std::size_t>(parts.tm_mon)] +
             time_text(now, " %Y %H:%M:%S +0000") + "\r\nMessage-ID: <" + id + account.from.substr(account.from.find('@')) +
             ">\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n";
-    const auto body = base64(message.text + "\r\n\r\n" + (message.over ? "Over since " : "Since ") + time_text(message.time, "%Y-%m-%d %H:%M:%S UTC") + "\r\n");
+    const auto body = to_base64(message.text + "\r\n\r\n" + (message.over ? "Over since " : "Since ") + time_text(message.time, "%Y-%m-%d %H:%M:%S UTC") + "\r\n");
     for (std::size_t i = 0; i < body.size(); i += 76U) text += body.substr(i, 76U) + "\r\n";
     status = say(text + ".", '2');
     if (status.ok()) (void)line.send("QUIT\r\n"); // The message is delivered, whatever comes now.

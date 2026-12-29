@@ -23,7 +23,7 @@ enum class Kind : std::uint8_t { Put = 1, Delete = 2, Append = 3, Lock = 4 }; //
 
 Status error(ugarit_status_t code, std::string message) { return Status::Error(code, framework::StatusDetail::NONE, std::move(message)); }
 Status damaged() { return error(UGARIT_ERR_CORRUPTION, "A prepared transaction is damaged"); }
-std::string key_of(std::string_view from, std::string_view name) { return std::string(from) + text::to_hex(name); }
+std::string key_of(std::string_view from, std::string_view name) { return std::string(from) + framework::text::to_hex(name); }
 
 template <typename Work>
 Status in_transaction(MvccStore &store, const Work &work) {

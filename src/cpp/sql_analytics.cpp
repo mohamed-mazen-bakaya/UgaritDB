@@ -4,17 +4,17 @@
 #include "ugarit/dbms/sql_executor.hpp"
 #include "ugarit/framework/cpu_features.h"
 #include "ugarit/framework/crypto_openssl.h"
-#include "checked_arithmetic.hpp"
+#include "ugarit/framework/checked_arithmetic.hpp"
 #include "recursion_guard.hpp"
 #include "aggregates.hpp"
 #include "batch.hpp"
-#include "exact_sum.hpp"
+#include "ugarit/framework/exact_sum.hpp"
 #include "foreign.hpp"
 #include "earth.hpp"
 #include "geometry.hpp"
 #include "graphs.hpp"
 #include "json.hpp"
-#include "parallel.hpp"
+#include "ugarit/framework/parallel.hpp"
 #include "row_set.hpp"
 #include "cluster.hpp"
 #include "pipes.hpp"
@@ -307,7 +307,7 @@ Status to_int64(const Value &v, std::int64_t &out) {
     if (const auto *i = std::get_if<std::int64_t>(&v)) { out = *i; return Status::Ok(); }
     if (const auto *d = std::get_if<double>(&v)) {
         if (!std::isfinite(*d)) return error(UGARIT_ERR_INVALID_ARG, "Non-finite DOUBLE cannot cast to BIGINT");
-        if (!checked_from_double(*d, out)) return error(UGARIT_ERR_INVALID_ARG, "DOUBLE value is outside BIGINT range");
+        if (!framework::checked_from_double(*d, out)) return error(UGARIT_ERR_INVALID_ARG, "DOUBLE value is outside BIGINT range");
         return Status::Ok();
     }
     if (const auto *b = std::get_if<bool>(&v)) { out = *b ? 1 : 0; return Status::Ok(); }
@@ -322,7 +322,7 @@ Status to_int64(const Value &v, std::int64_t &out) {
 // The running total of a BIGINT SUM is kept in 128 bits, so only a final value
 // that does not fit is an error, whatever order the rows arrive in.
 Status bigint_sum(sql_meta::i128 total, Value &out) {
-    if (total < bigint_min || total > bigint_max) {
+    if (total < framework::bigint_min || total > framework::bigint_max) {
         return error(UGARIT_ERR_INVALID_ARG, "BIGINT overflow in SUM");
     }
     out = static_cast<std::int64_t>(total);
@@ -695,8 +695,8 @@ Status eval_builtin_scalar(QueryContext &qctx,
             out = static_cast<std::int64_t>(bytes.size());
         } else if (fn == "hex") {
             if (bytes.size() > text::max_bytes / 2U) return text::too_long();
-            out = text::to_hex(bytes);
-        } else if (text::from_hex(bytes, result)) {
+            out = framework::text::to_hex(bytes);
+        } else if (framework::text::from_hex(bytes, result)) {
             out = std::move(result);
         } else {
             return error(UGARIT_ERR_INVALID_ARG, "unhex needs pairs of hexadecimal digits");
@@ -874,7 +874,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
         if (args.size() != 1) return error(UGARIT_ERR_INVALID_ARG, "ABS requires 1 argument");
         if (is_null_val(args[0])) { out = std::monostate{}; return Status::Ok(); }
         if (const auto *iv = std::get_if<std::int64_t>(&args[0])) {
-            if (*iv == bigint_min) return error(UGARIT_ERR_INVALID_ARG, "BIGINT overflow in ABS");
+            if (*iv == framework::bigint_min) return error(UGARIT_ERR_INVALID_ARG, "BIGINT overflow in ABS");
             out = (*iv < 0) ? -(*iv) : *iv;
             return Status::Ok();
         }
@@ -971,7 +971,7 @@ Status eval_builtin_scalar(QueryContext &qctx,
             const auto b = std::get<std::int64_t>(args[1]);
             if (b == 0) return error(UGARIT_ERR_INVALID_ARG, "Division by zero in MOD");
             std::int64_t remainder = 0;
-            if (!checked_mod(std::get<std::int64_t>(args[0]), b, remainder)) {
+            if (!framework::checked_mod(std::get<std::int64_t>(args[0]), b, remainder)) {
                 return error(UGARIT_ERR_INVALID_ARG, "BIGINT overflow in MOD");
             }
             out = remainder;
@@ -1496,11 +1496,11 @@ Status eval_expr(QueryContext &qctx,
                 std::int64_t exact = 0;
                 bool fits = false;
                 switch (expr.binary_op) {
-                case BinaryOp::Add: fits = checked_add(a, b, exact); break;
-                case BinaryOp::Sub: fits = checked_sub(a, b, exact); break;
-                case BinaryOp::Mul: fits = checked_mul(a, b, exact); break;
-                case BinaryOp::Div: fits = checked_div(a, b, exact); break;
-                default: fits = checked_mod(a, b, exact); break;
+                case BinaryOp::Add: fits = framework::checked_add(a, b, exact); break;
+                case BinaryOp::Sub: fits = framework::checked_sub(a, b, exact); break;
+                case BinaryOp::Mul: fits = framework::checked_mul(a, b, exact); break;
+                case BinaryOp::Div: fits = framework::checked_div(a, b, exact); break;
+                default: fits = framework::checked_mod(a, b, exact); break;
                 }
                 if (!fits) return error(UGARIT_ERR_INVALID_ARG, "BIGINT overflow in arithmetic");
                 out = exact;
@@ -1699,7 +1699,7 @@ Status eval_expr(QueryContext &qctx,
         case ColumnType::DOUBLE: { double dv = 0; st = to_double(v, dv); if (!st.ok()) return st; out = dv; return Status::Ok(); }
         case ColumnType::TEXT: {
             auto value = to_sql_string(v);
-            if (!text::valid_utf8(value)) return error(UGARIT_ERR_INVALID_ARG, "The binary value is not UTF-8 text. Use hex() to show it");
+            if (!framework::text::valid_utf8(value)) return error(UGARIT_ERR_INVALID_ARG, "The binary value is not UTF-8 text. Use hex() to show it");
             out = std::move(value);
             return Status::Ok();
         }
@@ -3321,7 +3321,7 @@ public:
     using BatchVisitor = std::function<Status(std::size_t lane, Batch &batch, bool &handled)>;
     Status read(const std::vector<RowVisitor> &visits, const BatchVisitor &visit_batch, const Ended &ended);
     // Null: the thread of the session reads, one row after the other.
-    [[nodiscard]] Parallel *parallel() const { return parallel_.get(); }
+    [[nodiscard]] framework::Parallel *parallel() const { return parallel_.get(); }
     void stops_early() { parallel_.reset(); } // The visitor does not want all rows.
     // Of the row that the visitor of a lane has. Grows in the order of the rows. In a
     // batch, the first row has the next position.
@@ -3444,7 +3444,7 @@ private:
     bool plain_ = false;    // No expression needs the thread of the session
     bool divisible_ = false; // Several threads can read parts of the rows.
     bool fixed_ = true;     // All expressions have the same value on every server.
-    std::unique_ptr<Parallel> parallel_;
+    std::unique_ptr<framework::Parallel> parallel_;
     std::vector<Lane> lanes_;
     std::uint64_t next_part_ = 0;
 };
@@ -3563,7 +3563,7 @@ Status FromRows::open(const sql_planner::LogicalPlan &logical) {
     if (!status.ok()) return status;
     divisible_ = plain_ && !collects_ && outer_ == nullptr && !select_.locks && statement_limits.shared == nullptr;
     if (divisible_) {
-        parallel_ = std::make_unique<Parallel>(statement_limits.scheduler != nullptr ? std::max<std::size_t>(plan.workers, 1U) : 1U);
+        parallel_ = std::make_unique<framework::Parallel>(statement_limits.scheduler != nullptr ? std::max<std::size_t>(plan.workers, 1U) : 1U);
     }
     return status;
 }
@@ -4011,7 +4011,7 @@ Status FromRows::share(std::size_t source, const LaneVisitor &visit, const LaneB
         return ended(number, lanes_[number].part - first_part);
     };
     // Few rows need no other thread.
-    const auto run = [&](bool enough, const Parallel::Piece &piece) {
+    const auto run = [&](bool enough, const framework::Parallel::Piece &piece) {
         auto status = Status::Ok();
         if (enough) return parallel_->run(piece);
         for (bool more = true; more && status.ok();) status = piece(0U, more);
@@ -5062,7 +5062,7 @@ private:
     struct State {
         std::int64_t count = 0;
         sql_meta::i128 sum = 0; // BIGINT, or DECIMAL without its point
-        ExactSum real_sum;
+        framework::ExactSum real_sum;
         bool any_double = false;
         Value best;
         sql_meta::i128 best_decimal = 0;
@@ -5396,16 +5396,16 @@ private:
         const auto low = in.number(), high = in.number();
         return static_cast<sql_meta::i128>(static_cast<sql_meta::u128>(high) << 64U | low);
     }
-    static void write(cluster::Writer &out, const ExactSum &sum) {
+    static void write(cluster::Writer &out, const framework::ExactSum &sum) {
         out.number(sum.parts().size());
         for (const double part : sum.parts()) out.number(std::bit_cast<std::uint64_t>(part));
         out.number(std::bit_cast<std::uint64_t>(sum.special()));
     }
-    static ExactSum read_sum(cluster::Reader &in) {
+    static framework::ExactSum read_sum(cluster::Reader &in) {
         std::vector<double> parts;
         for (auto count = in.number(); count > 0U && in.good; --count) parts.push_back(std::bit_cast<double>(in.number()));
         const auto special = std::bit_cast<double>(in.number());
-        return ExactSum(std::move(parts), special);
+        return framework::ExactSum(std::move(parts), special);
     }
     static void write(cluster::Writer &out, const Group &group) {
         out.number(group.position);
@@ -5624,7 +5624,7 @@ private:
 
 public:
     // The result of an aggregate function without DISTINCT, or with only its different values
-    static Status value_of(AggregateFunc function, bool decimal, std::uint8_t scale, std::int64_t count, sql_meta::i128 sum, const ExactSum &reals, bool any_real,
+    static Status value_of(AggregateFunc function, bool decimal, std::uint8_t scale, std::int64_t count, sql_meta::i128 sum, const framework::ExactSum &reals, bool any_real,
                            Value best, Value &out) {
         const auto real_sum = [&] { // With the whole numbers, in two parts that a DOUBLE can hold
             constexpr sql_meta::i128 half = sql_meta::i128{1} << 40U;
@@ -5699,7 +5699,7 @@ public:
     }
 
     // Takes over the groups of other threads.
-    Status take(std::vector<std::unique_ptr<Aggregation>> &others, Parallel &parallel, bool &done) {
+    Status take(std::vector<std::unique_ptr<Aggregation>> &others, framework::Parallel &parallel, bool &done) {
         merged_ = true;
         std::vector<Aggregation *> all{this};
         for (auto &other : others) all.push_back(other.get());
@@ -7310,7 +7310,7 @@ public:
     struct State {
         std::int64_t count = 0, reals = 0; // Of these DOUBLE
         sql_meta::i128 sum = 0;
-        ExactSum real_sum;
+        framework::ExactSum real_sum;
         Value best;
     };
     struct Group {
@@ -7478,7 +7478,7 @@ private:
                 if (!take(part)) return false;
             }
             state.sum = static_cast<sql_meta::i128>(static_cast<sql_meta::u128>(std::bit_cast<std::uint64_t>(high)) << 64U | std::bit_cast<std::uint64_t>(low));
-            state.real_sum = ExactSum(std::move(parts), special);
+            state.real_sum = framework::ExactSum(std::move(parts), special);
         }
         return at == row.size();
     }

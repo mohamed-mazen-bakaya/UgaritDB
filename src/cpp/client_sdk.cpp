@@ -21,7 +21,8 @@
 #include "ugarit/framework/filesystem.hpp"
 #include "ugarit/framework/wire_frame.h"
 
-#include "scram_verifier.hpp"
+#include "password_rules.hpp"
+#include "ugarit/framework/scram.hpp"
 #include "wire_messages.hpp"
 
 #include <openssl/bio.h>
@@ -563,10 +564,10 @@ ugarit_status_t ask_role(ugarit_client_t *client, bool &is_main) {
 
 ugarit_status_t send_verifier(ugarit_client_t *client, std::string_view command, const char *username,
                               std::string_view options, const char *password) {
-    namespace scram = ugarit::dbms::scram;
+    namespace scram = ugarit::framework::scram;
     if (!client || !username || !password) return UGARIT_ERR_INVALID_ARG;
     const std::string_view secret(password);
-    if (*username == '\0' || secret.size() < scram::min_password_bytes || secret.size() > scram::max_password_bytes) {
+    if (*username == '\0' || secret.size() < ugarit::dbms::min_password_bytes || secret.size() > ugarit::dbms::max_password_bytes) {
         client->set_error(UGARIT_ERR_INVALID_ARG, 0, "Provide a username and a password of 12 to 1024 bytes");
         return UGARIT_ERR_INVALID_ARG;
     }

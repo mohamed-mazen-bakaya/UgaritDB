@@ -1,7 +1,7 @@
 #include "time_series.hpp"
 
-#include "checked_arithmetic.hpp"
-#include "exact_sum.hpp"
+#include "ugarit/framework/checked_arithmetic.hpp"
+#include "ugarit/framework/exact_sum.hpp"
 #include "sql_table_meta.hpp"
 
 #include <algorithm>
@@ -66,7 +66,7 @@ Status bucket(const std::vector<Value> &args, Value &out) {
         const i128 from = origin ? *origin : 0;
         const i128 distance = i128{*number} - from;
         const i128 start = from + (distance / *width - (distance % *width < 0 ? 1 : 0)) * *width;
-        if (start < i128{bigint_min}) return invalid("The bucket begins below the range of BIGINT");
+        if (start < i128{framework::bigint_min}) return invalid("The bucket begins below the range of BIGINT");
         out = static_cast<std::int64_t>(start);
         return Status::Ok();
     }
@@ -136,8 +136,8 @@ Status parse_interval(std::string_view text, Interval &out) {
         }
         const auto unit = std::find_if(units.begin(), units.end(), [&](const Unit &one) { return name == one.name || (name.size() == one.name.size() + 1U && name.starts_with(one.name) && name.back() == 's'); });
         std::int64_t months = 0, micros = 0;
-        if (unit == units.end() || !checked_mul(number, unit->months, months) || !checked_mul(number, unit->micros, micros) ||
-            !checked_add(out.months, months, out.months) || !checked_add(out.micros, micros, out.micros)) return wrong();
+        if (unit == units.end() || !framework::checked_mul(number, unit->months, months) || !framework::checked_mul(number, unit->micros, micros) ||
+            !framework::checked_add(out.months, months, out.months) || !framework::checked_add(out.micros, micros, out.micros)) return wrong();
         skip();
     }
     // Longer than all times that there are
@@ -207,7 +207,7 @@ std::optional<std::int64_t> add(std::int64_t micros, const Interval &interval) {
         micros = days_of(static_cast<int>(to.year()), static_cast<unsigned>(to.month()), std::min(last, static_cast<unsigned>(date.day()))) * day + (micros - days_since * day);
     }
     std::int64_t out = 0;
-    if (!checked_add(micros, interval.micros, out) || out < first_moment || out > last_moment) return std::nullopt;
+    if (!framework::checked_add(micros, interval.micros, out) || out < first_moment || out > last_moment) return std::nullopt;
     return out;
 }
 
@@ -264,7 +264,7 @@ Status series(const std::vector<Value> &args, bool of_times, const Visit &visit)
         if (n[2] == 0) return invalid("The step of GENERATE_SERIES must not be 0");
         for (auto at = n[0]; (n[2] > 0 ? at <= n[1] : at >= n[1]) && !done && status.ok();) {
             status = visit({at}, done);
-            if (!checked_add(at, n[2], at)) break;
+            if (!framework::checked_add(at, n[2], at)) break;
         }
         return status;
     }
@@ -280,7 +280,7 @@ Status series(const std::vector<Value> &args, bool of_times, const Visit &visit)
     for (std::int64_t i = 0; !done && status.ok(); ++i) {
         // From the start on, so that a month after the 31st of January does not lose the 31st for good
         Interval far;
-        if (!checked_mul(step.months, i, far.months) || !checked_mul(step.micros, i, far.micros) || std::abs(far.months) > 120'000) break;
+        if (!framework::checked_mul(step.months, i, far.months) || !framework::checked_mul(step.micros, i, far.micros) || std::abs(far.months) > 120'000) break;
         const auto at = add(from.micros, far);
         if (!at || (up ? *at > to.micros : *at < to.micros)) break;
         status = visit({to_text({*at, only_dates})}, done);
@@ -448,7 +448,7 @@ Status aggregate(sql::AggregateFunc function, bool all_rows, const std::vector<V
         return whole ? static_cast<double>(*whole) : std::get<double>(values[i]);
     };
     i128 exact = 0;
-    ExactSum sum;
+    framework::ExactSum sum;
     std::int64_t count = 0;
     std::size_t special = 0; // Infinities and NaN cannot be taken away from a sum again.
     std::deque<std::size_t> best; // Places of values, each better than all behind it
@@ -500,7 +500,7 @@ Status aggregate(sql::AggregateFunc function, bool all_rows, const std::vector<V
         } else if (scale) {
             out[row] = sql_meta::format_decimal(exact, *scale);
         } else {
-            if (exact > i128{bigint_max} || exact < i128{bigint_min}) return invalid("SUM is outside the range of BIGINT");
+            if (exact > i128{framework::bigint_max} || exact < i128{framework::bigint_min}) return invalid("SUM is outside the range of BIGINT");
             out[row] = static_cast<std::int64_t>(exact);
         }
     }

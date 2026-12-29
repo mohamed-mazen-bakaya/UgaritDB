@@ -1,3 +1,4 @@
+#include "ugarit/framework/bytes.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "column_blocks.hpp"
 #include "statement_context.hpp"
@@ -44,8 +45,8 @@ constexpr std::array<std::uint8_t, 4> segment_magic{'U', 'G', 'C', 'M'};
 constexpr std::array<std::uint8_t, 4> delta_magic{'U', 'G', 'D', 'R'};
 constexpr std::array<std::uint8_t, 4> tombstone_magic{'U', 'G', 'D', 'T'};
 
-void append_u64(Bytes &bytes, std::uint64_t value);
-bool read_u64(const Bytes &bytes, std::size_t &pos, std::uint64_t &value);
+using framework::bytes::read_u64;
+using framework::bytes::write_u64;
 
 std::string delta_prefix(std::uint64_t id) { return "__coldelta/" + std::to_string(id) + "/"; }
 std::string segment_root(std::uint64_t id) { return "__colmain/" + std::to_string(id) + "/"; }
@@ -58,7 +59,7 @@ std::uint64_t checksum(const Bytes &bytes, std::size_t size) {
 }
 
 void append_bytes(Bytes &to, const Bytes &from) {
-    append_u64(to, from.size());
+    write_u64(to, from.size());
     to.insert(to.end(), from.begin(), from.end());
 }
 
@@ -73,23 +74,6 @@ bool take_bytes(const Bytes &from, std::size_t &pos, Bytes &to) {
 
 Status error(ugarit_status_t code, std::string message) {
     return Status::Error(code, framework::StatusDetail::NONE, std::move(message));
-}
-
-
-
-void append_u64(Bytes &bytes, std::uint64_t value) {
-    for (unsigned shift = 0; shift < 64; shift += 8) {
-        bytes.push_back(static_cast<std::uint8_t>(value >> shift));
-    }
-}
-
-bool read_u64(const Bytes &bytes, std::size_t &pos, std::uint64_t &value) {
-    if (bytes.size() - pos < 8) return false;
-    value = 0;
-    for (unsigned shift = 0; shift < 64; shift += 8) {
-        value |= static_cast<std::uint64_t>(bytes[pos++]) << shift;
-    }
-    return true;
 }
 
 } // namespace
@@ -152,11 +136,11 @@ std::vector<std::uint8_t> ColumnStore::encode_value(const sql::Value &value,
     if (const auto *boolean = std::get_if<bool>(&value)) {
         bytes.push_back(*boolean ? 1 : 0);
     } else if (const auto *integer = std::get_if<std::int64_t>(&value)) {
-        append_u64(bytes, std::bit_cast<std::uint64_t>(*integer));
+        write_u64(bytes, std::bit_cast<std::uint64_t>(*integer));
     } else if (const auto *number = std::get_if<double>(&value)) {
-        append_u64(bytes, std::bit_cast<std::uint64_t>(*number));
+        write_u64(bytes, std::bit_cast<std::uint64_t>(*number));
     } else if (const auto *str = std::get_if<std::string>(&value)) {
-        append_u64(bytes, str->size());
+        write_u64(bytes, str->size());
         bytes.insert(bytes.end(), str->begin(), str->end());
     }
     return bytes;
@@ -361,21 +345,21 @@ std::string chunk_key(std::uint64_t table_id, const Block &block, std::size_t co
 Bytes encode_directory(const Directory &directory, std::size_t columns) {
     Bytes out(segment_magic.begin(), segment_magic.end());
     out.push_back(2);
-    append_u64(out, directory.next_block);
-    append_u64(out, columns);
-    append_u64(out, directory.blocks.size());
+    write_u64(out, directory.next_block);
+    write_u64(out, columns);
+    write_u64(out, directory.blocks.size());
     for (const auto &block : directory.blocks) {
-        append_u64(out, block.number);
-        column_blocks::append_u32(out, block.rows);
+        write_u64(out, block.number);
+        column_blocks::write_u32(out, block.rows);
         out.push_back(static_cast<std::uint8_t>((block.whole_ids ? 1U : 0U) | (block.placed ? 2U : 0U)));
         for (const auto *id : {&block.first, &block.last}) {
-            append_u64(out, id->size());
+            write_u64(out, id->size());
             out.insert(out.end(), id->begin(), id->end());
         }
-        column_blocks::append_u32(out, block.id_bytes);
+        column_blocks::write_u32(out, block.id_bytes);
         for (const auto &column : block.columns) column.append(out);
     }
-    append_u64(out, checksum(out, out.size()));
+    write_u64(out, checksum(out, out.size()));
     return out;
 }
 
@@ -942,7 +926,7 @@ Status ColumnStore::write_delta_row(framework::MvccTransaction &tx,
         data.assign(tombstone_magic.begin(), tombstone_magic.end()); data.push_back(1);
     } else {
         data.assign(delta_magic.begin(), delta_magic.end()); data.push_back(1);
-        append_u64(data, cells->size());
+        write_u64(data, cells->size());
         for (std::size_t i = 0; i < cells->size(); ++i) append_bytes(data, encode_value((*cells)[i], table.columns[i]));
     }
     return store_.put(tx, delta_prefix(table.table_id) + std::string(row_id), data);
@@ -1492,7 +1476,7 @@ Status publish(MvccStore &store, MvccTransaction &tx, const framework::TableSche
     const auto status = store.put(tx, segment_root(table.table_id) + std::to_string(next.generation), data);
     if (!status.ok()) return status;
     Bytes active{'U', 'G', 'C', 'G', next.has_blocks ? std::uint8_t{2} : std::uint8_t{1}};
-    append_u64(active, next.generation);
+    write_u64(active, next.generation);
     return store.put(tx, generation_key(table.table_id), active);
 }
 
@@ -1614,12 +1598,12 @@ Status ColumnStore::merge_table(framework::MvccTransaction &tx,
         } else {
             merged.assign(segment_magic.begin(), segment_magic.end());
             merged.push_back(1);
-            append_u64(merged, rows.size());
+            write_u64(merged, rows.size());
             for (const auto &[row_id, cells] : rows) {
                 append_bytes(merged, Bytes(row_id.begin(), row_id.end()));
                 for (std::size_t i = 0; i < cells.size(); ++i) append_bytes(merged, encode_value(cells[i], table.columns[i]));
             }
-            append_u64(merged, checksum(merged, merged.size()));
+            write_u64(merged, checksum(merged, merged.size()));
         }
         status = store_.scan_prefix(tx, "__col/" + std::to_string(table.table_id) + "/", &entries);
         if (!status.ok()) return status;

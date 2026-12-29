@@ -1,7 +1,7 @@
 // What a database does when it is one of several servers with the same data
 
 #include "cluster.hpp"
-#include "scheduler.hpp"
+#include "ugarit/framework/scheduler.hpp"
 #include "sql_access.hpp"
 #include "sql_codec.hpp"
 #include "sql_partitions.hpp"

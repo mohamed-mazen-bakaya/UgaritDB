@@ -2,7 +2,7 @@
 
 #include "foreign.hpp"
 #include "network.hpp"
-#include "scram_client.hpp"
+#include "ugarit/framework/scram.hpp"
 #include "text_functions.hpp"
 
 #include <array>
@@ -112,7 +112,7 @@ private:
             if (body[at] == 'M') text = body.substr(at + 1U, end - at - 1U);
             at = end + 1U;
         }
-        if (!text::valid_utf8(text)) { // Before the login, the server does not know which encoding to use.
+        if (!framework::text::valid_utf8(text)) { // Before the login, the server does not know which encoding to use.
             for (auto &c : text) c = static_cast<unsigned char>(c) < 0x80U ? c : '?';
         }
         const auto kind = code == "42P01" || code == "42703" || code == "3D000" ? UGARIT_ERR_NOT_FOUND : code.starts_with("28") || code == "42501" ? UGARIT_ERR_PERMISSION_DENIED : UGARIT_ERR_IO;
@@ -149,7 +149,7 @@ private:
             methods.remove_prefix(end == std::string_view::npos ? methods.size() : end + 1U);
         }
         if (!offered) return line_.failed("does not offer SCRAM-SHA-256");
-        ScramClient client;
+        framework::scram::PasswordClient client;
         std::string first, challenge, last, final;
         if (!client.begin({}, first)) return error(UGARIT_ERR_IO, "No random numbers"); // PostgreSQL takes the user from the start of the connection.
         std::string message = "SCRAM-SHA-256";

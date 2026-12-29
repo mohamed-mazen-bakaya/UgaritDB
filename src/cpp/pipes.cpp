@@ -141,7 +141,7 @@ Status attach(std::span<const kafka::Message> messages, sql::Statement &statemen
     table->columns = {{"partition_number", ColumnType::INT64, false, false}, {"message_offset", ColumnType::INT64, false, false}, {"sent_at", ColumnType::TEXT, false, false},
                       {"message_key", ColumnType::TEXT, true, false},        {"message", ColumnType::TEXT, true, false},          {"message_bytes", ColumnType::BLOB, true, false}};
     for (const auto &message : messages) {
-        const auto text = [](const std::optional<std::string> &value) { return value && text::valid_utf8(*value) ? sql::Value{*value} : sql::Value{}; };
+        const auto text = [](const std::optional<std::string> &value) { return value && framework::text::valid_utf8(*value) ? sql::Value{*value} : sql::Value{}; };
         table->rows.push_back({std::int64_t{message.partition}, message.offset, times::to_text({message.millis * 1000, false}), text(message.key), text(message.value),
                                message.value ? sql::Value{*message.value} : sql::Value{}});
     }

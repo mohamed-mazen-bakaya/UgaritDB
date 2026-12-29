@@ -6,6 +6,8 @@
 #include "batch.hpp"
 #include "sql_planner.hpp"
 
+#include "ugarit/framework/bytes.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -16,8 +18,8 @@ namespace ugarit::dbms::column_blocks {
 
 using Bytes = std::vector<std::uint8_t>;
 
-void append_u32(Bytes &out, std::uint32_t value);
-void append_u64(Bytes &out, std::uint64_t value);
+using framework::bytes::write_u32;
+using framework::bytes::write_u64;
 
 // Reads from the start to the end, and stays false after the first thing that is missing.
 class Reader {

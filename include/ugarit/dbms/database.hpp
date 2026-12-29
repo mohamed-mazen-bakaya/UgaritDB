@@ -32,7 +32,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace ugarit::framework { struct AuthUserRecord; class PasswordDerivationQueue; }
+namespace ugarit::framework { struct AuthUserRecord; class MemoryBudget; class PasswordDerivationQueue; class Scheduler; class SpillSpace; }
 namespace ugarit::dbms::sql { class SqlExecutor; }
 
 namespace ugarit::dbms {
@@ -44,7 +44,6 @@ struct TableExtendedMeta;
 struct AuditEvent;
 struct SessionTxState;
 struct SqlAccess;
-class MemoryBudget;
 namespace cluster {
 class Cluster;
 class Places;
@@ -60,8 +59,6 @@ namespace sql_codec {
 struct Fragment;
 struct Whole;
 }
-class Scheduler;
-class SpillSpace;
 
 class SqlSession {
 public:
@@ -800,10 +797,10 @@ private:
     std::size_t max_query_rows_ = 0U;
     std::chrono::milliseconds statement_timeout_{0};
     std::size_t max_statement_memory_bytes_ = 0U;
-    std::shared_ptr<Scheduler> scheduler_;
+    std::shared_ptr<framework::Scheduler> scheduler_;
     std::size_t parallel_min_rows_ = 0U;
-    std::shared_ptr<MemoryBudget> memory_budget_; // Null: without a limit
-    std::shared_ptr<SpillSpace> spill_;           // Null: no temporary files
+    std::shared_ptr<framework::MemoryBudget> memory_budget_; // Null: without a limit
+    std::shared_ptr<framework::SpillSpace> spill_;           // Null: no temporary files
 
     std::mutex audit_mu_;
     std::uint64_t last_audit_seq_ = 0; // Zero until the log has been read
