@@ -8,6 +8,7 @@
 
 #include "ugarit/framework/crypto_openssl.h"
 
+#include <algorithm>
 #include <charconv>
 #include <thread>
 #include <utility>
