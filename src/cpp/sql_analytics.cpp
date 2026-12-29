@@ -16,7 +16,7 @@
 #include "json.hpp"
 #include "ugarit/framework/parallel.hpp"
 #include "row_set.hpp"
-#include "cluster.hpp"
+#include "ugarit/framework/cluster.hpp"
 #include "pipes.hpp"
 #include "sql_access.hpp"
 #include "sql_codec.hpp"
@@ -5388,25 +5388,25 @@ private:
         return Status::Ok();
     }
 
-    static void write(cluster::Writer &out, sql_meta::i128 number) {
+    static void write(framework::bytes::Writer &out, sql_meta::i128 number) {
         out.number(static_cast<std::uint64_t>(static_cast<sql_meta::u128>(number))).number(static_cast<std::uint64_t>(static_cast<sql_meta::u128>(number) >> 64U));
     }
-    static sql_meta::i128 read_whole(cluster::Reader &in) {
+    static sql_meta::i128 read_whole(framework::bytes::Reader &in) {
         const auto low = in.number(), high = in.number();
         return static_cast<sql_meta::i128>(static_cast<sql_meta::u128>(high) << 64U | low);
     }
-    static void write(cluster::Writer &out, const framework::ExactSum &sum) {
+    static void write(framework::bytes::Writer &out, const framework::ExactSum &sum) {
         out.number(sum.parts().size());
         for (const double part : sum.parts()) out.number(std::bit_cast<std::uint64_t>(part));
         out.number(std::bit_cast<std::uint64_t>(sum.special()));
     }
-    static framework::ExactSum read_sum(cluster::Reader &in) {
+    static framework::ExactSum read_sum(framework::bytes::Reader &in) {
         std::vector<double> parts;
         for (auto count = in.number(); count > 0U && in.good; --count) parts.push_back(std::bit_cast<double>(in.number()));
         const auto special = std::bit_cast<double>(in.number());
         return framework::ExactSum(std::move(parts), special);
     }
-    static void write(cluster::Writer &out, const Group &group) {
+    static void write(framework::bytes::Writer &out, const Group &group) {
         out.number(group.position);
         sql_codec::write(out, group.key);
         sql_codec::write(out, group.first);
@@ -5435,7 +5435,7 @@ private:
             }
         }
     }
-    bool read(cluster::Reader &in, Group &group) const {
+    bool read(framework::bytes::Reader &in, Group &group) const {
         group.has_row = true;
         group.position = in.number();
         group.key = sql_codec::read_row(in);
@@ -5513,7 +5513,7 @@ private:
         if (find(group.hash, group.key) == batches::HashTable::none) {
             if (!parts_.empty() || full(group.key)) {
                 if (apart_.empty()) apart_ = new_parts(parts_.size());
-                cluster::Writer out;
+                framework::bytes::Writer out;
                 write(out, group);
                 Row row;
                 row.emplace_back(std::move(out.out));
@@ -5526,7 +5526,7 @@ private:
     }
     Status put(RowSet &groups) {
         return groups.drain([&](Row &&row, bool &) {
-            cluster::Reader in{std::get<std::string>(row.front())};
+            framework::bytes::Reader in{std::get<std::string>(row.front())};
             Group group;
             return read(in, group) ? put(std::move(group)) : error(UGARIT_ERR_CORRUPTION, "A temporary file is damaged");
         });
@@ -5657,7 +5657,7 @@ public:
     // The groups in parts of a message, for another server
     Status send(const std::function<Status(std::string &&part)> &sink) {
         constexpr std::size_t part_bytes = 1U << 20U;
-        cluster::Writer part;
+        framework::bytes::Writer part;
         for (auto &group : groups_) {
             write(part, group);
             group = {};
@@ -5682,7 +5682,7 @@ public:
 
     // Adds groups that another server has sent. base: comes before their positions
     Status receive(std::string_view part, std::uint64_t base) {
-        cluster::Reader in{part};
+        framework::bytes::Reader in{part};
         while (in.good && !in.in.empty()) {
             Group group;
             if (!read(in, group)) break;
@@ -6176,7 +6176,7 @@ Status execute_select_single(QueryContext &qctx,
     };
     const auto receive_rows = [&](const std::function<Status(Row &&row, std::uint64_t position)> &use) {
         return receive([&](std::string_view part, std::uint64_t base) -> Status {
-            cluster::Reader in{part};
+            framework::bytes::Reader in{part};
             while (in.good && !in.in.empty()) {
                 auto row = sql_codec::read_row(in);
                 if (!in.good) break;
@@ -6187,7 +6187,7 @@ Status execute_select_single(QueryContext &qctx,
         });
     };
     // The same on the other side
-    cluster::Writer sent;
+    framework::bytes::Writer sent;
     const auto send_row = [&](const Row &row) {
         sql_codec::write(sent, row);
         return sent.out.size() < (std::size_t{1} << 20U) ? Status::Ok() : (*qctx.send)(std::exchange(sent.out, {}));

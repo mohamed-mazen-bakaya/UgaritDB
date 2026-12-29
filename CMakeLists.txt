@@ -115,12 +115,8 @@ add_library(ugarit_dbms STATIC
     src/cpp/time_series.cpp
     src/cpp/xml.cpp
     src/cpp/graphs.cpp
-    src/cpp/cluster.cpp
-    src/cpp/cluster_balance.cpp
     src/cpp/cluster_database.cpp
-    src/cpp/cluster_fragments.cpp
     src/cpp/sql_codec.cpp
-    src/cpp/placement.cpp
     src/cpp/parquet.cpp
     src/cpp/change_streams.cpp
     src/cpp/models.cpp

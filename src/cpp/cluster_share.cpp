@@ -1,7 +1,7 @@
 // A server of a cluster that has much to do gives whole queries to servers that have less.
 // The query sees the same data there, and its rows go back through this server.
 
-#include "cluster_parts.hpp"
+#include "ugarit/framework/cluster.hpp"
 #include "sql_codec.hpp"
 #include "sql_dependencies.hpp"
 #include "sql_planner.hpp"
@@ -28,40 +28,6 @@ constexpr double few_rows = 200.0; // Read as fast as a query is sent
 Status error(ugarit_status_t code, std::string text) { return Status::Error(code, StatusDetail::NONE, std::move(text)); }
 
 } // namespace
-
-namespace cluster {
-
-// The server with the least to do, or nothing when that is this one. here: what runs here beside this query.
-// in_turn: servers with the same work take turns, and otherwise this one is the first of them.
-std::optional<Member> Cluster::less_busy(std::size_t here, bool in_turn) {
-    const auto servers = this->servers();
-    const std::lock_guard lock(mu_);
-    std::vector<const Member *> best{nullptr}; // Null for this server
-    std::size_t least = here;
-    for (const auto &s : servers) {
-        if (s.name == config_.name || s.state != "ready" || s.running < 0 || s.delay_ms < 0 || s.delay_ms > 1000) continue;
-        const auto member = std::find_if(members_.begin(), members_.end(), [&](const auto &m) { return m.name == s.name; });
-        if (member == members_.end()) continue;
-        const auto sent = shared_.find(s.name); // The number from there is some milliseconds old.
-        const auto load = std::max(static_cast<std::size_t>(s.running), sent == shared_.end() ? std::size_t{0} : sent->second);
-        if (load > least) continue;
-        if (load < least) best.clear();
-        least = load;
-        best.push_back(&*member);
-    }
-    if (best.front() == nullptr && !in_turn) return std::nullopt;
-    const auto *chosen = best[static_cast<std::size_t>(next_shared_++ % best.size())];
-    if (chosen == nullptr) return std::nullopt;
-    ++shared_[chosen->name];
-    return *chosen;
-}
-
-void Cluster::shared_ended(const std::string &name) {
-    const std::lock_guard lock(mu_);
-    if (const auto known = shared_.find(name); known != shared_.end() && --known->second == 0U) shared_.erase(known);
-}
-
-} // namespace cluster
 
 // Whether another server gives the same answer
 bool Database::may_share_locked(const MvccTransaction &tx, std::string_view text, unsigned depth) const {

@@ -1,5 +1,5 @@
 #include "change_streams.hpp"
-#include "cluster.hpp"
+#include "ugarit/framework/cluster.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/ugaritscript.hpp"

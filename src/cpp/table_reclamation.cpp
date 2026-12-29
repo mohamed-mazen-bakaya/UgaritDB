@@ -2,7 +2,7 @@
 #include "change_streams.hpp"
 #include "foreign.hpp"
 #include "graphs.hpp"
-#include "placement.hpp"
+#include "ugarit/framework/placement.hpp"
 #include "sql_dependencies.hpp"
 #include "storage_reclamation.hpp"
 #include "sql_table_meta.hpp"

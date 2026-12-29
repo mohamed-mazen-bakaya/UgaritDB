@@ -10,7 +10,7 @@
 #include "sql_access.hpp"
 #include "sql_dependencies.hpp"
 #include "sql_partitions.hpp"
-#include "cluster.hpp"
+#include "ugarit/framework/cluster.hpp"
 #include "sql_statistics.hpp"
 #include "sql_table_meta.hpp"
 #include "time_series.hpp"

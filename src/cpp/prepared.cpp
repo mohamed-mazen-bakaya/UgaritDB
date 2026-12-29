@@ -1,4 +1,4 @@
-#include "cluster.hpp"
+#include "ugarit/framework/cluster.hpp"
 #include "ugarit/dbms/database.hpp"
 
 namespace ugarit::dbms {

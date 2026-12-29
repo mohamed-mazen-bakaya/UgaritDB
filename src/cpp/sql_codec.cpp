@@ -8,8 +8,8 @@
 
 namespace ugarit::dbms::sql_codec {
 
-using cluster::Reader;
-using cluster::Writer;
+using framework::bytes::Reader;
+using framework::bytes::Writer;
 using sql::Value;
 
 void write(Writer &out, const Value &value) {

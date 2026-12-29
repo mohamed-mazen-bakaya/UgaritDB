@@ -1,6 +1,6 @@
 // What a database does when it is one of several servers with the same data
 
-#include "cluster.hpp"
+#include "ugarit/framework/cluster.hpp"
 #include "ugarit/framework/scheduler.hpp"
 #include "sql_access.hpp"
 #include "sql_codec.hpp"
@@ -21,6 +21,9 @@ using framework::StatusDetail;
 namespace {
 
 Status error(ugarit_status_t code, std::string text) { return Status::Error(code, StatusDetail::NONE, std::move(text)); }
+
+// The order is the one in which partitions are copied.
+cluster::Layout layout() { return cluster::Layout({{"__coldelta/", ""}, {"__colmain/", "p"}, {"__row/", "r/"}}); }
 
 std::string new_id() {
     std::array<std::uint8_t, 16> bytes{};
@@ -162,11 +165,14 @@ Status Database::join_cluster_locked(const DatabaseConfig &cfg, bool has_data, b
     status = cluster::load_key(cfg.cluster->key_file, cfg.filesystem != nullptr ? std::string() : data_dir_, key);
     if (!status.ok()) return status;
     cluster::Host host;
+    host.product = "UgaritDB";
+    host.command = "ugarit-admin cluster";
+    host.rule_command = "ALTER TABLE";
     host.store = store_.get();
     host.wal = wal_.get();
     host.fs = fs_;
     host.data_dir = data_dir_;
-    places_ = std::make_unique<cluster::Places>(cluster::Member{cfg.cluster->name, {}, {}, state.id}.raft_name());
+    places_ = std::make_unique<cluster::Places>(cluster::Member{cfg.cluster->name, {}, {}, state.id}.raft_name(), layout());
     places_->connect([this](const auto &servers, std::uint64_t snapshot, std::string_view start, bool after, std::string_view end, std::size_t limit, auto *rows, bool *done) {
         return cluster_->read_rows(servers, snapshot, start, after, end, limit, rows, done);
     });
@@ -394,11 +400,11 @@ Status Database::check_complete_locked(const std::string &server) {
             cluster::Place place;
             std::vector<framework::Placement::Range> ranges;
             if (name.substr(slash) == "/-") {
-                ranges = cluster::key_ranges(table);
+                ranges = layout().ranges(table);
             } else if (cluster::decode_place(row.value, place) && place.nowhere()) {
                 std::uint32_t partition = 0;
                 for (const char c : name.substr(slash + 1U)) partition = partition << 8U | static_cast<std::uint8_t>(c);
-                ranges = cluster::key_ranges(table, partition);
+                ranges = layout().ranges(table, partition);
             }
             for (const auto &range : ranges) status = status.ok() ? remove_range(range.begin, range.end) : status;
         }
