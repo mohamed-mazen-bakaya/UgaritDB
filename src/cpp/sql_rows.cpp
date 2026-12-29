@@ -23,6 +23,9 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <functional>
 #include <limits>
 #include <set>
 #include <fstream>
@@ -1092,14 +1095,43 @@ Status Database::replace_row_locked(MvccTransaction &tx, const framework::TableS
     return status.ok() ? recorder.add(table, found ? &before : nullptr, after) : status;
 }
 
+namespace {
+
+// A COPY FROM that runs. The records stay until they are stored, because a statement can be repeated.
+struct CopyJob {
+    struct Record {
+        std::uint64_t line = 0;
+        std::vector<csv::Field> fields{};
+        std::string text{}; // For REJECT_TABLE
+    };
+    std::ifstream file{};
+    std::unique_ptr<csv::Reader> reader{};
+    std::vector<Record> records{};
+    bool header_done = false, end = false;
+    bool next = true;           // The records are stored, and the next ones are to be read.
+    std::uint64_t rejected = 0; // In the batches before
+};
+
+// Of the statement with BATCH that this thread runs
+thread_local CopyJob *copy_job = nullptr;
+
+constexpr std::array<std::pair<std::string_view, std::string_view>, 5> copy_reject_columns{
+    {{"rejected_at", "TIMESTAMP NOT NULL"}, {"file", "TEXT NOT NULL"}, {"line", "BIGINT NOT NULL"}, {"reason", "TEXT NOT NULL"}, {"record", "TEXT NOT NULL"}}};
+
+} // namespace
+
+bool Database::copies_in_parts() { return copy_job != nullptr; }
+
 Status Database::execute_copy_locked(MvccTransaction &tx,
                                      const sql::CopyTable &copy,
                                      sql::QueryResult &out,
                                      std::size_t result_budget,
                                      std::string_view caller_user,
                                      bool caller_is_admin) {
-    auto format_csv_cell = [](const Value &v, ColumnType type) -> std::string {
-        if (std::holds_alternative<std::monostate>(v)) return "";
+    const std::string special{copy.delimiter, '"', '\r', '\n'};
+    const auto null_text = copy.null_text.value_or("");
+    auto format_csv_cell = [&](const Value &v, ColumnType type) -> std::string {
+        if (std::holds_alternative<std::monostate>(v)) return null_text;
         std::string s;
         if (const auto *sv = std::get_if<std::string>(&v)) s = type == ColumnType::BLOB ? "\\x" + framework::text::to_hex(*sv) : *sv;
         else if (const auto *iv = std::get_if<std::int64_t>(&v)) s = std::to_string(*iv);
@@ -1108,7 +1140,7 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
             s.assign(digits.data(), std::to_chars(digits.data(), digits.data() + digits.size(), *dv).ptr);
         }
         else if (const auto *bv = std::get_if<bool>(&v)) s = *bv ? "true" : "false";
-        const bool need_quote = s.find_first_of(",\"\r\n") != std::string::npos || s.empty();
+        const bool need_quote = s.find_first_of(special) != std::string::npos || s.empty() || s == null_text;
         if (!need_quote) return s;
         std::string q = "\"";
         for (char c : s) {
@@ -1148,7 +1180,7 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
         if (copy.header) {
             std::string line;
             for (std::size_t i = 0; i < data.columns.size(); ++i) {
-                if (i > 0) line += ',';
+                if (i > 0) line += copy.delimiter;
                 line += format_csv_cell(data.columns[i].name, ColumnType::TEXT);
             }
             st = write(std::move(line));
@@ -1157,7 +1189,7 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
         for (const auto &row : data.rows) {
             std::string line;
             for (std::size_t i = 0; i < row.size(); ++i) {
-                if (i > 0) line += ',';
+                if (i > 0) line += copy.delimiter;
                 line += format_csv_cell(row[i], data.columns[i].type);
             }
             st = write(std::move(line));
@@ -1173,23 +1205,14 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
     auto st = catalog_->get_table(tx, copy.table.text, &table);
     if (!st.ok()) return st;
 
-    // COPY FROM
-    std::ifstream ifs(framework::path_of(copy.path), std::ios::binary);
-    if (!ifs) return error(UGARIT_ERR_IO, "Cannot open COPY FROM file: " + copy.path);
-    const auto reader = std::make_unique<csv::Reader>(ifs);
-    std::vector<std::vector<csv::Field>> records;
-    for (std::vector<csv::Field> record;;) {
-        const auto result = reader->next(record);
-        if (result == csv::Reader::Result::End) break;
-        if (result == csv::Reader::Result::OpenQuote) return error(UGARIT_ERR_INVALID_ARG, "Unterminated CSV quote in COPY FROM");
-        if (result == csv::Reader::Result::TooLong) return error(UGARIT_ERR_LIMIT_EXCEEDED, "A record of COPY FROM is larger than 64 MiB");
-        if (result == csv::Reader::Result::Failed) return error(UGARIT_ERR_IO, "Cannot read COPY FROM file: " + copy.path);
-        records.push_back(std::move(record));
+    // COPY FROM. With BATCH the job lives longer than this transaction.
+    CopyJob whole;
+    CopyJob &job = copy_job != nullptr ? *copy_job : whole;
+    if (!job.reader) {
+        job.file.open(framework::path_of(copy.path), std::ios::binary);
+        if (!job.file) return error(UGARIT_ERR_IO, "Cannot open COPY FROM file: " + copy.path);
+        job.reader = std::make_unique<csv::Reader>(job.file, copy.delimiter);
     }
-
-    std::size_t start_row = 0;
-    if (copy.header && !records.empty()) start_row = 1;
-
     std::vector<std::size_t> target_ords;
     if (copy.columns.empty()) {
         for (std::size_t i = 0; i < table.columns.size(); ++i) target_ords.push_back(i);
@@ -1202,51 +1225,253 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
         }
     }
 
-    sql::Insert ins;
-    ins.table = copy.table;
-    ins.columns = copy.columns;
-    for (std::size_t ri = start_row; ri < records.size(); ++ri) {
-        const auto &rec = records[ri];
-        if (rec.size() != target_ords.size()) {
-            return error(UGARIT_ERR_INVALID_ARG, "CSV column count mismatch in COPY FROM");
+    // The file is read and stored part by part.
+    constexpr std::size_t part = 10'000U;
+    constexpr std::size_t part_bytes = 16U * 1024U * 1024U;
+    const std::size_t most = copy.batch != 0U ? static_cast<std::size_t>(copy.batch) : part;
+
+    const auto read = [&]() -> Status {
+        job.records.clear();
+        std::size_t bytes = 0;
+        while (!job.end && job.records.size() < most && (copy.batch != 0U || bytes < part_bytes)) {
+            CopyJob::Record record;
+            const auto result = job.reader->next(record.fields, copy.reject_table ? &record.text : nullptr);
+            record.line = job.reader->line_number();
+            const auto at = " in line " + std::to_string(record.line) + " of COPY FROM";
+            if (result == csv::Reader::Result::End) {
+                job.end = true;
+                break;
+            }
+            if (result == csv::Reader::Result::OpenQuote) return error(UGARIT_ERR_INVALID_ARG, "Unterminated CSV quote" + at);
+            if (result == csv::Reader::Result::TooLong) return error(UGARIT_ERR_LIMIT_EXCEEDED, "A record is larger than 64 MiB" + at);
+            if (result == csv::Reader::Result::Failed) return error(UGARIT_ERR_IO, "Cannot read COPY FROM file: " + copy.path);
+            if (copy.header && !std::exchange(job.header_done, true)) continue;
+            for (const auto &field : record.fields) bytes += sizeof(field) + field.text.size();
+            bytes += record.text.size();
+            job.records.push_back(std::move(record));
+            const auto stop = statement_limits.check();
+            if (!stop.ok()) return stop;
         }
-        std::vector<sql::Literal> row_lits;
-        row_lits.reserve(rec.size());
+        return Status::Ok();
+    };
+    const auto literals_of = [&](const CopyJob::Record &record, std::vector<sql::Literal> &row) -> Status {
+        const auto &rec = record.fields;
+        const auto at = [&](std::size_t place) { return " in line " + std::to_string(record.line) + (place < target_ords.size() ? ", column " + table.columns[target_ords[place]].name : std::string{}); };
+        if (rec.size() != target_ords.size()) {
+            return error(UGARIT_ERR_INVALID_ARG, "CSV column count mismatch in COPY FROM: " + std::to_string(rec.size()) + " fields for " + std::to_string(target_ords.size()) + " columns" + at(target_ords.size()));
+        }
+        row.reserve(rec.size());
         for (std::size_t ci = 0; ci < rec.size(); ++ci) {
             const auto &col = table.columns[target_ords[ci]];
             const auto &[quoted, field] = rec[ci];
-            if (!quoted && field.empty()) {
-                row_lits.push_back({std::monostate{}, 0U});
+            if (!quoted && field == copy.null_text.value_or("")) {
+                row.push_back({std::monostate{}, 0U});
                 continue;
             }
+            const auto *end = field.data() + field.size();
             if (col.type == ColumnType::INT64) {
                 std::int64_t iv = 0;
-                const auto *end = field.data() + field.size();
                 auto [ptr, ec] = std::from_chars(field.data(), end, iv);
-                if (ec != std::errc{} || ptr != end) return error(UGARIT_ERR_INVALID_ARG, "Invalid BIGINT in CSV");
-                row_lits.push_back({iv, 0U});
+                if (ec != std::errc{} || ptr != end) return error(UGARIT_ERR_INVALID_ARG, "Invalid BIGINT in CSV" + at(ci));
+                row.push_back({iv, 0U});
             } else if (col.type == ColumnType::DOUBLE) {
                 double dv = 0.0;
-                const auto *end = field.data() + field.size();
                 auto [ptr, ec] = std::from_chars(field.data(), end, dv);
-                if (ec != std::errc{} || ptr != end) return error(UGARIT_ERR_INVALID_ARG, "Invalid DOUBLE in CSV");
-                row_lits.push_back({dv, 0U});
+                if (ec != std::errc{} || ptr != end) return error(UGARIT_ERR_INVALID_ARG, "Invalid DOUBLE in CSV" + at(ci));
+                row.push_back({dv, 0U});
             } else if (col.type == ColumnType::BOOL) {
-                if (field == "true" || field == "1" || field == "t") row_lits.push_back({true, 0U});
-                else if (field == "false" || field == "0" || field == "f") row_lits.push_back({false, 0U});
-                else return error(UGARIT_ERR_INVALID_ARG, "Invalid BOOLEAN in CSV");
+                if (field == "true" || field == "1" || field == "t") row.push_back({true, 0U});
+                else if (field == "false" || field == "0" || field == "f") row.push_back({false, 0U});
+                else return error(UGARIT_ERR_INVALID_ARG, "Invalid BOOLEAN in CSV" + at(ci));
             } else if (col.type == ColumnType::BLOB && field.starts_with("\\x")) {
                 std::string bytes;
-                if (!framework::text::from_hex(std::string_view(field).substr(2U), bytes)) return error(UGARIT_ERR_INVALID_ARG, "Invalid BLOB in CSV");
-                row_lits.push_back({std::move(bytes), 0U, true});
+                if (!framework::text::from_hex(std::string_view(field).substr(2U), bytes)) return error(UGARIT_ERR_INVALID_ARG, "Invalid BLOB in CSV" + at(ci));
+                row.push_back({std::move(bytes), 0U, true});
             } else {
-                row_lits.push_back({field, 0U});
+                row.push_back({field, 0U});
             }
         }
-        ins.rows.push_back(std::move(row_lits));
+        return Status::Ok();
+    };
+
+    struct Rejected {
+        const CopyJob::Record *record;
+        std::string reason;
+    };
+    std::vector<Rejected> rejected;
+    std::uint64_t stored = 0, left_out = 0;
+    const auto reject = [&](const CopyJob::Record &record, std::string reason) -> Status {
+        ++left_out;
+        if (copy.reject_limit && job.rejected + left_out > *copy.reject_limit) {
+            return error(UGARIT_ERR_LIMIT_EXCEEDED, "COPY FROM leaves out more than " + std::to_string(*copy.reject_limit) + " lines. The last one: " + reason);
+        }
+        if (copy.reject_table) rejected.push_back({&record, std::move(reason)});
+        return Status::Ok();
+    };
+    // Errors that come from the row, and not from the server or another session
+    const auto of_row = [](const Status &status) { return status.code == UGARIT_ERR_INVALID_ARG || status.code == UGARIT_ERR_ALREADY_EXISTS; };
+    // A failed statement would end the transaction. Here only its own changes are undone.
+    struct Keep {
+        bool before = std::exchange(statement_context.keep_transaction, true);
+        ~Keep() { statement_context.keep_transaction = before; }
+    };
+    using Line = std::pair<const CopyJob::Record *, std::vector<sql::Literal>>;
+    std::vector<Line> lines;
+    const std::function<Status(std::size_t, std::size_t)> store = [&](std::size_t from, std::size_t to) -> Status {
+        if (from == to) return Status::Ok();
+        const MemoryScope memory;
+        sql::Insert insert;
+        insert.table = copy.table;
+        insert.columns = copy.columns;
+        for (auto i = from; i < to; ++i) insert.rows.push_back(lines[i].second);
+        const auto appended = statement_context.appended != nullptr ? statement_context.appended->size() : 0U;
+        std::size_t savepoint = 0;
+        auto status = store_->set_savepoint(tx, &savepoint);
+        if (!status.ok()) return status;
+        sql::QueryResult done;
+        {
+            const Keep keep;
+            status = execute_dml_locked(tx, sql::Statement{std::move(insert)}, done, std::numeric_limits<std::size_t>::max(), caller_user, caller_is_admin);
+        }
+        if (!tx.is_active()) return status;
+        if (status.ok()) {
+            stored += to - from;
+            return store_->release_savepoint(tx, savepoint);
+        }
+        if (!of_row(status)) return status;
+        auto undone = store_->rollback_to_savepoint(tx, savepoint);
+        if (statement_context.appended != nullptr) statement_context.appended->resize(appended);
+        if (undone.ok()) undone = store_->release_savepoint(tx, savepoint);
+        if (!undone.ok()) return undone;
+        if (to - from == 1U) {
+            status.message += " in line " + std::to_string(lines[from].first->line);
+            return copy.skip_errors ? reject(*lines[from].first, std::move(status.message)) : status;
+        }
+        // The halves show which row it is.
+        const auto middle = from + (to - from) / 2U;
+        undone = store(from, middle);
+        return undone.ok() ? store(middle, to) : undone;
+    };
+
+    do {
+        if (std::exchange(job.next, copy.batch == 0U)) {
+            st = read();
+            if (!st.ok()) return st;
+        }
+        lines.clear();
+        for (const auto &record : job.records) {
+            std::vector<sql::Literal> row;
+            st = literals_of(record, row);
+            if (st.ok()) lines.emplace_back(&record, std::move(row));
+            else if (copy.skip_errors) st = reject(record, std::move(st.message));
+            if (!st.ok()) return st;
+        }
+        for (std::size_t from = 0; from < lines.size(); from += part) {
+            st = store(from, std::min(from + part, lines.size()));
+            if (!st.ok()) return st;
+        }
+        if (!rejected.empty()) {
+            const MemoryScope memory;
+            const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+            const auto day = std::chrono::floor<std::chrono::days>(now);
+            const std::chrono::year_month_day date(day);
+            const std::chrono::hh_mm_ss time(now - day);
+            std::array<char, 40> when{};
+            (void)std::snprintf(when.data(), when.size(), "%04d-%02u-%02u %02d:%02d:%02d", static_cast<int>(date.year()), static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()),
+                                static_cast<int>(time.hours().count()), static_cast<int>(time.minutes().count()), static_cast<int>(time.seconds().count()));
+            sql::Insert insert;
+            insert.table = *copy.reject_table;
+            for (const auto &column : copy_reject_columns) insert.columns.push_back({std::string(column.first)});
+            // The lines in their order
+            std::stable_sort(rejected.begin(), rejected.end(), [](const auto &a, const auto &b) { return a.record->line < b.record->line; });
+            for (auto &[record, reason] : rejected) {
+                auto text = record->text;
+                while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+                insert.rows.push_back({{std::string(when.data()), 0U}, {copy.path, 0U}, {static_cast<std::int64_t>(record->line), 0U}, {std::move(reason), 0U}, {std::move(text), 0U}});
+            }
+            rejected.clear();
+            sql::QueryResult done;
+            st = execute_dml_locked(tx, sql::Statement{std::move(insert)}, done, std::numeric_limits<std::size_t>::max(), caller_user, caller_is_admin);
+            if (!st.ok()) {
+                st.message = "REJECT_TABLE " + copy.reject_table->text + ": " + st.message;
+                return st;
+            }
+        }
+    } while (copy.batch == 0U && !job.end);
+
+    out = {};
+    out.affected_rows = static_cast<std::size_t>(stored);
+    if (copy.skip_errors) {
+        out.columns.push_back({"stored_rows", ColumnType::INT64, false, false});
+        out.columns.push_back({"rejected_lines", ColumnType::INT64, false, false});
+        out.rows.push_back({static_cast<std::int64_t>(stored), static_cast<std::int64_t>(left_out)});
     }
-    return execute_dml_locked(tx, sql::Statement{std::move(ins)}, out,
-                              std::numeric_limits<std::size_t>::max(), caller_user, caller_is_admin);
+    return Status::Ok();
+}
+
+// COPY FROM with BATCH or with a REJECT_TABLE is several statements: one that makes the table, and one for each
+// batch, which has its own transaction and time limit.
+Status Database::copy_statement(const SqlSession &session, std::string_view input, const sql::CopyTable &copy, const std::vector<std::string> &search_path, bool in_block,
+                                MvccTransaction *block, sql::QueryResult &out, std::size_t result_budget) {
+    if (copy.batch != 0U && in_block) return error(UGARIT_ERR_INVALID_ARG, "COPY FROM with BATCH commits each batch, so it cannot run inside a transaction");
+    if (copy.reject_table) {
+        const auto &name = copy.reject_table->text;
+        bool there = false;
+        {
+            { const std::lock_guard gate(gate_); }
+            const std::shared_lock lock(lifecycle_mu_);
+            if (!open_ || session.database_scope_.lock() != session_scope_) return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
+            MvccTransaction now;
+            auto status = block != nullptr ? Status::Ok() : store_->begin(&now);
+            std::vector<std::string> names{name};
+            if (name.find('.') == std::string::npos && !search_path.empty()) {
+                names.clear();
+                for (const auto &schema : search_path) names.push_back(schema == "public" ? name : schema + "." + name);
+            }
+            for (const auto &one : names) {
+                framework::TableSchema table;
+                if (!status.ok() || there) break;
+                status = catalog_->get_table(block != nullptr ? *block : now, one, &table);
+                there = status.ok();
+                if (status.code == UGARIT_ERR_NOT_FOUND) status = Status::Ok();
+            }
+            if (now.is_active()) store_->abort(now);
+            if (!status.ok()) return status;
+        }
+        if (!there) {
+            std::string create = "CREATE ROW TABLE \"";
+            for (const char c : name) create += c == '.' ? std::string("\".\"") : std::string(c == '"' ? 2U : 1U, c);
+            create += "\" (";
+            for (const auto &[column, type] : copy_reject_columns) create += (column == copy_reject_columns[0].first ? "" : ", ") + std::string(column) + " " + std::string(type);
+            sql::QueryResult ignored;
+            const auto status = execute_sql_bounded(session, create + ")", ignored, {}, result_budget);
+            // Another session can be faster.
+            if (!status.ok() && status.code != UGARIT_ERR_ALREADY_EXISTS) return status;
+        }
+    }
+    CopyJob job;
+    const struct Current {
+        CopyJob *before;
+        ~Current() { copy_job = before; }
+    } current{std::exchange(copy_job, &job)};
+    std::int64_t stored = 0;
+    std::uint64_t last = 0;
+    do {
+        sql::QueryResult done;
+        auto status = execute_sql_bounded(session, input, done, {}, result_budget);
+        if (!status.ok()) {
+            if (copy.batch != 0U) status.message += stored + static_cast<std::int64_t>(job.rejected) == 0 ? ". No line is stored" : ". The lines up to " + std::to_string(last) + " are done, with " + std::to_string(stored) + " stored rows";
+            return status;
+        }
+        stored += static_cast<std::int64_t>(done.affected_rows);
+        if (!done.rows.empty()) job.rejected += static_cast<std::uint64_t>(std::get<std::int64_t>(done.rows[0][1]));
+        if (!job.records.empty()) last = job.records.back().line;
+        job.next = true;
+        out = std::move(done);
+    } while (!job.end);
+    out.affected_rows = static_cast<std::size_t>(stored);
+    if (!out.rows.empty()) out.rows[0] = {stored, static_cast<std::int64_t>(job.rejected)};
+    return Status::Ok();
 }
 
 Status Database::execute_dml(MvccTransaction &tx, std::string_view input, sql::QueryResult &out) {

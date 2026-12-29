@@ -1720,14 +1720,47 @@ private:
                 if (accept("format")) expect("csv");
                 else if (accept("csv")) {}
                 else if (accept("header")) cp.header = header_value();
-                else expected("FORMAT CSV or HEADER");
+                else if (accept("delimiter")) cp.delimiter = delimiter();
+                else if (accept("null")) cp.null_text = check_string("a text that means NULL");
+                else if (cp.from_file && accept("on_error")) {
+                    cp.skip_errors = accept("skip");
+                    if (!cp.skip_errors) expect("stop");
+                } else if (cp.from_file && accept("reject_table")) {
+                    cp.reject_table = object_name();
+                } else if (cp.from_file && accept("reject_limit")) {
+                    cp.reject_limit = positive(true);
+                } else if (cp.from_file && accept("batch")) {
+                    cp.batch = positive(false);
+                } else expected(cp.from_file ? "FORMAT CSV, HEADER, DELIMITER, NULL, ON_ERROR, REJECT_TABLE, REJECT_LIMIT or BATCH" : "FORMAT CSV, HEADER, DELIMITER or NULL");
             } while (accept(Kind::Comma));
             expect(Kind::Right, "')'");
         } else {
             (void)accept("csv");
             if (accept("header")) cp.header = header_value();
         }
+        if (!cp.skip_errors && (cp.reject_table || cp.reject_limit)) throw ParseError{current_.offset, "REJECT_TABLE and REJECT_LIMIT need ON_ERROR SKIP"};
+        if (cp.null_text && cp.null_text->find_first_of(std::string("\"\r\n") + cp.delimiter) != std::string::npos) throw ParseError{current_.offset, "The text for NULL cannot contain a quote, the delimiter or a new line"};
         return cp;
+    }
+
+    std::string check_string(const char *what) {
+        if (current_.kind != Kind::String) expected(what);
+        return take().text;
+    }
+
+    char delimiter() {
+        const auto offset = current_.offset;
+        const auto text = check_string("a delimiter of one character");
+        if (text.size() != 1U || text == "\"" || text == "\n" || text == "\r" || static_cast<unsigned char>(text[0]) >= 0x80U) throw ParseError{offset, "DELIMITER must be one ASCII character, and no quote or new line"};
+        return text[0];
+    }
+
+    std::uint64_t positive(bool or_zero) {
+        const auto offset = current_.offset;
+        const auto number = literal();
+        const auto *count = std::get_if<std::int64_t>(&number.value);
+        if (count == nullptr || *count < (or_zero ? 0 : 1)) throw ParseError{offset, or_zero ? "Expected a number from 0" : "Expected a number from 1"};
+        return static_cast<std::uint64_t>(*count);
     }
 
     // HEADER alone, or with a value behind it as in PostgreSQL
@@ -3453,7 +3486,7 @@ private:
         out.source = std::make_shared<Select>();
         out.source->all_columns = true;
         from_source(out.source->table, out.source->table_alias, out.source->from_subquery);
-        out.source_name = out.source->table_alias ? out.source->table_alias->text : out.source->table.text;
+        out.source_name = out.source->table_alias ? out.source->table_alias->text : out.source->table.text.substr(out.source->table.text.find('.') + 1U);
         expect("on");
         out.on = parse_expr();
         while (accept("when")) {

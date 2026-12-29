@@ -324,6 +324,13 @@ struct CopyTable {
     bool from_file = true;
     bool header = false;
     std::shared_ptr<Select> query; // What COPY TO writes
+    char delimiter = ',';
+    std::optional<std::string> null_text; // Without it, an empty field without quotes is NULL.
+    // Of COPY FROM
+    bool skip_errors = false;
+    std::optional<Name> reject_table; // Gets the lines that are left out
+    std::optional<std::uint64_t> reject_limit;
+    std::uint64_t batch = 0; // Lines in each transaction. 0: all in one
 };
 
 struct ShowTables {};

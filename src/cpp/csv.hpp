@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <string>
 #include <utility>
@@ -28,14 +29,20 @@ public:
         }
     }
 
-    // Skips empty lines.
-    Result next(std::vector<Field> &record) {
+    // Skips empty lines. text gets the record as it stands in the file.
+    Result next(std::vector<Field> &record, std::string *text = nullptr) {
+        text_ = text;
         while (true) {
             record.clear();
+            if (text != nullptr) text->clear();
+            first_line_ = line_;
             const auto result = line(record);
             if (result != Result::Record || record.size() != 1U || record[0].quoted || !record[0].text.empty()) return result;
         }
     }
+
+    // Where the last record starts
+    [[nodiscard]] std::uint64_t line_number() const { return first_line_; }
 
 private:
     static constexpr std::size_t max_record = 64U * 1024U * 1024U;
@@ -54,6 +61,10 @@ private:
         if (next >= 0) {
             ++at_;
             --left_;
+            // CR LF is one end of a line.
+            if (next == '\r' || (next == '\n' && last_ != '\r')) ++line_;
+            last_ = next;
+            if (text_ != nullptr) text_->push_back(static_cast<char>(next));
         }
         return next;
     }
@@ -97,6 +108,9 @@ private:
     char delimiter_;
     std::array<char, 65536> buffer_{};
     std::size_t at_ = 0, left_ = 0;
+    std::uint64_t line_ = 1, first_line_ = 1;
+    int last_ = -1;
+    std::string *text_ = nullptr;
 };
 
 } // namespace ugarit::dbms::csv

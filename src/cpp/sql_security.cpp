@@ -2064,6 +2064,14 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         }
     }
 
+    const auto *copy_from = std::get_if<sql::CopyTable>(&statement);
+    if (copy_from != nullptr && !copy_from->from_file) copy_from = nullptr;
+    if (copy_from != nullptr && (copy_from->batch != 0U || copy_from->reject_table) && !copies_in_parts()) {
+        const bool block = tx_state != nullptr && tx_state->active;
+        if (tx_lock.owns_lock()) tx_lock.unlock();
+        return record_and_return(copy_statement(session, input, *copy_from, search_path, block, block && tx_state->tx.is_active() ? &tx_state->tx : nullptr, out, result_budget));
+    }
+
     { const std::lock_guard gate(gate_); }
     std::shared_lock read_lock(lifecycle_mu_);
     std::unique_lock write_lock(lifecycle_mu_, std::defer_lock);
@@ -2094,7 +2102,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             return error(UGARIT_ERR_INVALID_ARG, "CREATE/ALTER USER cannot run inside a transaction block");
         }
         const bool show_health = std::holds_alternative<sql::ShowHealth>(stmt);
-        const bool is_data = is_data_statement(stmt) || show_health || std::holds_alternative<sql::ShowTables>(stmt);
+        const bool is_data = is_data_statement(stmt) || copy_from != nullptr || show_health || std::holds_alternative<sql::ShowTables>(stmt);
         if (!is_data && read_lock.owns_lock()) {
             read_lock.unlock();
             write_lock.lock();
@@ -2112,6 +2120,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             if (show_health && !user.admin) {
                 return error(UGARIT_ERR_PERMISSION_DENIED, "SHOW HEALTH requires administrator permission");
             }
+            if (copy_from != nullptr && !user.admin) return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
             std::vector<RowAccess> accesses;
             if (!user.admin || audited) st = AccessCollector(*store_, tx, *catalog_, accesses).statement(stmt);
             if (audited && accesses.empty()) events.push_back(describe(stmt));

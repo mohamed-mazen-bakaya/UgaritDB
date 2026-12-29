@@ -379,6 +379,9 @@ private:
     framework::Status stage_create_foreign_table(framework::MvccTransaction &tx, const sql::CreateForeignTable &create);
     framework::Status stage_create_trigger(framework::MvccTransaction &tx, const sql::CreateTrigger &trig);
     framework::Status stage_drop_trigger(framework::MvccTransaction &tx, const sql::DropTrigger &trig);
+    static bool copies_in_parts();
+    framework::Status copy_statement(const SqlSession &session, std::string_view input, const sql::CopyTable &copy, const std::vector<std::string> &search_path, bool in_block,
+                          framework::MvccTransaction *block, sql::QueryResult &out, std::size_t result_budget);
     framework::Status execute_copy_locked(framework::MvccTransaction &tx,
                                           const sql::CopyTable &copy,
                                           sql::QueryResult &out,

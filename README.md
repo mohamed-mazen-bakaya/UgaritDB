@@ -638,6 +638,24 @@ MERGE INTO sales.products AS p USING new_prices AS n ON p.id = n.id
 - `ON CONFLICT` works for two sessions with the same new key: the second one waits, and then changes the
   row. With `lock_timeout` 0 it gets an error, like `UPDATE`.
 
+### Import of files: `COPY FROM`
+
+```sql
+COPY sales.customers FROM '/data/customers.csv' WITH (FORMAT CSV, HEADER, DELIMITER ';', NULL 'NA',
+  ON_ERROR SKIP, REJECT_TABLE sales.customers_rejected, REJECT_LIMIT 1000, BATCH 10000);
+```
+
+- The file is read part by part, and errors name the line. Only administrators can use files. Other sessions
+  go on during the import.
+- `DELIMITER` and `NULL` work for `COPY TO` too. With `NULL 'NA'` an empty field is an empty text.
+- `ON_ERROR SKIP` leaves out a line that has the wrong number of fields or a wrong value, or that breaks a constraint, a key or a
+  foreign key. The result has the count of the stored and of the rejected lines. `STOP` is the default.
+- `REJECT_TABLE` gets the time, the file, the line, the reason and the text of each rejected line. The table
+  is made if it does not exist. More rejected lines than `REJECT_LIMIT` are an error.
+- Without `BATCH` all is one transaction. With `BATCH` each part has its own, so the memory stays small and
+  `statement_timeout` counts for each part. After an error the message says which lines are done. `BATCH` does not work
+  between `BEGIN` and `COMMIT`.
+
 ## D4 authentication and roles
 
 An operator calls `Database::bootstrap_admin(username, password)` once per
