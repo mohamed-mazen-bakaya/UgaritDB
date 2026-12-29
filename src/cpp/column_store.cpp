@@ -1047,6 +1047,7 @@ Status ColumnStore::insert(framework::MvccTransaction &tx,
     if (!part_status.ok()) return part_status;
 
     for (const auto &values : query.rows) {
+        statement_context.at_row(static_cast<std::size_t>(&values - query.rows.data()), query.rows.size());
         std::vector<Value> row(columns.size());
         for (std::size_t i = 0; i < query.columns.size(); ++i) row[query.columns[i]] = values[i].value;
 

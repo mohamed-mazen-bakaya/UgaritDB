@@ -1,3 +1,4 @@
+#include "governance/governance.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "change_streams.hpp"
 #include "foreign.hpp"
@@ -159,6 +160,8 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
     status = store_->del(tx, std::string("__sys/table_storage/") + drop.table.text);
     if (!status.ok()) return status;
     status = store_->del(tx, self_meta_key);
+    if (!status.ok()) return status;
+    if (!keep_dependent_views) status = governance::table_dropped(*store_, tx, drop.table.text);
     if (!status.ok()) return status;
     std::vector<framework::MvccRow> trigs;
     status = store_->scan_prefix(tx, sql_meta::trigger_prefix(drop.table.text), &trigs);

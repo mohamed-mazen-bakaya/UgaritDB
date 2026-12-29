@@ -1,3 +1,4 @@
+#include "governance/governance.hpp"
 #include "change_streams.hpp"
 #include "ugarit/framework/cluster.hpp"
 #include "ugarit/dbms/column_store.hpp"
@@ -277,6 +278,7 @@ Status require_role(const MvccStore &store, const MvccTransaction &tx, const std
 
 Status drop_role(MvccStore &store, MvccTransaction &tx, const std::string &role) {
     auto status = require_role(store, tx, role);
+    if (status.ok()) status = governance::refuse_dropped_role(store, tx, role);
     if (!status.ok()) return status;
     const auto suffix = "/" + role;
     status = erase_catalog_entries(store, tx, memberships_root, suffix);
@@ -1009,7 +1011,7 @@ Status authorize_labels(const MvccStore &store, const MvccTransaction &tx, const
 
 Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
                       const std::vector<std::string> &roles, const std::vector<RowAccess> &accesses) {
-    static constexpr std::array<std::string_view, 6> monitoring{"audit_log", "slow_queries", "metrics", "health", "locks", "roles"};
+    static constexpr std::array<std::string_view, 7> monitoring{"governance_changes", "audit_log", "slow_queries", "metrics", "health", "locks", "roles"};
     constexpr std::string_view catalog_schema = "information_schema.";
     for (const auto &access : accesses) {
         if (access.mask == 0) continue;
@@ -1114,6 +1116,12 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::CreatePartition>) return on("CREATE_PARTITION", s.parent_table.text);
         else if constexpr (std::is_same_v<S, sql::AlterPartition>) return on(s.detach ? "DETACH_PARTITION" : "DROP_PARTITION", s.table.text);
         else if constexpr (std::is_same_v<S, sql::AlterRetention>) return on("SET_RETENTION", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::CreateQualityRule>) return on("CREATE_QUALITY_RULE", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::DropQualityRule>) return on("DROP_QUALITY_RULE", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::CheckQuality>) return on("CHECK_QUALITY", s.table ? s.table->text : std::string());
+        else if constexpr (std::is_same_v<S, sql::DefineDomain>) return on(s.alter ? "ALTER_DATA_DOMAIN" : "CREATE_DATA_DOMAIN", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropDomain>) return on("DROP_DATA_DOMAIN", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::SetTableDomain>) return on("SET_DATA_DOMAIN", s.table.text);
         else if constexpr (std::is_same_v<S, sql::AlterCopies>) return on("SET_COPIES", s.table.text);
         else if constexpr (std::is_same_v<S, sql::CopyTable>) return on(s.from_file ? "COPY_FROM" : "COPY_TO", s.table.text);
         else if constexpr (std::is_same_v<S, sql::BackupDatabase>) return on("BACKUP_DATABASE", s.path);
@@ -2102,7 +2110,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             return error(UGARIT_ERR_INVALID_ARG, "CREATE/ALTER USER cannot run inside a transaction block");
         }
         const bool show_health = std::holds_alternative<sql::ShowHealth>(stmt);
-        const bool is_data = is_data_statement(stmt) || copy_from != nullptr || show_health || std::holds_alternative<sql::ShowTables>(stmt);
+        const auto *quality = std::get_if<sql::CheckQuality>(&stmt);
+        const bool is_data = is_data_statement(stmt) || quality != nullptr || copy_from != nullptr || show_health || std::holds_alternative<sql::ShowTables>(stmt);
         if (!is_data && read_lock.owns_lock()) {
             read_lock.unlock();
             write_lock.lock();
@@ -2136,7 +2145,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 if (!st.ok() || done) return st;
             }
             const Working working(running_);
-            st = execute_dml_locked(tx, stmt, result, result_budget, session.username_, user.admin, input);
+            st = quality ? check_quality_locked(tx, *quality, session.username_, user.admin, result) :
+                           execute_dml_locked(tx, stmt, result, result_budget, session.username_, user.admin, input);
         } else if (const auto *call = std::get_if<sql::CallRoutine>(&stmt)) {
             if (!user.admin) {
                 st = authorize_routine_execute(*store_, tx, session.username_,
@@ -2151,6 +2161,9 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             for (const auto &lit : call->args) arg_vals.push_back(lit.value);
             st = call_routine_as(tx, sql::RoutineKind::Procedure, sig.name.text, arg_vals,
                                  session.username_, user.admin, 0U, result, result_budget);
+            if (!st.ok()) discard_locked(tx);
+        } else if (governance::is_statement(stmt)) {
+            st = execute_governance_locked(tx, stmt, input, session.username_, user.admin);
             if (!st.ok()) discard_locked(tx);
         } else if (!user.admin) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
@@ -2241,7 +2254,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             trig_sig->definer = session.username_;
             st = execute_ddl_locked(tx, stmt);
         } else {
-            st = execute_ddl_locked(tx, stmt);
+            st = execute_guarded_ddl_locked(tx, stmt);
         }
         return st;
     };
@@ -2507,6 +2520,14 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         }
     }
     return record_and_return(status);
+}
+
+Status Database::authorize_query_locked(const MvccTransaction &tx, std::string_view username, std::string_view query) const {
+    sql::Statement statement;
+    std::vector<RowAccess> accesses;
+    auto status = sql::parse(query, statement);
+    if (status.ok()) status = AccessCollector(*store_, tx, *catalog_, accesses).statement(statement);
+    return status.ok() ? authorize_rows(*store_, tx, *catalog_, username, accesses) : status;
 }
 
 Status Database::authorize_routine_execute_locked(const MvccTransaction &tx,

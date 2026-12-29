@@ -467,6 +467,25 @@ def main(admin_bin: str, server_bin: str, pgproxy_bin: str) -> int:
                 _, rows, err = pg_simple_query(s, "SELECT dept FROM depts ORDER BY dept ASC")
                 assert err is None and rows == [["10"], ["20"]], (err, rows)
 
+                # Change or add, and what belongs to Governance & Maturity
+                for stmt in (
+                    "INSERT INTO depts VALUES (20, 'Money'), (40, 'Law') ON CONFLICT (dept) DO UPDATE SET name = excluded.name",
+                    "INSERT INTO depts VALUES (40, 'Other') ON CONFLICT DO NOTHING",
+                    "MERGE INTO depts USING (SELECT 40 AS dept, 'Right' AS name) AS n ON depts.dept = n.dept WHEN MATCHED THEN UPDATE SET name = n.name",
+                    "CREATE QUALITY RULE named ON depts CHECK (name <> '') ON FAILURE REFUSE",
+                ):
+                    _, _, err = pg_simple_query(s, stmt)
+                    assert err is None, (stmt, err)
+                _, rows, err = pg_simple_query(s, "SELECT name FROM depts WHERE dept >= 20 ORDER BY dept")
+                assert err is None and rows == [["Money"], ["Right"]], (err, rows)
+                _, rows, err = pg_simple_query(s, "CHECK QUALITY depts")
+                assert err is None and rows[0][1] == "named" and rows[0][6] == "OK", (err, rows)
+                _, _, err = pg_simple_query(s, "INSERT INTO depts VALUES (50, '')")
+                assert err is not None and "quality rule named" in err, err
+                for stmt in ("DROP QUALITY RULE named ON depts", "DELETE FROM depts WHERE dept = 40"):
+                    _, _, err = pg_simple_query(s, stmt)
+                    assert err is None, (stmt, err)
+
                 # Another session ends a transaction that this one has prepared.
                 for stmt in ("BEGIN", "INSERT INTO depts VALUES (40, 'Prepared')", "PREPARE TRANSACTION 'pg one'"):
                     _, _, err = pg_simple_query(s, stmt)

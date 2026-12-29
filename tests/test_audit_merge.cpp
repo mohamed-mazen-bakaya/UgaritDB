@@ -269,7 +269,7 @@ void sessions(Fixture &) {
                     sql::QueryResult result;
                     auto status = s.db->execute_sql(session, statement, result);
                     // Like UPDATE, it can lose against another session and is then sent again.
-                    while (status.code == UGARIT_ERR_WRITE_BUSY || (t % 2 == 1 && status.code == UGARIT_ERR_ALREADY_EXISTS)) status = s.db->execute_sql(session, statement, result);
+                    while (status.code == UGARIT_ERR_WRITE_BUSY || status.code == UGARIT_ERR_STALE_SNAPSHOT || (t % 2 == 1 && status.code == UGARIT_ERR_ALREADY_EXISTS)) status = s.db->execute_sql(session, statement, result);
                     if (!status.ok()) std::cerr << status.format() << "\n";
                     CHECK(status.ok());
                 }

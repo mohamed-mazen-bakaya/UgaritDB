@@ -1,3 +1,5 @@
+#include "governance/governance.hpp"
+#include "statement_context.hpp"
 #include "models.hpp"
 #include "aggregates.hpp"
 #include "ugarit/dbms/sql_binder.hpp"
@@ -127,6 +129,7 @@ Status bind_insert(const Insert &statement,
     }
 
     for (const auto &row : statement.rows) {
+        statement_context.at_row(static_cast<std::size_t>(&row - statement.rows.data()), statement.rows.size());
         if (row.size() != result.columns.size()) {
             return at(row.empty() ? statement.table.offset : row.front().offset,
                       "INSERT value count does not match the target columns");
@@ -200,6 +203,11 @@ std::string lower_fn(std::string_view sv) {
 
 bool info_schema_columns(std::string_view table_name, std::vector<framework::ColumnDef> &cols) {
     const std::string t = lower_fn(table_name);
+    constexpr std::string_view schema = "information_schema.";
+    if (const auto *of_governance = t.starts_with(schema) ? governance::view_columns(std::string_view(t).substr(schema.size())) : nullptr) {
+        cols = *of_governance;
+        return true;
+    }
     if (t == "information_schema.tables") {
         cols = {{"table_name", ColumnType::TEXT, false, false},
                 {"table_type", ColumnType::TEXT, false, false},

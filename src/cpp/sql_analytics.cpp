@@ -1,3 +1,4 @@
+#include "governance/governance.hpp"
 #include "change_streams.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/column_store.hpp"
@@ -1832,7 +1833,7 @@ Status row_visible(QueryContext &qctx, const RowSecurity &security, const std::v
 Status hide_catalog_rows(QueryContext &qctx, TableSource &src) {
     if (qctx.caller_is_admin) return Status::Ok();
     const auto view = std::string_view(src.table_name).substr(std::string_view("information_schema.").size());
-    if (view == "schemata") return Status::Ok();
+    if (view == "schemata" || governance::view_columns(view)) return Status::Ok();
     SqlAccess::Visible visible;
     const auto st = SqlAccess::visible_objects(qctx.db, qctx.tx, qctx.caller_user, visible);
     if (!st.ok()) return st;
@@ -2363,13 +2364,17 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         (tname.text == "information_schema.audit_log" || tname.text == "information_schema.slow_queries" ||
          tname.text == "information_schema.metrics" || tname.text == "information_schema.locks" || tname.text == "information_schema.health" ||
          tname.text == "information_schema.cluster_servers" || tname.text == "information_schema.cluster_partitions" ||
-         tname.text == "information_schema.roles")) {
+         tname.text == "information_schema.roles" || tname.text == "information_schema.governance_changes")) {
         return error(UGARIT_ERR_PERMISSION_DENIED, tname.text + " requires administrator permission");
     }
     src.table_name = tname.text;
     src.alias = alias_opt ? alias_opt->text : tname.text;
     src.schema.name = src.table_name;
     src.is_derived = true;
+    if (const auto view = tname.text.substr(std::string_view("information_schema.").size()); const auto *columns = governance::view_columns(view)) {
+        src.schema.columns = *columns;
+        return governance::view_rows(qctx.store, qctx.tx, qctx.catalog, view, qctx.caller_user, qctx.caller_is_admin, src.rows);
+    }
     if (tname.text == "information_schema.tables") {
         src.schema.columns = {
             {"table_name", ColumnType::TEXT, false, false},
@@ -2759,6 +2764,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
                 src.rows.push_back({t.name, std::string("FOREIGN KEY"), meta.foreign_keys[i].ref_table, meta.key_name(i)});
             }
             for (std::size_t i = 0; i < meta.table_checks.size(); ++i) {
+                if (meta.check_name(i).starts_with(governance::refusing_prefix)) continue; // See quality_rules
                 src.rows.push_back({t.name, std::string("CHECK"), meta.table_checks[i], meta.check_name(i)});
             }
             for (const auto &column : meta.columns) {
@@ -8531,6 +8537,7 @@ Status Database::execute_merge_locked(MvccTransaction &tx, const sql::Statement 
     out = QueryResult{{}, {}, 0U};
     status = change_rows_locked(tx, table, kind, deletes, false, {}, false, caller_user, caller_is_admin, out.affected_rows);
     if (status.ok()) status = change_rows_locked(tx, table, kind, updates, true, changed, !deletes.empty(), caller_user, caller_is_admin, out.affected_rows);
+    governance::RowCount::add(table.name, out.affected_rows);
     if (!status.ok() || inserts.empty()) return status;
     sql::Insert rest;
     rest.table = tname;

@@ -1,3 +1,4 @@
+#include "governance/governance.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/column_store.hpp"
@@ -393,6 +394,9 @@ Status stage_ddl(framework::Catalog &catalog, framework::MvccStore &store,
         meta.composite_pk = create->composite_pk;
         meta.foreign_keys = std::move(resolved_fks);
         meta.table_checks = create->table_checks;
+        if (std::any_of(create->check_names.begin(), create->check_names.end(), [](const auto &name) { return name.starts_with(governance::refusing_prefix); })) {
+            return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "A name that begins with \"quality rule \" is for a quality rule. Use CREATE QUALITY RULE");
+        }
         meta.check_names = create->check_names;
         status = sql_meta::save_table_meta(store, tx, create->table.text, meta);
         if (!status.ok()) return status;
@@ -1348,7 +1352,8 @@ Status Database::stage_alter_drop_column(framework::MvccTransaction &tx, const s
     }
 
     std::string graph;
-    st = graphs::find_reader(*store_, tx, old_schema.name, alter.column.text, graph);
+    st = governance::refuse_dropped_column(*store_, tx, old_schema.name, alter.column.text);
+    if (st.ok()) st = graphs::find_reader(*store_, tx, old_schema.name, alter.column.text, graph);
     if (!st.ok()) return st;
     if (!graph.empty()) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Cannot drop the column that property graph " + graph + " uses");
 
@@ -1457,6 +1462,7 @@ Status Database::rename_table_locked(framework::MvccTransaction &tx, const frame
     if (st.ok()) st = store_->get(tx, sql_meta::partition_key(table.name), &found, &data);
     if (st.ok() && found) st = store_->put(tx, sql_meta::partition_key(new_name), data);
     if (st.ok() && found) st = store_->del(tx, sql_meta::partition_key(table.name));
+    if (st.ok()) st = governance::table_renamed(*store_, tx, table.name, new_name);
     std::vector<framework::MvccRow> audits;
     if (st.ok()) st = store_->scan_prefix(tx, sql_meta::audit_policy_key({}), &audits);
     for (const auto &row : audits) {
@@ -1547,7 +1553,8 @@ Status Database::rename_column_locked(framework::MvccTransaction &tx, framework:
     }
 
     const auto rename = [&](auto &names) { std::replace(names.begin(), names.end(), column, new_name); };
-    st = store_->scan_prefix(tx, "__sys/table_meta/", &found);
+    st = governance::column_renamed(*store_, tx, table.name, column, new_name);
+    if (st.ok()) st = store_->scan_prefix(tx, "__sys/table_meta/", &found);
     for (const auto &row : found) {
         sql_meta::TableExtendedMeta other;
         if (st.ok()) st = sql_meta::decode_table_meta(row.value, other);
@@ -1765,18 +1772,19 @@ Status Database::stage_alter_change(framework::MvccTransaction &tx, const sql::A
         framework::TableSchema changed;
         st = catalog_->get_table(tx, table.name, &changed);
         if (st.ok()) st = read_rows_locked(tx, changed, rows);
-        for (std::size_t i = 0; i < meta.table_checks.size() && st.ok(); ++i) st = check_rows(changed, meta.table_checks[i], meta.check_name(i));
+        for (std::size_t i = 0; i < meta.table_checks.size() && st.ok(); ++i) if (!meta.check_name(i).starts_with(governance::refusing_prefix)) st = check_rows(changed, meta.table_checks[i], meta.check_name(i));
         for (const auto &column : meta.columns) {
             if (st.ok() && !column.check_sql.empty()) st = check_rows(changed, column.check_sql, "check_" + column.name);
         }
         return st;
     }
     case Kind::AddCheck: {
+        if (!alter.quality && alter.name.text.starts_with(governance::refusing_prefix)) return invalid("This name is for a quality rule. Use CREATE QUALITY RULE");
         if (!alter.name.text.empty() && named(alter.name.text)) return taken(alter.name.text);
         meta.check_names.resize(meta.table_checks.size());
         meta.table_checks.push_back(alter.check);
         meta.check_names.push_back(alter.name.text);
-        st = read_rows_locked(tx, table, rows);
+        if (!alter.quality) st = read_rows_locked(tx, table, rows);
         if (st.ok() && rows.empty()) { // Shows a name that does not exist
             const std::map<std::string, std::vector<sql::Value>> none{{std::string(), std::vector<sql::Value>(table.columns.size())}};
             st = eval_for_rows_locked(tx, table, alter.check, none, [](const std::string &, sql::Value &&) { return Status::Ok(); });
@@ -1851,6 +1859,7 @@ Status Database::stage_alter_change(framework::MvccTransaction &tx, const sql::A
     case Kind::DropConstraint: {
         const auto &name = alter.name.text;
         const bool drop = alter.kind == Kind::DropConstraint;
+        if (!alter.quality && (name.starts_with(governance::refusing_prefix) || alter.new_name.text.starts_with(governance::refusing_prefix))) return invalid("This is a quality rule. Use DROP QUALITY RULE and CREATE QUALITY RULE");
         if (!drop && named(alter.new_name.text)) return taken(alter.new_name.text);
         for (std::size_t i = 0; i < meta.foreign_keys.size(); ++i) {
             if (meta.key_name(i) != name) continue;
@@ -2253,6 +2262,12 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
     create.foreign_keys = meta.foreign_keys;
     create.table_checks = meta.table_checks;
     create.check_names = meta.check_names;
+    create.check_names.resize(create.table_checks.size());
+    for (std::size_t i = create.check_names.size(); i-- > 0U;) { // Its quality rules stay with the first table.
+        if (!create.check_names[i].starts_with(governance::refusing_prefix)) continue;
+        create.table_checks.erase(create.table_checks.begin() + static_cast<std::ptrdiff_t>(i));
+        create.check_names.erase(create.check_names.begin() + static_cast<std::ptrdiff_t>(i));
+    }
     st = require_schema(*store_, tx, create.table.text);
     if (st.ok()) st = stage_ddl(*catalog_, *store_, tx, create);
     framework::TableSchema created;

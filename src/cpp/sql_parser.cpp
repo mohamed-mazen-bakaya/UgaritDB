@@ -642,6 +642,7 @@ private:
         const bool check = current_.kind == Kind::Word && current_.text == "check";
         if (check || (current_.kind == Kind::Word && current_.text == "reindex")) {
             (void)take();
+            if (check && accept("quality")) return CheckQuality{current_.kind == Kind::End || current_.kind == Kind::Semicolon ? std::nullopt : std::optional(object_name())};
             Reindex work;
             work.only_check = check;
             if (accept("index")) {
@@ -746,6 +747,16 @@ private:
                 if (!drop_views) (void)accept("restrict");
                 return DropMaterializedView{std::move(mvname), drop_views};
             }
+            if (accept("quality")) {
+                expect("rule");
+                auto rule = name();
+                expect("on");
+                return DropQualityRule{std::move(rule), object_name()};
+            }
+            if (accept("data")) {
+                expect("domain");
+                return DropDomain{name()};
+            }
             if (accept("schema")) return DropSchema{name()};
             if (accept("sequence")) return DropSequence{name()};
             if (accept("stream")) return DropStream{name()};
@@ -824,6 +835,8 @@ private:
                 expect("policy");
                 return create_masking_policy(replace);
             }
+            if (accept("quality")) return quality_rule(replace);
+            if (accept("data")) return data_domain(false, replace);
             if (accept("model")) {
                 CreateModel create{declared_name(), {}, {}, replace};
                 if (accept("from")) {
@@ -857,7 +870,7 @@ private:
                 return create;
             }
             if (replace) {
-                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, MATERIALIZED VIEW, MODEL, TRIGGER, and POLICY"};
+                throw ParseError{current_.offset, "OR REPLACE is only supported for PROCEDURE, FUNCTION, VIEW, MATERIALIZED VIEW, MODEL, TRIGGER, POLICY, QUALITY RULE, and DATA DOMAIN"};
             }
             if (accept("schema")) return CreateSchema{declared_name()};
             if (accept("pipe")) return create_pipe();
@@ -971,6 +984,7 @@ private:
             return create_table_or_partition(storage_kind);
         }
         if (accept("alter")) {
+            if (accept("data")) return data_domain(true, false);
             if (accept("pipe")) {
                 using Action = AlterPipe::Action;
                 auto pipe = name();
@@ -1015,6 +1029,10 @@ private:
                     return change;
                 }
                 if (accept("set")) {
+                    if (accept("data")) {
+                        expect("domain");
+                        return SetTableDomain{std::move(table), accept("null") ? std::nullopt : std::optional(name())};
+                    }
                     if (accept("copies")) return AlterCopies{std::move(table), std::nullopt, copies()};
                     expect("retention");
                     if (accept("null")) return AlterRetention{std::move(table), {}};
@@ -3455,6 +3473,101 @@ private:
             out.push_back({std::move(column), std::move(lit), std::move(ex)});
         } while (accept(Kind::Comma));
         return out;
+    }
+
+    double percent() {
+        const auto offset = current_.offset;
+        const auto value = literal().value;
+        const auto *whole = std::get_if<std::int64_t>(&value);
+        const auto *real = std::get_if<double>(&value);
+        const double number = whole != nullptr ? static_cast<double>(*whole) : real != nullptr ? *real : -1.0;
+        if (!(number >= 0.0 && number <= 100.0)) throw ParseError{offset, "Expected a number from 0 to 100"};
+        return number;
+    }
+
+    CreateQualityRule quality_rule(bool replace) {
+        expect("rule");
+        CreateQualityRule rule;
+        rule.name = declared_name();
+        rule.replace = replace;
+        expect("on");
+        rule.table = object_name();
+        if (accept("unique")) {
+            expect(Kind::Left, "'('");
+            do {
+                rule.columns.push_back(name());
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        } else {
+            expect("check");
+            rule.condition = check_text();
+        }
+        if (accept("on")) {
+            expect("failure");
+            rule.refuse = accept("refuse");
+            if (!rule.refuse) expect("warn");
+        }
+        if (accept("at")) {
+            expect("least");
+            rule.at_least = percent();
+            expect("percent");
+        }
+        if (accept("every")) rule.every = check_string("an interval such as '1 day'");
+        return rule;
+    }
+
+    DefineDomain data_domain(bool alter, bool replace) {
+        expect("domain");
+        DefineDomain out{alter ? name() : declared_name()};
+        out.alter = alter;
+        out.replace = replace;
+        const auto part = [&](const char *word) { return accept(word); };
+        const auto list = [&](const auto &one) {
+            if (accept("none")) return;
+            expect(Kind::Left, "'('");
+            do {
+                one();
+            } while (accept(Kind::Comma));
+            expect(Kind::Right, "')'");
+        };
+        for (bool any = false;; any = true) {
+            const auto offset = current_.offset;
+            const auto again = [&](bool there) {
+                if (there) throw ParseError{offset, "Each part of a data domain can be there once"};
+            };
+            if (part("owner")) {
+                again(out.owner.has_value());
+                out.owner = name();
+            } else if (part("purpose")) {
+                again(out.purpose.has_value());
+                out.purpose = check_string("the purpose in quotes");
+            } else if (part("require")) {
+                again(out.requirements.has_value());
+                auto &wanted = out.requirements.emplace();
+                list([&] {
+                    if (accept("key")) wanted.key = true;
+                    else if (accept("labels")) wanted.labels = true;
+                    else if (accept("audit")) wanted.audit = true;
+                    else if (accept("retention")) wanted.retention = true;
+                    else if (accept("quality")) wanted.quality = percent();
+                    else expected("KEY, QUALITY with a number, LABELS, AUDIT or RETENTION");
+                });
+            } else if (part("guard")) {
+                again(out.guard.has_value());
+                auto &guard = out.guard.emplace();
+                list([&] {
+                    if (accept("requirements")) guard.requirements = true;
+                    else if (accept("drop")) guard.drops = true;
+                    else if (accept("where")) guard.where = true;
+                    else if (accept("rows")) guard.rows = positive(true);
+                    else expected("REQUIREMENTS, DROP, WHERE or ROWS with a number");
+                });
+            } else if (any && (alter || out.owner)) {
+                return out;
+            } else {
+                expected(alter ? "OWNER, PURPOSE, REQUIRE or GUARD" : "OWNER and a role");
+            }
+        }
     }
 
     std::shared_ptr<OnConflict> on_conflict() {

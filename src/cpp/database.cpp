@@ -44,7 +44,7 @@ Database::~Database() {
 }
 
 void Database::release_locked() noexcept {
-    for (auto *worker : {&pipe_worker_, &view_worker_, &maintenance_worker_}) {
+    for (auto *worker : {&pipe_worker_, &quality_worker_, &view_worker_, &maintenance_worker_}) {
         if (!worker->joinable()) continue;
         worker->request_stop();
         worker->join();
@@ -197,6 +197,15 @@ framework::Status Database::open(
         } catch (const std::system_error &) {
             reset_locked();
             return framework::Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, "Could not start the worker for materialized views");
+        }
+    }
+    quality_interval_ = cfg.quality_interval;
+    if (cfg.automatic_quality.value_or(cfg.filesystem == nullptr)) {
+        try {
+            quality_worker_ = std::jthread([this](std::stop_token stop) { run_quality(stop); });
+        } catch (const std::system_error &) {
+            reset_locked();
+            return framework::Status::Error(UGARIT_ERR_IO, framework::StatusDetail::NONE, "Could not start the worker for quality rules");
         }
     }
     pipe_errors_.clear();
@@ -593,6 +602,7 @@ sql::QueryResult Database::health_locked() const {
         for (const auto &[name, _] : pipe_errors_) names += (names.empty() ? " pipes=" : ",") + name;
         add("pipes", pipe_errors_.empty() ? "OK" : "FAILED", "failed=" + std::to_string(pipe_errors_.size()) + names);
     }
+    add_governance_health_locked(add);
     add("memory", "OK", "statement_bytes=" + std::to_string(state.statement_memory) + " statement_limit=" +
                             std::to_string(memory_budget_ ? memory_budget_->total() : 0U) + " temp_bytes=" + std::to_string(state.temp_bytes) +
                             " temp_limit=" + std::to_string(spill_ ? spill_->max_bytes() : 0U) +

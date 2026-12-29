@@ -543,6 +543,14 @@ void rules(Fixture &f) {
         s.ok(0, "ALTER TABLE " + name + " SET COPIES 2 ON SERVERS (a, c)");
         until_even(s, name, 2U, 2U);
         check(all);
+        // Quality rules count the rows of all servers, and only the main server checks them.
+        s.ok(s.main(), "CREATE QUALITY RULE q ON " + name + " CHECK (n <> 3) ON FAILURE REFUSE");
+        s.ok(s.main(), "CREATE QUALITY RULE u ON " + name + " UNIQUE (n)");
+        CHECK(text(s.ok(s.main(), "CHECK QUALITY " + name)) ==
+              "'" + name + "'|'q'|600|86|85.666667|100.000000|'BAD'|NULL|\n'" + name + "'|'u'|600|600|0.000000|100.000000|'BAD'|NULL|\n");
+        s.refused(s.main(), "UPDATE " + name + " SET n = 3 WHERE id <= 6", UGARIT_ERR_INVALID_ARG);
+        s.ok(s.main(), "DROP QUALITY RULE q ON " + name);
+        s.ok(s.main(), "DROP QUALITY RULE u ON " + name);
         for (std::size_t i = 0; i < 3U; ++i) (void)s.nodes[i]->db->checkpoint();
         s.ok(0, "ALTER TABLE " + name + " ADD COLUMN extra BIGINT");
         s.ok(0, "UPDATE " + name + " SET extra = 1 WHERE id < 10");

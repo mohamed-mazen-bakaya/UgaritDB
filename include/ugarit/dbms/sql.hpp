@@ -241,6 +241,7 @@ struct AlterTableChange {
     std::string check{};
     std::vector<std::string> columns{};
     bool if_exists = false;
+    bool quality = false; // A quality rule, which leaves the rows that are there
 };
 
 enum class IndexKind : std::uint8_t { BTree, Hash, Bitmap, FullText, Spatial };
@@ -334,6 +335,49 @@ struct CopyTable {
 };
 
 struct ShowTables {};
+
+// ---- Governance ----
+
+struct CreateQualityRule {
+    Name name, table;
+    std::string condition;     // Of CHECK
+    std::vector<Name> columns; // Of UNIQUE
+    bool refuse = false;
+    std::optional<double> at_least; // Percent
+    std::string every;
+    bool replace = false;
+};
+struct DropQualityRule {
+    Name name, table;
+};
+struct CheckQuality {
+    std::optional<Name> table; // None: all tables
+};
+
+struct DomainRequirements {
+    bool key = false, labels = false, audit = false, retention = false;
+    std::optional<double> quality;
+};
+struct DomainGuard {
+    bool requirements = false, drops = false, where = false;
+    std::optional<std::uint64_t> rows;
+};
+// CREATE and ALTER DATA DOMAIN. Of ALTER only the parts that it names are there.
+struct DefineDomain {
+    Name name;
+    std::optional<Name> owner{};
+    std::optional<std::string> purpose{};
+    std::optional<DomainRequirements> requirements{};
+    std::optional<DomainGuard> guard{};
+    bool alter = false, replace = false;
+};
+struct DropDomain {
+    Name name;
+};
+struct SetTableDomain {
+    Name table;
+    std::optional<Name> domain; // None: NULL
+};
 
 // Session settings, not stored. An empty list means the default, public.
 struct SetSearchPath {
@@ -906,7 +950,8 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                ChangeSequencePrivilege, SetSearchPath, ShowSearchPath, BackupDatabase, ChangeKey,
                                SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, ShowServerRole, LockTable, Reindex,
                                CreateGraph, DropGraph, CreateServer, DropServer, CreateForeignTable, ChangeServerPrivilege,
-                               CreateStream, DropStream, CreatePipe, AlterPipe, DropPipe, ChangeStreamPrivilege, CreateModel, DropModel, ChangeModelPrivilege>;
+                               CreateStream, DropStream, CreatePipe, AlterPipe, DropPipe, ChangeStreamPrivilege, CreateModel, DropModel, ChangeModelPrivilege,
+                               CreateQualityRule, DropQualityRule, CheckQuality, DefineDomain, DropDomain, SetTableDomain>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {

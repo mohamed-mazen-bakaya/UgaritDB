@@ -1,3 +1,4 @@
+#include "governance/governance.hpp"
 #include "change_streams.hpp"
 #include "csv.hpp"
 #include "foreign.hpp"
@@ -156,6 +157,7 @@ Status insert_rows(MvccStore &store, MvccTransaction &tx,
     status = sql_partitions::load(store, tx, query.table, partitions);
     if (!status.ok()) return status;
     for (const auto &values : query.rows) {
+        statement_context.at_row(static_cast<std::size_t>(&values - query.rows.data()), query.rows.size());
         std::vector<Value> row(columns.size());
         for (std::size_t i = 0; i < query.columns.size(); ++i) row[query.columns[i]] = values[i].value;
         std::string part;
@@ -585,10 +587,12 @@ Status Database::check_write_constraints_locked(MvccTransaction &tx,
         if (!st.ok()) return st;
         if (!passed) return error(UGARIT_ERR_INVALID_ARG, "CHECK constraint failed on column " + ce.name);
     }
-    for (const auto &chk : meta.table_checks) {
+    for (std::size_t i = 0; i < meta.table_checks.size(); ++i) {
         bool passed = false;
-        st = eval_row_check_locked(tx, table, row, chk, passed);
+        st = eval_row_check_locked(tx, table, row, meta.table_checks[i], passed);
         if (!st.ok()) return st;
+        const auto name = meta.check_name(i);
+        if (!passed && name.starts_with(governance::refusing_prefix)) return error(UGARIT_ERR_INVALID_ARG, "The " + name + " on " + table.name + " refuses the row");
         if (!passed) return error(UGARIT_ERR_INVALID_ARG, "Table CHECK constraint failed on " + table.name);
     }
 
@@ -1039,6 +1043,7 @@ Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
         }
         // Nothing depends on this row any more. The caller deletes the first one.
         if (levels.size() > 1U) {
+            governance::RowCount::add(level.table.name, 1U);
             if (level.columnar) {
                 std::size_t affected = 0;
                 st = ColumnStore(*store_, *catalog_).delete_row_ids(tx, level.table, {level.rid}, affected);
@@ -1237,13 +1242,13 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
             CopyJob::Record record;
             const auto result = job.reader->next(record.fields, copy.reject_table ? &record.text : nullptr);
             record.line = job.reader->line_number();
-            const auto at = " in line " + std::to_string(record.line) + " of COPY FROM";
+            const auto at = [&] { return " in line " + std::to_string(record.line) + " of COPY FROM"; };
             if (result == csv::Reader::Result::End) {
                 job.end = true;
                 break;
             }
-            if (result == csv::Reader::Result::OpenQuote) return error(UGARIT_ERR_INVALID_ARG, "Unterminated CSV quote" + at);
-            if (result == csv::Reader::Result::TooLong) return error(UGARIT_ERR_LIMIT_EXCEEDED, "A record is larger than 64 MiB" + at);
+            if (result == csv::Reader::Result::OpenQuote) return error(UGARIT_ERR_INVALID_ARG, "Unterminated CSV quote" + at());
+            if (result == csv::Reader::Result::TooLong) return error(UGARIT_ERR_LIMIT_EXCEEDED, "A record is larger than 64 MiB" + at());
             if (result == csv::Reader::Result::Failed) return error(UGARIT_ERR_IO, "Cannot read COPY FROM file: " + copy.path);
             if (copy.header && !std::exchange(job.header_done, true)) continue;
             for (const auto &field : record.fields) bytes += sizeof(field) + field.text.size();
@@ -1323,7 +1328,17 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
         sql::Insert insert;
         insert.table = copy.table;
         insert.columns = copy.columns;
-        for (auto i = from; i < to; ++i) insert.rows.push_back(lines[i].second);
+        insert.rows.reserve(to - from);
+        for (auto i = from; i < to; ++i) insert.rows.push_back(std::move(lines[i].second));
+        sql::Statement statement{std::move(insert)};
+        if (!copy.skip_errors) {
+            statement_context.row = 0;
+            sql::QueryResult done;
+            auto status = execute_dml_locked(tx, statement, done, std::numeric_limits<std::size_t>::max(), caller_user, caller_is_admin);
+            if (status.ok()) stored += to - from;
+            else if (of_row(status)) status.message += " in line " + std::to_string(lines[std::min(from + statement_context.row, to - 1U)].first->line);
+            return status;
+        }
         const auto appended = statement_context.appended != nullptr ? statement_context.appended->size() : 0U;
         std::size_t savepoint = 0;
         auto status = store_->set_savepoint(tx, &savepoint);
@@ -1331,7 +1346,7 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
         sql::QueryResult done;
         {
             const Keep keep;
-            status = execute_dml_locked(tx, sql::Statement{std::move(insert)}, done, std::numeric_limits<std::size_t>::max(), caller_user, caller_is_admin);
+            status = execute_dml_locked(tx, statement, done, std::numeric_limits<std::size_t>::max(), caller_user, caller_is_admin);
         }
         if (!tx.is_active()) return status;
         if (status.ok()) {
@@ -1345,9 +1360,10 @@ Status Database::execute_copy_locked(MvccTransaction &tx,
         if (!undone.ok()) return undone;
         if (to - from == 1U) {
             status.message += " in line " + std::to_string(lines[from].first->line);
-            return copy.skip_errors ? reject(*lines[from].first, std::move(status.message)) : status;
+            return reject(*lines[from].first, std::move(status.message));
         }
         // The halves show which row it is.
+        for (auto i = from; i < to; ++i) lines[i].second = std::move(std::get<sql::Insert>(statement).rows[i - from]);
         const auto middle = from + (to - from) / 2U;
         undone = store(from, middle);
         return undone.ok() ? store(middle, to) : undone;
@@ -1485,6 +1501,34 @@ Status Database::execute_dml(MvccTransaction &tx, std::string_view input, sql::Q
 }
 
 Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &statement, sql::QueryResult &out,
+                                    std::size_t result_budget,
+                                    std::string_view caller_user,
+                                    bool caller_is_admin,
+                                    std::string_view raw_sql) {
+    // Guardrails count for everyone who changes or deletes rows of a table.
+    const auto *update = std::get_if<sql::Update>(&statement);
+    const auto *remove = std::get_if<sql::Delete>(&statement);
+    const auto *insert = std::get_if<sql::Insert>(&statement);
+    if (!update && !remove && !std::holds_alternative<sql::Merge>(statement) && !(insert && insert->on_conflict)) {
+        return execute_unguarded_dml_locked(tx, statement, out, result_budget, caller_user, caller_is_admin, raw_sql);
+    }
+    auto status = Status::Ok();
+    if (update && !update->where && !update->where_expr) status = governance::guard_where(*store_, tx, update->table.text, "UPDATE");
+    if (remove && !remove->where && !remove->where_expr) status = governance::guard_where(*store_, tx, remove->table.text, "DELETE");
+    if (!status.ok()) {
+        discard_locked(tx);
+        return status;
+    }
+    governance::RowCount count;
+    status = execute_unguarded_dml_locked(tx, statement, out, result_budget, caller_user, caller_is_admin, raw_sql);
+    if (!status.ok()) return status;
+    if (update || remove) governance::RowCount::add(update ? update->table.text : remove->table.text, out.affected_rows);
+    status = count.check(*store_, tx);
+    if (!status.ok()) discard_locked(tx);
+    return status;
+}
+
+Status Database::execute_unguarded_dml_locked(MvccTransaction &tx, const sql::Statement &statement, sql::QueryResult &out,
                                     std::size_t result_budget,
                                     std::string_view caller_user,
                                     bool caller_is_admin,
@@ -1659,6 +1703,7 @@ Status Database::execute_dml_locked(MvccTransaction &tx, const sql::Statement &s
 
         std::size_t total_inserted = 0;
         for (const auto &lit_row : bound.rows) {
+            statement_context.at_row(static_cast<std::size_t>(&lit_row - bound.rows.data()), bound.rows.size());
             auto full_row = full(lit_row);
             status = check_write_constraints_locked(tx, bound.table, full_row);
             if (!status.ok()) { discard_locked(tx); return status; }

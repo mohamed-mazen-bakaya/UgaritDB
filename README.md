@@ -602,7 +602,11 @@ so that transaction managers of Java do all this by themselves.
 - **Cancel:** Ctrl+C in `ugarit-cli` stops the running statement and keeps the connection. Programs call
   `ugarit_client_cancel()` from another thread. The cancelled statement changes nothing.
 
-## Principled data management
+## Governance & Maturity
+
+This part of UgaritDB keeps data good and shows how well they are looked after. It has these parts, and each is
+useful alone: change or add rows, import of files, quality rules, data domains with an owner, guardrails, levels of
+maturity, and command-line tools. Its code is in `src/cpp/governance`.
 
 ### Change or add: `ON CONFLICT` and `MERGE`
 
@@ -655,6 +659,108 @@ COPY sales.customers FROM '/data/customers.csv' WITH (FORMAT CSV, HEADER, DELIMI
 - Without `BATCH` all is one transaction. With `BATCH` each part has its own, so the memory stays small and
   `statement_timeout` counts for each part. After an error the message says which lines are done. `BATCH` does not work
   between `BEGIN` and `COMMIT`.
+
+### Quality rules
+
+```sql
+CREATE QUALITY RULE has_email ON sales.customers CHECK (email IS NOT NULL) ON FAILURE WARN AT LEAST 95 PERCENT EVERY '1 day';
+CREATE QUALITY RULE one_email ON sales.customers UNIQUE (email);
+CREATE QUALITY RULE known_city ON sales.customers CHECK (city <> '') ON FAILURE REFUSE;
+CHECK QUALITY sales.customers;    -- Without a table: all rules
+SELECT table_name, rule_name, score, status FROM information_schema.quality_rules;
+DROP QUALITY RULE one_email ON sales.customers;
+```
+
+- `CHECK` is a condition on one row, without a subquery. As with a constraint, a condition that is `NULL` fits.
+  `UNIQUE` counts the rows whose values are there more than once.
+- `REFUSE` refuses new and changed rows that do not fit, for every statement, also `COPY` and `MERGE`. Unlike a
+  constraint, the rule can begin while the table has bad rows: they stay and count in the score until someone
+  corrects them. `WARN`, the default, only counts. A `UNIQUE` rule can only warn.
+- The score is the part of the rows that fit, in percent. The status is `OK`, or `BAD` below `AT LEAST`, which is 100
+  by default, or `ERROR` with the problem when the condition could not be calculated.
+- `EVERY` lets the main server check the rule by itself. `CHECK QUALITY` checks at once. Both read a snapshot, so
+  other sessions go on. `information_schema.quality_results` has the last 100 results of each rule.
+- `SHOW HEALTH` has the line `quality`, which is `FAILED` while the last result of a rule is not `OK`, so the
+  [alerts](#alerts) send a message.
+- `CREATE OR REPLACE` changes a rule, and keeps its results if it still measures the same. Rules follow their table
+  and columns when these get new names. A column that a rule uses cannot be dropped.
+
+### Data domains
+
+A data domain is a group of tables with an owner, and says what these tables must have:
+
+```sql
+CREATE ROLE sales_owners;
+CREATE DATA DOMAIN customer_data OWNER sales_owners PURPOSE 'Orders and support'
+  REQUIRE (KEY, QUALITY 95, LABELS, AUDIT);
+ALTER TABLE sales.customers SET DATA DOMAIN customer_data;    -- NULL takes it out
+SELECT * FROM information_schema.governance;
+```
+
+| Requirement | The table has |
+| --- | --- |
+| `KEY` | a primary key |
+| `QUALITY n` | a quality rule, and the last score of each rule is at least `n` percent |
+| `LABELS` | a label on each column (`LABEL ON COLUMN ... IS 'public'`) |
+| `AUDIT` | an audit policy for it or for all tables |
+| `RETENTION` | a time after which old partitions go (`SET RETENTION`) |
+
+- `information_schema.governance` has a line for each table and requirement with `OK` or `MISSING`, and
+  `SHOW HEALTH` has the line `governance`. The owner is good when at least one user has the role.
+- Only administrators create and change domains. A user with the owner role can create, check and drop quality rules of
+  its tables, and sees its domains in the views. For a rule the user also needs `SELECT` on the columns and `EXECUTE` on the functions in it,
+  and a table with a row policy or a mask leaves its rules to administrators, because a score tells something about hidden values.
+- `ALTER DATA DOMAIN` changes `OWNER`, `PURPOSE`, `REQUIRE` and `GUARD`, each alone or together. `information_schema.data_domains` and
+  `data_domain_tables` list them.
+- `information_schema.governance_changes` has every statement that changed a rule or a domain, with the user and the time in UTC. Only
+  administrators read it.
+
+### Guardrails
+
+A domain can refuse dangerous statements on its tables. Guardrails count for administrators too:
+
+```sql
+ALTER DATA DOMAIN customer_data GUARD (REQUIREMENTS, DROP, WHERE, ROWS 10000);    -- Or GUARD NONE
+```
+
+| Guardrail | Refuses |
+| --- | --- |
+| `REQUIREMENTS` | a change that takes away what the domain requires, such as the last quality rule, a label or the audit policy, and a table that enters without it or leaves |
+| `DROP` | `DROP TABLE`, and `DROP PARTITION` |
+| `WHERE` | `UPDATE` and `DELETE` without `WHERE` |
+| `ROWS n` | a statement that changes or deletes more than `n` rows of a table, also through a foreign key |
+
+New rows and `SET RETENTION` go on as before. An administrator who needs such a statement turns the guardrail off first, and
+`governance_changes` shows it. A low score does not refuse anything: it is a matter for `quality`.
+
+### Levels of maturity
+
+`information_schema.data_maturity` has the level of each domain and what is missing for the next one:
+
+| Level | Name | The domain |
+| --- | --- | --- |
+| 1 | Known | has an owner with a user, and a purpose |
+| 2 | Managed | has tables, each with a primary key and a quality rule |
+| 3 | Defined | has all that it requires |
+| 4 | Measured | has only rules with `EVERY`, a new result of each, and good scores |
+| 5 | Guarded | has the guardrails `REQUIREMENTS`, `DROP` and `WHERE`, and a `REFUSE` rule for each table |
+
+### Tools for scripts and pipelines
+
+```text
+ugarit-admin governance report [--json]
+ugarit-admin governance check --min-level 3 [--domain customer_data] [--run-quality]
+ugarit-admin governance export --out governance.sql
+ugarit-admin governance apply governance.sql [--dry-run]
+```
+
+Each works on a running server with `--port <port> --ca <pem> --user <name> --password-stdin`, and on a stopped one with
+`--data-dir <folder> --admin-user <name> --admin-password-stdin`.
+
+- `check` ends with exit code 1 when a domain is below the level, so a build stops there.
+- `export` writes domains, quality rules and guardrails as SQL for version control. `apply` runs such a file in one
+  transaction, shows what changed, and takes only these statements. The roles must exist. What is not in the file stays as it is.
+  A second run says `No changes`.
 
 ## D4 authentication and roles
 

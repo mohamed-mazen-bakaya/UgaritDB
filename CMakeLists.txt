@@ -113,6 +113,8 @@ add_library(ugarit_dbms STATIC
     src/cpp/earth.cpp
     src/cpp/geometry.cpp
     src/cpp/time_series.cpp
+    src/cpp/governance/governance.cpp
+    src/cpp/governance/statements.cpp
     src/cpp/xml.cpp
     src/cpp/graphs.cpp
     src/cpp/cluster_database.cpp
@@ -178,7 +180,7 @@ file(READ packaging/dbtest/dbtest.sql UGARIT_DBTEST_SQL)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS packaging/dbtest/dbtest.sql)
 file(CONFIGURE OUTPUT dbtest_sql.hpp @ONLY CONTENT
     "inline constexpr char kDbtestSql[] = R\"dbtest(@UGARIT_DBTEST_SQL@)dbtest\";\n")
-add_executable(ugarit-admin tools/ugarit_admin.cpp)
+add_executable(ugarit-admin tools/ugarit_admin.cpp tools/governance.cpp)
 target_include_directories(ugarit-admin PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 add_executable(ugarit-cli tools/ugarit_cli.cpp)
 add_executable(ugarit-server tools/ugarit_server.cpp)
@@ -338,6 +340,12 @@ if(UGARIT_BUILD_TESTS)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dbtest.py ${_case}
                     $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli> $<TARGET_FILE:old_format_dbtest>)
         set_tests_properties(dbtest_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} ENVIRONMENT PYTHONUTF8=1)
+    endforeach()
+    foreach(_case IN ITEMS stopped server)
+        add_test(NAME governance_tool_${_case}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_governance_tool.py ${_case}
+                    $<TARGET_FILE:ugarit-admin> $<TARGET_FILE:ugarit-server> $<TARGET_FILE:ugarit-cli>)
+        set_tests_properties(governance_tool_${_case} PROPERTIES TIMEOUT ${UGARIT_TEST_TIMEOUT} ENVIRONMENT PYTHONUTF8=1)
     endforeach()
     foreach(_case IN ITEMS cancel pool)
         add_executable(${_case}_client tests/${_case}_client.cpp)
@@ -540,7 +548,9 @@ if(UGARIT_BUILD_TESTS)
     set(audit_prepared_cases rules after_crash locks streams cluster stress)
     set(audit_merge_cases conflict merge rules rights sessions same_as_single dbtest)
     set(audit_import_cases options rejects rules batches sessions rights dbtest large)
-    set(UGARIT_AUDIT_TESTS import merge prepared pipes alter aggregates json cluster divided models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_quality_cases scores refuse changes rules health every rights restart)
+    set(audit_governance_cases domains rights guards changes maturity restart)
+    set(UGARIT_AUDIT_TESTS governance quality import merge prepared pipes alter aggregates json cluster divided models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES

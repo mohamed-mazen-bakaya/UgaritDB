@@ -104,7 +104,7 @@ Status Database::create_cluster(const DatabaseConfig &cfg) {
 
     auto alone = cfg;
     alone.cluster.reset();
-    alone.automatic_reclamation = alone.automatic_checkpoints = alone.automatic_vacuum = alone.automatic_retention = alone.automatic_views = alone.automatic_pipes = false;
+    alone.automatic_reclamation = alone.automatic_checkpoints = alone.automatic_vacuum = alone.automatic_retention = alone.automatic_views = alone.automatic_quality = alone.automatic_pipes = false;
     Database db;
     status = db.open(alone); // Refuses the server of another cluster.
     if (!status.ok()) return status;
@@ -261,7 +261,7 @@ Status Database::back_up_divided(const std::string &backup_dir, framework::KeyPr
         const auto status = store_->begin(&tx);
         if (!status.ok()) return status;
     }
-    cfg.automatic_reclamation = cfg.automatic_checkpoints = cfg.automatic_vacuum = cfg.automatic_retention = cfg.automatic_views = cfg.automatic_pipes = false;
+    cfg.automatic_reclamation = cfg.automatic_checkpoints = cfg.automatic_vacuum = cfg.automatic_retention = cfg.automatic_views = cfg.automatic_quality = cfg.automatic_pipes = false;
     const auto clear = [&] {
         std::vector<std::string> names;
         (void)fs_->list_dir(cfg.data_dir, &names);

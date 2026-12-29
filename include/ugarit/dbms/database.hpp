@@ -69,6 +69,11 @@ private:
 using framework::ClusterConfig;
 using framework::ClusterServer;
 
+namespace governance {
+struct QualityRule;
+struct QualityResult;
+} // namespace governance
+
 struct DatabaseConfig : framework::StorageConfig {
     // Default on for host storage. Custom filesystems must opt in to concurrent callbacks.
     std::optional<bool> automatic_reclamation;
@@ -86,6 +91,9 @@ struct DatabaseConfig : framework::StorageConfig {
     // Brings continuous materialized views up to date. On or off like automatic_reclamation.
     std::optional<bool> automatic_views;
     std::chrono::milliseconds view_interval{100};
+    // Checks the quality rules that have EVERY. On or off like automatic_reclamation.
+    std::optional<bool> automatic_quality;
+    std::chrono::milliseconds quality_interval{std::chrono::seconds{5}}; // How often it looks for rules that are due
     // Brings messages from Kafka into tables. On or off like automatic_reclamation.
     std::optional<bool> automatic_pipes;
     std::chrono::milliseconds pipe_interval{200}; // How soon a new pipe begins
@@ -288,6 +296,22 @@ private:
                                         std::string_view caller_user = {},
                                         bool caller_is_admin = true,
                                         std::string_view raw_sql = {});
+    // The Governance & Maturity sub-framework, src/cpp/governance
+    framework::Status execute_governance_locked(framework::MvccTransaction &tx, const sql::Statement &statement, std::string_view input,
+                                                std::string_view caller_user, bool caller_is_admin);
+    framework::Status stage_quality_rule(framework::MvccTransaction &tx, const sql::CreateQualityRule &create, std::string_view caller_user, bool caller_is_admin);
+    framework::Status stage_drop_quality_rule(framework::MvccTransaction &tx, const std::string &table, const std::string &name, bool keep_results = false);
+    framework::Status stage_domain(framework::MvccTransaction &tx, const sql::DefineDomain &define);
+    framework::Status stage_table_domain(framework::MvccTransaction &tx, const sql::SetTableDomain &change);
+    framework::Status check_quality_locked(framework::MvccTransaction &tx, const sql::CheckQuality &check, std::string_view caller_user, bool caller_is_admin,
+                                           sql::QueryResult &out);
+    framework::Status measure_quality_locked(framework::MvccTransaction &tx, const governance::QualityRule &rule, governance::QualityResult &result);
+    framework::Status execute_guarded_ddl_locked(framework::MvccTransaction &tx, const sql::Statement &statement);
+    framework::Status authorize_query_locked(const framework::MvccTransaction &tx, std::string_view username, std::string_view query) const;
+    void add_governance_health_locked(const std::function<void(const char *, const char *, std::string)> &add) const;
+    void run_quality(std::stop_token stop);
+    framework::Status execute_unguarded_dml_locked(framework::MvccTransaction &tx, const sql::Statement &statement, sql::QueryResult &out,
+                                                   std::size_t result_budget, std::string_view caller_user, bool caller_is_admin, std::string_view raw_sql);
     framework::Status execute_analytics_select_locked(framework::MvccTransaction &tx,
                                                       const sql::Select &select,
                                                       sql::QueryResult &out,
@@ -601,6 +625,8 @@ private:
     std::shared_ptr<framework::PasswordDerivationQueue> provisioning_;
     std::jthread maintenance_worker_;
     std::jthread view_worker_;
+    std::jthread quality_worker_;
+    std::chrono::milliseconds quality_interval_{};
     std::chrono::milliseconds view_interval_{};
     mutable std::mutex view_errors_mu_;
     std::map<std::string, std::string> view_errors_; // Of views that could not be brought up to date

@@ -49,6 +49,12 @@ struct StatementContext {
     sql_planner::Trace *trace = nullptr;
     // In a transaction block: what it adds to the ends of lists, for PREPARE TRANSACTION
     std::vector<framework::prepared::Appended> *appended = nullptr;
+    // The row of an INSERT with several rows that is worked on, for the error of COPY FROM
+    std::size_t row = 0;
+
+    void at_row(std::size_t number, std::size_t count) {
+        if (count > 1U) row = number;
+    }
 };
 
 inline thread_local StatementContext statement_context;

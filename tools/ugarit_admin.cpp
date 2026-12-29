@@ -6,6 +6,7 @@
 #include "ugarit/framework/keystore.hpp"
 
 #include "dbtest_sql.hpp"
+#include "governance.hpp"
 #include "keystore_options.hpp"
 
 #ifdef _WIN32
@@ -198,6 +199,13 @@ int usage() {
         << "  cluster status|check --server <host:port> --cluster-key-file <path>\n"
         << "    (--server is the cluster address of any server that runs. check compares the data of all servers)\n"
         << "  cluster leave --data-dir <dir>   (a stopped server goes on alone with its data)\n"
+        << "  governance report [--json]            (what each data domain requires, and its level of maturity)\n"
+        << "  governance check [--min-level N] [--domain <name>] [--run-quality]\n"
+        << "    (the exit code is 1 when a domain is below level N, 3 without the option. --run-quality checks the quality rules first)\n"
+        << "  governance export [--out <file>]      (domains, quality rules and guardrails as SQL)\n"
+        << "  governance apply <file> [--dry-run]   (all of the file or nothing; --dry-run only shows the changes)\n"
+        << "    each with --data-dir <dir> --admin-user <u> --admin-password-stdin [--keystore-mode ...]   while the server is stopped, or\n"
+        << "    --port <port> --ca <pem> --user <u> (--password-stdin | env UGARIT_PASSWORD) [--host <addr>] [--cert <pem> --key <pem>] [--timeout-ms <n>]\n"
         << "  quarantine list --data-dir <dir>\n"
         << "  quarantine segment --data-dir <dir> --segment <name> [--grace-seconds N]\n"
         << "  quarantine purge --data-dir <dir> [--now-epoch N]\n"
@@ -335,7 +343,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     std::string cmd = argv[1];
     int arg_start = 2;
-    if ((cmd == "backup" || cmd == "quarantine" || cmd == "cluster") && argc >= 3) {
+    if ((cmd == "backup" || cmd == "quarantine" || cmd == "cluster" || cmd == "governance") && argc >= 3) {
         cmd += " ";
         cmd += argv[2];
         arg_start = 3;
@@ -360,6 +368,7 @@ int main(int argc, char **argv) {
     std::string out_file;
     std::string server_address, cluster_key_file, server_name, address, client_address;
     bool no_vote = false, lose_rows = false;
+    GovernanceOptions governance;
     bool admin_pw_stdin = false;
     bool no_sweep = false;
     bool no_compression = false;
@@ -404,7 +413,7 @@ int main(int argc, char **argv) {
         else if (arg == "--lose-rows") { lose_rows = true; }
         else if (arg == "--segment") { if (!need_val(segment)) return usage(); }
         else if (arg == "--out") { if (!need_val(out_file)) return usage(); }
-        else if (arg == "--admin-password-stdin") { admin_pw_stdin = true; }
+        else if (arg == "--admin-password-stdin" || (arg == "--password-stdin" && cmd.starts_with("governance "))) { admin_pw_stdin = true; }
         else if (arg == "--no-sweep") { no_sweep = true; }
         else if (arg == "--no-compression") { no_compression = true; }
         else if (arg == "--discard-previous") { discard_previous = true; }
@@ -423,7 +432,7 @@ int main(int argc, char **argv) {
         } else if (arg == "--keystore-mode") {
             std::string tmp;
             if (!need_val(tmp) || !parse_protection(tmp, ks_mode)) return usage();
-        } else {
+        } else if (!cmd.starts_with("governance ") || !governance.take(i, argc, argv)) {
             return usage();
         }
     }
@@ -473,6 +482,27 @@ int main(int argc, char **argv) {
         }
         std::cout << (dbtest ? "CREATE_DBTEST OK db_uuid=" : "INIT OK db_uuid=") << uuid_hex(uuid) << '\n';
         return 0;
+    }
+
+    if (cmd.starts_with("governance ")) {
+        const auto action = cmd.substr(std::string_view("governance ").size());
+        const bool over_network = governance.port != 0U;
+        governance.out_file = out_file;
+        if (!governance.fits(action) || over_network != data_dir.empty() || (over_network ? user : admin_user).empty()) return usage();
+        SecretString password;
+        if (const char *given = std::getenv("UGARIT_PASSWORD"); given != nullptr && over_network && !admin_pw_stdin) password.value = given;
+        else if (!admin_pw_stdin) return usage();
+        else if (!read_password_stdin(password.value)) {
+            std::cerr << "ERROR: failed to read the password from stdin\n";
+            return 2;
+        }
+        if (over_network) return run_governance(action, governance, user, password.value);
+        DatabaseConfig cfg;
+        cfg.data_dir = data_dir;
+        cfg.keystore_protection = ks_mode;
+        cfg.keystore_protector = protector;
+        cfg.automatic_quality = false; // Only --run-quality
+        return run_governance(action, governance, cfg, epoch, admin_user, password.value);
     }
 
     if (cmd == "create-user" || cmd == "change-password") {
