@@ -9,6 +9,8 @@
 #include "statement_context.hpp"
 #include "time_series.hpp"
 #include "ugarit/dbms/column_store.hpp"
+#include "ugarit/framework/confined_process.hpp"
+#include "ugaritscript/python.hpp"
 
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/auth.hpp"
@@ -115,6 +117,7 @@ framework::Status Database::open(
     onnx_models_ = cfg.onnx_models;
     model_dir_ = cfg.model_dir;
     model_cache_ = std::make_shared<models::Cache>();
+    python_ = cfg.python.empty() ? nullptr : std::make_shared<script::PythonEngine>(script::PythonOptions{cfg.python, cfg.python_memory_bytes, cfg.python_processes});
     max_query_rows_ = cfg.max_query_rows;
     statement_timeout_ = cfg.statement_timeout;
     max_statement_memory_bytes_ = cfg.max_statement_memory_bytes;
@@ -618,6 +621,14 @@ sql::QueryResult Database::health_locked() const {
     }
     add_governance_health_locked(add);
     add_job_health_locked(add);
+    if (python_) {
+        std::string version;
+        const auto status = python_->version(version);
+        const auto walls = framework::ConfinedProcess::walls();
+        const auto closed = [](bool is) { return std::string(is ? "closed" : "open"); };
+        // Windows cannot close the network for one process.
+        add("python", status.ok() ? "OK" : "FAILED", status.ok() ? "version=" + version + " files=" + closed(walls.files) + " network=" + closed(walls.network) : status.message);
+    }
     add("memory", "OK", "statement_bytes=" + std::to_string(state.statement_memory) + " statement_limit=" +
                             std::to_string(memory_budget_ ? memory_budget_->total() : 0U) + " temp_bytes=" + std::to_string(state.temp_bytes) +
                             " temp_limit=" + std::to_string(spill_ ? spill_->max_bytes() : 0U) +

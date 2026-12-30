@@ -2582,11 +2582,12 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             {"routine_type", ColumnType::TEXT, false, false},
             {"package_name", ColumnType::TEXT, true, false},
             {"security", ColumnType::TEXT, false, false},
-            {"language_version", ColumnType::TEXT, false, false}, // v1, or "old" for a routine from before UgaritScript had versions
+            {"language", ColumnType::TEXT, false, false},
+            {"language_version", ColumnType::TEXT, false, false}, // Of UgaritScript: v1, or "old" for a routine from before UgaritScript had versions
         };
-        const auto add = [&](std::string name, const char *kind, Value package, sql::RoutineSecurity security, int revision) {
+        const auto add = [&](std::string name, const char *kind, Value package, sql::RoutineSecurity security, int revision, script::Language language = script::Language::UgaritScript) {
             src.rows.push_back({std::move(name), std::string(kind), std::move(package), std::string(security == sql::RoutineSecurity::Definer ? "DEFINER" : "INVOKER"),
-                                std::string(revision == 0 ? "old" : script::language_version)});
+                                std::string(language == script::Language::Python ? "PYTHON" : "UGARITSCRIPT"), std::string(revision == 0 ? "old" : script::language_version)});
         };
         for (const char *kind_str : {"PROCEDURE", "FUNCTION"}) {
             const std::string pfx = std::string("__sys/routines/") +
@@ -2599,7 +2600,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
                 const auto name = r.key.substr(pfx.size());
                 st = scripts::load(qctx.store, qctx.tx, kind_str[0] == 'P' ? sql::RoutineKind::Procedure : sql::RoutineKind::Function, name, routine);
                 if (!st.ok()) return st;
-                add(name, kind_str, {}, routine.security, routine.revision);
+                add(name, kind_str, {}, routine.security, routine.revision, routine.language);
             }
         }
         std::vector<MvccRow> packages;

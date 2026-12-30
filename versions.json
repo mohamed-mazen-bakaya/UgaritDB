@@ -7,8 +7,16 @@
     "repo": "https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git",
     "submodule_path": "../Ugarit-Framwork",
     "tag": "v1",
-    "commit": "455a8ded9730b5d25ab65c5f3532db5454423645",
-    "tree_sha256": "79782adae91ef9f55c8d5465b13c7d0be6eae605901c1bcbc0919feec131e57c",
+    "commit": "1b19a144c7044977ebf44182f5029a6111adb723",
+    "tree_sha256": "e5371d9c2ee02d517ed2cb3983fcf316ac58ed80739292aa492770561acd47bb",
+    "tree_hash_format": "lf-v2"
+  },
+  "ugaritscript": {
+    "repo": "https://git.intelligent-business-solutions.com/ibs/ugaritscript.git",
+    "submodule_path": "../UgaritScript",
+    "tag": "v1",
+    "commit": "c4b44271fedaae4e3394cf15607322c19b636fd2",
+    "tree_sha256": "21e935347efcd39230b3210bb848514833a8775ff22232a9f3145f69e52dc492",
     "tree_hash_format": "lf-v2"
   },
   "phase_revision": 1

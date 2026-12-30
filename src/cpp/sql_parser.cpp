@@ -3961,9 +3961,17 @@ private:
             result.returns = routine_type();
         }
         expect("language");
-        expect("ugaritscript");
+        if (accept("python")) result.language = script::Language::Python;
+        else expect("ugaritscript");
         result.security = security();
-        if (accept("as") || (current_.kind == Kind::Word && current_.text == "begin")) result.body = script_body(result.first_line);
+        if (result.language == script::Language::Python) {
+            if (current_.kind != Kind::Word || current_.text != "as") expected("AS");
+            auto end = current_.offset + 2U;
+            const auto status = script::read_text(lexer_.input(), end, result.body, result.first_line);
+            if (!status.ok()) throw ParseError{current_.offset, status.message};
+            if (result.body.find_first_not_of(" \t\r\n") == std::string::npos) throw ParseError{current_.offset, "There is no Python between the quotes"};
+            move_to(end);
+        } else if (accept("as") || (current_.kind == Kind::Word && current_.text == "begin")) result.body = script_body(result.first_line);
         return result;
     }
 

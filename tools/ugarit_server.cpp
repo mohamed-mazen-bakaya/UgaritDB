@@ -94,6 +94,9 @@ struct ServerOptions {
     std::string foreign_dir;
     bool onnx_models = false;
     std::string model_dir;
+    std::string python;
+    std::uint32_t python_memory_mb = 512U;
+    std::uint32_t python_processes = 4U;
     std::string cluster_name, cluster_listen, cluster_address, cluster_client_address, cluster_key_file;
     std::uint32_t cluster_keep_log_mb = 256;
     std::uint32_t cluster_check_hours = 24; // 0 = only on command
@@ -172,6 +175,7 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         }
         else if (key == "archive_dir") opts.archive_dir = std::string(val);
         else if (key == "model_dir") opts.model_dir = std::string(val);
+        else if (key == "python") opts.python = std::string(val);
         else if (key == "foreign_dir") opts.foreign_dir = std::string(val);
         else if (key == "foreign_sources") {
             for (std::string_view rest(val); !rest.empty();) {
@@ -281,6 +285,16 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         } else if (key == "memory_mb") {
             if (!parse_u32(val, opts.memory_mb) || (opts.memory_mb != 0U && opts.memory_mb < least_memory_mb)) {
                 std::cerr << "ERROR: invalid memory_mb in config line " << line_no << " (0, or at least " << least_memory_mb << ")\n";
+                return false;
+            }
+        } else if (key == "python_memory_mb") {
+            if (!parse_u32(val, opts.python_memory_mb)) {
+                std::cerr << "ERROR: invalid python_memory_mb in config line " << line_no << '\n';
+                return false;
+            }
+        } else if (key == "python_processes") {
+            if (!parse_u32(val, opts.python_processes) || opts.python_processes == 0U || opts.python_processes > 1024U) {
+                std::cerr << "ERROR: invalid python_processes in config line " << line_no << '\n';
                 return false;
             }
         } else if (key == "query_threads") {
@@ -425,6 +439,9 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     db_cfg.foreign_dir = opts.foreign_dir;
     db_cfg.onnx_models = opts.onnx_models;
     db_cfg.model_dir = opts.model_dir;
+    db_cfg.python = opts.python;
+    db_cfg.python_memory_bytes = static_cast<std::size_t>(opts.python_memory_mb) * 1024U * 1024U;
+    db_cfg.python_processes = opts.python_processes;
     db_cfg.max_temp_bytes = static_cast<std::uint64_t>(opts.temp_mb) * 1024U * 1024U;
     if (!opts.backup_key_file.empty()) {
         auto keys = std::make_shared<fw::KekFileKeyProvider>(opts.backup_key_file, opts.data_dir);

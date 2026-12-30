@@ -36,6 +36,7 @@ namespace ugarit::dbms::sql { class SqlExecutor; }
 namespace ugarit::framework::models {
 class Cache;
 }
+namespace ugarit::script { class PythonEngine; }
 
 namespace ugarit::dbms {
 
@@ -130,6 +131,9 @@ struct DatabaseConfig : framework::StorageConfig {
     std::string foreign_dir; // The files of csv and parquet are below it.
     bool onnx_models = false; // Whether there is CREATE MODEL and PREDICT
     std::string model_dir;    // CREATE MODEL ... FROM 'file' reads files below it.
+    std::string python;       // Routines in Python run with this one, given by its full path. Empty: there are none.
+    std::size_t python_memory_bytes = 512ULL * 1024ULL * 1024ULL; // Of one process. 0 = unlimited
+    std::size_t python_processes = 4U;                            // At the same time
     std::optional<ClusterConfig> cluster;
     bool leave_cluster = false; // The database goes on alone, with all data that it has.
 };
@@ -710,6 +714,7 @@ private:
     bool onnx_models_ = false;
     std::string model_dir_;
     std::shared_ptr<models::Cache> model_cache_;
+    std::shared_ptr<script::PythonEngine> python_; // None: switched off
     std::size_t max_query_rows_ = 0U;
     std::chrono::milliseconds statement_timeout_{0};
     std::size_t max_statement_memory_bytes_ = 0U;

@@ -80,6 +80,13 @@ temp_mb = 0
 # onnx_models = yes
 # model_dir = C:\ProgramData\Ugarit-DBMS\models
 
+# Functions and procedures with LANGUAGE PYTHON. They run in processes of their own that see only their arguments.
+# Python must be installed for all users. Its processes cannot reach your files, but Windows leaves them the network.
+# python = C:\Program Files\Python313\python.exe
+# The memory of one process, 0 = unlimited, and how many run at the same time
+# python_memory_mb = 512
+# python_processes = 4
+
 # Several servers with the same data. The key file is the same on all of them: ugarit-admin cluster create-key --out <file>
 # Before the first start: ugarit-admin cluster create on the server with the data, and
 # ugarit-admin init --data-dir <dir>, without a user, on the others.

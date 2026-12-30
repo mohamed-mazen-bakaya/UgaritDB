@@ -202,6 +202,7 @@ bool read_type(const Bytes &data, std::size_t &pos, sql::RoutineType &out) {
 void encode_routine(Bytes &data, const RoutineSignature &routine) {
     data.push_back(typed_version);
     data.push_back(static_cast<std::uint8_t>(routine.revision));
+    data.push_back(static_cast<std::uint8_t>(routine.language));
     data.push_back(static_cast<std::uint8_t>(routine.security));
     sql_meta::write_u32(data, static_cast<std::uint32_t>(routine.first_line));
     sql_meta::write_str(data, routine.definer);
@@ -220,10 +221,11 @@ void encode_routine(Bytes &data, const RoutineSignature &routine) {
 // pos is behind the version.
 bool decode_typed(const Bytes &data, std::size_t pos, RoutineSignature &out) {
     std::uint32_t line = 0, count = 0;
-    if (data.size() < pos + 2U || data[pos + 1U] > 1U) return false;
+    if (data.size() < pos + 3U || data[pos + 1U] > 1U || data[pos + 2U] > 1U) return false;
     out.revision = data[pos];
-    out.security = static_cast<sql::RoutineSecurity>(data[pos + 1U]);
-    pos += 2U;
+    out.language = static_cast<script::Language>(data[pos + 1U]);
+    out.security = static_cast<sql::RoutineSecurity>(data[pos + 2U]);
+    pos += 3U;
     if (!sql_meta::read_u32(data, pos, line) || !sql_meta::read_str(data, pos, out.definer) || pos >= data.size() || data[pos] > 1U) return false;
     out.first_line = line;
     const bool returns = data[pos++] == 1U;

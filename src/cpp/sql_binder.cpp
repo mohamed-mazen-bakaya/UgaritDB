@@ -231,6 +231,7 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"routine_type", ColumnType::TEXT, false, false},
                 {"package_name", ColumnType::TEXT, true, false},
                 {"security", ColumnType::TEXT, false, false},
+                {"language", ColumnType::TEXT, false, false},
                 {"language_version", ColumnType::TEXT, false, false}};
         return true;
     }

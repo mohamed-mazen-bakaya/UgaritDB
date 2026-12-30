@@ -414,11 +414,79 @@ void rights(Fixture &) {
     same(s, "SELECT COUNT(*) FROM sales.customers", "200");
 }
 
+DatabaseConfig with_python() {
+    DatabaseConfig config;
+    config.python = UGARIT_TEST_PYTHON;
+    config.python_processes = 2U;
+    return config;
+}
+
+// Routines in Python on the sample data
+void python(Fixture &) {
+    Server s(with_python());
+    s.load(kDbtestSql);
+    CHECK(lines(s.ok("SHOW HEALTH")).find("python OK version=3") != std::string::npos);
+    s.ok("CREATE FUNCTION net(price DECIMAL(12,2), rate DECIMAL(4,2) DEFAULT 19) RETURNS DECIMAL(12,2) LANGUAGE PYTHON AS $$\nreturn price / (1 + rate / 100)\n$$");
+    same(s, "SELECT net(119, 19)", "100.00");
+    same(s, "SELECT COUNT(*) FROM sales.products WHERE net(price, 0) = price", show(s.ok("SELECT COUNT(*) FROM sales.products WHERE price IS NOT NULL")[0][0]));
+    same(s, "SELECT routine_type, security, language, language_version FROM information_schema.routines WHERE routine_name = 'net'", "FUNCTION INVOKER PYTHON v1");
+    // Rows in both directions, called from a script
+    s.ok("CREATE FUNCTION words(t TEXT) RETURNS TABLE (word TEXT, times BIGINT) LANGUAGE PYTHON AS $py$\n    from collections import Counter\n    # The most frequent ones first\n    return Counter(t.lower().split()).most_common()\n$py$");
+    same(s, "SELECT word, times FROM words('a B b c B a') WHERE times > 1 ORDER BY times DESC", "b 3|a 2");
+    s.ok("CREATE PROCEDURE middle(IN pay TABLE (salary DECIMAL(12,2)), OUT value DOUBLE, OUT people BIGINT) LANGUAGE PYTHON AS $$\nimport statistics\nnumbers = [row['salary'] for row in pay]\nvalue, people = float(statistics.median(numbers)), len(numbers)\nprint(people, 'people')\n$$");
+    prints(s, "DECLARE pay TABLE (salary DECIMAL(12,2)); DECLARE v DOUBLE; DECLARE n BIGINT; pay = SELECT salary FROM hr.employees; CALL middle(:pay, :v, :n); PRINT v > 0; PRINT n = (SELECT COUNT(*) FROM hr.employees);",
+           show(s.ok("SELECT COUNT(*) FROM hr.employees")[0][0]) + " people|TRUE|TRUE");
+    // Errors reach handlers, with their line
+    s.ok("CREATE FUNCTION bad(n BIGINT) RETURNS BIGINT LANGUAGE PYTHON AS\n$$\nif n > 1:\n    raise ValueError(f'{n} is too much')\nreturn n\n$$");
+    fails(s, "SELECT bad(2)", invalid, "bad: ValueError: 2 is too much (line 4)");
+    prints(s, "DECLARE CONTINUE HANDLER FOR SQLSTATE '38000' PRINT 'caught ' || ERROR_MESSAGE(); PRINT bad(5);", "caught ValueError: 5 is too much (line 4)");
+    fails(s, "CREATE FUNCTION wrong() RETURNS BIGINT LANGUAGE PYTHON AS $$\nreturn (\n$$", invalid, "SyntaxError");
+    fails(s, "CREATE FUNCTION wrong() RETURNS BIGINT LANGUAGE PYTHON AS $$ $$", invalid, "no Python");
+    fails(s, "CREATE FUNCTION wrong() RETURNS BIGINT LANGUAGE PYTHON AS $$ return 1", invalid, "ends with $$");
+    fails(s, "CREATE FUNCTION net(a BIGINT) RETURNS BIGINT LANGUAGE PYTHON AS $$ return a $$", UGARIT_ERR_ALREADY_EXISTS);
+    s.ok("CREATE OR REPLACE FUNCTION bad(n BIGINT) RETURNS BIGINT LANGUAGE PYTHON AS 'return len(''abc'') + n'");
+    same(s, "SELECT bad(1)", "4");
+    // Triggers and jobs use them like any other.
+    s.ok("CREATE ROW TABLE notes (id BIGINT PRIMARY KEY, t TEXT)");
+    s.ok("CREATE FUNCTION tidy(t TEXT) RETURNS TEXT LANGUAGE PYTHON AS $$ return ' '.join(t.split()).capitalize() $$");
+    s.ok("CREATE TRIGGER tidies BEFORE INSERT ON notes FOR EACH ROW LANGUAGE UGARITSCRIPT AS BEGIN NEW.t := tidy(NEW.t); END");
+    s.ok("INSERT INTO notes VALUES (1, '  hello   WORLD ')");
+    same(s, "SELECT t FROM notes", "Hello world");
+    // Rights: only administrators create them, and others need EXECUTE.
+    auto ann = user(s, "ann");
+    fails(s, ann, "CREATE FUNCTION mine() RETURNS BIGINT LANGUAGE PYTHON AS $$ return 1 $$", denied);
+    fails(s, ann, "DO BEGIN EXECUTE IMMEDIATE 'CREATE FUNCTION mine() RETURNS BIGINT LANGUAGE PYTHON AS $$ return 1 $$'; END", denied);
+    fails(s, ann, "SELECT bad(1)", denied);
+    s.ok("CREATE ROLE counters");
+    s.ok("GRANT counters TO ann");
+    s.ok("GRANT EXECUTE ON FUNCTION bad TO counters");
+    CHECK(lines(by(s, ann, "SELECT bad(1)")) == "4");
+    // An endless loop ends at the time limit.
+    s.ok("CREATE FUNCTION forever() RETURNS BIGINT LANGUAGE PYTHON AS $$ while True: pass $$");
+    s.cfg.statement_timeout = std::chrono::milliseconds(300);
+    s.restart(false);
+    const auto start = std::chrono::steady_clock::now();
+    fails(s, "SELECT forever()", UGARIT_ERR_LIMIT_EXCEEDED, "time limit");
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
+    s.cfg.statement_timeout = {};
+    // Switched off they stay, and say why they do not run.
+    s.cfg.python.clear();
+    s.restart(false);
+    fails(s, "SELECT bad(1)", invalid, "switched off");
+    fails(s, "CREATE FUNCTION wrong() RETURNS BIGINT LANGUAGE PYTHON AS $$ return 1 $$", invalid, "switched off");
+    s.cfg.python = "/no/python";
+    s.restart(false);
+    CHECK(lines(s.ok("SHOW HEALTH")).find("python FAILED") != std::string::npos);
+    s.cfg.python = UGARIT_TEST_PYTHON;
+    s.restart(false);
+    same(s, "SELECT bad(1)", "4");
+}
+
 // Every example of the guide runs, and gives what the guide says.
 void guide(Fixture &) {
     std::ifstream file(UGARITSCRIPT_DIR "/docs/language.md");
     CHECK(file.good());
-    Server s;
+    Server s(with_python());
     s.load(kDbtestSql);
     std::string line, statement, last, wanted, kind;
     std::size_t examples = 0, compared = 0;
@@ -454,5 +522,5 @@ void guide(Fixture &) {
 } // namespace
 
 int main(int argc, char **argv) {
-    return run_case(argc, argv, {{"language", language}, {"errors", errors}, {"routines", routines}, {"triggers", triggers}, {"packages", packages}, {"tools", tools}, {"jobs", jobs}, {"rights", rights}, {"guide", guide}, {"commits", commits}, {"ddl", ddl}});
+    return run_case(argc, argv, {{"language", language}, {"errors", errors}, {"routines", routines}, {"triggers", triggers}, {"packages", packages}, {"tools", tools}, {"jobs", jobs}, {"rights", rights}, {"guide", guide}, {"commits", commits}, {"ddl", ddl}, {"python", python}});
 }

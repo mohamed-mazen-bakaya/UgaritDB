@@ -107,6 +107,7 @@ public:
     Status release_savepoint(std::size_t mark) override;
     Status end_transaction(bool commit) override;
     [[nodiscard]] script::Failure describe(const Status &status) const override; // Also knows the rules of a table
+    [[nodiscard]] script::PythonEngine *python() override;
     void print(std::string text) override;
     [[nodiscard]] std::string user() const override { return user_; }
     [[nodiscard]] std::string product() const override;

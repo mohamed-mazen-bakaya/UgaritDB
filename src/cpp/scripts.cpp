@@ -83,6 +83,7 @@ script::Routine routine_of(const sql::RoutineSignature &signature) {
     out.body = signature.body;
     out.revision = signature.revision;
     out.first_line = signature.first_line;
+    out.language = signature.language;
     return out;
 }
 
@@ -402,6 +403,8 @@ void Host::print(std::string text) {
     auto &lines = *statement_context.script->printed;
     if (lines.size() < most) lines.push_back(std::move(text));
 }
+
+script::PythonEngine *Host::python() { return db_.python_.get(); }
 
 std::string Host::product() const { return "UgaritDB " UGARIT_VERSION; }
 

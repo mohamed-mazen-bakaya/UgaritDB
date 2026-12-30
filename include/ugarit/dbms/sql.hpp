@@ -906,6 +906,7 @@ struct RoutineSignature {
     int revision = script::current_revision; // Of UgaritScript, when the routine was created
     std::size_t first_line = 1;              // Of the body in the statement
     std::shared_ptr<const script::Package> package{}; // It is a part of this one.
+    script::Language language = script::Language::UgaritScript;
 };
 
 struct DropRoutine {

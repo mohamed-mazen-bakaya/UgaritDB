@@ -3,6 +3,7 @@
 
 import datetime
 import os
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -200,10 +201,28 @@ def keys(programs, root):
         assert server.run("SELECT COUNT(*) FROM hr.employees").stdout.split()[-1] == "60"
 
 
+def python(programs, root):
+    """Routines in Python: the settings of the server, and a statement of several lines from the command line."""
+    data = root / "dbtest"
+    run_cmd([programs[0], "create-dbtest", "--data-dir", str(data), "--admin-user", "operator", "--admin-password-stdin",
+             "--keystore-mode", "file0600"], stdin_text=ADMIN + "\n")
+    create = ["CREATE FUNCTION median(pay TABLE (salary DECIMAL(12,2))) RETURNS DOUBLE LANGUAGE PYTHON AS $$", "import statistics", "",
+              "values = [row['salary'] for row in pay];", "return statistics.median(values)", "$$;"]
+    with Server(programs, root, "dbtest", fresh=False) as server:
+        refused = server.run(*create, check=False)
+        assert refused.returncode == 1 and "switched off" in refused.stderr + refused.stdout, refused
+    with Server(programs, root, "dbtest", f"python = {sys.executable}", "python_memory_mb = 256", "python_processes = 2", fresh=False) as server:
+        server.run(*create)
+        found = server.run("DO BEGIN", "DECLARE pay TABLE (salary DECIMAL(12,2));", "pay = SELECT salary FROM hr.employees;", "PRINT median(:pay);", "END").stdout.split()[-1]
+        salaries = [float(line) for line in server.run("SELECT salary FROM hr.employees").stdout.splitlines()[1:]]
+        assert float(found) == statistics.median(salaries), found
+        assert any(line.startswith("python") and "OK" in line for line in server.run("SHOW HEALTH").stdout.splitlines())
+
+
 REVENUE = "1232754.00"
 
 if __name__ == "__main__":
-    case = {"create": create, "load": load, "restore": restore, "letters": letters, "convert": convert, "keys": keys}[sys.argv[1]]
+    case = {"create": create, "load": load, "restore": restore, "letters": letters, "convert": convert, "keys": keys, "python": python}[sys.argv[1]]
     with tempfile.TemporaryDirectory() as folder:
         case(sys.argv[2:5], Path(folder), *(sys.argv[5:6] if case is convert else ()))
     print(f"dbtest {sys.argv[1]} PASSED")
