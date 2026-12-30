@@ -16,6 +16,7 @@ from verify_framework_pin import (
     compute_framework_tree_sha256,
     is_text_rel,
     resolve_framework_dir,
+    resolve_script_dir,
     resolve_tag_commit,
     run_git,
 )
@@ -38,24 +39,24 @@ def main() -> int:
 
     with open(os.path.join(root, "versions.json"), "r", encoding="utf-8") as f:
         meta = json.load(f)
-    fw = meta["framework"]
-    tree_format = fw.get("tree_hash_format", LEGACY_TREE_FORMAT)
-    if tree_format not in {LEGACY_TREE_FORMAT, LF_TREE_FORMAT}:
-        raise RuntimeError(f"Unknown Framework tree hash format: {tree_format!r}")
-    sub_rel = fw.get("submodule_path", "../Ugarit-Framwork")
-    sub_dir = resolve_framework_dir(root, sub_rel)
-    archive_fw_rel = "third_party/Ugarit-Framwork"
-
-    actual_head = run_git(sub_dir, "rev-parse", "HEAD")
-    actual_tag_commit = resolve_tag_commit(sub_dir, fw["tag"])
-    actual_tree_sha = compute_framework_tree_sha256(sub_dir, tree_format)
-    if actual_head != fw["commit"] or actual_tag_commit != fw["commit"] or actual_tree_sha != fw["tree_sha256"]:
-        raise RuntimeError("Framework submodule does not match versions.json pin; refusing to package.")
+    layers = []
+    for key, name, rel, resolve in (("framework", "Framework", "third_party/Ugarit-Framwork", resolve_framework_dir), ("ugaritscript", "UgaritScript", "third_party/UgaritScript", resolve_script_dir)):
+        pin = meta[key]
+        tree_format = pin.get("tree_hash_format", LEGACY_TREE_FORMAT)
+        if tree_format not in {LEGACY_TREE_FORMAT, LF_TREE_FORMAT}:
+            raise RuntimeError(f"Unknown {name} tree hash format: {tree_format!r}")
+        folder = resolve(root, pin["submodule_path"])
+        head = run_git(folder, "rev-parse", "HEAD")
+        tree = compute_framework_tree_sha256(folder, tree_format)
+        # The tag has to be on exactly this commit, so a lower layer is released before UgaritDB.
+        if head != pin["commit"] or resolve_tag_commit(folder, pin["tag"]) != pin["commit"] or tree != pin["tree_sha256"]:
+            raise RuntimeError(f"{name} does not match versions.json pin; refusing to package.")
+        layers.append((rel, folder, {"tag": pin["tag"], "commit": head, "tree_sha256": tree, "tree_hash_format": tree_format}))
 
     entries: list[tuple[str, bytes]] = []
     for rel in git_ls_files(root):
         # The connectors hub ships as its own package.
-        if rel == sub_rel or rel.startswith("Ugarit-Connectors-Hub/"):
+        if rel.startswith("Ugarit-Connectors-Hub/"):
             continue
         with open(os.path.join(root, rel), "rb") as f:
             data = f.read()
@@ -63,27 +64,14 @@ def main() -> int:
             data = data.replace(b"\r\n", b"\n")
         entries.append((rel, data))
 
-    for srel in git_ls_files(sub_dir):
-        arc_rel = f"{archive_fw_rel}/{srel}"
-        with open(os.path.join(sub_dir, srel), "rb") as f:
-            data = f.read()
-        if is_text_rel(srel, tree_format):
-            data = data.replace(b"\r\n", b"\n")
-        entries.append((arc_rel, data))
-
-    pin_bytes = (
-        json.dumps(
-            {
-                "tag": fw["tag"],
-                "commit": actual_head,
-                "tree_sha256": actual_tree_sha,
-                "tree_hash_format": tree_format,
-            },
-            indent=2,
-        )
-        + "\n"
-    ).encode("utf-8")
-    entries.append((f"{archive_fw_rel}/.ugarit-release-pin.json", pin_bytes))
+    for archive_rel, folder, pin in layers:
+        for srel in git_ls_files(folder):
+            with open(os.path.join(folder, srel), "rb") as f:
+                data = f.read()
+            if is_text_rel(srel, pin["tree_hash_format"]):
+                data = data.replace(b"\r\n", b"\n")
+            entries.append((f"{archive_rel}/{srel}", data))
+        entries.append((f"{archive_rel}/.ugarit-release-pin.json", (json.dumps(pin, indent=2) + "\n").encode("utf-8")))
     entries.sort(key=lambda item: item[0])
 
     out_dir = os.path.join(root, "releases-zips")

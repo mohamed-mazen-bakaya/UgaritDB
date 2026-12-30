@@ -1,5 +1,6 @@
 #include "ugarit/libugarit.h"
 #include "ugarit/framework/crypto_openssl.h"
+#include "ugaritscript/script.hpp"
 
 #include <atomic>
 #include <csignal>
@@ -266,6 +267,11 @@ int main(int argc, char **argv) {
         while (std::getline(std::cin, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty() || line.starts_with("--")) continue;
+            // Procedures and the like can have several lines.
+            for (std::string more; ugarit::script::needs_more(line) && std::getline(std::cin, more);) {
+                if (!more.empty() && more.back() == '\r') more.pop_back();
+                line += '\n' + more;
+            }
             if (!execute_one(client, line)) {
                 ok = false;
                 break;

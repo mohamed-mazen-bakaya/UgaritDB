@@ -11,6 +11,7 @@
 #include "ugarit/framework/times.hpp"
 #include "ugarit/framework/training.hpp"
 #include "ugarit/framework/value.hpp"
+#include "ugaritscript/types.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,10 @@
 #include <string_view>
 #include <variant>
 #include <vector>
+
+namespace ugarit::script {
+struct Package;
+}
 
 namespace ugarit::dbms::sql {
 
@@ -306,11 +311,27 @@ struct CreateTrigger {
     std::string definer;
     std::string body;
     bool replace = false;
+    bool for_statement = false; // Once for a statement, with the tables new_table and old_table
+    std::size_t first_line = 1;
 };
 
 struct DropTrigger {
     Name name;
     std::optional<Name> table;
+    bool of_database = false; // ON DATABASE, unless a table has this name
+};
+
+enum class DdlEvent : std::uint8_t { Create = 1, Alter = 2, Drop = 4 };
+
+// Runs before or after each statement that creates, alters or drops something. It sees the row EVENT.
+struct CreateDdlTrigger {
+    Name name;
+    TriggerTiming timing = TriggerTiming::After;
+    std::uint8_t events = 0; // DdlEvent
+    std::string definer;
+    std::string body;
+    bool replace = false;
+    std::size_t first_line = 1;
 };
 
 struct CopyTable {
@@ -652,7 +673,7 @@ struct PathEdges {
 };
 
 struct TableFunction {
-    enum class Kind { Series, XmlTable, Paths, Changes, JsonTable };
+    enum class Kind { Series, XmlTable, Paths, Changes, JsonTable, Routine };
     struct PathValue {
         enum class Kind { Count, Sum, Avg, Min, Max, List };
         Kind kind = Kind::Count;
@@ -681,6 +702,8 @@ struct TableFunction {
     std::optional<std::uint32_t> most{};
     bool of_times = false;                     // Series: times, else numbers
     std::string stream{};                      // Changes
+    std::string routine{};                     // Routine: a FUNCTION that RETURNS TABLE. The columns are looked up.
+    std::vector<std::string> names{};          // Routine: other names for the columns
     bool lateral = false; // An argument can depend on the tables before it. Then it runs for each of their rows.
 };
 
@@ -762,6 +785,7 @@ struct Update {
     std::vector<Assignment> assignments;
     std::optional<Predicate> where;
     std::shared_ptr<Expr> where_expr;
+    std::vector<CteDef> tables{}; // Variables of a script that its queries read
 };
 
 struct Delete {
@@ -769,6 +793,7 @@ struct Delete {
     std::optional<Predicate> where;
     std::optional<std::size_t> limit = std::nullopt;
     std::shared_ptr<Expr> where_expr;
+    std::vector<CteDef> tables{};
 };
 
 struct Explain {
@@ -859,12 +884,14 @@ struct TableType {
     std::vector<framework::ColumnDef> columns;
 };
 
-using RoutineType = std::variant<framework::ColumnType, TableType>;
+// The last one is for types that only UgaritScript has, such as DECIMAL(10,2) or a list.
+using RoutineType = std::variant<framework::ColumnType, TableType, script::Type>;
 
 struct RoutineParameter {
     Name name;
     ParameterMode mode;
     RoutineType type;
+    std::string default_value{}; // An expression
 };
 
 struct RoutineSignature {
@@ -876,6 +903,9 @@ struct RoutineSignature {
     std::string definer;
     std::string body;
     bool replace = false;
+    int revision = script::current_revision; // Of UgaritScript, when the routine was created
+    std::size_t first_line = 1;              // Of the body in the statement
+    std::shared_ptr<const script::Package> package{}; // It is a part of this one.
 };
 
 struct DropRoutine {
@@ -883,9 +913,68 @@ struct DropRoutine {
     Name name;
 };
 
+// Routines and variables under one name. Its routines are called package.routine.
+struct CreatePackage {
+    Name name;
+    RoutineSecurity security = RoutineSecurity::Invoker;
+    std::string definer;
+    std::string body;
+    std::size_t first_line = 1;
+    bool replace = false;
+};
+
+struct DropPackage {
+    Name name;
+};
+
 struct CallRoutine {
+    enum class Watch : std::uint8_t { None, Profile, Debug };
     Name routine;
     std::vector<Literal> args;
+    std::vector<std::string> expressions{}; // Those that are not literals, or empty ones
+    Watch watch = Watch::None;
+};
+
+// DO BEGIN ... END: a script without a name
+struct DoBlock {
+    std::string body;
+    std::size_t first_line = 1;
+    CallRoutine::Watch watch = CallRoutine::Watch::None;
+};
+
+// RUN TESTS: calls the procedures test_... and takes their changes back
+struct RunTests {
+    std::string pattern{}; // For LIKE
+};
+
+// SET script_max_steps and script_max_iterations. Without a value the usual one.
+struct SetScriptLimit {
+    enum class Limit : std::uint8_t { Steps, Iterations };
+    Limit limit = Limit::Steps;
+    std::optional<std::size_t> value{};
+};
+
+struct ShowScriptLimit {
+    SetScriptLimit::Limit limit = SetScriptLimit::Limit::Steps;
+};
+
+// A statement that runs again and again
+struct CreateJob {
+    Name name;
+    std::string every;     // An interval
+    std::string first{};   // A timestamp, or now
+    std::string statement; // CALL or DO
+    bool replace = false;
+};
+
+struct AlterJob {
+    enum class Action : std::uint8_t { Pause, Resume, Run };
+    Name name;
+    Action action = Action::Pause;
+};
+
+struct DropJob {
+    Name name;
 };
 
 struct ChangeRoutinePrivilege {
@@ -893,6 +982,7 @@ struct ChangeRoutinePrivilege {
     Name routine;
     Name role;
     bool revoke = false;
+    bool package = false; // All public routines of one
 };
 
 struct ChangeSequencePrivilege {
@@ -933,7 +1023,9 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                SetLockTimeout, ShowLockTimeout, SetParallelWorkers, ShowParallelWorkers, ShowServerRole, LockTable, Reindex,
                                CreateGraph, DropGraph, CreateServer, DropServer, CreateForeignTable, ChangeServerPrivilege,
                                CreateStream, DropStream, CreatePipe, AlterPipe, DropPipe, ChangeStreamPrivilege, CreateModel, DropModel, ChangeModelPrivilege,
-                               CreateQualityRule, DropQualityRule, CheckQuality, DefineDomain, DropDomain, SetTableDomain>;
+                               CreateQualityRule, DropQualityRule, CheckQuality, DefineDomain, DropDomain, SetTableDomain,
+                               CreatePackage, DropPackage, DoBlock, RunTests, SetScriptLimit, ShowScriptLimit, CreateJob, AlterJob, DropJob,
+                               CreateDdlTrigger>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {

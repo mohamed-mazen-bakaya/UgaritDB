@@ -272,7 +272,7 @@ void test_dml_mutations_and_rbac(Database &db, const SqlSession &admin) {
              UGARIT_ERR_PERMISSION_DENIED);
 
     // Anti-existence-leak for non-admin: existing ungranted vs nonexistent table & procedure
-    exec_ok(db, admin, "CREATE PROCEDURE secret_proc(OUT r BIGINT) LANGUAGE UGARITSCRIPT AS BEGIN r = 1; END");
+    exec_ok(db, admin, "CREATE PROCEDURE secret_proc(OUT r BIGINT) LANGUAGE UGARITSCRIPT AS BEGIN r := 1; END");
     sql::QueryResult r_tex, r_tmiss, r_pex, r_pmiss;
     const auto st_tex = db.execute_sql(analyst, "SELECT * FROM orgs", r_tex);
     const auto st_tmiss = db.execute_sql(analyst, "SELECT * FROM nonexistent_tbl_999", r_tmiss);

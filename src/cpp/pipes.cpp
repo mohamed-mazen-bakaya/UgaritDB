@@ -4,13 +4,13 @@
 #include "foreign.hpp"
 #include "json.hpp"
 #include "kafka.hpp"
+#include "scripts.hpp"
 #include "sql_table_meta.hpp"
 #include "statement_context.hpp"
 #include "text_functions.hpp"
 #include "time_series.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/sql_binder.hpp"
-#include "ugarit/dbms/ugaritscript.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -295,7 +295,7 @@ Status attach(std::span<const kafka::Message> messages, sql::Statement &statemen
     sql::CteDef source;
     source.name.text = "messages";
     source.rows = std::move(table);
-    return attach_table_variables(statement, {source});
+    return scripts::attach_tables(statement, {source});
 }
 
 } // namespace

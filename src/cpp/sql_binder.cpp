@@ -1,6 +1,7 @@
 #include "governance/governance.hpp"
 #include "statement_context.hpp"
 #include "models.hpp"
+#include "scripts.hpp"
 #include "aggregates.hpp"
 #include "ugarit/dbms/sql_binder.hpp"
 #include "geometry.hpp"
@@ -227,7 +228,24 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
     }
     if (t == "information_schema.routines") {
         cols = {{"routine_name", ColumnType::TEXT, false, false},
-                {"routine_type", ColumnType::TEXT, false, false}};
+                {"routine_type", ColumnType::TEXT, false, false},
+                {"package_name", ColumnType::TEXT, true, false},
+                {"security", ColumnType::TEXT, false, false},
+                {"language_version", ColumnType::TEXT, false, false}};
+        return true;
+    }
+    if (t == "information_schema.jobs") {
+        cols = {{"job_name", ColumnType::TEXT, false, false},
+                {"owner", ColumnType::TEXT, false, false},
+                {"schedule", ColumnType::TEXT, false, false},
+                {"paused", ColumnType::BOOL, false, false},
+                {"next_run", ColumnType::TEXT, true, false},
+                {"last_run", ColumnType::TEXT, true, false},
+                {"milliseconds", ColumnType::DOUBLE, true, false},
+                {"runs", ColumnType::INT64, false, false},
+                {"failures", ColumnType::INT64, false, false},
+                {"last_error", ColumnType::TEXT, true, false},
+                {"statement", ColumnType::TEXT, false, false}};
         return true;
     }
     if (t == "information_schema.views") {
@@ -297,7 +315,9 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
         cols = {{"trigger_name", ColumnType::TEXT, false, false},
                 {"event_object_table", ColumnType::TEXT, false, false},
                 {"action_timing", ColumnType::TEXT, false, false},
-                {"event_manipulation", ColumnType::TEXT, false, false}};
+                {"event_manipulation", ColumnType::TEXT, false, false},
+                {"action_orientation", ColumnType::TEXT, false, false},
+                {"language_version", ColumnType::TEXT, false, false}};
         return true;
     }
     if (t == "information_schema.spatial_ref_sys") {
@@ -522,6 +542,13 @@ Status bind_source_spec(const Name &table_name,
         out_source.kind = BoundSource::Kind::DerivedSubquery;
         out_source.name = out_source.alias = table_name.text;
         out_source.columns = subq->function->columns;
+        if (subq->function->kind == sql::TableFunction::Kind::Routine) {
+            sql::RoutineSignature routine;
+            std::vector<sql::ColumnExtDef> types;
+            auto st = scripts::load(store, tx, sql::RoutineKind::Function, subq->function->routine, routine);
+            if (st.ok()) st = scripts::table_columns(*subq->function, routine, out_source.columns, types);
+            if (!st.ok()) return at(table_name.offset, st.message, st.code);
+        }
         return Status::Ok();
     }
     if (subq) {
@@ -789,6 +816,12 @@ Status bind_expr_node(const Expr &expr,
             std::vector<std::uint8_t> udf_raw;
             auto st = store.get(tx, "__sys/routines/functions/" + fn, &udf_found, &udf_raw);
             if (!st.ok()) return st;
+            if (!udf_found && fn.find('.') != std::string::npos) {
+                sql::RoutineSignature of_package;
+                st = scripts::load(store, tx, sql::RoutineKind::Function, expr.func_name, of_package);
+                if (!st.ok()) return at(expr.offset, st.message, st.code);
+                udf_found = true;
+            }
             if (!udf_found) {
                 return at(expr.offset, "Unknown function " + expr.func_name, UGARIT_ERR_NOT_FOUND);
             }
@@ -874,7 +907,7 @@ bool is_builtin_scalar_function(std::string_view fn) {
         "lower", "lpad", "ltrim", "mod", "nextval", "now", "nullif", "nvl", "octet_length", "pi", "pow", "power", "predict",
         "repeat", "replace", "reverse", "right", "round", "rpad", "rtrim", "sign", "sqrt",
         "strpos", "substr", "substring", "text_match", "text_rank", "trim", "trunc", "truncate", "ucase", "unhex", "unix_timestamp",
-        "upper", "version"
+        "ugaritscript_version", "upper", "version"
     };
     const auto name = lower_fn(fn);
     return kScalarFns.contains(name) || geometry::find_function(name) != nullptr || times::is_function(name) || xml::is_function(name) || json::is_function(name);

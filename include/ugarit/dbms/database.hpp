@@ -41,9 +41,15 @@ namespace ugarit::dbms {
 
 namespace sql_meta {
 struct TableExtendedMeta;
+struct StoredTrigger;
+}
+namespace scripts {
+struct Run;
+class Host;
 }
 
 struct AuditEvent;
+struct ChangedRows;
 struct SessionTxState;
 struct SqlAccess;
 namespace cluster = framework::cluster;
@@ -99,6 +105,8 @@ struct DatabaseConfig : framework::StorageConfig {
     std::optional<bool> automatic_quality;
     std::chrono::milliseconds quality_interval{std::chrono::seconds{5}}; // How often it looks for rules that are due
     // Brings messages from Kafka into tables. On or off like automatic_reclamation.
+    std::optional<bool> automatic_jobs;
+    std::chrono::milliseconds job_interval{std::chrono::seconds{1}}; // How often it looks for jobs that are due
     std::optional<bool> automatic_pipes;
     std::chrono::milliseconds pipe_interval{200}; // How soon a new pipe begins
     bool compress_backups = true; // BACKUP DATABASE, with Zstandard
@@ -353,6 +361,34 @@ private:
     framework::Status get_table_storage_kind_locked(const framework::MvccTransaction &tx,
                                                     std::string_view table_name,
                                                     TableStorageKind &out_kind) const;
+    // ---- UgaritScript, in scripts.cpp ----
+    friend class scripts::Host;
+    framework::Status run_routine_locked(framework::MvccTransaction &tx, sql::RoutineKind kind, std::string_view name, std::vector<script::Variable> &args,
+                                         std::string_view user, bool admin, std::size_t depth, bool from_package, script::Variable &returned, script::Routine *called,
+                                         std::size_t budget);
+    // CALL and DO, also with PROFILE or DEBUG
+    framework::Status execute_call_locked(framework::MvccTransaction &tx, const sql::Statement &statement, std::string_view user, bool admin, sql::QueryResult &out,
+                                          std::size_t budget);
+    framework::Status run_tests_locked(framework::MvccTransaction &tx, const sql::RunTests &tests, std::string_view user, bool admin, sql::QueryResult &out, std::size_t budget);
+    framework::Status execute_script_statement_locked(framework::MvccTransaction &tx, const sql::Statement &statement, std::string_view text, std::string_view user, bool admin,
+                                                      bool checks_rights, sql::QueryResult &out, std::size_t budget);
+    // Statements that need an administrator, apart from those with a password
+    framework::Status execute_admin_statement_locked(framework::MvccTransaction &tx, const sql::Statement &statement, std::string_view text, const std::string &user,
+                                                     sql::QueryResult &out, std::size_t budget);
+    framework::Status read_definer_locked(const framework::MvccTransaction &tx, const std::string &definer, bool &admin) const;
+    framework::Status check_routine_locked(framework::MvccTransaction &tx, const sql::RoutineSignature &routine);
+    framework::Status check_trigger_locked(framework::MvccTransaction &tx, const sql::CreateTrigger &trigger, const framework::TableSchema &table);
+    framework::Status stage_create_package(framework::MvccTransaction &tx, const sql::CreatePackage &create);
+    framework::Status load_triggers_locked(const framework::MvccTransaction &tx, std::string_view table, sql::TriggerTiming timing, sql::TriggerEvent event, bool for_statement,
+                                           std::vector<sql_meta::StoredTrigger> &out) const;
+    framework::Status run_triggers_locked(framework::MvccTransaction &tx, const std::vector<sql_meta::StoredTrigger> &triggers,
+                                          std::unordered_map<std::string, script::Variable> &records, std::string_view user, bool admin, std::size_t depth);
+    framework::Status has_statement_triggers_locked(const framework::MvccTransaction &tx, std::string_view table, bool &out) const;
+    framework::Status execute_with_statement_triggers_locked(framework::MvccTransaction &tx, const sql::Statement &statement, const sql::Name &target, sql::QueryResult &out,
+                                                             std::size_t budget, std::string_view caller_user, bool caller_is_admin);
+    framework::Status fire_statement_triggers_locked(framework::MvccTransaction &tx, const framework::TableSchema &schema, sql::TriggerTiming timing, sql::TriggerEvent event,
+                                                     ChangedRows *rows, std::string_view caller_user, bool caller_is_admin);
+
     framework::Status get_routine_locked(const framework::MvccTransaction &tx,
                                          sql::RoutineKind kind,
                                          std::string_view name,
@@ -394,6 +430,22 @@ private:
     framework::Status stage_create_stream(framework::MvccTransaction &tx, const sql::CreateStream &create);
     framework::Status stage_create_pipe(framework::MvccTransaction &tx, const sql::CreatePipe &create, std::string_view caller_user, bool caller_is_admin);
     void run_pipes(std::stop_token stop);
+    // In jobs.cpp
+    // COMMIT or ROLLBACK of a script, and a new transaction behind it. relock lets others in between,
+    // and gives false when the database was closed meanwhile.
+    framework::Status renew_transaction_locked(framework::MvccTransaction &tx, bool commit, const std::string &user, bool admin, std::vector<AuditEvent> &events,
+                                               scripts::Run &run, const std::function<bool()> &relock);
+    framework::Status stage_create_ddl_trigger(framework::MvccTransaction &tx, const sql::CreateDdlTrigger &trigger);
+    // Does the work of a statement between the triggers ON DATABASE that it fires.
+    framework::Status with_ddl_triggers_locked(framework::MvccTransaction &tx, const sql::Statement &statement, std::string_view text, const std::string &user,
+                                               const std::function<framework::Status()> &work);
+    framework::Status run_admin_statement_locked(framework::MvccTransaction &tx, const sql::Statement &statement, const std::string &user, sql::QueryResult &result,
+                                                 std::size_t result_budget);
+    framework::Status stage_create_job(framework::MvccTransaction &tx, const sql::CreateJob &create, const std::string &user);
+    void run_jobs(std::stop_token stop);
+    // Runs the job when its time has come. busy: another transaction holds what it needs, so it is tried again.
+    void run_job(std::stop_token stop, const std::string &name, bool last_try, bool &busy);
+    void add_job_health_locked(const std::function<void(const char *, const char *, std::string)> &add) const;
     // Queries that a server with less to do runs, in cluster_share.cpp
     [[nodiscard]] bool may_share_locked(const framework::MvccTransaction &tx, std::string_view text, unsigned depth) const;
     framework::Status share_query_locked(framework::MvccTransaction &tx, const sql::Select &query, std::string_view text, const std::string &user, bool admin,
@@ -425,7 +477,8 @@ private:
                                            const std::vector<sql::Value> *new_row,
                                            std::string_view caller_user,
                                            bool caller_is_admin,
-                                           std::size_t depth);
+                                           std::size_t depth,
+                                           std::vector<sql::Value> *changed = nullptr); // Gets the row as a BEFORE trigger leaves it
     framework::Status check_write_constraints_locked(framework::MvccTransaction &tx,
                                                      const framework::TableSchema &table,
                                                      std::vector<sql::Value> &row);
@@ -516,7 +569,7 @@ private:
     framework::Status stage_create_model(framework::MvccTransaction &tx, const sql::CreateModel &create,
                                          std::string_view caller_user, bool caller_is_admin, std::size_t result_budget);
     // What a function that is stored in the database returns
-    std::optional<framework::ColumnType> type_of_call_locked(const framework::MvccTransaction &tx, const sql::Expr &call) const;
+    std::optional<script::ScalarType> type_of_call_locked(const framework::MvccTransaction &tx, const sql::Expr &call) const;
     // Whether a continuous view can have this query
     framework::Status check_continuous_locked(framework::MvccTransaction &tx, const sql::Select &query);
     // Adds what has changed since the last time to a continuous view, or reads its whole table again.
@@ -553,7 +606,7 @@ private:
     [[nodiscard]] framework::Status run_as_admin(const SqlSession &session, const std::string &action, const std::string &object,
                                                  const std::function<framework::Status()> &work);
     // Runs without a lock on the database, except for moments.
-    [[nodiscard]] framework::Status vacuum_statement(const SqlSession &session, const sql::VacuumStmt &vacuum,
+    [[nodiscard]] framework::Status vacuum_statement(const SqlSession *session, const std::string &user, const sql::VacuumStmt &vacuum,
                                                      sql::QueryResult &out);
     [[nodiscard]] framework::Status reindex_statement(const SqlSession &session, const sql::Reindex &reindex, sql::QueryResult &out);
     // Builds indexes again while others write to the table. Without a name all, or only bitmap indexes.
@@ -642,6 +695,8 @@ private:
     std::size_t share_from_ = 0;
     mutable std::atomic<std::size_t> running_{0}; // Statements that this server works on itself
     framework::prepared::Transactions prepared_;
+    std::jthread job_worker_;
+    std::chrono::milliseconds job_interval_{};
     std::jthread pipe_worker_;
     std::chrono::milliseconds pipe_interval_{};
     mutable std::mutex pipe_errors_mu_;

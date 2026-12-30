@@ -1120,8 +1120,11 @@ it is back. `cluster remove` waits until the others have everything that only th
 **Backups** of any server have all rows. A server that keeps only some of them first collects the others in its data folder, so it needs
 free space for the whole database. `cluster leave` asks for `SET COPIES ALL` first, so that nothing is missing afterwards.
 
-## Framework Consumption
-- **One-way dependency:** `UgaritDB` depends on `Ugarit-Framwork`; `Ugarit-Framwork` never depends on `UgaritDB`.
+## The three layers
+UgaritDB is the third of three projects. `Ugarit-Framwork` is the first and depends on none of the others. `UgaritScript`, the procedural language, uses only the Framework. UgaritDB uses both.
+
+- **Order of a release:** Framework, UgaritScript, UgaritDB. A layer that did not change needs no new release. The two lower ones are static libraries in the programs of UgaritDB, so a server gets a change in them only with a new package of UgaritDB, and nothing but UgaritDB is installed on a server.
+- **UgaritScript** is a repository of its own next to this one, in `../UgaritScript`. Another place can be given with `-DUGARITSCRIPT_DIR=...`. What is said below about the pin of the Framework is true for UgaritScript too.
 - **Checkpoint recovery:** Checkpoint reports failures from dropped-table cleanup. When cleanup reaches the WAL capacity limit, checkpoint can proceed and leave the remaining cleanup for a later pass.
 - **Pinned version:** The Framework is a repository of its own next to this one, in `../ugarit-framework` or `../Ugarit-Framwork`. Another place can be given with `-DUGARIT_FRAMEWORK_DIR=...`. [`versions.json`](versions.json) records the tag (`v1`), the commit and the tree digest. CTest and CI compare them with [`scripts/verify_framework_pin.py`](scripts/verify_framework_pin.py). Between two releases the commit can be newer than the tag. A package is only built when the tag is on exactly this commit.
 - **Source packaging:** The `lf-v2` tree hash normalizes known text files, including LICENSE, and keeps binary fixtures byte-for-byte. Existing ZIPs and their original checksums remain versioned independently.
@@ -1132,6 +1135,7 @@ free space for the whole database. `cluster leave` asks for `SET COPIES ALL` fir
 ```bash
 git clone --branch v1 https://git.intelligent-business-solutions.com/ibs/Ugarit-Framwork.git
 git clone https://git.intelligent-business-solutions.com/ibs/ugaritdb.git
+git clone https://git.intelligent-business-solutions.com/ibs/ugaritscript.git UgaritScript
 cd ugaritdb
 cmake --preset windows-clang-debug
 cmake --build --preset windows-clang-debug

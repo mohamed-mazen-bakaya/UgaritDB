@@ -21,7 +21,7 @@ def _commit() -> str:
 
 def write(tree: pathlib.Path, openssl: str = "openssl") -> pathlib.Path:
     versions = json.loads((ROOT / "versions.json").read_text(encoding="utf-8"))
-    framework = versions["framework"]
+    framework, script = versions["framework"], versions["ugaritscript"]
     commit = _commit()
     openssl_version = subprocess.run([openssl, "version"], capture_output=True, text=True, check=True).stdout.split()[1]
 
@@ -34,6 +34,8 @@ def write(tree: pathlib.Path, openssl: str = "openssl") -> pathlib.Path:
         package("UgaritDB", versions["product"], versions["version"], f"commit {commit}"),
         package("Framework", "Ugarit-Framwork", framework["tag"],
                 f"commit {framework['commit']}, tree sha256 {framework['tree_sha256']}, linked statically"),
+        package("UgaritScript", "UgaritScript", script["tag"],
+                f"commit {script['commit']}, tree sha256 {script['tree_sha256']}, linked statically"),
         package("OpenSSL", "OpenSSL", openssl_version, "TLS and cryptography, version of the build", externalRefs=[{
             "referenceCategory": "SECURITY", "referenceType": "cpe23Type",
             "referenceLocator": f"cpe:2.3:a:openssl:openssl:{openssl_version}:*:*:*:*:*:*:*"}]),
@@ -43,6 +45,8 @@ def write(tree: pathlib.Path, openssl: str = "openssl") -> pathlib.Path:
     ]
     relations = [("SPDXRef-DOCUMENT", "DESCRIBES", "SPDXRef-UgaritDB"),
                  ("SPDXRef-UgaritDB", "STATIC_LINK", "SPDXRef-Framework"),
+                 ("SPDXRef-UgaritDB", "STATIC_LINK", "SPDXRef-UgaritScript"),
+                 ("SPDXRef-UgaritScript", "DEPENDS_ON", "SPDXRef-Framework"),
                  ("SPDXRef-UgaritDB", "DEPENDS_ON", "SPDXRef-OpenSSL"),
                  ("SPDXRef-UgaritDB", "STATIC_LINK", "SPDXRef-Zstandard")]
     files = []

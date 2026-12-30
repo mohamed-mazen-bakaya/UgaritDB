@@ -2,7 +2,8 @@
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/column_store.hpp"
-#include "ugarit/dbms/ugaritscript.hpp"
+#include "ddl_triggers.hpp"
+#include "scripts.hpp"
 #include "change_streams.hpp"
 #include "foreign.hpp"
 #include "graphs.hpp"
@@ -47,6 +48,8 @@ constexpr std::array<std::uint8_t, 4> table_storage_magic{'U', 'G', 'T', 'S'};
 constexpr std::uint8_t scalar_version = 1;
 constexpr std::uint8_t table_version = 2;
 constexpr std::uint8_t script_version = 3;
+// v4 has everything of a routine with a body, in the order of encode_routine.
+constexpr std::uint8_t typed_version = 4;
 constexpr std::uint8_t table_storage_version = 1;
 constexpr std::uint8_t table_type = 0x80;
 constexpr std::size_t max_catalog_name = 128;
@@ -137,6 +140,104 @@ bool read_type(const std::vector<std::uint8_t> &data, std::size_t &pos, std::uin
     return true;
 }
 
+using Bytes = std::vector<std::uint8_t>;
+
+void write_type(Bytes &out, const sql::RoutineType &type) {
+    const auto of = scripts::type_of(type);
+    const auto scalar = [&](const script::ScalarType &one) {
+        out.insert(out.end(), {static_cast<std::uint8_t>(one.storage), static_cast<std::uint8_t>(one.logical), one.precision, one.scale});
+    };
+    out.push_back(static_cast<std::uint8_t>(of.shape));
+    scalar(of.scalar);
+    sql_meta::write_u32(out, static_cast<std::uint32_t>(of.columns.size()));
+    for (const auto &column : of.columns) {
+        sql_meta::write_str(out, column.name);
+        scalar(column.type);
+        out.push_back(column.nullable ? 1U : 0U);
+    }
+    sql_meta::write_str(out, of.like_table);
+    sql_meta::write_str(out, of.like_column);
+}
+
+bool read_type(const Bytes &data, std::size_t &pos, sql::RoutineType &out) {
+    script::Type type;
+    const auto byte = [&](std::uint8_t most, std::uint8_t &value) {
+        if (pos >= data.size() || data[pos] > most) return false;
+        value = data[pos++];
+        return true;
+    };
+    const auto scalar = [&](script::ScalarType &one) {
+        std::uint8_t storage = 0, logical = 0;
+        if (pos >= data.size() || !valid_type(data[pos]) || !byte(255U, storage) || !byte(static_cast<std::uint8_t>(framework::LogicalType::Json), logical)) return false;
+        one.storage = static_cast<ColumnType>(storage);
+        one.logical = static_cast<framework::LogicalType>(logical);
+        return byte(18U, one.precision) && byte(18U, one.scale);
+    };
+    std::uint8_t shape = 0;
+    std::uint32_t columns = 0;
+    if (!byte(static_cast<std::uint8_t>(script::Type::Shape::Record), shape) || !scalar(type.scalar) || !sql_meta::read_u32(data, pos, columns)) return false;
+    type.shape = static_cast<script::Type::Shape>(shape);
+    for (std::uint32_t c = 0; c < columns; ++c) {
+        script::Column column;
+        std::uint8_t nullable = 0;
+        if (!sql_meta::read_str(data, pos, column.name) || !scalar(column.type) || !byte(1U, nullable)) return false;
+        column.nullable = nullable == 1U;
+        type.columns.push_back(std::move(column));
+    }
+    if (!sql_meta::read_str(data, pos, type.like_table) || !sql_meta::read_str(data, pos, type.like_column)) return false;
+    // The simple ones have a form of their own.
+    const auto native = [](const script::ScalarType &one) { return one.logical == framework::LogicalType::Native; };
+    if (type.shape == script::Type::Shape::Scalar && type.like_table.empty() && native(type.scalar)) {
+        out = type.scalar.storage;
+    } else if (type.shape == script::Type::Shape::Table && std::all_of(type.columns.begin(), type.columns.end(), [&](const auto &column) { return native(column.type); })) {
+        sql::TableType table;
+        for (auto &column : type.columns) table.columns.push_back({std::move(column.name), column.type.storage, column.nullable, false});
+        out = std::move(table);
+    } else {
+        out = std::move(type);
+    }
+    return true;
+}
+
+void encode_routine(Bytes &data, const RoutineSignature &routine) {
+    data.push_back(typed_version);
+    data.push_back(static_cast<std::uint8_t>(routine.revision));
+    data.push_back(static_cast<std::uint8_t>(routine.security));
+    sql_meta::write_u32(data, static_cast<std::uint32_t>(routine.first_line));
+    sql_meta::write_str(data, routine.definer);
+    data.push_back(routine.returns ? 1U : 0U);
+    if (routine.returns) write_type(data, *routine.returns);
+    sql_meta::write_u32(data, static_cast<std::uint32_t>(routine.parameters.size()));
+    for (const auto &parameter : routine.parameters) {
+        sql_meta::write_str(data, parameter.name.text);
+        data.push_back(static_cast<std::uint8_t>(parameter.mode));
+        write_type(data, parameter.type);
+        sql_meta::write_str(data, parameter.default_value);
+    }
+    sql_meta::write_str(data, routine.body);
+}
+
+// pos is behind the version.
+bool decode_typed(const Bytes &data, std::size_t pos, RoutineSignature &out) {
+    std::uint32_t line = 0, count = 0;
+    if (data.size() < pos + 2U || data[pos + 1U] > 1U) return false;
+    out.revision = data[pos];
+    out.security = static_cast<sql::RoutineSecurity>(data[pos + 1U]);
+    pos += 2U;
+    if (!sql_meta::read_u32(data, pos, line) || !sql_meta::read_str(data, pos, out.definer) || pos >= data.size() || data[pos] > 1U) return false;
+    out.first_line = line;
+    const bool returns = data[pos++] == 1U;
+    if (returns != (out.kind == RoutineKind::Function) || (returns && !read_type(data, pos, out.returns.emplace())) || !sql_meta::read_u32(data, pos, count)) return false;
+    for (std::uint32_t p = 0; p < count; ++p) {
+        sql::RoutineParameter parameter{{}, sql::ParameterMode::In, ColumnType::INT64};
+        if (!sql_meta::read_str(data, pos, parameter.name.text) || pos >= data.size() || data[pos] > static_cast<std::uint8_t>(sql::ParameterMode::InOut)) return false;
+        parameter.mode = static_cast<sql::ParameterMode>(data[pos++]);
+        if (!read_type(data, pos, parameter.type) || !sql_meta::read_str(data, pos, parameter.default_value)) return false;
+        out.parameters.push_back(std::move(parameter));
+    }
+    return sql_meta::read_str(data, pos, out.body) && pos == data.size();
+}
+
 Status decode_routine(const std::vector<std::uint8_t> &data, RoutineKind kind,
                       std::string_view name, RoutineSignature &out) {
     if (data.size() < routine_magic.size() + 2U ||
@@ -146,6 +247,12 @@ Status decode_routine(const std::vector<std::uint8_t> &data, RoutineKind kind,
     RoutineSignature result{kind, {std::string(name)}, {}, {}, sql::RoutineSecurity::Invoker, {}, {}};
     std::size_t pos = routine_magic.size();
     const auto version = data[pos++];
+    if (version == typed_version) {
+        if (!decode_typed(data, pos, result)) return corrupt_routine();
+        out = std::move(result);
+        return Status::Ok();
+    }
+    result.revision = 0;
     if (version != scalar_version && version != table_version && version != script_version) return corrupt_routine();
     const auto return_code = data[pos++];
     if (kind == RoutineKind::Function) {
@@ -223,75 +330,24 @@ Status decode_routine(const std::vector<std::uint8_t> &data, RoutineKind kind,
     return Status::Ok();
 }
 
-void append_name(std::vector<std::uint8_t> &data, std::string_view name) {
-    data.push_back(static_cast<std::uint8_t>(name.size()));
-    data.insert(data.end(), name.begin(), name.end());
-}
-
-bool append_type(std::vector<std::uint8_t> &data, const RoutineType &type) {
-    if (const auto *scalar = std::get_if<ColumnType>(&type)) {
-        data.push_back(static_cast<std::uint8_t>(*scalar));
-        return true;
-    }
-    data[routine_magic.size()] = table_version;
-    data.push_back(table_type);
-    for (const auto &column : std::get<sql::TableType>(type).columns) {
-        if (!valid_catalog_name(column.name)) return false;
-        append_name(data, column.name);
-        data.push_back(static_cast<std::uint8_t>(column.type));
-        data.push_back(column.nullable ? 1U : 0U);
-    }
-    data.push_back(0);
-    return true;
-}
-
 Status create_routine(framework::MvccStore &store, framework::MvccTransaction &tx,
                       const RoutineSignature &routine) {
     if (!valid_catalog_name(routine.name.text)) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid routine name");
     }
     std::vector<std::uint8_t> data(routine_magic.begin(), routine_magic.end());
-    const bool use_v3 = !routine.body.empty() ||
-                        routine.security != sql::RoutineSecurity::Invoker ||
-                        !routine.definer.empty();
-    data.push_back(use_v3 ? script_version : scalar_version);
-    if (!routine.returns) {
-        data.push_back(0);
-    } else if (!append_type(data, *routine.returns)) {
+    const auto good_columns = [](const RoutineType &type) {
+        const auto of = scripts::type_of(type);
+        return std::all_of(of.columns.begin(), of.columns.end(), [](const auto &column) { return valid_catalog_name(column.name); });
+    };
+    if (routine.returns && !good_columns(*routine.returns)) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid return table column name");
     }
-    if (use_v3) {
-        data[routine_magic.size()] = script_version;
-        const auto pcount = static_cast<std::uint16_t>(routine.parameters.size());
-        data.push_back(static_cast<std::uint8_t>(pcount & 0xFFU));
-        data.push_back(static_cast<std::uint8_t>((pcount >> 8U) & 0xFFU));
-    }
     for (const auto &parameter : routine.parameters) {
-        const auto &name = parameter.name.text;
-        if (!valid_catalog_name(name)) {
-            return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid parameter name");
-        }
-        append_name(data, name);
-        data.push_back(static_cast<std::uint8_t>(parameter.mode));
-        if (!append_type(data, parameter.type)) {
-            return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid parameter table column name");
-        }
-        if (use_v3) data[routine_magic.size()] = script_version;
+        if (!valid_catalog_name(parameter.name.text)) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid parameter name");
+        if (!good_columns(parameter.type)) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid parameter table column name");
     }
-    if (use_v3) {
-        data.push_back(static_cast<std::uint8_t>(routine.security));
-        if (routine.definer.size() > 255U) {
-            return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Definer name too long");
-        }
-        data.push_back(static_cast<std::uint8_t>(routine.definer.size()));
-        data.insert(data.end(), routine.definer.begin(), routine.definer.end());
-        const auto blen = static_cast<std::uint32_t>(routine.body.size());
-        data.push_back(static_cast<std::uint8_t>(blen & 0xFFU));
-        data.push_back(static_cast<std::uint8_t>((blen >> 8U) & 0xFFU));
-        data.push_back(static_cast<std::uint8_t>((blen >> 16U) & 0xFFU));
-        data.push_back(static_cast<std::uint8_t>((blen >> 24U) & 0xFFU));
-        data.insert(data.end(), routine.body.begin(), routine.body.end());
-    }
+    encode_routine(data, routine);
 
     const auto key = routine_key(routine.kind, routine.name.text);
     bool found = false;
@@ -746,15 +802,20 @@ Status Database::get_routine(const framework::MvccTransaction &tx, RoutineKind k
 
 Status Database::get_routine_locked(const framework::MvccTransaction &tx, RoutineKind kind,
                                     std::string_view name, RoutineSignature &out) const {
+    return scripts::load(*store_, tx, kind, name, out);
+}
+
+Status scripts::load(const framework::MvccStore &store, const framework::MvccTransaction &tx, RoutineKind kind, std::string_view name, RoutineSignature &out) {
     if (!valid_catalog_name(name)) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid routine name");
     }
     bool found = false;
     std::vector<std::uint8_t> data;
-    auto status = store_->get(tx, routine_key(kind, name), &found, &data);
+    auto status = store.get(tx, routine_key(kind, name), &found, &data);
     if (!status.ok()) return status;
-    if (!found) return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Routine does not exist");
-    return decode_routine(data, kind, name, out);
+    if (found) return decode_routine(data, kind, name, out);
+    if (name.find('.') != std::string_view::npos) return load_from_package(store, tx, kind, name, out);
+    return Status::Error(UGARIT_ERR_NOT_FOUND, StatusDetail::NONE, "Routine does not exist: " + std::string(name));
 }
 
 Status Database::call_routine(framework::MvccTransaction &tx, RoutineKind kind,
@@ -1078,13 +1139,20 @@ Status Database::stage_create_trigger(framework::MvccTransaction &tx, const sql:
         return Status::Error(UGARIT_ERR_ALREADY_EXISTS, StatusDetail::NONE,
                              "Trigger already exists: " + trig.name.text);
     }
-    sql_meta::StoredTrigger tr{trig.name.text, trig.table.text, trig.timing, trig.event, trig.definer, trig.body};
+    st = check_trigger_locked(tx, trig, tbl);
+    if (!st.ok()) return st;
+    sql_meta::StoredTrigger tr{trig.name.text, trig.table.text, trig.timing, trig.event, trig.definer, trig.body, script::current_revision, trig.first_line, trig.for_statement};
     return store_->put(tx, key, sql_meta::encode_trigger(tr));
 }
 
 Status Database::stage_drop_trigger(framework::MvccTransaction &tx, const sql::DropTrigger &trig) {
     if (!valid_catalog_name(trig.name.text)) {
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Invalid trigger name");
+    }
+    if (trig.of_database || !trig.table) {
+        bool found = false;
+        const auto status = ddl_triggers::drop(*store_, tx, trig.name.text, found);
+        if (!status.ok() || found) return status;
     }
     if (trig.table) {
         const auto key = sql_meta::trigger_key(trig.table->text, trig.name.text);

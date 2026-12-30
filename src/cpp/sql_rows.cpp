@@ -7,8 +7,8 @@
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/dbms/sql_executor.hpp"
 #include "ugarit/dbms/column_store.hpp"
-#include "ugarit/dbms/ugaritscript.hpp"
 #include "ugarit/framework/crypto_openssl.h"
+#include "scripts.hpp"
 #include "storage_reclamation.hpp"
 #include "sql_storage_helpers.hpp"
 #include "sql_access_path.hpp"
@@ -484,79 +484,6 @@ Status Database::stage_drop_index(MvccTransaction &tx, const sql::DropIndex &dro
         if (!status.ok() || entries.empty()) return status;
     }
     return store_->put(tx, storage::retired_index_key(table.table_id, physical_name), {1});
-}
-
-Status Database::fire_triggers_locked(MvccTransaction &tx,
-                                        std::string_view table_name,
-                                        sql::TriggerTiming timing,
-                                        sql::TriggerEvent event,
-                                        const framework::TableSchema &schema,
-                                        const std::vector<sql::Value> *old_row,
-                                        const std::vector<sql::Value> *new_row,
-                                        std::string_view caller_user,
-                                        bool caller_is_admin,
-                                        std::size_t depth) {
-    if (depth >= 8U) {
-        return error(UGARIT_ERR_LIMIT_EXCEEDED, "Trigger recursion depth exceeded");
-    }
-    std::vector<framework::MvccRow> entries;
-    auto st = store_->scan_prefix(tx, sql_meta::trigger_prefix(table_name), &entries);
-    if (!st.ok() || entries.empty()) return st;
-
-    std::vector<sql_meta::StoredTrigger> matched;
-    const auto pfx_len = sql_meta::trigger_prefix(table_name).size();
-    for (const auto &e : entries) {
-        sql_meta::StoredTrigger tr;
-        st = sql_meta::decode_trigger(e.value, table_name, std::string_view(e.key).substr(pfx_len), tr);
-        if (!st.ok()) return st;
-        if (tr.timing == timing && tr.event == event) matched.push_back(std::move(tr));
-    }
-    if (matched.empty()) return Status::Ok();
-    std::sort(matched.begin(), matched.end(), [](const auto &a, const auto &b) { return a.name < b.name; });
-    auto trigger_context = statement_context;
-    ++trigger_context.trigger_depth;
-    const StatementContextScope context(trigger_context);
-
-    for (const auto &tr : matched) {
-        ScriptContext ctx{*this, tx, std::string(caller_user), caller_is_admin, depth, 0U, ScriptLimits{}, nullptr, nullptr, nullptr};
-        if (new_row && new_row->size() == schema.columns.size()) {
-            auto &rec = ctx.initial_records["new"];
-            for (std::size_t i = 0; i < schema.columns.size(); ++i) {
-                rec[schema.columns[i].name] = (*new_row)[i];
-            }
-        }
-        if (old_row && old_row->size() == schema.columns.size()) {
-            auto &rec = ctx.initial_records["old"];
-            for (std::size_t i = 0; i < schema.columns.size(); ++i) {
-                rec[schema.columns[i].name] = (*old_row)[i];
-            }
-        }
-        ctx.exec_sql = [&](std::string_view stmt_sql, const std::vector<sql::CteDef> &tables, sql::QueryResult &stmt_out) -> Status {
-            sql::Statement parsed;
-            auto pst = sql::parse(stmt_sql, parsed);
-            if (pst.ok()) pst = attach_table_variables(parsed, tables);
-            if (!pst.ok()) return pst;
-            pst = audit_script_statement_locked(tx, parsed);
-            if (!pst.ok()) return pst;
-            return execute_dml_locked(tx, parsed, stmt_out, std::numeric_limits<std::size_t>::max(),
-                                      caller_user, caller_is_admin);
-        };
-        ctx.call_nested = [&](sql::RoutineKind nkind, std::string_view nname,
-                              const std::vector<sql::Value> &nargs, sql::QueryResult &nout,
-                              std::size_t ndepth) -> Status {
-            return call_routine_as(tx, nkind, nname, nargs, caller_user, caller_is_admin,
-                                   ndepth, nout, std::numeric_limits<std::size_t>::max());
-        };
-        ctx.get_routine_sig = [&](sql::RoutineKind rkind, std::string_view rname, sql::RoutineSignature &out_sig) -> Status {
-            return get_routine_locked(tx, rkind, rname, out_sig);
-        };
-        sql::RoutineSignature sig{sql::RoutineKind::Procedure, {tr.name}, {}, {},
-                                  sql::RoutineSecurity::Invoker, tr.definer, tr.body};
-        sql::QueryResult ignored;
-        st = execute_ugaritscript(ctx, sig, {}, ignored);
-        if (!st.ok()) return st;
-    }
-    return Status::Ok();
 }
 
 Status Database::check_write_constraints_locked(MvccTransaction &tx,
@@ -1551,6 +1478,13 @@ Status Database::execute_unguarded_dml_locked(MvccTransaction &tx, const sql::St
         status = streams::find_view(*store_, tx, target->text, view);
         if (!status.ok()) return status;
         if (view) return error(UGARIT_ERR_INVALID_ARG, target->text + " is a continuous materialized view, which only follows the table " + view->table);
+        // The INSERT that MERGE does at its end is a part of it.
+        if (statement_context.changed == nullptr) {
+            bool wanted = false;
+            status = has_statement_triggers_locked(tx, target->text, wanted);
+            if (!status.ok()) return status;
+            if (wanted) return execute_with_statement_triggers_locked(tx, statement, *target, out, result_budget, caller_user, caller_is_admin);
+        }
     }
     if (std::holds_alternative<sql::ShowTables>(statement)) {
         std::vector<framework::TableSchema> tables;
@@ -1709,7 +1643,7 @@ Status Database::execute_unguarded_dml_locked(MvccTransaction &tx, const sql::St
             if (!status.ok()) { discard_locked(tx); return status; }
 
             status = fire_triggers_locked(tx, bound.table.name, sql::TriggerTiming::Before, sql::TriggerEvent::Insert,
-                                          bound.table, nullptr, &full_row, caller_user, caller_is_admin, 0U);
+                                          bound.table, nullptr, &full_row, caller_user, caller_is_admin, 0U, &full_row);
             if (!status.ok()) { discard_locked(tx); return status; }
             status = check_foreign_keys_locked(tx, bound.table, full_row);
             if (!status.ok()) { discard_locked(tx); return status; }
@@ -1732,6 +1666,7 @@ Status Database::execute_unguarded_dml_locked(MvccTransaction &tx, const sql::St
 
             status = update_composite_indexes_locked(tx, bound.table, row_ids.front(), nullptr, &full_row);
             if (status.ok()) status = recorder.add(bound.table, nullptr, &full_row);
+            if (status.ok()) status = note_changed(bound.table.name, sql::TriggerEvent::Insert, nullptr, &full_row);
             if (!status.ok()) { discard_locked(tx); return status; }
 
             status = fire_triggers_locked(tx, bound.table.name, sql::TriggerTiming::After, sql::TriggerEvent::Insert,
@@ -1742,12 +1677,8 @@ Status Database::execute_unguarded_dml_locked(MvccTransaction &tx, const sql::St
         out = sql::QueryResult{{}, {}, total_inserted};
         return Status::Ok();
     }
-    if (const auto *call = std::get_if<sql::CallRoutine>(&statement)) {
-        std::vector<Value> arg_vals;
-        arg_vals.reserve(call->args.size());
-        for (const auto &lit : call->args) arg_vals.push_back(lit.value);
-        status = call_routine_as(tx, sql::RoutineKind::Procedure, call->routine.text,
-                                 arg_vals, {}, true, 0U, out, result_budget);
+    if (std::holds_alternative<sql::CallRoutine>(statement) || std::holds_alternative<sql::DoBlock>(statement)) {
+        status = execute_call_locked(tx, statement, caller_user, caller_is_admin, out, result_budget);
         if (!status.ok()) discard_locked(tx);
         return status;
     }

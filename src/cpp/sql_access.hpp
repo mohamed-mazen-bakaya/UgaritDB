@@ -53,6 +53,13 @@ struct SqlAccess {
     static framework::Status open_model(Database &db, const framework::MvccTransaction &tx, const std::string &name, std::string_view username, bool admin,
                                         models::Entry &entry, std::shared_ptr<const onnx::Model> &out);
 
+    // A FUNCTION in FROM
+    static framework::Status call_table_function(Database &db, framework::MvccTransaction &tx, const std::string &name, const std::vector<sql::Value> &args,
+                                                 std::string_view username, bool admin, sql::QueryResult &out) {
+        const auto status = admin ? framework::Status::Ok() : db.authorize_routine_execute_locked(tx, username, sql::RoutineKind::Function, name);
+        return status.ok() ? db.call_routine_as(tx, sql::RoutineKind::Function, name, args, username, admin, 0U, out, std::numeric_limits<std::size_t>::max()) : status;
+    }
+
     // Why a continuous view could not be brought up to date, or empty
     static std::string view_error(const Database &db, const std::string &name) {
         const std::lock_guard lock(db.view_errors_mu_);

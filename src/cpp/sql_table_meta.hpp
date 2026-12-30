@@ -80,6 +80,9 @@ struct StoredTrigger {
     sql::TriggerEvent event = sql::TriggerEvent::Insert;
     std::string definer;
     std::string body;
+    int revision = 0; // Of UgaritScript
+    std::size_t first_line = 1;
+    bool for_statement = false;
 };
 
 inline std::string table_meta_key(std::string_view table_name) {
@@ -313,16 +316,20 @@ inline Status decode_view(const Bytes &b, std::string_view name, StoredView &out
 }
 
 inline Bytes encode_trigger(const StoredTrigger &t) {
-    Bytes b{'U', 'G', 'T', 'R', 1};
+    Bytes b{'U', 'G', 'T', 'R', 2};
     b.push_back(static_cast<std::uint8_t>(t.timing));
     b.push_back(static_cast<std::uint8_t>(t.event));
     write_str(b, t.definer);
     write_str(b, t.body);
+    b.push_back(static_cast<std::uint8_t>(t.revision));
+    b.push_back(t.for_statement ? 1U : 0U);
+    write_u32(b, static_cast<std::uint32_t>(t.first_line));
     return b;
 }
 
+// Format 1 has no revision, which was 0, and only triggers for each row.
 inline Status decode_trigger(const Bytes &b, std::string_view table, std::string_view name, StoredTrigger &out) {
-    if (b.size() < 7U || b[0] != 'U' || b[1] != 'G' || b[2] != 'T' || b[3] != 'R' || b[4] != 1U) {
+    if (b.size() < 7U || b[0] != 'U' || b[1] != 'G' || b[2] != 'T' || b[3] != 'R' || b[4] < 1U || b[4] > 2U) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Invalid trigger metadata");
     }
     std::size_t pos = 5U;
@@ -330,7 +337,19 @@ inline Status decode_trigger(const Bytes &b, std::string_view table, std::string
     out.table = std::string(table);
     out.timing = static_cast<sql::TriggerTiming>(b[pos++]);
     out.event = static_cast<sql::TriggerEvent>(b[pos++]);
-    if (!read_str(b, pos, out.definer) || !read_str(b, pos, out.body) || pos != b.size()) {
+    bool good = read_str(b, pos, out.definer) && read_str(b, pos, out.body);
+    if (good && b[4] == 2U) {
+        std::uint32_t line = 0;
+        good = b.size() == pos + 6U && b[pos + 1U] <= 1U;
+        if (good) {
+            out.revision = b[pos];
+            out.for_statement = b[pos + 1U] == 1U;
+            pos += 2U;
+            good = read_u32(b, pos, line);
+            out.first_line = line;
+        }
+    }
+    if (!good || pos != b.size()) {
         return Status::Error(UGARIT_ERR_CORRUPTION, StatusDetail::NONE, "Corrupt UGTR payload");
     }
     return Status::Ok();

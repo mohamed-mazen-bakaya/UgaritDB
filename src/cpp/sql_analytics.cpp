@@ -14,11 +14,14 @@
 #include "earth.hpp"
 #include "geometry.hpp"
 #include "graphs.hpp"
+#include "ddl_triggers.hpp"
+#include "jobs.hpp"
 #include "json.hpp"
 #include "ugarit/framework/parallel.hpp"
 #include "row_set.hpp"
 #include "ugarit/framework/cluster.hpp"
 #include "pipes.hpp"
+#include "scripts.hpp"
 #include "sql_access.hpp"
 #include "sql_codec.hpp"
 #include "sql_access_path.hpp"
@@ -624,7 +627,7 @@ struct QueryContext {
     std::function<Status(std::string_view, const std::vector<Value> &, QueryResult &)> call_scalar_fn;
     SubqueryCache *subqueries = nullptr;
     const EvalScope *fixed = nullptr; // Of the queries around this one, whose rows do not change while it runs
-    std::function<std::optional<ColumnType>(const Expr &)> type_of_call{}; // Of a function that is stored in the database
+    std::function<std::optional<script::ScalarType>(const Expr &)> type_of_call{}; // Of a function that is stored in the database
     std::shared_ptr<OpenModels> models = std::make_shared<OpenModels>();
     // The outermost query is a part of one of another server, which gets the groups or the rows.
     const sql_codec::Fragment *fragment = nullptr;
@@ -641,6 +644,27 @@ struct ResultRows {
 };
 
 Status select_rows(QueryContext &qctx, const Select &select, const EvalScope *outer, std::size_t depth, std::optional<std::size_t> cap, ResultRows &out);
+
+// The rows that a variable of a script keeps
+Status variable_source(const sql::CteDef &variable, TableSource &out) {
+    const auto &from = *variable.rows;
+    for (std::size_t c = 0; c < from.columns.size(); ++c) {
+        const auto type = script::type_of(from, c);
+        auto &ext = out.col_exts.emplace_back();
+        ext.logical_type = type.logical;
+        ext.precision = type.precision;
+        ext.scale = type.scale;
+    }
+    out.schema.columns = from.columns;
+    out.table_name = out.alias = out.schema.name = variable.name.text;
+    out.is_cte = true;
+    out.data = std::make_shared<RowSet>();
+    for (const auto &row : from.rows) {
+        const auto status = out.data->add(Row(row));
+        if (!status.ok()) return status;
+    }
+    return Status::Ok();
+}
 
 Status execute_select_internal(QueryContext &qctx,
                                const Select &select,
@@ -1036,6 +1060,10 @@ Status eval_builtin_scalar(QueryContext &qctx,
     }
     if (fn == "current_user") {
         out = std::string(qctx.caller_user.empty() ? "operator" : qctx.caller_user);
+        return Status::Ok();
+    }
+    if (fn == "ugaritscript_version") {
+        out = std::string(script::language_version);
         return Status::Ok();
     }
     if (fn == "version") {
@@ -1841,13 +1869,13 @@ Status hide_catalog_rows(QueryContext &qctx, TableSource &src) {
         const auto in = [&](std::size_t column, const SqlAccess::NameSet &names) {
             return names.contains(std::get<std::string>(row[column]));
         };
-        if (view == "routines") return !in(0, visible.routines);
+        if (view == "routines") return !(in(0, visible.routines) || (!is_null_val(row[2]) && in(2, visible.routines)));
         if (view == "sequences") return !in(0, visible.sequences);
         if (view == "triggers") return !in(1, visible.tables);
         if (view == "property_graphs") return !in(0, visible.graphs);
         if (view == "foreign_servers") return !in(0, visible.servers);
         if (view == "streams") return !in(0, visible.streams);
-        if (view == "pipes") return true; // Only administrators
+        if (view == "pipes" || view == "jobs") return true; // Only administrators
         if (view == "prepared_transactions") return std::get<std::string>(row[1]) != qctx.caller_user;
         if (view == "models") return !in(0, visible.models);
         if (view == "continuous_views" && !in(1, visible.tables)) return true;
@@ -2100,6 +2128,18 @@ Status function_rows(QueryContext &qctx, const Select &call, const graphs::Edges
     case sql::TableFunction::Kind::JsonTable: return json_rows(*call.function, args, each);
     case sql::TableFunction::Kind::Paths: return paths != nullptr ? paths->paths(args, each) : Status::Ok();
     case sql::TableFunction::Kind::Changes: return stream_rows(qctx, call.function->stream, args, each);
+    case sql::TableFunction::Kind::Routine: {
+        QueryResult rows;
+        const auto status = SqlAccess::call_table_function(qctx.db, qctx.tx, call.function->routine, args, qctx.caller_user, qctx.caller_is_admin, rows);
+        if (!status.ok()) return status;
+        ++changing_calls;
+        for (auto &row : rows.rows) {
+            bool done = false;
+            const auto visited = each(std::move(row), done);
+            if (!visited.ok() || done) return visited;
+        }
+        return Status::Ok();
+    }
     }
     return Status::Ok();
 }
@@ -2117,6 +2157,12 @@ Status open_table_source(QueryContext &qctx,
         src.table_name = src.alias = src.schema.name = tname.text;
         src.schema.columns = derived->function->columns;
         src.col_exts = derived->function->types;
+        if (derived->function->kind == sql::TableFunction::Kind::Routine) {
+            sql::RoutineSignature routine;
+            auto st = scripts::load(qctx.store, qctx.tx, sql::RoutineKind::Function, derived->function->routine, routine);
+            if (st.ok()) st = scripts::table_columns(*derived->function, routine, src.schema.columns, src.col_exts);
+            if (!st.ok()) return st;
+        }
         src.is_derived = true;
         src.estimated_rows = 100.0;
         if (derived->function->kind == sql::TableFunction::Kind::Paths && !plan_only()) {
@@ -2534,6 +2580,13 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         src.schema.columns = {
             {"routine_name", ColumnType::TEXT, false, false},
             {"routine_type", ColumnType::TEXT, false, false},
+            {"package_name", ColumnType::TEXT, true, false},
+            {"security", ColumnType::TEXT, false, false},
+            {"language_version", ColumnType::TEXT, false, false}, // v1, or "old" for a routine from before UgaritScript had versions
+        };
+        const auto add = [&](std::string name, const char *kind, Value package, sql::RoutineSecurity security, int revision) {
+            src.rows.push_back({std::move(name), std::string(kind), std::move(package), std::string(security == sql::RoutineSecurity::Definer ? "DEFINER" : "INVOKER"),
+                                std::string(revision == 0 ? "old" : script::language_version)});
         };
         for (const char *kind_str : {"PROCEDURE", "FUNCTION"}) {
             const std::string pfx = std::string("__sys/routines/") +
@@ -2542,10 +2595,51 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             auto st = qctx.store.scan_prefix(qctx.tx, pfx, &rows);
             if (!st.ok()) return st;
             for (const auto &r : rows) {
-                src.rows.push_back({r.key.substr(pfx.size()), std::string(kind_str)});
+                sql::RoutineSignature routine;
+                const auto name = r.key.substr(pfx.size());
+                st = scripts::load(qctx.store, qctx.tx, kind_str[0] == 'P' ? sql::RoutineKind::Procedure : sql::RoutineKind::Function, name, routine);
+                if (!st.ok()) return st;
+                add(name, kind_str, {}, routine.security, routine.revision);
             }
         }
-        return Status::Ok();
+        std::vector<MvccRow> packages;
+        auto st = qctx.store.scan_prefix(qctx.tx, std::string(scripts::packages_root), &packages);
+        for (const auto &r : packages) {
+            const auto name = r.key.substr(scripts::packages_root.size());
+            sql::CreatePackage stored;
+            script::Package package;
+            int revision = 0;
+            if (st.ok()) st = scripts::load_package(qctx.store, qctx.tx, name, stored, revision);
+            if (st.ok()) st = script::read_package(name, stored.body, package);
+            if (!st.ok()) return st;
+            for (const auto &routine : package.routines) {
+                if (package.is_private(routine.kind, routine.name)) continue;
+                add(name + "." + routine.name, routine.kind == script::RoutineKind::Procedure ? "PROCEDURE" : "FUNCTION", name, stored.security, revision);
+            }
+        }
+        return st;
+    }
+    if (tname.text == "information_schema.jobs") {
+        src.schema.columns = {
+            {"job_name", ColumnType::TEXT, false, false},   {"owner", ColumnType::TEXT, false, false},        {"schedule", ColumnType::TEXT, false, false},
+            {"paused", ColumnType::BOOL, false, false},     {"next_run", ColumnType::TEXT, true, false},      {"last_run", ColumnType::TEXT, true, false},
+            {"milliseconds", ColumnType::DOUBLE, true, false}, {"runs", ColumnType::INT64, false, false},     {"failures", ColumnType::INT64, false, false},
+            {"last_error", ColumnType::TEXT, true, false},  {"statement", ColumnType::TEXT, false, false},
+        };
+        std::vector<MvccRow> rows;
+        auto st = qctx.store.scan_prefix(qctx.tx, std::string(jobs::root), &rows);
+        for (const auto &r : rows) {
+            jobs::Job job;
+            jobs::Runs runs;
+            const auto name = r.key.substr(jobs::root.size());
+            if (st.ok()) st = jobs::load(qctx.store, qctx.tx, name, job, runs);
+            if (!st.ok()) return st;
+            const auto time = [](std::int64_t micros) { return Value{times::to_text({micros, false})}; };
+            src.rows.push_back({name, job.owner, job.every, job.paused, job.paused ? Value{} : time(runs.due), runs.count == 0U ? Value{} : time(runs.last),
+                                runs.count == 0U ? Value{} : Value{static_cast<double>(runs.micros) / 1000.0}, static_cast<std::int64_t>(runs.count), static_cast<std::int64_t>(runs.failures),
+                                runs.error.empty() ? Value{} : Value{runs.error}, job.statement});
+        }
+        return st;
     }
     if (tname.text == "information_schema.views") {
         src.schema.columns = {
@@ -2716,6 +2810,8 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             {"event_object_table", ColumnType::TEXT, false, false},
             {"action_timing", ColumnType::TEXT, false, false},
             {"event_manipulation", ColumnType::TEXT, false, false},
+            {"action_orientation", ColumnType::TEXT, false, false},
+            {"language_version", ColumnType::TEXT, false, false},
         };
         std::vector<MvccRow> rows;
         auto st = qctx.store.scan_prefix(qctx.tx, "__sys/triggers/", &rows);
@@ -2732,9 +2828,16 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
             src.rows.push_back({tr.name, tr.table,
                                 std::string(tr.timing == sql::TriggerTiming::Before ? "BEFORE" : "AFTER"),
                                 std::string(tr.event == sql::TriggerEvent::Insert ? "INSERT" :
-                                            tr.event == sql::TriggerEvent::Update ? "UPDATE" : "DELETE")});
+                                            tr.event == sql::TriggerEvent::Update ? "UPDATE" : "DELETE"),
+                                std::string(tr.for_statement ? "STATEMENT" : "ROW"), std::string(tr.revision == 0 ? "old" : script::language_version)});
         }
-        return Status::Ok();
+        std::vector<ddl_triggers::Trigger> of_database;
+        st = ddl_triggers::load(qctx.store, qctx.tx, of_database);
+        for (const auto &trigger : of_database) {
+            src.rows.push_back({trigger.script.name, std::string("DATABASE"), std::string(trigger.script.timing == sql::TriggerTiming::Before ? "BEFORE" : "AFTER"),
+                                ddl_triggers::names_of(trigger.events), std::string("STATEMENT"), std::string(script::language_version)});
+        }
+        return st;
     }
     if (tname.text == "information_schema.spatial_ref_sys") {
         src.schema.columns = {{"srid", ColumnType::INT64, false, false}, {"name", ColumnType::TEXT, false, false}, {"unit", ColumnType::TEXT, false, false}};
@@ -3682,6 +3785,7 @@ Status FromRows::may_write(bool &out) {
             Bytes data;
             if (expr->func_name == "nextval" || expr->func_name == "currval") plain_ = false;
             if (changes_by_itself(*expr) || expr->func_name == "predict") fixed_ = false;
+            if (expr->func_name.find('.') != std::string::npos) return true; // Of a package
             if (!functions.empty() && !is_agg_name(expr->func_name, aggregate) &&
                 (!qctx_.store.get(qctx_.tx, "__sys/routines/functions/" + expr->func_name, &found, &data).ok() || found)) return true;
         }
@@ -5839,14 +5943,12 @@ Status execute_select_single(QueryContext &qctx,
         auto st = Status::Ok();
         if (!cte.recursive || cte.rows) {
             if (cte.rows) {
-                result.columns = cte.rows->columns;
-                for (const auto &row : cte.rows->rows) {
-                    st = result.rows.add(Row(row));
-                    if (!st.ok()) return st;
-                }
-            } else {
-                st = select_rows(local_ctx, *cte.query, outer, depth + 1U, std::nullopt, result);
+                st = variable_source(cte, source);
+                if (!st.ok()) return st;
+                local_ctes[cte.name.text] = std::make_shared<const TableSource>(std::move(source));
+                continue;
             }
+            st = select_rows(local_ctx, *cte.query, outer, depth + 1U, std::nullopt, result);
             source.schema.columns = std::move(result.columns);
             source.col_exts = std::move(result.exts);
             if (st.ok()) st = rename(source);
@@ -6040,7 +6142,10 @@ Status execute_select_single(QueryContext &qctx,
 
     // The type of a subquery is that of its column. It is only planned for that.
     const std::function<std::optional<ColumnType>(const Expr &)> find_type = [&](const Expr &expr) -> std::optional<ColumnType> {
-        if (expr.kind == Expr::Kind::FuncCall) return local_ctx.type_of_call ? local_ctx.type_of_call(expr) : std::nullopt;
+        if (expr.kind == Expr::Kind::FuncCall) {
+            const auto type = local_ctx.type_of_call ? local_ctx.type_of_call(expr) : std::nullopt;
+            return type ? std::optional(type->storage) : std::nullopt;
+        }
         if (expr.kind != Expr::Kind::ScalarSubquery || !expr.subquery || expr.subquery->all_columns || depth >= 64U) return std::nullopt;
         sql_planner::Trace trace;
         trace.plan_only = true;
@@ -6138,6 +6243,13 @@ Status execute_select_single(QueryContext &qctx,
                 ColumnType ctype = infer_expr_type(item.expr.get(), combined_cols);
                 oi.def = {oi.name, ctype, true, false};
                 if (item.expr && item.expr->kind != Expr::Kind::ColumnRef) oi.ext_def = result_ext(*item.expr, combined_cols);
+                if (oi.ext_def.logical_type == sql::LogicalType::Native && item.expr && item.expr->kind == Expr::Kind::FuncCall && local_ctx.type_of_call) {
+                    if (const auto type = local_ctx.type_of_call(*item.expr)) {
+                        oi.ext_def.logical_type = type->logical;
+                        oi.ext_def.precision = type->precision;
+                        oi.ext_def.scale = type->scale;
+                    }
+                }
                 oi.expr = item.expr;
                 out_items.push_back(std::move(oi));
             }
@@ -7041,17 +7153,17 @@ NativeFilterDiagnostics Database::native_filter_diagnostics() const {
     return diag;
 }
 
-std::optional<ColumnType> Database::type_of_call_locked(const MvccTransaction &tx, const Expr &call) const {
+std::optional<script::ScalarType> Database::type_of_call_locked(const MvccTransaction &tx, const Expr &call) const {
     if (call.func_name == "predict") {
         models::Entry model;
         ColumnType type = ColumnType::TEXT;
         const auto *name = call.args.empty() ? nullptr : std::get_if<std::string>(&call.args[0]->literal.value);
-        return name != nullptr && models::load(*store_, tx, *name, model).ok() && models::type_of(model, call, type).ok() ? std::optional(type) : std::nullopt;
+        return name != nullptr && models::load(*store_, tx, *name, model).ok() && models::type_of(model, call, type).ok() ? std::optional(script::ScalarType{type}) : std::nullopt;
     }
     sql::RoutineSignature function;
     if (!get_routine_locked(tx, sql::RoutineKind::Function, call.func_name, function).ok() || !function.returns) return std::nullopt;
-    const auto *type = std::get_if<ColumnType>(&*function.returns);
-    return type != nullptr ? std::optional(*type) : std::nullopt;
+    const auto type = scripts::type_of(*function.returns);
+    return type.shape == script::Type::Shape::Scalar && type.like_table.empty() ? std::optional(type.scalar) : std::nullopt;
 }
 
 Status Database::execute_analytics_select_locked(MvccTransaction &tx,
@@ -7082,7 +7194,7 @@ Status Database::execute_analytics_select_locked(MvccTransaction &tx,
             sql::RoutineSignature fn_sig;
             auto st = get_routine_locked(tx, sql::RoutineKind::Function, fn_name, fn_sig);
             if (!st.ok()) return st;
-            if (!fn_sig.returns || !std::holds_alternative<ColumnType>(*fn_sig.returns)) {
+            if (!fn_sig.returns || scripts::type_of(*fn_sig.returns).shape != script::Type::Shape::Scalar) {
                 return error(UGARIT_ERR_INVALID_ARG, "SQL SELECT requires a scalar-returning FUNCTION: " + std::string(fn_name));
             }
             return call_routine_as(tx, sql::RoutineKind::Function, fn_name, fargs,
@@ -7791,10 +7903,16 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
         cols.push_back({table.name.substr(table.name.find('.') + 1U), table.name, table.columns[i], std::move(ext)});
     }
 
-    CteEnv empty_ctes;
+    CteEnv variables; // Of a script
+    for (const auto &variable : is_update ? std::get<sql::Update>(statement).tables : std::get<sql::Delete>(statement).tables) {
+        TableSource source;
+        status = variable_source(variable, source);
+        if (!status.ok()) return status;
+        variables[variable.name.text] = std::make_shared<const TableSource>(std::move(source));
+    }
     SubqueryCache subqueries; // All of them run before the first change.
     QueryContext qctx{
-        *this, *store_, *catalog_, tx, caller_user, caller_is_admin, result_budget, empty_ctes,
+        *this, *store_, *catalog_, tx, caller_user, caller_is_admin, result_budget, variables,
         [&](std::string_view tn, TableStorageKind &okind) -> Status {
             return get_table_storage_kind_locked(tx, tn, okind);
         },
@@ -7953,12 +8071,12 @@ Status Database::change_rows_locked(MvccTransaction &tx, const TableSchema &tabl
     const bool together = is_update ? moves_unique || triggers.empty() : triggers.empty() && referenced.empty();
     const std::size_t step = together ? changes.size() : 1U;
 
-    const auto fire = [&](sql::TriggerTiming timing, const RowChange &change) {
+    const auto fire = [&](sql::TriggerTiming timing, RowChange &change) {
         if (triggers.empty()) return Status::Ok();
         return fire_triggers_locked(tx, table.name, timing,
                                     is_update ? sql::TriggerEvent::Update : sql::TriggerEvent::Delete, table,
                                     &change.before, is_update ? &change.after : nullptr,
-                                    caller_user, caller_is_admin, 0U);
+                                    caller_user, caller_is_admin, 0U, is_update && timing == sql::TriggerTiming::Before ? &change.after : nullptr);
     };
     const auto same_entry = [&](const RowChange &change, std::size_t column) {
         return is_update && change.rid == change.new_rid && change.before[column] == change.after[column];
@@ -8030,6 +8148,10 @@ Status Database::change_rows_locked(MvccTransaction &tx, const TableSchema &tabl
             }
             st = fire(sql::TriggerTiming::Before, change);
             if (!st.ok()) return st;
+            if (is_update && !triggers.empty()) { // A trigger can have changed the key.
+                st = place_changed_row(partitions, primary == table.columns.end() ? std::nullopt : std::optional(static_cast<std::size_t>(primary - table.columns.begin())), change);
+                if (!st.ok()) return st;
+            }
             if (!referenced.empty()) {
                 st = enforce_parent_fk_locked(tx, table, change.rid, change.before,
                                               is_update ? &change.after : nullptr, caller_user, caller_is_admin, 0U);
@@ -8072,10 +8194,11 @@ Status Database::change_rows_locked(MvccTransaction &tx, const TableSchema &tabl
             if (!st.ok()) return st;
         }
         for (const auto &change : group) {
-            const auto st = recorder.add(table, &change.before, is_update ? &change.after : nullptr);
+            auto st = recorder.add(table, &change.before, is_update ? &change.after : nullptr);
+            if (st.ok()) st = note_changed(table.name, is_update ? sql::TriggerEvent::Update : sql::TriggerEvent::Delete, &change.before, is_update ? &change.after : nullptr);
             if (!st.ok()) return st;
         }
-        for (const auto &change : group) {
+        for (auto &change : group) {
             if (is_update) {
                 auto st = check_foreign_keys_locked(tx, table, change.after);
                 if (!st.ok()) return st;

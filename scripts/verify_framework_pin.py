@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that Ugarit-Framwork matches the pinned tag, commit, and tree SHA-256 in versions.json."""
+"""Verify that Ugarit-Framwork and UgaritScript match their pinned tag, commit, and tree SHA-256 in versions.json."""
 import argparse
 import hashlib
 import json
@@ -39,6 +39,17 @@ def resolve_framework_dir(root: str, configured_rel: str, override: str | None =
         norm = os.path.normpath(cand)
         if os.path.isfile(os.path.join(norm, "CMakeLists.txt")):
             return norm
+    return os.path.normpath(candidates[0])
+
+
+def resolve_script_dir(root: str, configured_rel: str, override: str | None = None) -> str:
+    candidates = [override] if override else []
+    if configured_rel:
+        candidates.append(os.path.join(root, configured_rel))
+    candidates += [os.path.join(root, "..", "UgaritScript"), os.path.join(root, "..", "ugaritscript"), os.path.join(root, "third_party", "UgaritScript")]
+    for cand in candidates:
+        if os.path.isfile(os.path.join(cand, "CMakeLists.txt")):
+            return os.path.normpath(cand)
     return os.path.normpath(candidates[0])
 
 
@@ -116,40 +127,23 @@ def is_documentation(rel: str) -> bool:
     return rel == "README.md" or rel.startswith(("assets/logo/", "ugarit-framework-logo/"))
 
 
-def main() -> int:
-    root_default = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=root_default)
-    ap.add_argument("--versions", default=None, help="Path to a trusted external versions.json, if supplied")
-    ap.add_argument("--framework-dir", default=os.environ.get("UGARIT_FRAMEWORK_DIR"), help="Optional override path to Ugarit-Framwork")
-    args = ap.parse_args()
-
-    root = os.path.abspath(args.root)
-    versions_path = args.versions or os.path.join(root, "versions.json")
-    if not os.path.isfile(versions_path):
-        print(f"ERROR: versions.json not found at {versions_path}", file=sys.stderr)
-        return 1
-
-    with open(versions_path, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-
-    fw = meta.get("framework", {})
-    sub_rel = fw.get("submodule_path", "third_party/Ugarit-Framwork")
+def verify(name: str, fw: dict, sub_dir: str) -> int:
+    """0 when the folder has exactly what versions.json names"""
+    sub_rel = fw.get("submodule_path", name)
     expected_tag = fw.get("tag", "")
     expected_commit = fw.get("commit", "")
     expected_tree_sha = fw.get("tree_sha256", "")
     tree_format = fw.get("tree_hash_format", LEGACY_TREE_FORMAT)
-    sub_dir = resolve_framework_dir(root, sub_rel, args.framework_dir)
 
     if not os.path.exists(sub_dir):
         print(f"ERROR: Submodule directory missing: {sub_dir}", file=sys.stderr)
         return 1
     if not expected_tag or not expected_commit or not expected_tree_sha:
-        print("ERROR: versions.json framework pin missing tag, commit, or tree_sha256", file=sys.stderr)
+        print(f"ERROR: versions.json pin of {name} is missing tag, commit, or tree_sha256", file=sys.stderr)
         return 1
 
     if tree_format not in {LEGACY_TREE_FORMAT, LF_TREE_FORMAT}:
-        print(f"ERROR: Unknown Framework tree hash format {tree_format!r}", file=sys.stderr)
+        print(f"ERROR: Unknown {name} tree hash format {tree_format!r}", file=sys.stderr)
         return 1
     has_git = os.path.exists(os.path.join(sub_dir, ".git"))
     if has_git:
@@ -159,7 +153,7 @@ def main() -> int:
                 changed = changed_since(sub_dir, expected_commit)
                 if changed and all(is_documentation(rel) for rel in changed):
                     newer = "" if tag_commit == expected_commit else "a commit newer than "
-                    print(f"[FRAMEWORK PIN OK] {sub_rel} has the code of {newer}{expected_tag} ({expected_commit[:12]}) "
+                    print(f"[{name.upper()} PIN OK] {sub_rel} has the code of {newer}{expected_tag} ({expected_commit[:12]}) "
                           f"and {len(changed)} newer logo or README files")
                     return 0
         except RuntimeError as exc:
@@ -168,7 +162,7 @@ def main() -> int:
     actual_tree_sha = compute_framework_tree_sha256(sub_dir, tree_format)
     if actual_tree_sha != expected_tree_sha:
         print(
-            f"ERROR: Framework tree SHA-256 ({actual_tree_sha}) != expected ({expected_tree_sha})",
+            f"ERROR: {name} tree SHA-256 ({actual_tree_sha}) != expected ({expected_tree_sha})",
             file=sys.stderr,
         )
         return 1
@@ -176,7 +170,7 @@ def main() -> int:
     if not has_git:
         pin_path = os.path.join(sub_dir, ".ugarit-release-pin.json")
         if not os.path.isfile(pin_path):
-            print(f"ERROR: Archive missing Framework pin manifest {pin_path}", file=sys.stderr)
+            print(f"ERROR: Archive missing {name} pin manifest {pin_path}", file=sys.stderr)
             return 1
         with open(pin_path, "r", encoding="utf-8") as f:
             pin = json.load(f)
@@ -202,6 +196,9 @@ def main() -> int:
             )
             return 1
 
+        if name != "Framework":
+            print(f"[{name.upper()} PIN OK] {sub_rel} @ {expected_tag} (archive tree_sha256 verified)")
+            return 0
         sbom_script = os.path.join(sub_dir, "scripts", "generate_sbom.py")
         if not os.path.isfile(sbom_script):
             print(f"ERROR: Framework SBOM verifier missing at {sbom_script}", file=sys.stderr)
@@ -210,7 +207,7 @@ def main() -> int:
         if p.returncode != 0:
             print(f"ERROR: Framework archive SBOM verification failed:\n{p.stdout}\n{p.stderr}", file=sys.stderr)
             return 1
-        print(f"[FRAMEWORK PIN OK] {sub_rel} @ {expected_tag} (archive tree_sha256 + SBOM verified)")
+        print(f"[{name.upper()} PIN OK] {sub_rel} @ {expected_tag} (archive tree_sha256 + SBOM verified)")
         return 0
 
     try:
@@ -240,8 +237,34 @@ def main() -> int:
         return 1
 
     newer = "" if tag_commit == expected_commit else "newer than "
-    print(f"[FRAMEWORK PIN OK] {sub_rel} @ {newer}{expected_tag} ({head[:12]}, tree {actual_tree_sha[:12]})")
+    print(f"[{name.upper()} PIN OK] {sub_rel} @ {newer}{expected_tag} ({head[:12]}, tree {actual_tree_sha[:12]})")
     return 0
+
+
+def main() -> int:
+    root_default = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=root_default)
+    ap.add_argument("--versions", default=None, help="Path to a trusted external versions.json, if supplied")
+    ap.add_argument("--framework-dir", default=os.environ.get("UGARIT_FRAMEWORK_DIR"), help="Optional override path to Ugarit-Framwork")
+    ap.add_argument("--script-dir", default=os.environ.get("UGARITSCRIPT_DIR"), help="Optional override path to UgaritScript")
+    args = ap.parse_args()
+
+    root = os.path.abspath(args.root)
+    versions_path = args.versions or os.path.join(root, "versions.json")
+    if not os.path.isfile(versions_path):
+        print(f"ERROR: versions.json not found at {versions_path}", file=sys.stderr)
+        return 1
+
+    with open(versions_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    framework, script = meta.get("framework", {}), meta.get("ugaritscript", {})
+    framework_dir = resolve_framework_dir(root, framework.get("submodule_path", "third_party/Ugarit-Framwork"), args.framework_dir)
+    script_dir = resolve_script_dir(root, script.get("submodule_path", "third_party/UgaritScript"), args.script_dir)
+    # Both are checked, so that one run shows everything that is wrong.
+    results = [verify("Framework", framework, framework_dir), verify("UgaritScript", script, script_dir)]
+    return max(results)
 
 
 if __name__ == "__main__":

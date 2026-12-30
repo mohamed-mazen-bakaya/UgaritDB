@@ -437,11 +437,11 @@ void region_totals(Fixture &f) {
     const auto rows = f.ok("CALL fill()").rows;
     CHECK(rows.size() == 2U && std::get<std::int64_t>(rows[0][1]) == 32 && std::get<std::int64_t>(rows[1][1]) == 10);
     CHECK(f.number("SELECT total FROM totals WHERE region = 'north'") == 42);
-    f.ok("CREATE PROCEDURE wrong () LANGUAGE UGARITSCRIPT AS BEGIN DECLARE n BIGINT := 1; n = SELECT id FROM sales; END");
-    f.refused("CALL wrong()");
+    f.refused("CREATE PROCEDURE wrong () LANGUAGE UGARITSCRIPT AS BEGIN DECLARE n BIGINT := 1; n = SELECT id FROM sales; END");
     f.ok("CREATE PROCEDURE change () LANGUAGE UGARITSCRIPT AS BEGIN t = SELECT id FROM sales; "
          "DELETE FROM sales WHERE id IN (SELECT id FROM :t); END");
-    f.refused("CALL change()");
+    f.ok("CALL change()");
+    CHECK(f.number("SELECT COUNT(*) FROM sales") == 0);
 }
 
 std::string plan(Fixture &f, const std::string &query) {

@@ -3,12 +3,14 @@
 // State of the statement that this thread runs for a session. Routines and
 // triggers run on the same thread, so the SQL inside them sees it too.
 
+#include "ugarit/dbms/sql.hpp"
 #include "ugarit/framework/statement_limits.hpp"
 #include "ugarit/framework/status.hpp"
 #include "ugarit/framework/value.hpp"
 #include "ugarit/libugarit.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -28,6 +30,16 @@ namespace ugarit::dbms {
 namespace sql_planner {
 struct Trace;
 }
+namespace scripts {
+struct Run;
+}
+
+// The rows of a statement for its triggers FOR EACH STATEMENT: before and after, for INSERT, UPDATE and DELETE
+struct ChangedRows {
+    using Rows = std::vector<std::vector<framework::Value>>;
+    std::string table;
+    std::array<std::pair<Rows, Rows>, 3> of{};
+};
 
 struct AuditEvent {
     std::string action;
@@ -52,6 +64,12 @@ struct StatementContext {
     std::vector<framework::prepared::Appended> *appended = nullptr;
     // The row of an INSERT with several rows that is worked on, for the error of COPY FROM
     std::size_t row = 0;
+    // What all scripts of the statement share
+    scripts::Run *script = nullptr;
+    // The thread holds the database alone, and no query is running: a script can change definitions.
+    bool alone = false;
+    // Gets the rows that the statement changes, when a trigger wants them
+    ChangedRows *changed = nullptr;
 
     void at_row(std::size_t number, std::size_t count) {
         if (count > 1U) row = number;
@@ -59,6 +77,16 @@ struct StatementContext {
 };
 
 inline thread_local StatementContext statement_context;
+
+// Keeps a changed row for the triggers of the statement.
+inline framework::Status note_changed(const std::string &table, sql::TriggerEvent event, const std::vector<framework::Value> *before, const std::vector<framework::Value> *after) {
+    if (statement_context.changed == nullptr || statement_context.changed->table != table) return framework::Status::Ok();
+    auto &rows = statement_context.changed->of[static_cast<std::size_t>(event)];
+    std::size_t bytes = 0;
+    if (before != nullptr) bytes += framework::row_bytes(rows.first.emplace_back(*before));
+    if (after != nullptr) bytes += framework::row_bytes(rows.second.emplace_back(*after));
+    return framework::statement_limits.charge(bytes);
+}
 
 // Counts a statement while this server works on it.
 class Working {

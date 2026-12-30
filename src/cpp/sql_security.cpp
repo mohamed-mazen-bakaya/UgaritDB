@@ -3,7 +3,8 @@
 #include "ugarit/framework/cluster.hpp"
 #include "ugarit/dbms/column_store.hpp"
 #include "ugarit/dbms/database.hpp"
-#include "ugarit/dbms/ugaritscript.hpp"
+#include "jobs.hpp"
+#include "scripts.hpp"
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "graphs.hpp"
@@ -383,26 +384,31 @@ Status change_privileges(MvccStore &store, MvccTransaction &tx, const framework:
     return next == 0 ? store.del(tx, key) : store.put(tx, key, {format_version, next});
 }
 
+std::string routine_key(sql::RoutineKind kind, std::string_view name) {
+    return std::string(kind == sql::RoutineKind::Procedure ? "__sys/routines/procedures/" : "__sys/routines/functions/") + std::string(name);
+}
+
 std::string exec_grant_prefix(sql::RoutineKind kind, std::string_view routine_name) {
     return std::string(exec_grants_root) +
            (kind == sql::RoutineKind::Procedure ? "procedures/" : "functions/") +
            std::string(routine_name) + "/";
 }
 
+std::string package_grant_prefix(std::string_view package) { return std::string(exec_grants_root) + "packages/" + std::string(package) + "/"; }
+
 Status change_routine_privilege(MvccStore &store, MvccTransaction &tx,
                                 const sql::ChangeRoutinePrivilege &change) {
     if (!valid_name(change.routine.text)) return error(UGARIT_ERR_INVALID_ARG, "Invalid routine name");
     auto status = require_role(store, tx, change.role.text);
     if (!status.ok()) return status;
-    const std::string rkey = std::string(change.kind == sql::RoutineKind::Procedure ?
-        "__sys/routines/procedures/" : "__sys/routines/functions/") + change.routine.text;
+    const std::string rkey = change.package ? std::string(scripts::packages_root) + change.routine.text : routine_key(change.kind, change.routine.text);
     bool routine_found = false;
     Bytes routine_bytes;
     status = store.get(tx, rkey, &routine_found, &routine_bytes);
     if (!status.ok()) return status;
-    if (!routine_found) return error(UGARIT_ERR_NOT_FOUND, "Routine does not exist: " + change.routine.text);
+    if (!routine_found) return error(UGARIT_ERR_NOT_FOUND, (change.package ? "Package does not exist: " : "Routine does not exist: ") + change.routine.text);
 
-    const std::string gkey = exec_grant_prefix(change.kind, change.routine.text) + change.role.text;
+    const std::string gkey = (change.package ? package_grant_prefix(change.routine.text) : exec_grant_prefix(change.kind, change.routine.text)) + change.role.text;
     bool found = false;
     status = read_marker(store, tx, gkey, found);
     if (!status.ok()) return status;
@@ -466,7 +472,14 @@ Status change_stream_privilege(MvccStore &store, MvccTransaction &tx, const sql:
 Status authorize_routine_execute(const MvccStore &store, const MvccTransaction &tx,
                                  std::string_view username, sql::RoutineKind kind,
                                  std::string_view routine_name) {
-    const std::string gprefix = exec_grant_prefix(kind, routine_name);
+    auto gprefix = exec_grant_prefix(kind, routine_name);
+    if (const auto dot = routine_name.find('.'); dot != std::string_view::npos) { // package.routine, unless a routine has this name itself
+        bool found = false;
+        Bytes ignored;
+        const auto status = store.get(tx, routine_key(kind, routine_name), &found, &ignored);
+        if (!status.ok()) return status;
+        if (!found) gprefix = package_grant_prefix(routine_name.substr(0, dot));
+    }
     const std::string mprefix = member_prefix(username);
     std::string cursor;
     std::vector<framework::MvccRow> page;
@@ -570,10 +583,10 @@ public:
         }
         if (const auto *update = std::get_if<sql::Update>(&statement)) {
             return change(update->table.text, TablePrivilege::Update, update->where, update->where_expr.get(),
-                          &update->assignments);
+                          &update->assignments, names_of(update->tables));
         }
         if (const auto *remove = std::get_if<sql::Delete>(&statement)) {
-            return change(remove->table.text, TablePrivilege::Delete, remove->where, remove->where_expr.get(), nullptr);
+            return change(remove->table.text, TablePrivilege::Delete, remove->where, remove->where_expr.get(), nullptr, names_of(remove->tables));
         }
         return Status::Ok();
     }
@@ -749,8 +762,14 @@ private:
         return status;
     }
 
+    static NameSet names_of(const std::vector<sql::CteDef> &tables) {
+        NameSet out;
+        for (const auto &table : tables) out.insert(table.name.text);
+        return out;
+    }
+
     Status change(const std::string &table, TablePrivilege privilege, const std::optional<sql::Predicate> &where,
-                  const sql::Expr *where_expr, const std::vector<sql::Assignment> *assignments) {
+                  const sql::Expr *where_expr, const std::vector<sql::Assignment> *assignments, const NameSet &variables) {
         out_.push_back({table, static_cast<std::uint8_t>(privilege)});
         if (assignments) {
             for (const auto &assignment : *assignments) out_.back().written.push_back(assignment.column.text);
@@ -761,10 +780,10 @@ private:
         if (!status.ok()) return status;
         scopes_.push_back({std::move(target)});
         if (where) column(where->qualifier, where->column.text);
-        status = expression(where_expr, {});
+        status = expression(where_expr, variables);
         if (assignments) {
             for (const auto &assignment : *assignments) {
-                if (status.ok()) status = expression(assignment.expr.get(), {});
+                if (status.ok()) status = expression(assignment.expr.get(), variables);
             }
         }
         scopes_.pop_back();
@@ -1152,6 +1171,7 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::RefreshMaterializedView>) return on("REFRESH_MATERIALIZED_VIEW", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropMaterializedView>) return on("DROP_MATERIALIZED_VIEW", s.name.text);
         else if constexpr (std::is_same_v<S, sql::CreateTrigger>) return on("CREATE_TRIGGER", s.table.text);
+        else if constexpr (std::is_same_v<S, sql::CreateDdlTrigger>) return on("CREATE_DATABASE_TRIGGER", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropTrigger>) return on("DROP_TRIGGER", s.table ? s.table->text : "");
         else if constexpr (std::is_same_v<S, sql::CreatePolicy>) return on("CREATE_POLICY", s.table.text);
         else if constexpr (std::is_same_v<S, sql::DropPolicy>) return on("DROP_POLICY", s.table.text);
@@ -1170,6 +1190,15 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::CreateRole>) return on("CREATE_ROLE", s.role.text);
         else if constexpr (std::is_same_v<S, sql::DropRole>) return on("DROP_ROLE", s.role.text);
         else if constexpr (std::is_same_v<S, sql::CallRoutine>) return on("CALL", s.routine.text);
+        else if constexpr (std::is_same_v<S, sql::DoBlock>) return on("DO", "");
+        else if constexpr (std::is_same_v<S, sql::RunTests>) return on("RUN_TESTS", s.pattern);
+        else if constexpr (std::is_same_v<S, sql::RoutineSignature>) return on(s.kind == sql::RoutineKind::Function ? "CREATE_FUNCTION" : "CREATE_PROCEDURE", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropRoutine>) return on(s.kind == sql::RoutineKind::Function ? "DROP_FUNCTION" : "DROP_PROCEDURE", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::CreatePackage>) return on("CREATE_PACKAGE", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropPackage>) return on("DROP_PACKAGE", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::CreateJob>) return on("CREATE_JOB", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::AlterJob>) return on("ALTER_JOB", s.name.text);
+        else if constexpr (std::is_same_v<S, sql::DropJob>) return on("DROP_JOB", s.name.text);
         else return on("SQL", "");
     }, statement);
 }
@@ -1187,6 +1216,7 @@ struct SessionTxState {
     std::vector<std::size_t> appended_before;     // How many of them there were at each savepoint
     std::chrono::milliseconds lock_timeout{0};
     std::optional<std::size_t> parallel_workers; // Else as many as the server allows
+    script::Limits script_limits{};
     std::unordered_map<std::string, std::string> prepared_statements;
     std::unordered_map<std::string, std::int64_t> sequence_values;
     std::vector<std::string> search_path{"public"};
@@ -1721,7 +1751,8 @@ Status Database::apply_search_path_locked(const MvccTransaction &tx, const std::
     return sql::parse(rewritten, statement);
 }
 
-Status Database::vacuum_statement(const SqlSession &session, const sql::VacuumStmt &vacuum, sql::QueryResult &out) {
+// Without a session a script of this user has asked for it, and its rights are checked.
+Status Database::vacuum_statement(const SqlSession *session, const std::string &user_name, const sql::VacuumStmt &vacuum, sql::QueryResult &out) {
     std::vector<std::string> merges; // Column tables with changes beside their segments
     std::vector<std::string> bitmaps; // Tables with rows that changed since their bitmap indexes were built
     std::vector<std::string> splits; // Tables whose partitions have no storage of their own yet
@@ -1729,7 +1760,7 @@ Status Database::vacuum_statement(const SqlSession &session, const sql::VacuumSt
     const auto locked = [&](const std::function<Status(MvccTransaction &)> &work) -> Status {
         { const std::lock_guard gate(gate_); }
         const std::shared_lock lock(lifecycle_mu_);
-        if (!open_ || session.database_scope_.lock() != session_scope_) {
+        if (!open_ || (session != nullptr && session->database_scope_.lock() != session_scope_)) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
         }
         MvccTransaction tx;
@@ -1739,10 +1770,13 @@ Status Database::vacuum_statement(const SqlSession &session, const sql::VacuumSt
         return status;
     };
     auto status = locked([&](MvccTransaction &tx) -> Status {
-        UserRecord user;
-        auto st = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
-        if (!st.ok()) return st;
-        if (!user.admin) return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+        auto st = Status::Ok();
+        if (session != nullptr) {
+            UserRecord user;
+            st = read_session_user(*store_, tx, session->username_, session->credential_salt_, user);
+            if (!st.ok()) return st;
+            if (!user.admin) return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+        }
         std::vector<framework::TableSchema> tables(1U);
         st = vacuum.table ? catalog_->get_table(tx, vacuum.table->text, &tables[0]) : catalog_->list_tables(tx, &tables);
         for (std::size_t i = 0; i < tables.size() && st.ok(); ++i) {
@@ -1790,7 +1824,7 @@ Status Database::vacuum_statement(const SqlSession &session, const sql::VacuumSt
         const auto st = store_->scan_prefix_page(tx, "__sys/gov/audit_policies/", {}, 1U, &policy);
         store_->abort(tx);
         if (!st.ok() || policy.empty()) return st;
-        return commit_audit_events_locked(session.username_, {AuditEvent{"VACUUM", vacuum.table ? vacuum.table->text : std::string()}},
+        return commit_audit_events_locked(user_name, {AuditEvent{"VACUUM", vacuum.table ? vacuum.table->text : std::string()}},
                                           status.ok() ? "ALLOW" : "DENY");
     });
     if (status.ok()) status = logged;
@@ -2000,6 +2034,28 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         out.rows.push_back({static_cast<std::int64_t>(std::min(count.value_or(most), most))});
         return record_and_return(Status::Ok());
     }
+    if (const auto *limit = std::get_if<sql::SetScriptLimit>(&statement)) {
+        SessionTxState *txs = session.tx_state_.get();
+        if (!txs) return record_and_return(error(UGARIT_ERR_INVALID_ARG, "Session does not support SET"));
+        const std::lock_guard lk(txs->mu);
+        const script::Limits usual;
+        if (limit->limit == sql::SetScriptLimit::Limit::Steps) txs->script_limits.max_steps = limit->value.value_or(usual.max_steps);
+        else txs->script_limits.max_loop_iterations = limit->value.value_or(usual.max_loop_iterations);
+        out = {};
+        return record_and_return(Status::Ok());
+    }
+    if (const auto *limit = std::get_if<sql::ShowScriptLimit>(&statement)) {
+        script::Limits limits;
+        if (SessionTxState *txs = session.tx_state_.get()) {
+            const std::lock_guard lk(txs->mu);
+            limits = txs->script_limits;
+        }
+        const bool steps = limit->limit == sql::SetScriptLimit::Limit::Steps;
+        out = {};
+        out.columns.push_back({steps ? "script_max_steps" : "script_max_iterations", framework::ColumnType::INT64, false, false});
+        out.rows.push_back({static_cast<std::int64_t>(steps ? limits.max_steps : limits.max_loop_iterations)});
+        return record_and_return(Status::Ok());
+    }
     if (std::holds_alternative<sql::ShowServerRole>(statement)) {
         out = {};
         out.columns.push_back({"server_role", framework::ColumnType::TEXT, false, false});
@@ -2048,12 +2104,13 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         out = {};
         if (changes_key) return record_and_return(change_key_statement(session, out));
         if (reindex != nullptr) return record_and_return(reindex_statement(session, *reindex, out));
-        return record_and_return(backup != nullptr ? backup_statement(session, *backup, out) : vacuum_statement(session, *vacuum, out));
+        return record_and_return(backup != nullptr ? backup_statement(session, *backup, out) : vacuum_statement(&session, session.username_, *vacuum, out));
     }
 
     std::vector<std::string> search_path;
     std::string rewritten;
     std::chrono::milliseconds lock_wait{0};
+    script::Limits script_limits;
     // Strict lock order: tx_state->mu BEFORE lifecycle_mu_.
     // On autocommit statements (no active transaction and not TxControl),
     // release tx_lock before acquiring lifecycle_mu_ so concurrent callers
@@ -2064,6 +2121,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         tx_lock = std::unique_lock<std::mutex>(tx_state->mu);
         search_path = tx_state->search_path;
         lock_wait = tx_state->lock_timeout;
+        script_limits = tx_state->script_limits;
         const auto most = scheduler_->threads() + 1U;
         statement_limits.workers = std::min(tx_state->parallel_workers.value_or(most), most);
         const bool is_tx_ctrl = std::holds_alternative<sql::TxControl>(statement);
@@ -2098,6 +2156,19 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
 
     bool audited = false;
     std::vector<AuditEvent> events;
+    scripts::Run scripts_run;
+    scripts_run.limits = script_limits;
+    scripts_run.may_vacuum = !(tx_state && tx_state->active);
+    bool caller_is_admin = false;
+    if (!(tx_state && tx_state->active)) {
+        scripts_run.end_transaction = [&](MvccTransaction &tx, bool commit) {
+            return renew_transaction_locked(tx, commit, session.username_, caller_is_admin, events, scripts_run, [&] {
+                write_lock.unlock();
+                lock_alone(write_lock);
+                return open_ && session.database_scope_.lock() == session_scope_;
+            });
+        };
+    }
     auto run_statement_in_tx = [&](MvccTransaction &tx, const sql::Statement &stmt,
                                    sql::QueryResult &result, bool allow_pw_provision) -> Status {
         const auto *create = std::get_if<sql::CreateUser>(&stmt);
@@ -2123,6 +2194,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         UserRecord user;
         Status st = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
         if (!st.ok()) return st;
+        caller_is_admin = user.admin;
         if (audited && !is_data) events.push_back(describe(stmt));
 
         if (is_data) {
@@ -2147,23 +2219,23 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             const Working working(running_);
             st = quality ? check_quality_locked(tx, *quality, session.username_, user.admin, result) :
                            execute_dml_locked(tx, stmt, result, result_budget, session.username_, user.admin, input);
-        } else if (const auto *call = std::get_if<sql::CallRoutine>(&stmt)) {
-            if (!user.admin) {
-                st = authorize_routine_execute(*store_, tx, session.username_,
-                                               sql::RoutineKind::Procedure, call->routine.text);
+        } else if (std::holds_alternative<sql::CallRoutine>(stmt) || std::holds_alternative<sql::DoBlock>(stmt) || std::holds_alternative<sql::RunTests>(stmt)) {
+            const auto *call = std::get_if<sql::CallRoutine>(&stmt);
+            if (call != nullptr && !user.admin) {
+                st = authorize_routine_execute_locked(tx, session.username_, sql::RoutineKind::Procedure, call->routine.text);
                 if (!st.ok()) return st;
             }
-            sql::RoutineSignature sig;
-            st = get_routine_locked(tx, sql::RoutineKind::Procedure, call->routine.text, sig);
-            if (!st.ok()) return st;
-            std::vector<sql::Value> arg_vals;
-            arg_vals.reserve(call->args.size());
-            for (const auto &lit : call->args) arg_vals.push_back(lit.value);
-            st = call_routine_as(tx, sql::RoutineKind::Procedure, sig.name.text, arg_vals,
-                                 session.username_, user.admin, 0U, result, result_budget);
-            if (!st.ok()) discard_locked(tx);
+            scripts_run.packages.clear();
+            scripts_run.vacuums.clear();
+            auto script_context = statement_context;
+            script_context.alone = true;
+            const StatementContextScope scope(script_context);
+            const auto *tests = std::get_if<sql::RunTests>(&stmt);
+            st = tests != nullptr ? run_tests_locked(tx, *tests, session.username_, user.admin, result, result_budget)
+                                  : execute_call_locked(tx, stmt, session.username_, user.admin, result, result_budget);
+            if (!st.ok() && !scripts_run.closed) discard_locked(tx);
         } else if (governance::is_statement(stmt)) {
-            st = execute_governance_locked(tx, stmt, input, session.username_, user.admin);
+            st = with_ddl_triggers_locked(tx, stmt, input, session.username_, [&] { return execute_governance_locked(tx, stmt, input, session.username_, user.admin); });
             if (!st.ok()) discard_locked(tx);
         } else if (!user.admin) {
             return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
@@ -2200,6 +2272,9 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             st = read_session_user(*store_, tx, session.username_, session.credential_salt_, user);
             if (!st.ok()) return st;
             if (!user.admin) return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+            // The text can have a verifier.
+            st = with_ddl_triggers_locked(tx, stmt, {}, session.username_, [&] {
+            Status st;
             if (reset) {
                 UserRecord current;
                 st = read_user(*store_, tx, account->text, current, found);
@@ -2212,49 +2287,10 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             } else {
                 st = create_user(*store_, tx, account->text, record, create->admin);
             }
-        } else if (const auto *drop = std::get_if<sql::DropUser>(&stmt)) {
-            st = drop_user(*store_, tx, drop->user.text);
-        } else if (const auto *role = std::get_if<sql::CreateRole>(&stmt)) {
-            st = create_role(*store_, tx, role->role.text);
-        } else if (const auto *drop = std::get_if<sql::DropRole>(&stmt)) {
-            st = drop_role(*store_, tx, drop->role.text);
-        } else if (const auto *change = std::get_if<sql::ChangeMembership>(&stmt)) {
-            st = change_membership(*store_, tx, *change);
-        } else if (const auto *grant = std::get_if<sql::ChangeTablePrivileges>(&stmt)) {
-            st = change_privileges(*store_, tx, *catalog_, *grant);
-        } else if (const auto *rgrant = std::get_if<sql::ChangeRoutinePrivilege>(&stmt)) {
-            st = change_routine_privilege(*store_, tx, *rgrant);
-        } else if (const auto *sgrant = std::get_if<sql::ChangeSequencePrivilege>(&stmt)) {
-            st = change_sequence_privilege(*store_, tx, *sgrant);
-        } else if (const auto *fgrant = std::get_if<sql::ChangeServerPrivilege>(&stmt)) {
-            st = change_server_privilege(*store_, tx, *fgrant);
-        } else if (const auto *tgrant = std::get_if<sql::ChangeStreamPrivilege>(&stmt)) {
-            st = change_stream_privilege(*store_, tx, *tgrant);
-        } else if (const auto *mgrant = std::get_if<sql::ChangeModelPrivilege>(&stmt)) {
-            st = change_model_privilege(*store_, tx, *mgrant);
-        } else if (const auto *cpipe = std::get_if<sql::CreatePipe>(&stmt)) {
-            st = user.admin ? stage_create_pipe(tx, *cpipe, session.username_, user.admin) : error(UGARIT_ERR_PERMISSION_DENIED, "CREATE PIPE requires administrator permission");
-        } else if (const auto *cmodel = std::get_if<sql::CreateModel>(&stmt)) {
-            st = stage_create_model(tx, *cmodel, session.username_, user.admin, result_budget);
-            if (!st.ok()) discard_locked(tx);
-        } else if (const auto *copy = std::get_if<sql::CopyTable>(&stmt)) {
-            st = execute_copy_locked(tx, *copy, result, result_budget, session.username_, user.admin);
-            if (!st.ok()) discard_locked(tx);
-        } else if (const auto *cmv = std::get_if<sql::CreateMaterializedView>(&stmt)) {
-            st = stage_create_materialized_view(tx, *cmv, session.username_, user.admin, result_budget);
-            if (st.ok()) schema_epoch_.fetch_add(1U, std::memory_order_release);
-            else discard_locked(tx);
-        } else if (const auto *rmv = std::get_if<sql::RefreshMaterializedView>(&stmt)) {
-            st = stage_refresh_materialized_view(tx, *rmv, session.username_, user.admin, result_budget);
-            if (!st.ok()) discard_locked(tx);
-        } else if (auto *routine_sig = const_cast<sql::RoutineSignature *>(std::get_if<sql::RoutineSignature>(&stmt))) {
-            routine_sig->definer = session.username_;
-            st = execute_ddl_locked(tx, stmt);
-        } else if (auto *trig_sig = const_cast<sql::CreateTrigger *>(std::get_if<sql::CreateTrigger>(&stmt))) {
-            trig_sig->definer = session.username_;
-            st = execute_ddl_locked(tx, stmt);
+            return st;
+            });
         } else {
-            st = execute_guarded_ddl_locked(tx, stmt);
+            st = execute_admin_statement_locked(tx, stmt, input, session.username_, result, result_budget);
         }
         return st;
     };
@@ -2377,7 +2413,8 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         const auto *select = std::get_if<sql::Select>(&statement);
         const bool locks = std::holds_alternative<sql::LockTable>(statement) || (select && select->locks);
         // A procedure may only read.
-        const bool reads = reads_only(statement) || copied_to_client(statement) != nullptr || std::holds_alternative<sql::CallRoutine>(statement);
+        const bool reads = reads_only(statement) || copied_to_client(statement) != nullptr || std::holds_alternative<sql::CallRoutine>(statement) ||
+                           std::holds_alternative<sql::DoBlock>(statement) || std::holds_alternative<sql::RunTests>(statement);
         if (locks || !reads) return record_and_return(standby_error_locked(locks ? "A lock" : "A change"));
     }
     if (cluster_ && !reads_only(statement)) {
@@ -2413,7 +2450,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                           !std::holds_alternative<sql::AlterUserPassword>(statement);
     const bool may_repeat = lock_wait.count() > 0 || takes_locks || balanced;
     const StatementContextScope context(
-        {audited ? &events : nullptr, tx_state ? &tx_state->sequence_values : nullptr, in_block || may_repeat, 0U, nullptr, in_block ? &tx_state->appended : nullptr});
+        {audited ? &events : nullptr, tx_state ? &tx_state->sequence_values : nullptr, in_block || may_repeat, 0U, nullptr, in_block ? &tx_state->appended : nullptr, 0U, &scripts_run});
 
     // Runs the statement, and again after each lock that it had to wait for. It
     // waits without a lock on the database, so that the holder can go on. The locks
@@ -2422,13 +2459,20 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
     // are no conflict.
     bool closed = false;
     const auto run = [&](MvccTransaction &tx, sql::QueryResult &result, bool provision, bool fresh) -> Status {
-        if (!may_repeat) return run_statement_in_tx(tx, statement, result, provision);
+        if (!may_repeat) {
+            const auto st = run_statement_in_tx(tx, statement, result, provision);
+            closed = scripts_run.closed;
+            return st;
+        }
         for (unsigned stale = 0, moved = 0;;) {
             std::size_t savepoint = 0;
             const auto places = balanced ? cluster_->place_changes() : 0U;
             const auto appended = in_block ? tx_state->appended.size() : 0U;
             auto st = store_->set_savepoint(tx, &savepoint);
             if (st.ok()) st = run_statement_in_tx(tx, statement, result, provision);
+            closed = scripts_run.closed;
+            // What a script has committed cannot be done again, and the savepoint is gone.
+            if (scripts_run.transactions != 0U) return st;
             if (!tx.is_active()) return st;
             const bool wait = st.code == UGARIT_ERR_WRITE_BUSY && tx.conflict() && lock_wait.count() > 0;
             // With lock_timeout 0 too, a conflict that can be one with the balancer is tried again.
@@ -2519,6 +2563,18 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             (void)reclaim_dropped_tables_locked(1U, nullptr);
         }
     }
+    if (!scripts_run.vacuums.empty()) {
+        if (write_lock.owns_lock()) write_lock.unlock();
+        if (read_lock.owns_lock()) read_lock.unlock();
+        for (const auto &vacuum : scripts_run.vacuums) {
+            sql::QueryResult ignored;
+            status = vacuum_statement(nullptr, session.username_, vacuum, ignored);
+            if (!status.ok()) {
+                status.message = "The script is done and its changes are stored, but its VACUUM failed: " + status.message;
+                break;
+            }
+        }
+    }
     return record_and_return(status);
 }
 
@@ -2537,69 +2593,157 @@ Status Database::authorize_routine_execute_locked(const MvccTransaction &tx,
     return authorize_routine_execute(*store_, tx, username, kind, routine_name);
 }
 
-Status Database::call_routine_as(MvccTransaction &tx,
-                                 sql::RoutineKind kind,
-                                 std::string_view name,
-                                 const std::vector<sql::Value> &args,
-                                 std::string_view caller_user,
-                                 bool caller_is_admin,
-                                 std::size_t depth,
-                                 sql::QueryResult &out,
-                                 std::size_t result_budget) {
-    sql::RoutineSignature sig;
-    auto status = get_routine_locked(tx, kind, name, sig);
-    if (!status.ok()) return status;
+Status Database::execute_admin_statement_locked(MvccTransaction &tx, const sql::Statement &statement, std::string_view text, const std::string &user, sql::QueryResult &result,
+                                                std::size_t result_budget) {
+    const auto status = with_ddl_triggers_locked(tx, statement, text, user, [&] { return run_admin_statement_locked(tx, statement, user, result, result_budget); });
+    if (!status.ok()) discard_locked(tx);
+    return status;
+}
 
-    std::string eff_user(caller_user);
-    bool eff_admin = caller_is_admin;
-    if (sig.security == sql::RoutineSecurity::Definer && !sig.definer.empty()) {
-        UserRecord definer_rec;
-        bool def_found = false;
-        status = read_user(*store_, tx, sig.definer, definer_rec, def_found);
-        if (!status.ok()) return status;
-        if (!def_found) return error(UGARIT_ERR_PERMISSION_DENIED, "Routine definer no longer exists");
-        eff_user = sig.definer;
-        eff_admin = definer_rec.admin;
+Status Database::run_admin_statement_locked(MvccTransaction &tx, const sql::Statement &statement, const std::string &user, sql::QueryResult &result, std::size_t result_budget) {
+    auto st = Status::Ok();
+    if (const auto *drop = std::get_if<sql::DropUser>(&statement)) {
+        st = drop_user(*store_, tx, drop->user.text);
+    } else if (const auto *role = std::get_if<sql::CreateRole>(&statement)) {
+        st = create_role(*store_, tx, role->role.text);
+    } else if (const auto *drop = std::get_if<sql::DropRole>(&statement)) {
+        st = drop_role(*store_, tx, drop->role.text);
+    } else if (const auto *change = std::get_if<sql::ChangeMembership>(&statement)) {
+        st = change_membership(*store_, tx, *change);
+    } else if (const auto *grant = std::get_if<sql::ChangeTablePrivileges>(&statement)) {
+        st = change_privileges(*store_, tx, *catalog_, *grant);
+    } else if (const auto *rgrant = std::get_if<sql::ChangeRoutinePrivilege>(&statement)) {
+        st = change_routine_privilege(*store_, tx, *rgrant);
+    } else if (const auto *sgrant = std::get_if<sql::ChangeSequencePrivilege>(&statement)) {
+        st = change_sequence_privilege(*store_, tx, *sgrant);
+    } else if (const auto *fgrant = std::get_if<sql::ChangeServerPrivilege>(&statement)) {
+        st = change_server_privilege(*store_, tx, *fgrant);
+    } else if (const auto *tgrant = std::get_if<sql::ChangeStreamPrivilege>(&statement)) {
+        st = change_stream_privilege(*store_, tx, *tgrant);
+    } else if (const auto *mgrant = std::get_if<sql::ChangeModelPrivilege>(&statement)) {
+        st = change_model_privilege(*store_, tx, *mgrant);
+    } else if (const auto *cjob = std::get_if<sql::CreateJob>(&statement)) {
+        st = stage_create_job(tx, *cjob, user);
+        if (!st.ok()) discard_locked(tx);
+    } else if (const auto *ajob = std::get_if<sql::AlterJob>(&statement)) {
+        st = jobs::alter(*store_, tx, *ajob);
+    } else if (const auto *djob = std::get_if<sql::DropJob>(&statement)) {
+        st = jobs::drop(*store_, tx, djob->name.text);
+    } else if (const auto *ddl = std::get_if<sql::CreateDdlTrigger>(&statement)) {
+        auto owned = *ddl;
+        owned.definer = user;
+        st = stage_create_ddl_trigger(tx, owned);
+    } else if (const auto *cpipe = std::get_if<sql::CreatePipe>(&statement)) {
+        st = stage_create_pipe(tx, *cpipe, user, true);
+    } else if (const auto *cmodel = std::get_if<sql::CreateModel>(&statement)) {
+        st = stage_create_model(tx, *cmodel, user, true, result_budget);
+        if (!st.ok()) discard_locked(tx);
+    } else if (const auto *copy = std::get_if<sql::CopyTable>(&statement)) {
+        st = execute_copy_locked(tx, *copy, result, result_budget, user, true);
+        if (!st.ok()) discard_locked(tx);
+    } else if (const auto *cmv = std::get_if<sql::CreateMaterializedView>(&statement)) {
+        st = stage_create_materialized_view(tx, *cmv, user, true, result_budget);
+        if (st.ok()) schema_epoch_.fetch_add(1U, std::memory_order_release);
+        else discard_locked(tx);
+    } else if (const auto *rmv = std::get_if<sql::RefreshMaterializedView>(&statement)) {
+        st = stage_refresh_materialized_view(tx, *rmv, user, true, result_budget);
+        if (!st.ok()) discard_locked(tx);
+    } else if (auto *routine_sig = const_cast<sql::RoutineSignature *>(std::get_if<sql::RoutineSignature>(&statement))) {
+        routine_sig->definer = user;
+        st = check_routine_locked(tx, *routine_sig);
+        if (!st.ok()) {
+            discard_locked(tx);
+            return st;
+        }
+        st = execute_ddl_locked(tx, statement);
+    } else if (auto *trig_sig = const_cast<sql::CreateTrigger *>(std::get_if<sql::CreateTrigger>(&statement))) {
+        trig_sig->definer = user;
+        st = execute_ddl_locked(tx, statement);
+    } else if (const auto *package = std::get_if<sql::CreatePackage>(&statement)) {
+        auto owned = *package;
+        owned.definer = user;
+        st = stage_create_package(tx, owned);
+        if (!st.ok()) discard_locked(tx);
+    } else if (const auto *dpackage = std::get_if<sql::DropPackage>(&statement)) {
+        st = scripts::drop_package(*store_, tx, dpackage->name.text);
+    } else {
+        st = execute_guarded_ddl_locked(tx, statement);
     }
+    return st;
+}
 
-    ScriptContext ctx{*this, tx, eff_user, eff_admin, depth, 0U, ScriptLimits{}, nullptr, nullptr, nullptr};
-    ctx.limits.max_result_bytes = result_budget;
-    ctx.exec_sql = [&](std::string_view stmt_sql, const std::vector<sql::CteDef> &tables, sql::QueryResult &stmt_out) -> Status {
-        sql::Statement parsed;
-        auto st = sql::parse(stmt_sql, parsed);
-        if (st.ok()) st = attach_table_variables(parsed, tables);
-        if (!st.ok()) return st;
-        if (!is_data_statement(parsed)) {
-            return error(UGARIT_ERR_PERMISSION_DENIED, "Only SQL DML statements are permitted inside UgaritScript");
-        }
+scripts::Definition scripts::definition_of(const sql::Statement &statement) {
+    const auto [action, target] = describe(statement);
+    Definition out;
+    const auto starts = [&](std::string_view word) { return action.starts_with(word); };
+    if (std::holds_alternative<sql::CreateDdlTrigger>(statement)) return out;
+    if (starts("CREATE_")) out.event = static_cast<std::uint8_t>(sql::DdlEvent::Create);
+    else if (starts("DROP_")) out.event = static_cast<std::uint8_t>(sql::DdlEvent::Drop);
+    else if (starts("ALTER_") || starts("DETACH_") || starts("SET_") || starts("LABEL_")) out.event = static_cast<std::uint8_t>(sql::DdlEvent::Alter);
+    else return out;
+    out.type = action.substr(action.find('_') + 1U);
+    if (starts("SET_")) out.type = "TABLE"; // ALTER TABLE ... SET
+    std::replace(out.type.begin(), out.type.end(), '_', ' ');
+    out.name = target;
+    std::visit([&](const auto &s) {
+        if constexpr (requires { std::string(s.name.text); }) out.name = s.name.text;
+        if constexpr (requires { std::string(s.table.text); }) out.table = s.table.text;
+        else if constexpr (requires { std::string(s.table->text); }) out.table = s.table ? s.table->text : std::string();
+    }, statement);
+    if (out.type == "TABLE" || out.type == "VIEW") out.table = out.name;
+    return out;
+}
+
+// What a script does. The rights are those of the user of the script.
+Status Database::execute_script_statement_locked(MvccTransaction &tx, const sql::Statement &statement, std::string_view text, std::string_view user, bool admin, bool checks_rights,
+                                                 sql::QueryResult &out, std::size_t budget) {
+    const auto *quality = std::get_if<sql::CheckQuality>(&statement);
+    const bool shows_tables = std::holds_alternative<sql::ShowTables>(statement);
+    if (is_data_statement(statement) || quality != nullptr || shows_tables) {
+        if (!scripts::allowed(statement)) return error(UGARIT_ERR_PERMISSION_DENIED, "This statement cannot run inside UgaritScript");
         const MemoryScope memory;
-        std::vector<RowAccess> stmt_accesses;
-        if (!eff_admin || statement_context.audit) {
-            st = AccessCollector(*store_, tx, *catalog_, stmt_accesses).statement(parsed);
-            if (statement_context.audit) {
-                add_events(stmt_accesses, std::holds_alternative<sql::Explain>(parsed), *statement_context.audit);
-            }
-            if (!st.ok()) return st;
+        std::vector<RowAccess> accesses;
+        auto status = Status::Ok();
+        if (!checks_rights) {
+            status = audit_script_statement_locked(tx, statement);
+        } else if (!admin || statement_context.audit != nullptr) {
+            status = AccessCollector(*store_, tx, *catalog_, accesses).statement(statement);
+            if (statement_context.audit != nullptr) add_events(accesses, std::holds_alternative<sql::Explain>(statement), *statement_context.audit);
         }
-        if (!eff_admin) {
-            st = authorize_rows(*store_, tx, *catalog_, eff_user, stmt_accesses);
-            if (!st.ok()) return st;
-        }
-        return execute_dml_locked(tx, parsed, stmt_out, result_budget, eff_user, eff_admin);
-    };
-    ctx.call_nested = [&](sql::RoutineKind nkind, std::string_view nname,
-                          const std::vector<sql::Value> &nargs, sql::QueryResult &nout,
-                          std::size_t ndepth) -> Status {
-        if (!eff_admin) {
-            auto ast = authorize_routine_execute(*store_, tx, eff_user, nkind, nname);
-            if (!ast.ok()) return ast;
-        }
-        return call_routine_as(tx, nkind, nname, nargs, eff_user, eff_admin, ndepth, nout, result_budget);
-    };
-    ctx.get_routine_sig = [&](sql::RoutineKind rkind, std::string_view rname, sql::RoutineSignature &out_sig) -> Status {
-        return get_routine_locked(tx, rkind, rname, out_sig);
-    };
-    return execute_ugaritscript(ctx, sig, args, out);
+        if (status.ok() && checks_rights && !admin) status = authorize_rows(*store_, tx, *catalog_, user, accesses);
+        if (!status.ok()) return status;
+        auto context = statement_context;
+        context.alone = false; // A function of the query must not change what the query reads from.
+        context.changed = nullptr;
+        const StatementContextScope scope(context);
+        return quality != nullptr ? check_quality_locked(tx, *quality, user, admin, out) : execute_dml_locked(tx, statement, out, budget, user, admin);
+    }
+    if (!scripts::allowed(statement)) return error(UGARIT_ERR_PERMISSION_DENIED, "This statement cannot run inside UgaritScript");
+    const bool governed = governance::is_statement(statement);
+    if (!admin && !governed) return error(UGARIT_ERR_PERMISSION_DENIED, "Database administrator permission required");
+    if (!statement_context.alone) {
+        return error(UGARIT_ERR_PERMISSION_DENIED, "Only a script that CALL, DO or a job starts can change definitions, not a trigger or a function of a query");
+    }
+    if (cluster_ && !main_locked()) return standby_error_locked("A change");
+    if (const auto *vacuum = std::get_if<sql::VacuumStmt>(&statement)) {
+        if (statement_context.script == nullptr || !statement_context.script->may_vacuum) return error(UGARIT_ERR_INVALID_ARG, "VACUUM needs a script that CALL or DO starts outside of a transaction");
+        statement_context.script->vacuums.push_back(*vacuum);
+        return Status::Ok();
+    }
+    if (statement_context.audit != nullptr) statement_context.audit->push_back(describe(statement));
+    auto status = governed ? with_ddl_triggers_locked(tx, statement, text, std::string(user), [&] { return execute_governance_locked(tx, statement, text, user, admin); }) : execute_admin_statement_locked(tx, statement, text, std::string(user), out, budget);
+    if (!status.ok()) discard_locked(tx);
+    return status;
+}
+
+Status Database::read_definer_locked(const MvccTransaction &tx, const std::string &definer, bool &admin) const {
+    UserRecord record;
+    bool found = false;
+    const auto status = read_user(*store_, tx, definer, record, found);
+    if (!status.ok()) return status;
+    if (!found) return error(UGARIT_ERR_PERMISSION_DENIED, "Routine definer no longer exists");
+    admin = record.admin;
+    return status;
 }
 
 } // namespace ugarit::dbms

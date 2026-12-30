@@ -7,6 +7,7 @@
 #include "recursion_guard.hpp"
 #include "sql_table_meta.hpp"
 #include "text_functions.hpp"
+#include "ugaritscript/script.hpp"
 
 #include <set>
 #include <algorithm>
@@ -464,25 +465,22 @@ private:
         expected("BIGINT, INTEGER, DOUBLE, TEXT, VARCHAR, BOOLEAN, or BLOB");
     }
 
-    RoutineType routine_type() {
-        if (!accept("table")) return type();
+    void move_to(std::size_t offset) {
+        lexer_.reset_at(offset);
+        current_ = lexer_.next();
+    }
 
+    RoutineType routine_type() {
+        script::Type type;
+        auto pos = current_.offset;
+        const auto status = script::read_type(lexer_.input(), pos, type);
+        if (!status.ok()) throw ParseError{current_.offset, status.message};
+        move_to(pos);
+        const auto plain = [](const script::ScalarType &scalar) { return scalar.logical == LogicalType::Native; };
+        if (type.shape == script::Type::Shape::Scalar && type.like_table.empty() && plain(type.scalar)) return type.scalar.storage;
+        if (type.shape != script::Type::Shape::Table || std::any_of(type.columns.begin(), type.columns.end(), [&](const auto &column) { return !plain(column.type); })) return type;
         TableType table;
-        std::unordered_set<std::string> seen;
-        expect(Kind::Left, "'('");
-        do {
-            auto column = declared_name();
-            if (!seen.insert(column.text).second) {
-                throw ParseError{column.offset, "Duplicate table type column " + column.text};
-            }
-            framework::ColumnDef definition{std::move(column.text), type()};
-            if (accept("not")) {
-                expect("null");
-                definition.nullable = false;
-            }
-            table.columns.push_back(std::move(definition));
-        } while (accept(Kind::Comma));
-        expect(Kind::Right, "')'");
+        for (auto &column : type.columns) table.columns.push_back({std::move(column.name), column.type.storage, column.nullable, false});
         return table;
     }
 
@@ -587,7 +585,17 @@ private:
         if (accept("grant")) return change_grant(false);
         if (accept("revoke")) return change_grant(true);
         if (accept("call")) return call_routine();
+        if (accept("do")) return do_block();
+        if (accept("profile")) return watched(CallRoutine::Watch::Profile);
+        if (accept("debug")) return watched(CallRoutine::Watch::Debug);
+        if (accept("run")) {
+            expect("tests");
+            if (!accept("like")) return RunTests{};
+            if (current_.kind != Kind::String) expected("a pattern in quotes");
+            return RunTests{take().text};
+        }
         if (accept("show")) {
+            if (const auto limit = script_limit()) return ShowScriptLimit{*limit};
             if (accept("health")) return ShowHealth{};
             if (accept("search_path")) return ShowSearchPath{};
             if (accept("lock_timeout")) return ShowLockTimeout{};
@@ -598,6 +606,14 @@ private:
         }
         if (accept("set")) {
             (void)accept("session");
+            if (const auto limit = script_limit()) {
+                if (!accept(Kind::Equal)) expect("to");
+                if (accept("default")) return SetScriptLimit{*limit};
+                const auto offset = current_.offset;
+                const auto count = row_count("the limit");
+                if (count == 0U) throw ParseError{offset, "The limit is a number from 1"};
+                return SetScriptLimit{*limit, count};
+            }
             if (accept("lock_timeout")) {
                 if (!accept(Kind::Equal)) expect("to");
                 return SetLockTimeout{accept("default") ? 0 : duration()};
@@ -621,6 +637,7 @@ private:
             return path;
         }
         if (accept("reset")) {
+            if (const auto limit = script_limit()) return SetScriptLimit{*limit};
             if (accept("lock_timeout")) return SetLockTimeout{};
             if (accept("parallel_workers")) return SetParallelWorkers{};
             expect("search_path");
@@ -739,6 +756,8 @@ private:
         if (accept("drop")) {
             if (accept("user")) return DropUser{name()};
             if (accept("role")) return DropRole{name()};
+            if (accept("package")) return DropPackage{name()};
+            if (accept("job")) return DropJob{name()};
             if (accept("procedure")) return DropRoutine{RoutineKind::Procedure, name()};
             if (accept("function")) return DropRoutine{RoutineKind::Function, name()};
             if (accept("view")) return DropView{object_name()};
@@ -792,8 +811,13 @@ private:
             if (accept("trigger")) {
                 auto tname = name();
                 std::optional<Name> tbl;
-                if (accept("on")) tbl = object_name();
-                return DropTrigger{std::move(tname), std::move(tbl)};
+                bool of_database = false;
+                if (accept("on")) {
+                    of_database = current_.kind == Kind::Word && current_.text == "database";
+                    tbl = object_name();
+                    of_database = of_database && tbl->text == "database";
+                }
+                return DropTrigger{std::move(tname), std::move(tbl), of_database};
             }
             if (accept("index")) {
                 auto index = name();
@@ -814,6 +838,8 @@ private:
                 expect("replace");
                 replace = true;
             }
+            if (accept("package")) return create_package(replace);
+            if (accept("job")) return create_job(replace);
             if (accept("procedure")) return routine(RoutineKind::Procedure, replace);
             if (accept("function")) return routine(RoutineKind::Function, replace);
             if (accept("view")) return create_view(replace);
@@ -991,6 +1017,14 @@ private:
         }
         if (accept("alter")) {
             if (accept("data")) return data_domain(true, false);
+            if (accept("job")) {
+                using Action = AlterJob::Action;
+                auto job = name();
+                if (accept("pause")) return AlterJob{std::move(job), Action::Pause};
+                if (accept("resume")) return AlterJob{std::move(job), Action::Resume};
+                expect("run");
+                return AlterJob{std::move(job), Action::Run};
+            }
             if (accept("pipe")) {
                 using Action = AlterPipe::Action;
                 auto pipe = name();
@@ -1108,11 +1142,12 @@ private:
         if (accept("execute")) {
             expect("on");
             RoutineKind kind = RoutineKind::Procedure;
-            if (accept("function")) kind = RoutineKind::Function;
-            else expect("procedure");
+            const bool package = accept("package");
+            if (!package && accept("function")) kind = RoutineKind::Function;
+            else if (!package) expect("procedure");
             auto routine_name = name();
             expect(revoke ? "from" : "to");
-            return ChangeRoutinePrivilege{kind, std::move(routine_name), name(), revoke};
+            return ChangeRoutinePrivilege{kind, std::move(routine_name), name(), revoke, package};
         }
         if (current_.kind == Kind::Word && current_.text == "usage") {
             const auto word = take();
@@ -1665,7 +1700,7 @@ private:
         return graph;
     }
 
-    CreateTrigger create_trigger(bool replace) {
+    Statement create_trigger(bool replace) {
         CreateTrigger trig;
         trig.name = declared_name();
         trig.replace = replace;
@@ -1673,6 +1708,28 @@ private:
         else {
             expect("after");
             trig.timing = TriggerTiming::After;
+        }
+        CreateDdlTrigger ddl;
+        do {
+            DdlEvent event = DdlEvent::Create;
+            if (accept("alter")) event = DdlEvent::Alter;
+            else if (accept("drop")) event = DdlEvent::Drop;
+            else if (!accept("create")) {
+                if (ddl.events != 0U) expected("CREATE, ALTER or DROP");
+                break;
+            }
+            ddl.events |= static_cast<std::uint8_t>(event);
+        } while (accept("or"));
+        if (ddl.events != 0U) {
+            expect("on");
+            expect("database");
+            if (accept("language")) expect("ugaritscript");
+            (void)accept("as");
+            ddl.name = std::move(trig.name);
+            ddl.timing = trig.timing;
+            ddl.replace = replace;
+            ddl.body = script_body(ddl.first_line);
+            return ddl;
         }
         if (accept("insert")) trig.event = TriggerEvent::Insert;
         else if (accept("update")) trig.event = TriggerEvent::Update;
@@ -1684,19 +1741,12 @@ private:
         trig.table = object_name();
         if (accept("for")) {
             expect("each");
-            expect("row");
+            trig.for_statement = accept("statement");
+            if (!trig.for_statement) expect("row");
         }
         if (accept("language")) expect("ugaritscript");
         (void)accept("as");
-        if (current_.kind != Kind::Word || current_.text != "begin") expected("BEGIN");
-        const auto begin_tok = take();
-        const std::size_t body_start = begin_tok.offset + 5U;
-        std::size_t body_end = 0;
-        std::size_t after_end = 0;
-        (void)scan_script_body(lexer_.input(), body_start, body_end, after_end);
-        trig.body = std::string(lexer_.input().substr(body_start, body_end - body_start));
-        lexer_.reset_at(after_end);
-        current_ = lexer_.next();
+        trig.body = script_body(trig.first_line);
         return trig;
     }
 
@@ -2334,6 +2384,19 @@ private:
             node->literal.offset = off;
             const auto status = c.text == "date" ? sql_meta::normalize_date(text.value, node->literal.value) : sql_meta::normalize_timestamp(text.value, node->literal.value);
             if (!status.ok()) throw ParseError{text.offset, status.message};
+            return measured(std::move(node));
+        }
+        if (q && accept(Kind::Left)) { // package.function(...)
+            auto node = std::make_shared<Expr>();
+            node->kind = Expr::Kind::FuncCall;
+            node->offset = off;
+            node->func_name = q->text + "." + c.text;
+            if (!accept(Kind::Right)) {
+                do {
+                    node->args.push_back(parse_expr());
+                } while (accept(Kind::Comma));
+                expect(Kind::Right, "')'");
+            }
             return measured(std::move(node));
         }
         if (!q && accept(Kind::Left)) {
@@ -3005,15 +3068,26 @@ private:
             function.columns = streams::columns();
             function.types = streams::types();
         } else {
-            throw ParseError{table.offset, "Not a function for FROM: " + table.text};
+            function.kind = TableFunction::Kind::Routine;
+            function.routine = table.text;
+            if (current_.kind != Kind::Right) {
+                do {
+                    argument(parse_expr());
+                } while (accept(Kind::Comma));
+            }
         }
         expect(Kind::Right, "')'");
         alias = optional_alias(true);
         if (!alias) alias = function_name;
+        if (function.kind == TableFunction::Kind::Routine && alias->text == function.routine) alias->text.erase(0U, alias->text.rfind('.') + 1U);
         if (alias && accept(Kind::Left)) {
             std::size_t number = 0;
             do {
                 const auto column = declared_name();
+                if (function.kind == TableFunction::Kind::Routine) {
+                    function.names.push_back(column.text);
+                    continue;
+                }
                 if (number == function.columns.size()) throw ParseError{column.offset, "More names than columns"};
                 function.columns[number++].name = column.text;
             } while (accept(Kind::Comma));
@@ -3743,105 +3817,117 @@ private:
         return parse_expr();
     }
 
-    CallRoutine call_routine() {
-        CallRoutine result{name(), {}};
+    // Of a routine, which can be a part of a package
+    Name routine_name() {
+        auto result = name();
+        if (accept(Kind::Dot)) result.text += "." + name().text;
+        return result;
+    }
+
+    CallRoutine call_routine(CallRoutine::Watch watch = CallRoutine::Watch::None) {
+        CallRoutine result{routine_name(), {}, {}, watch};
         expect(Kind::Left, "'('");
         if (!accept(Kind::Right)) {
             do {
-                result.args.push_back(literal());
+                const auto start = current_.offset;
+                const auto kind = current_.kind;
+                const bool number = kind == Kind::Number || kind == Kind::Minus || kind == Kind::Plus;
+                if (number || kind == Kind::String || kind == Kind::Binary || (kind == Kind::Word && (current_.text == "null" || current_.text == "true" || current_.text == "false"))) {
+                    try {
+                        result.args.push_back(literal());
+                        result.expressions.emplace_back();
+                        if (current_.kind == Kind::Comma || current_.kind == Kind::Right) continue;
+                        result.args.pop_back();
+                        result.expressions.pop_back();
+                    } catch (const ParseError &) {
+                        if (!number || kind == Kind::Number) throw; // Else it is an expression such as -f(1)
+                    }
+                    move_to(start);
+                }
+                auto end = start;
+                const auto status = script::skip_expression(lexer_.input(), end);
+                if (!status.ok()) throw ParseError{start, status.message};
+                result.args.push_back({{}, start});
+                result.expressions.emplace_back(lexer_.input().substr(start, end - start));
+                move_to(end);
             } while (accept(Kind::Comma));
             expect(Kind::Right, "')'");
         }
         return result;
     }
 
-    static std::string lower_ascii(std::string_view sv) {
-        std::string out(sv);
-        for (char &ch : out) {
-            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
-        }
-        return out;
+    // BEGIN ... END, without these words
+    std::string script_body(std::size_t &first_line) {
+        if (current_.kind != Kind::Word || current_.text != "begin") expected("BEGIN");
+        const auto input = lexer_.input();
+        const auto start = current_.offset + 5U;
+        std::size_t end = 0, after = 0;
+        const auto status = script::find_end(input, start, end, after);
+        if (!status.ok()) throw ParseError{start, status.message};
+        first_line = 1U + static_cast<std::size_t>(std::count(input.begin(), input.begin() + static_cast<std::ptrdiff_t>(start), '\n'));
+        move_to(after);
+        return std::string(input.substr(start, end - start));
     }
 
-    static std::size_t scan_script_body(std::string_view input, std::size_t body_start,
-                                        std::size_t &out_body_end, std::size_t &out_after_end) {
-        std::size_t pos = body_start;
-        std::size_t depth = 1;
-        auto skip_trivia = [&]() {
-            while (pos < input.size()) {
-                if (whitespace(input[pos])) {
-                    ++pos;
-                } else if (input.substr(pos).starts_with("--")) {
-                    pos = input.find_first_of("\r\n", pos + 2);
-                    if (pos == std::string_view::npos) pos = input.size();
-                } else if (input.substr(pos).starts_with("/*")) {
-                    const auto end = input.find("*/", pos + 2);
-                    if (end == std::string_view::npos) throw ParseError{pos, "Unterminated comment"};
-                    pos = end + 2;
-                } else {
-                    break;
-                }
-            }
+    RoutineSecurity security() {
+        if (!accept("sql")) return RoutineSecurity::Invoker;
+        expect("security");
+        if (accept("definer")) return RoutineSecurity::Definer;
+        expect("invoker");
+        return RoutineSecurity::Invoker;
+    }
+
+    CreatePackage create_package(bool replace) {
+        CreatePackage result{declared_name(), {}, {}, {}, 1U, replace};
+        if (accept("language")) expect("ugaritscript");
+        result.security = security();
+        (void)accept("as");
+        result.body = script_body(result.first_line);
+        return result;
+    }
+
+    CreateJob create_job(bool replace) {
+        CreateJob job{declared_name(), {}, {}, {}, replace};
+        const auto text = [&](std::string_view what) {
+            if (current_.kind != Kind::String || current_.text.empty()) expected(what);
+            return take().text;
         };
-        while (pos < input.size()) {
-            skip_trivia();
-            if (pos >= input.size()) break;
-            const char c = input[pos];
-            if (c == '\'' || c == '"') {
-                const std::size_t qstart = pos++;
-                while (pos < input.size()) {
-                    if (input[pos++] == c) {
-                        if (pos < input.size() && input[pos] == c) {
-                            ++pos;
-                        } else {
-                            break;
-                        }
-                    }
-                    if (pos >= input.size()) throw ParseError{qstart, "Unterminated literal in routine body"};
-                }
-                continue;
-            }
-            if (name_start(c)) {
-                const std::size_t wstart = pos++;
-                while (pos < input.size() && (name_start(input[pos]) || digit(input[pos]))) ++pos;
-                const auto word = lower_ascii(input.substr(wstart, pos - wstart));
-                if (word == "begin" || word == "case") {
-                    ++depth;
-                } else if (word == "end") {
-                    const std::size_t after_end = pos;
-                    skip_trivia();
-                    if (pos < input.size() && name_start(input[pos])) {
-                        const std::size_t nstart = pos;
-                        std::size_t nend = pos + 1;
-                        while (nend < input.size() && (name_start(input[nend]) || digit(input[nend]))) ++nend;
-                        const auto next_word = lower_ascii(input.substr(nstart, nend - nstart));
-                        if (next_word == "if" || next_word == "while" || next_word == "for") {
-                            pos = nend;
-                            continue;
-                        }
-                        if (next_word == "case") {
-                            pos = nend;
-                            --depth;
-                            if (depth == 0) {
-                                out_body_end = wstart;
-                                out_after_end = pos;
-                                return wstart;
-                            }
-                            continue;
-                        }
-                    }
-                    --depth;
-                    if (depth == 0) {
-                        out_body_end = wstart;
-                        out_after_end = after_end;
-                        return wstart;
-                    }
-                }
-                continue;
-            }
-            ++pos;
+        expect("schedule");
+        expect("every");
+        job.every = text("an interval in quotes");
+        if (accept("starting")) {
+            (void)accept("at");
+            (void)accept("timestamp");
+            job.first = text("a time in quotes");
         }
-        throw ParseError{body_start, "Unterminated BEGIN ... END routine body"};
+        expect("as");
+        const auto start = current_.offset;
+        const auto statement = start_statement();
+        if (!std::holds_alternative<CallRoutine>(statement) && !std::holds_alternative<DoBlock>(statement)) throw ParseError{start, "A job does CALL or DO"};
+        job.statement = std::string(lexer_.input().substr(start, current_.offset - start));
+        job.statement.erase(job.statement.find_last_not_of(" \t\r\n;") + 1U);
+        return job;
+    }
+
+    DoBlock do_block(CallRoutine::Watch watch = CallRoutine::Watch::None) {
+        DoBlock block;
+        block.watch = watch;
+        if (accept("language")) expect("ugaritscript");
+        block.body = script_body(block.first_line);
+        return block;
+    }
+
+    // Behind PROFILE and DEBUG
+    Statement watched(CallRoutine::Watch watch) {
+        if (accept("do")) return do_block(watch);
+        expect("call");
+        return call_routine(watch);
+    }
+
+    std::optional<SetScriptLimit::Limit> script_limit() {
+        if (accept("script_max_steps")) return SetScriptLimit::Limit::Steps;
+        if (accept("script_max_iterations")) return SetScriptLimit::Limit::Iterations;
+        return std::nullopt;
     }
 
     RoutineSignature routine(RoutineKind kind, bool replace = false) {
@@ -3859,6 +3945,14 @@ private:
                     throw ParseError{parameter.offset, "Duplicate parameter " + parameter.text};
                 }
                 result.parameters.push_back({std::move(parameter), mode, routine_type()});
+                if (accept("default")) {
+                    const auto start = current_.offset;
+                    auto end = start;
+                    const auto status = script::skip_expression(lexer_.input(), end);
+                    if (!status.ok()) throw ParseError{start, status.message};
+                    result.parameters.back().default_value = std::string(lexer_.input().substr(start, end - start));
+                    move_to(end);
+                }
             } while (accept(Kind::Comma));
             expect(Kind::Right, "')'");
         }
@@ -3868,27 +3962,8 @@ private:
         }
         expect("language");
         expect("ugaritscript");
-        if (accept("sql")) {
-            expect("security");
-            if (accept("definer")) result.security = RoutineSecurity::Definer;
-            else {
-                expect("invoker");
-                result.security = RoutineSecurity::Invoker;
-            }
-        }
-        if (accept("as") || (current_.kind == Kind::Word && current_.text == "begin")) {
-            if (current_.kind != Kind::Word || current_.text != "begin") {
-                expected("BEGIN");
-            }
-            const auto begin_tok = take();
-            const std::size_t body_start = begin_tok.offset + 5U;
-            std::size_t body_end = 0;
-            std::size_t after_end = 0;
-            (void)scan_script_body(lexer_.input(), body_start, body_end, after_end);
-            result.body = std::string(lexer_.input().substr(body_start, body_end - body_start));
-            lexer_.reset_at(after_end);
-            current_ = lexer_.next();
-        }
+        result.security = security();
+        if (accept("as") || (current_.kind == Kind::Word && current_.text == "begin")) result.body = script_body(result.first_line);
         return result;
     }
 

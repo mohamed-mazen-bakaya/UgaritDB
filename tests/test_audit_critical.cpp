@@ -216,8 +216,7 @@ void deep_expression(Fixture &f) {
     sql::QueryResult result;
     for (const auto &expr : {repeated("1", "+1", huge), std::string(huge, '(') + "1" + std::string(huge, ')'),
                              repeated("- ", "- ", huge) + "1", repeated("NOT ", "NOT ", huge) + "TRUE"}) {
-        f.ok(body(expr));
-        f.refused("SELECT g(1)");
+        f.refused(body(expr));
     }
     f.ok(body(repeated("1", "+1", tall)));
     CHECK(f.number("SELECT g(1)") == static_cast<std::int64_t>(tall));

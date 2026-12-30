@@ -81,7 +81,7 @@ void series(Fixture &) {
     s.refused("SELECT * FROM generate_series('2026-01-01', '2026-02-01', '1 month -1 day')", UGARIT_ERR_INVALID_ARG);
     s.refused("SELECT * FROM generate_series(1)", UGARIT_ERR_INVALID_ARG);
     s.refused("SELECT * FROM generate_series(1, 2) AS g(a, b)", UGARIT_ERR_INVALID_ARG);
-    s.refused("SELECT * FROM no_function(1, 2)", UGARIT_ERR_INVALID_ARG);
+    s.refused("SELECT * FROM no_function(1, 2)", UGARIT_ERR_NOT_FOUND);
 
     // A function that reads the tables before it
     s.ok("CREATE ROW TABLE stay (id BIGINT PRIMARY KEY, first_day DATE, last_day DATE, nights BIGINT)");

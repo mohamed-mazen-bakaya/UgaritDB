@@ -96,7 +96,26 @@ if(NOT EXISTS "${UGARIT_FRAMEWORK_DIR}/CMakeLists.txt")
         "Missing Ugarit-Framwork at '${UGARIT_FRAMEWORK_DIR}'. Clone Ugarit-Framwork alongside UgaritDB or pass -DUGARIT_FRAMEWORK_DIR=...")
 endif()
 
+# The language of procedures, functions and triggers is a project of its own.
+set(UGARITSCRIPT_DIR "" CACHE PATH "Path to the UgaritScript source tree")
+if(NOT UGARITSCRIPT_DIR)
+    foreach(_script_candidate IN ITEMS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../UgaritScript"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../ugaritscript"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/UgaritScript")
+        if(EXISTS "${_script_candidate}/CMakeLists.txt")
+            set(UGARITSCRIPT_DIR "${_script_candidate}")
+            break()
+        endif()
+    endforeach()
+endif()
+if(NOT EXISTS "${UGARITSCRIPT_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR
+        "Missing UgaritScript at '${UGARITSCRIPT_DIR}'. Clone UgaritScript alongside UgaritDB or pass -DUGARITSCRIPT_DIR=...")
+endif()
+
 add_subdirectory("${UGARIT_FRAMEWORK_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_fw" EXCLUDE_FROM_ALL)
+add_subdirectory("${UGARITSCRIPT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_script" EXCLUDE_FROM_ALL)
 find_package(OpenSSL 3.0 REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -132,7 +151,9 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_security.cpp
     src/cpp/table_reclamation.cpp
     src/cpp/client_sdk.cpp
-    src/cpp/ugaritscript.cpp
+    src/cpp/scripts.cpp
+    src/cpp/ddl_triggers.cpp
+    src/cpp/jobs.cpp
     src/cpp/sql_analytics.cpp
 )
 add_library(ugarit::dbms ALIAS ugarit_dbms)
@@ -150,7 +171,7 @@ set_target_properties(ugarit_dbms PROPERTIES
     CXX_EXTENSIONS OFF
 )
 
-target_link_libraries(ugarit_dbms PUBLIC ugarit::framework)
+target_link_libraries(ugarit_dbms PUBLIC ugarit::script ugarit::framework)
 target_link_libraries(ugarit_dbms PRIVATE OpenSSL::SSL Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
     target_link_libraries(ugarit_dbms PRIVATE ws2_32 advapi32 crypt32)
@@ -185,7 +206,7 @@ if(WIN32)
     endforeach()
 endif()
 target_link_libraries(ugarit-admin PRIVATE ugarit::dbms)
-target_link_libraries(ugarit-cli PRIVATE ugarit::client)
+target_link_libraries(ugarit-cli PRIVATE ugarit::client ugarit::script)
 target_link_libraries(ugarit-server PRIVATE ugarit::dbms)
 target_compile_options(ugarit-admin PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
 target_compile_options(ugarit-cli PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
@@ -536,7 +557,8 @@ if(UGARIT_BUILD_TESTS)
     set(audit_import_cases options rejects rules batches sessions rights dbtest large)
     set(audit_quality_cases scores refuse changes rules health every rights restart)
     set(audit_governance_cases domains rights guards changes maturity restart)
-    set(UGARIT_AUDIT_TESTS governance quality import merge prepared pipes alter aggregates json cluster divided models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
+    set(audit_scripts_cases language errors routines triggers packages tools jobs rights guide commits ddl)
+    set(UGARIT_AUDIT_TESTS scripts governance quality import merge prepared pipes alter aggregates json cluster divided models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)
         set_target_properties(audit_${_test}_test PROPERTIES
@@ -546,7 +568,7 @@ if(UGARIT_BUILD_TESTS)
         )
         target_link_libraries(audit_${_test}_test PRIVATE ugarit::dbms)
         target_include_directories(audit_${_test}_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-        target_compile_definitions(audit_${_test}_test PRIVATE UGARIT_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        target_compile_definitions(audit_${_test}_test PRIVATE UGARIT_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests" UGARITSCRIPT_DIR="${UGARITSCRIPT_DIR}")
         target_compile_options(audit_${_test}_test PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
         foreach(_case IN LISTS audit_${_test}_cases)
             add_test(NAME audit_${_test}_${_case} COMMAND audit_${_test}_test ${_case})
@@ -589,7 +611,7 @@ include(GNUInstallDirs)
 install(TARGETS ugarit-server ugarit-admin ugarit-cli
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-install(TARGETS ugarit_dbms ugarit_framework
+install(TARGETS ugarit_dbms ugaritscript ugarit_framework
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(FILES include/ugarit/libugarit.h
