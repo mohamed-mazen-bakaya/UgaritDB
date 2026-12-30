@@ -673,7 +673,7 @@ struct PathEdges {
 };
 
 struct TableFunction {
-    enum class Kind { Series, XmlTable, Paths, Changes, JsonTable, Routine };
+    enum class Kind { Series, XmlTable, Paths, Changes, JsonTable, Routine, Forecast, ForecastCheck };
     struct PathValue {
         enum class Kind { Count, Sum, Avg, Min, Max, List };
         Kind kind = Kind::Count;

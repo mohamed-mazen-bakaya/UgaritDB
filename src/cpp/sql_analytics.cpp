@@ -2110,6 +2110,35 @@ Status stream_rows(QueryContext &qctx, const std::string &name, const std::vecto
     });
 }
 
+// FORECAST and FORECAST_CHECK. args: the past values as a JSON array of pairs, the steps, the season and the confidence
+Status forecast_rows(bool check, const std::vector<Value> &args, const RowVisitor &visit) {
+    forecasting::Wanted wanted;
+    const auto count = [](const Value &value, const char *name, std::size_t &out) {
+        const auto *number = std::get_if<std::int64_t>(&value);
+        if (number == nullptr || *number < 0) return error(UGARIT_ERR_INVALID_ARG, std::string(name) + " of a forecast is a whole number");
+        out = static_cast<std::size_t>(*number);
+        return Status::Ok();
+    };
+    auto status = count(args[1], "The number of steps", wanted.steps);
+    if (status.ok() && args.size() > 2U && !is_null_val(args[2])) status = count(args[2], "The season", wanted.season.emplace());
+    if (status.ok() && args.size() > 3U && !is_null_val(args[3])) status = to_double(args[3], wanted.confidence);
+    if (!status.ok() || is_null_val(args[0])) return status;
+    json::Node all;
+    if (!json::parse(to_sql_string(args[0]), all)) return error(UGARIT_ERR_INVALID_ARG, "A forecast needs finite numbers");
+    if (all.arr.size() > forecasting::most_points) {
+        return error(UGARIT_ERR_INVALID_ARG, "A forecast takes at most " + std::to_string(forecasting::most_points) + " points. Group them by longer times");
+    }
+    std::vector<Row> points;
+    points.reserve(all.arr.size());
+    for (const auto &pair : all.arr) {
+        status = statement_limits.check();
+        if (!status.ok()) return status;
+        points.push_back({json::to_value(&pair.arr[0]), json::to_value(&pair.arr[1])});
+        if (!std::holds_alternative<std::string>(points.back()[0])) return error(UGARIT_ERR_INVALID_ARG, "The first column of a forecast must be a DATE or a TIMESTAMP, and not NULL");
+    }
+    return check ? forecasting::check(std::move(points), wanted, visit) : forecasting::rows(std::move(points), wanted, visit);
+}
+
 // The rows of a function in FROM. scope has the tables that its arguments can use.
 Status function_rows(QueryContext &qctx, const Select &call, const graphs::Edges *paths, const EvalScope &scope, std::size_t depth,
                      const RowVisitor &visit) {
@@ -2140,6 +2169,8 @@ Status function_rows(QueryContext &qctx, const Select &call, const graphs::Edges
         }
         return Status::Ok();
     }
+    case sql::TableFunction::Kind::Forecast: return forecast_rows(false, args, each);
+    case sql::TableFunction::Kind::ForecastCheck: return forecast_rows(true, args, each);
     }
     return Status::Ok();
 }

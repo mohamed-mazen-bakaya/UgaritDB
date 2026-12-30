@@ -1,5 +1,6 @@
 // Time series: buckets of time, rows for gaps, windows that move, and partitions that get too old
 #include "audit_server.hpp"
+#include "dbtest_sql.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -284,6 +285,102 @@ void rules(Fixture &) {
     CHECK((rows[3][0] == Value{3.0} && rows[4][0] == Value{5.0}));
 }
 
+void forecasts(Fixture &) {
+    Server s;
+    s.ok("CREATE ROW TABLE sold (month DATE PRIMARY KEY, shop TEXT, amount DECIMAL(12,2))");
+    // 100 more each month, and 500 more in each December
+    for (int i = 0; i < 48; ++i) {
+        const auto month = std::to_string(2022 + i / 12) + (i % 12 < 9 ? "-0" : "-") + std::to_string(1 + i % 12) + "-01";
+        s.ok("INSERT INTO sold VALUES ('" + month + "', 'a', " + std::to_string(1000 + 100 * i + (i % 12 == 11 ? 500 : 0)) + ".50)");
+    }
+    const auto query = std::string("(SELECT month, amount FROM sold)");
+    const auto year = s.ok("SELECT * FROM FORECAST(" + query + ", 12) ORDER BY at");
+    CHECK(year.size() == 12U && year[0][0] == Value{std::string("2026-01-01")} && year[11][0] == Value{std::string("2026-12-01")});
+    for (std::size_t h = 0; h < 12U; ++h) {
+        const double wanted = 5800.5 + 100.0 * static_cast<double>(h) + (h == 11U ? 500.0 : 0.0), got = std::get<double>(year[h][1]);
+        CHECK(std::fabs(got - wanted) < 60.0 && std::get<double>(year[h][2]) <= got && got <= std::get<double>(year[h][3]));
+        CHECK(std::get<std::string>(year[h][4]).find("season 12") != std::string::npos);
+    }
+    // In any order, with expressions, names, WITH, a view, a routine of SQL and parameters
+    same(s, "SELECT f.day, ROUND(f.v) FROM FORECAST((SELECT date_add(month, '1 day'), 7 FROM sold ORDER BY amount DESC), 2, 0) AS f (day, v) WHERE f.day > '2026-01-15'", "2026-02-02 7.000000 \n");
+    same(s, "WITH w AS (SELECT month AS m, 3 AS n FROM sold) SELECT COUNT(*), MIN(value) FROM FORECAST((SELECT m, n FROM w), 5)", "5 3.000000 \n");
+    same(s, "SELECT COUNT(*) FROM FORECAST((WITH w AS (SELECT month, amount FROM sold) SELECT month, amount FROM w), 5, NULL, 80)", "5 \n");
+    s.ok("CREATE VIEW soon AS SELECT at, value FROM FORECAST(" + query + ", 3) AS f");
+    CHECK(s.ok("SELECT * FROM soon").size() == 3U);
+    same(s, "SELECT * FROM information_schema.object_dependencies", "VIEW soon sold \n");
+    CHECK(s.ok("SELECT * FROM FORECAST((SELECT month, amount FROM sold WHERE amount < 0), 3)").empty());
+    CHECK(s.ok("EXPLAIN SELECT * FROM FORECAST(" + query + ", 3)").size() >= 1U);
+
+    // One forecast for each row of the table before it
+    s.ok("CREATE COLUMN TABLE shops (name TEXT, factor BIGINT)");
+    s.ok("INSERT INTO shops VALUES ('x', 1), ('y', 10)");
+    same(s, "SELECT s.name, f.at, f.value FROM shops s CROSS JOIN FORECAST((SELECT month, s.factor FROM sold), 1) f ORDER BY s.name", "x 2026-01-01 1.000000 \ny 2026-01-01 10.000000 \n");
+
+    // The past, as it would have been forecast
+    const auto check = s.ok("SELECT * FROM FORECAST_CHECK(" + query + ", 12) ORDER BY at");
+    CHECK(check.size() == 12U && check[0][0] == Value{std::string("2025-01-01")} && check[0][1] == Value{4600.5} && check[0][5] == Value{3400.5});
+    CHECK(s.ok("SELECT AVG(ABS(actual - value)) < 0.1 * AVG(ABS(actual - simple)) FROM FORECAST_CHECK(" + query + ", 12)") == (Rows{{Value{true}}}));
+
+    const auto wrong = [&](const std::string &arguments, const std::string &part) {
+        sql::QueryResult result;
+        const auto text = s.run("SELECT * FROM FORECAST(" + arguments + ")", result).message;
+        if (text.find(part) == std::string::npos) std::cerr << arguments << " -> " << text << "\n";
+        CHECK(text.find(part) != std::string::npos);
+    };
+    wrong("(SELECT month FROM sold), 3", "two columns");
+    wrong("(SELECT * FROM sold), 3", "two columns");
+    wrong("(SELECT month, month FROM sold), 3", "different names");
+    wrong(query, "number of steps");
+    wrong(query + ", 0", "1 to 10000 steps");
+    wrong(query + ", -1", "whole number");
+    wrong(query + ", 3, 12, 100", "from 1 to 99.99");
+    wrong("(SELECT amount, month FROM sold), 3", "DATE or a TIMESTAMP");
+    wrong("(SELECT 1 AS a, 2 AS b), 3", "DATE or a TIMESTAMP");
+    wrong("(SELECT month, shop FROM sold), 3", "must be a number, not 'a'");
+    wrong("(SELECT month, NULL AS n FROM sold), 3", "is NULL");
+    wrong("(SELECT month, amount FROM sold WHERE month <> '2024-05-01'), 3", "none for 2024-05-01");
+    wrong("(SELECT month, nothing FROM sold), 3", "nothing");
+    CHECK(s.db->close().ok());
+}
+
+// The orders of DBTEST go from January 2024 to December 2025.
+void dbtest(Fixture &) {
+    Server s;
+    s.load(kDbtestSql);
+    const std::string sold = "(SELECT TIME_BUCKET('1 month', o.ordered) AS month, SUM(i.quantity * i.unit_price) AS amount "
+                             "FROM sales.orders o JOIN sales.order_items i ON i.order_id = o.id GROUP BY TIME_BUCKET('1 month', o.ordered))";
+    const auto next = s.ok("SELECT at, value, low, high FROM FORECAST(" + sold + ", 3) ORDER BY at");
+    const auto known = s.ok("SELECT MIN(amount), MAX(amount) FROM " + sold + " m");
+    CHECK(next.size() == 3U && next[0][0] == Value{std::string("2026-01-01")} && next[2][0] == Value{std::string("2026-03-01")});
+    for (const auto &row : next) {
+        CHECK(std::get<double>(row[1]) > 0.8 * std::stod(show(known[0][0])) && std::get<double>(row[1]) < 1.2 * std::stod(show(known[0][1])));
+    }
+    CHECK(s.ok("SELECT * FROM FORECAST_CHECK(" + sold + ", 6)").size() == 6U);
+
+    // The rights, masks and row policies of the tables hold in a forecast too.
+    const auto sign_in = [&](const std::string &name) {
+        SqlSession out;
+        sql::QueryResult result;
+        CHECK(s.db->execute_sql(s.admin, "CREATE USER " + name, result, "ReaderPass-2026!").ok());
+        if (name == "reader") s.ok("GRANT dbtest_reader TO reader");
+        CHECK(s.db->authenticate(name, "ReaderPass-2026!", out).ok());
+        return out;
+    };
+    auto reader = sign_in("reader"), stranger = sign_in("stranger");
+    const auto as = [&](SqlSession &session, const std::string &query) {
+        sql::QueryResult result;
+        const auto status = s.db->execute_sql(session, query, result);
+        if (!status.ok()) std::cout << status.message << "\n";
+        return std::pair{status.code, result.rows.size()};
+    };
+    CHECK((as(reader, "SELECT * FROM FORECAST(" + sold + ", 3)") == std::pair{ugarit_status_t{UGARIT_OK}, std::size_t{3}}));
+    CHECK(as(reader, "SELECT * FROM FORECAST((SELECT hired, salary FROM hr.employees), 3)").first == UGARIT_ERR_PERMISSION_DENIED);
+    CHECK(as(stranger, "SELECT * FROM FORECAST(" + sold + ", 3)").first == UGARIT_ERR_PERMISSION_DENIED);
+    // A row policy that hides the orders leaves nothing to forecast.
+    s.ok("CREATE POLICY nothing ON sales.orders FOR SELECT TO dbtest_reader USING (id < 0)");
+    CHECK((as(reader, "SELECT * FROM FORECAST(" + sold + ", 3)") == std::pair{ugarit_status_t{UGARIT_OK}, std::size_t{0}}));
+}
+
 void retention(Fixture &) {
     Server s;
     s.ok("CREATE TABLE logs (id BIGINT PRIMARY KEY, at DATE NOT NULL, v BIGINT) PARTITION BY RANGE (at)");
@@ -326,7 +423,7 @@ void retention(Fixture &) {
 } // namespace
 
 int main(int argc, char **argv) {
-    std::map<std::string, std::function<void(Fixture &)>> cases{{"functions", functions}, {"series", series}, {"by_hour", by_hour}, {"rules", rules}, {"retention", retention}};
+    std::map<std::string, std::function<void(Fixture &)>> cases{{"functions", functions}, {"series", series}, {"by_hour", by_hour}, {"rules", rules}, {"forecasts", forecasts}, {"dbtest", dbtest}, {"retention", retention}};
     for (unsigned seed = 1; seed <= 2U; ++seed) cases["windows_" + std::to_string(seed)] = [seed](Fixture &) { windows(seed); };
     return run_case(argc, argv, cases);
 }

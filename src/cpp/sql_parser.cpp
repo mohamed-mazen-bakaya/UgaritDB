@@ -3020,6 +3020,51 @@ private:
                });
     }
 
+    // The rows of a query with two columns as one JSON text, for FORECAST. So the query has the rights and rules of every subquery.
+    std::shared_ptr<Expr> points_of(std::shared_ptr<Select> query, std::size_t offset) {
+        if (query->all_columns || query->items.size() != 2U || query->items[0].is_star || query->items[1].is_star) {
+            throw ParseError{offset, "The query of a forecast must name two columns: a time and a number"};
+        }
+        const auto call = [&](std::string name, std::vector<std::shared_ptr<Expr>> args) {
+            auto out = std::make_shared<Expr>();
+            out->kind = Expr::Kind::FuncCall;
+            out->offset = offset;
+            out->func_name = std::move(name);
+            out->args = std::move(args);
+            return measured(std::move(out));
+        };
+        const auto keep_null = [&] { // Whether NULL is left out: no
+            auto out = std::make_shared<Expr>();
+            out->offset = offset;
+            out->literal = Literal{false, offset};
+            return out;
+        };
+        std::vector<std::shared_ptr<Expr>> pair{keep_null()};
+        for (std::size_t i = 0; i < 2U; ++i) {
+            auto &item = query->items[i];
+            const bool column = item.expr->kind == Expr::Kind::ColumnRef;
+            if (!item.alias && !column) item.alias = Name{i == 0U ? "__forecast_time" : "__forecast_value", offset};
+            auto value = std::make_shared<Expr>();
+            value->kind = Expr::Kind::ColumnRef;
+            value->offset = offset;
+            value->column = Name{item.alias ? item.alias->text : item.expr->column.text, offset};
+            pair.push_back(std::move(value));
+        }
+        if (pair[1]->column.text == pair[2]->column.text) throw ParseError{offset, "The two columns of a forecast need different names"};
+        auto all = std::make_shared<Select>();
+        all->table = Name{"__forecast", offset};
+        all->table_alias = all->table;
+        all->from_subquery = std::move(query);
+        auto &item = all->items.emplace_back();
+        item.expr = call("json_arrayagg", {call("json_array", std::move(pair)), keep_null()});
+        item.column = Name{item.expr->func_name, offset};
+        auto out = std::make_shared<Expr>();
+        out->kind = Expr::Kind::ScalarSubquery;
+        out->offset = offset;
+        out->subquery = std::move(all);
+        return measured(std::move(out));
+    }
+
     // What a FROM or JOIN reads
     void from_source(Name &table, std::optional<Name> &alias, std::shared_ptr<Select> &derived) {
         if (accept(Kind::Left)) {
@@ -3067,6 +3112,20 @@ private:
             xml_table(function, argument);
         } else if (table.text == "json_table") {
             json_table(function, argument);
+        } else if (table.text == "forecast" || table.text == "forecast_check") {
+            const bool check = table.text == "forecast_check";
+            function.kind = check ? TableFunction::Kind::ForecastCheck : TableFunction::Kind::Forecast;
+            const auto offset = current_.offset;
+            expect(Kind::Left, "'(' and the query with the past values");
+            auto query = parse_subquery_body();
+            expect(Kind::Right, "')'");
+            argument(points_of(std::move(query), offset));
+            while (accept(Kind::Comma)) argument(parse_expr());
+            const auto count = derived->items.size();
+            if (count < 2U || count > 4U) throw ParseError{table.offset, "A forecast takes a query in parentheses, a number of steps, and optionally the season and the confidence in percent"};
+            const auto real = ColumnType::DOUBLE;
+            if (check) function.columns = {{"at", ColumnType::TEXT}, {"actual", real}, {"value", real}, {"low", real}, {"high", real}, {"simple", real}};
+            else function.columns = {{"at", ColumnType::TEXT}, {"value", real}, {"low", real}, {"high", real}, {"method", ColumnType::TEXT}};
         } else if (table.text == "stream_changes") {
             function.kind = TableFunction::Kind::Changes;
             function.stream = name().text;

@@ -480,6 +480,29 @@ SELECT time_bucket('1 hour', at) AS hour, avg(used) FROM load GROUP BY hour ORDE
 SELECT at, avg(used) OVER (ORDER BY at RANGE INTERVAL '10 minutes' PRECEDING) FROM load;
 ```
 
+`FORECAST` says how a series goes on, and `FORECAST_CHECK` how good such a forecast would have been until now:
+
+```sql
+SELECT * FROM FORECAST((SELECT TIME_BUCKET('1 month', ordered) AS month, COUNT(*) AS orders
+                        FROM sales.orders GROUP BY TIME_BUCKET('1 month', ordered)), 6);
+SELECT AVG(ABS(actual - value)) AS error, AVG(ABS(actual - simple)) AS simple_error
+FROM FORECAST_CHECK((SELECT month, amount FROM sold), 12);
+SELECT s.name, f.at, f.value FROM shops s CROSS JOIN FORECAST((SELECT month, amount FROM sold WHERE shop = s.name), 3) f;
+```
+
+- The arguments are a query with a time and a number, the number of steps, and optionally the points in a season and the
+  confidence in percent, which is 95. Without a season, or with `NULL`, it is a year for months and weeks, a week for days and
+  a day for shorter times. `0` means that there is none.
+- The rows of `FORECAST` have `at`, `value`, `low`, `high` and `method`. The real value should be between `low` and `high` about as often as
+  the confidence says, as long as the future behaves like the past. In practice it is there a little less often.
+- `FORECAST_CHECK` hides the last steps, forecasts them from what was before, and shows `actual` beside `value`, `low` and `high`.
+  `simple` is the value one season ago, or else the last one. A forecast that is not better than `simple` is of little use.
+- The database tries exponential smoothing with and without a trend and a season, also on logarithms, and the two simple methods. It takes the
+  one that would have been best for the end of the series. The same rows always give the same forecast.
+- The times need the same distance, and each one a value. A gap is an error that names the first missing time. Leave out a month that has
+  not ended yet, because its small number looks like a fall. There can be 4 to 100,000 points and up to 10,000 steps.
+- The rights, row policies, masks and limits of the query hold here too.
+
 `CHECK TABLE t` and `CHECK INDEX i ON t` compare the indexes with the rows and show missing and extra entries.
 `REINDEX TABLE t` and `REINDEX INDEX i ON t` build them again while other sessions read and write. All bitmap
 indexes of a table are built together, and `VACUUM t` does it too. Both statements need an administrator.
