@@ -6634,7 +6634,7 @@ Status execute_select_single(QueryContext &qctx,
                         std::uint8_t scale = 0;
                         const bool exact_key = !ws.order_by.empty() && decimal_result(*ws.order_by.front().expr, combined_cols, scale);
                         times::Frames frames;
-                        status = times::frames_of(ws, order_keys, exact_key ? std::optional{scale} : std::nullopt, frames);
+                        status = times::frames_of({ws.frame, ws.order_by.size(), !ws.order_by.empty() && ws.order_by.front().desc}, order_keys, exact_key ? std::optional{scale} : std::nullopt, frames);
                         if (!status.ok()) return status;
                         aggregates::Moments moments;
                         std::size_t begin = 0, end = 0; // Both only grow.
@@ -6668,7 +6668,7 @@ Status execute_select_single(QueryContext &qctx,
                             status = times::interpolate(values, order_keys, results);
                         } else {
                             times::Frames frames;
-                            status = times::frames_of(ws, order_keys, ws.order_by.empty() ? std::nullopt : scale_of(*ws.order_by.front().expr), frames);
+                            status = times::frames_of({ws.frame, ws.order_by.size(), !ws.order_by.empty() && ws.order_by.front().desc}, order_keys, ws.order_by.empty() ? std::nullopt : scale_of(*ws.order_by.front().expr), frames);
                             if (!status.ok()) return status;
                             if (aggregates) {
                                 auto compared = Status::Ok();

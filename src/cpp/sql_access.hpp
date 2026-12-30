@@ -5,6 +5,7 @@
 
 #include "foreign.hpp"
 #include "models.hpp"
+#include "sql_table_meta.hpp"
 #include "ugarit/dbms/database.hpp"
 
 #include <cstdint>
@@ -14,10 +15,6 @@
 #include <unordered_set>
 
 namespace ugarit::dbms {
-
-namespace sql_meta {
-struct StoredTableStats;
-}
 
 struct SqlAccess {
     using NameSet = std::unordered_set<std::string>;

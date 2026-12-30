@@ -5,6 +5,7 @@
 
 #include "ugarit/framework/statement_limits.hpp"
 #include "ugarit/framework/status.hpp"
+#include "ugarit/framework/value.hpp"
 #include "ugarit/libugarit.h"
 
 #include <algorithm>
@@ -97,20 +98,7 @@ using framework::StatementLimitsScope;
 
 static_assert(static_cast<std::uint32_t>(framework::StatusDetail::CANCELLED) == UGARIT_DETAIL_CANCELLED);
 
-template <typename Row>
-[[nodiscard]] std::size_t row_bytes(const Row &row) {
-    std::size_t bytes = sizeof(Row) + row.size() * sizeof(typename Row::value_type);
-    for (const auto &value : row) {
-        if (const auto *text = std::get_if<std::string>(&value)) bytes += text->size();
-    }
-    return bytes;
-}
-
-template <typename Rows>
-[[nodiscard]] std::size_t rows_bytes(const Rows &rows) {
-    std::size_t bytes = 0;
-    for (const auto &row : rows) bytes += row_bytes(row);
-    return bytes;
-}
+using framework::row_bytes;
+using framework::rows_bytes;
 
 } // namespace ugarit::dbms

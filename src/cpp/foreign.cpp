@@ -290,10 +290,7 @@ Status server_of(const framework::MvccStore &store, const framework::MvccTransac
     return status;
 }
 
-const std::string *find(const ForeignOptions &options, std::string_view name) {
-    const auto option = std::ranges::find(options, name, &ForeignOptions::value_type::first);
-    return option == options.end() ? nullptr : &option->second;
-}
+const std::string *find(const ForeignOptions &options, std::string_view name) { return framework::find_option(options, name); }
 
 std::string to_text(const ForeignOptions &options) {
     std::string out;

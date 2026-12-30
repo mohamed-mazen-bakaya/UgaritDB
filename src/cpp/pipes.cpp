@@ -354,9 +354,9 @@ void Database::run_pipe(std::stop_token stop, const std::string &name, const std
                 return loaded.ok() ? pipes::load_places(*store_, tx, name, places) : loaded;
             });
             if (!status.ok()) return status;
-            consumer = std::make_unique<kafka::Consumer>(std::move(server), [stop] {
+            consumer = std::make_unique<kafka::Consumer>(std::move(server.options), [stop] {
                 return stop.stop_requested() ? Status::Error(UGARIT_ERR_LIMIT_EXCEEDED, framework::StatusDetail::NONE, "The pipe stops") : Status::Ok();
-            });
+            }, "UgaritDB");
             look_again = {};
         }
         if (Clock::now() >= look_again) {

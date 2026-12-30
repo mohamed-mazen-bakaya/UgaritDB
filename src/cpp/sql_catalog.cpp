@@ -2022,7 +2022,7 @@ Status Database::stage_create_partition(framework::MvccTransaction &tx, const sq
     sql_meta::TableExtendedMeta meta;
     st = sql_meta::load_table_meta(*store_, tx, table.name, meta);
     if (!st.ok()) return st;
-    sql_meta::RangePartitionDef added{part.name.text, part.from_value, part.to_value, pm.next_id++};
+    sql_meta::RangePartitionDef added{part.name.text, {part.from_value.value}, {part.to_value.value}, pm.next_id++};
     for (auto *bound : {&added.from_val, &added.to_val}) {
         if (partitions.open(bound->value)) continue;
         if (partitions.column < meta.columns.size()) {
@@ -2343,7 +2343,7 @@ Status Database::stage_analyze_table(framework::MvccTransaction &tx, const sql::
     st = sql_meta::load_table_meta(*store_, tx, tbl.name, meta);
     if (!st.ok()) return st;
     for (std::size_t ci = 0; ci < tbl.columns.size(); ++ci) {
-        sql_statistics::Collector values(ci < meta.columns.size() ? meta.columns[ci] : sql::ColumnExtDef{});
+        sql_statistics::Collector values(ci < meta.columns.size() ? sql::ColumnKind{meta.columns[ci].logical_type, meta.columns[ci].scale} : sql::ColumnKind{});
         for (const auto &row : res.rows) {
             values.add(row[ci]);
             st = statement_limits.check();

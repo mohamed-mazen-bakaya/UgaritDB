@@ -340,7 +340,7 @@ private:
         const auto self = [&](const std::shared_ptr<Expr> &child) { return child ? selectivity(*child, until) : 1.0; };
         const auto literal = [&](const Expr *value, std::size_t col) -> std::optional<Value> {
             if (!value || value->kind != Expr::Kind::Literal) return std::nullopt;
-            return stat::comparable(value->literal.value, cols_[col].ext_def);
+            return stat::comparable(value->literal.value, {cols_[col].ext_def.logical_type, cols_[col].ext_def.scale});
         };
         const auto compared = [&](std::size_t col, BinaryOp op, const Expr *value) {
             const auto *known = stats(col);
@@ -442,7 +442,7 @@ private:
             if (done[i]) continue;
             const std::size_t col = sources_[s].first_column + filters[i].column;
             const auto *known = stats(col);
-            const auto constant = stat::comparable(filters[i].value, cols_[col].ext_def);
+            const auto constant = stat::comparable(filters[i].value, {cols_[col].ext_def.logical_type, cols_[col].ext_def.scale});
             const bool ranged = filters[i].op != BinaryOp::Eq && filters[i].op != BinaryOp::Ne;
             if (!ranged || !constant) {
                 if (known && constant) out *= stat::compare(*known, table_rows(s), filters[i].op, *constant);
@@ -453,7 +453,7 @@ private:
             bool low_open = false, high_open = false;
             for (std::size_t k = i; k < filters.size(); ++k) {
                 if (filters[k].column != filters[i].column || filters[k].op == BinaryOp::Eq || filters[k].op == BinaryOp::Ne) continue;
-                const auto bound = stat::comparable(filters[k].value, cols_[col].ext_def);
+                const auto bound = stat::comparable(filters[k].value, {cols_[col].ext_def.logical_type, cols_[col].ext_def.scale});
                 if (!bound) continue;
                 done[k] = true;
                 const bool open = filters[k].op == BinaryOp::Gt || filters[k].op == BinaryOp::Lt;
@@ -1162,19 +1162,6 @@ Status resolve_combined_column(std::span<const CombinedCol> cols, const std::opt
     if (!match) return error(UGARIT_ERR_NOT_FOUND, "Unknown column " + name.text);
     out_idx = *match;
     return Status::Ok();
-}
-
-bool Filter::operator()(const Value &cell) const {
-    if (cell.index() != value.index()) return false;
-    switch (op) {
-    case BinaryOp::Eq: return cell == value;
-    case BinaryOp::Ne: return cell != value;
-    case BinaryOp::Lt: return cell < value;
-    case BinaryOp::Le: return cell <= value;
-    case BinaryOp::Gt: return cell > value;
-    case BinaryOp::Ge: return cell >= value;
-    default: return true;
-    }
 }
 
 LogicalPlan build_logical_plan(const sql::Select &select) {

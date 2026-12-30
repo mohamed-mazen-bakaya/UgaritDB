@@ -64,28 +64,8 @@ std::string to_text(const Expr &expr);
 
 // ---- Access to one table ----
 
-// Whether two values in this order pass a comparison
-template <typename Order>
-bool compares(Order order, BinaryOp op) {
-    switch (op) {
-    case BinaryOp::Eq: return order == 0;
-    case BinaryOp::Ne: return order != 0;
-    case BinaryOp::Lt: return order < 0;
-    case BinaryOp::Le: return order <= 0;
-    case BinaryOp::Gt: return order > 0;
-    case BinaryOp::Ge: return order >= 0;
-    default: return true;
-    }
-}
-
-// column <op> value, with the column as its number in the table. No NULL passes it.
-struct Filter {
-    std::size_t column = 0;
-    BinaryOp op = BinaryOp::Eq;
-    Value value;
-
-    bool operator()(const Value &cell) const;
-};
+using framework::compares;
+using framework::Filter;
 
 struct Index {
     enum class Kind { PrimaryKey, OneColumn, Composite, Hash, Bitmap, FullText, Spatial };

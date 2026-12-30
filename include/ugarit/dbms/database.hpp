@@ -33,6 +33,10 @@ namespace ugarit::framework { struct AuthUserRecord; class MemoryBudget; class P
 namespace ugarit::framework::cluster { class Cluster; class Places; struct DividedTable; }
 namespace ugarit::dbms::sql { class SqlExecutor; }
 
+namespace ugarit::framework::models {
+class Cache;
+}
+
 namespace ugarit::dbms {
 
 namespace sql_meta {
@@ -44,7 +48,7 @@ struct SessionTxState;
 struct SqlAccess;
 namespace cluster = framework::cluster;
 namespace models {
-class Cache;
+using framework::models::Cache;
 }
 namespace sql_codec {
 struct Fragment;

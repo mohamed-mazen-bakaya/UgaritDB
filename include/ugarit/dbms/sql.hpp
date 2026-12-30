@@ -1,7 +1,16 @@
 #pragma once
 
 #include "ugarit/dbms/storage_kind.hpp"
+#include "ugarit/framework/options.hpp"
+#include "ugarit/framework/partitions.hpp"
+#include "ugarit/framework/aggregates.hpp"
 #include "ugarit/framework/catalog.hpp"
+#include "ugarit/framework/filter.hpp"
+#include "ugarit/framework/index_kind.hpp"
+#include "ugarit/framework/logical_types.hpp"
+#include "ugarit/framework/times.hpp"
+#include "ugarit/framework/training.hpp"
+#include "ugarit/framework/value.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -22,7 +31,7 @@ struct Name {
     std::size_t offset = 0;
 };
 
-using Value = std::variant<std::monostate, bool, std::int64_t, double, std::string>;
+using framework::Value;
 
 struct Literal {
     // std::monostate is SQL NULL. A quoted string always remains text.
@@ -32,20 +41,9 @@ struct Literal {
     bool rounded = false; // A number with more digits than a DOUBLE keeps
 };
 
-enum class LogicalType : std::uint8_t { Native = 0, Decimal = 1, Date = 2, Timestamp = 3, Geometry = 4, Xml = 5, Json = 6 };
-
-// What the text of a result column is
-struct ColumnKind {
-    LogicalType type = LogicalType::Native;
-    std::uint8_t scale = 0; // Of a DECIMAL. The result of a calculation can have more digits.
-};
-
-struct QueryResult {
-    std::vector<framework::ColumnDef> columns;
-    std::vector<std::vector<Value>> rows;
-    std::size_t affected_rows = 0;
-    std::vector<ColumnKind> kinds{}; // Of the first columns. The others are what their type says.
-};
+using framework::ColumnKind;
+using framework::LogicalType;
+using framework::QueryResult;
 
 enum class PredicateOp { Equal, IsNull, IsNotNull };
 
@@ -76,7 +74,7 @@ struct ForeignKeyDef {
     OnDeleteAction on_delete = OnDeleteAction::Restrict;
 };
 
-enum class PartitionKind : std::uint8_t { None = 0, Range = 1, Hash = 2 };
+using PartitionKind = framework::partitions::Kind;
 
 // On which servers of a cluster the rows of a partition are
 struct Copies {
@@ -136,7 +134,7 @@ struct DropTable {
     bool foreign = false;
 };
 
-using ForeignOptions = std::vector<std::pair<std::string, std::string>>;
+using ForeignOptions = framework::Options;
 
 // Where foreign tables are
 struct CreateServer {
@@ -187,11 +185,7 @@ struct DropPipe {
     Name name;
 };
 
-struct ModelTraining {
-    std::string kind; // Such as boosted_trees
-    std::vector<std::pair<std::string, double>> options{};
-    std::string target{}; // The column with what the model learns to say
-};
+using ModelTraining = framework::training::Wanted;
 
 // A trained model in the ONNX format, from a file of the server or from a query with one value. Or
 // one that is trained now, with all rows of the query.
@@ -244,7 +238,7 @@ struct AlterTableChange {
     bool quality = false; // A quality rule, which leaves the rows that are there
 };
 
-enum class IndexKind : std::uint8_t { BTree, Hash, Bitmap, FullText, Spatial };
+using framework::indexes::IndexKind;
 
 struct CreateIndex {
     Name name;
@@ -502,16 +496,12 @@ struct DropAuditPolicy {
 };
 
 enum class JoinKind { Inner, Left, Right, Full, Cross };
-enum class AggregateFunc {
-    None, CountStar, Count, Sum, Min, Max, Avg, XmlAgg,
-    StddevSamp, StddevPop, VarSamp, VarPop, CovarSamp, CovarPop, Corr, RegrSlope, RegrIntercept, RegrR2,
-    PercentileCont, PercentileDisc, StringAgg, JsonArrayAgg, JsonObjectAgg // These need all values at the end.
-};
+using AggregateFunc = framework::aggregates::AggregateFunc;
 
 struct Expr;
 
 enum class UnaryOp { Neg, Plus, Not, IsNull, IsNotNull };
-enum class BinaryOp { Or, And, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Concat };
+using framework::BinaryOp;
 
 struct OrderByItem {
     std::shared_ptr<Expr> expr;
@@ -519,17 +509,8 @@ struct OrderByItem {
     std::optional<bool> nulls_first;
 };
 
-struct FrameBound {
-    enum class Kind { UnboundedPreceding, Preceding, CurrentRow, Following, UnboundedFollowing };
-    Kind kind = Kind::CurrentRow;
-    Value distance{}; // Of PRECEDING and FOLLOWING: a number, or an interval as text
-};
-
-struct WindowFrame {
-    bool rows = false; // Else RANGE, where the distance is one of the key
-    FrameBound start{FrameBound::Kind::UnboundedPreceding};
-    FrameBound end{};
-};
+using framework::times::FrameBound;
+using framework::times::WindowFrame;
 
 struct WindowSpec {
     std::vector<std::shared_ptr<Expr>> partition_by;

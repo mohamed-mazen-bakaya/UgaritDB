@@ -107,26 +107,16 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_binder.cpp
     src/cpp/sql_optimizer.cpp
     src/cpp/sql_planner.cpp
-    src/cpp/sql_indexes.cpp
     src/cpp/sql_reindex.cpp
-    src/cpp/text_search.cpp
-    src/cpp/earth.cpp
-    src/cpp/geometry.cpp
-    src/cpp/time_series.cpp
     src/cpp/governance/governance.cpp
     src/cpp/governance/statements.cpp
-    src/cpp/xml.cpp
     src/cpp/graphs.cpp
     src/cpp/cluster_database.cpp
     src/cpp/sql_codec.cpp
-    src/cpp/parquet.cpp
     src/cpp/change_streams.cpp
     src/cpp/models.cpp
-    src/cpp/onnx.cpp
-    src/cpp/training.cpp
     src/cpp/foreign.cpp
     src/cpp/foreign_postgres.cpp
-    src/cpp/kafka.cpp
     src/cpp/pipes.cpp
     src/cpp/prepared.cpp
     src/cpp/cluster_share.cpp
@@ -136,13 +126,9 @@ add_library(ugarit_dbms STATIC
     src/cpp/sql_catalog.cpp
     src/cpp/sql_rows.cpp
     src/cpp/column_store.cpp
-    src/cpp/column_blocks.cpp
     src/cpp/batch.cpp
-    src/cpp/json.cpp
     src/cpp/rest.cpp
     src/cpp/alerts.cpp
-    src/cpp/alert_channels.cpp
-    src/cpp/row_set.cpp
     src/cpp/sql_security.cpp
     src/cpp/table_reclamation.cpp
     src/cpp/client_sdk.cpp

@@ -1,7 +1,9 @@
 #include "ugarit/dbms/alerts.hpp"
 #include "ugarit/dbms/database.hpp"
 #include "ugarit/dbms/tls_server.hpp"
+#include "ugarit/framework/config_file.hpp"
 #include "ugarit/framework/crypto_openssl.h"
+#include "ugarit/framework/secret_file.hpp"
 
 #include "keystore_options.hpp"
 
@@ -34,6 +36,10 @@
 #include <vector>
 
 namespace fw = ugarit::framework;
+using fw::installed_memory;
+using fw::parse_u32;
+using fw::read_password_file;
+using fw::SecretString;
 using ugarit::dbms::ClientCertificateMode;
 using ugarit::dbms::Database;
 using ugarit::dbms::DatabaseConfig;
@@ -58,18 +64,6 @@ BOOL WINAPI handle_console_ctrl(DWORD ctrl_type) {
     return FALSE;
 }
 #endif
-
-struct SecretString {
-    std::string value;
-    void clear_now() noexcept {
-        if (!value.empty()) {
-            ugarit_crypto_cleanse(value.data(), value.size());
-            value.clear();
-            value.shrink_to_fit();
-        }
-    }
-    ~SecretString() { clear_now(); }
-};
 
 struct ServerOptions {
     std::string data_dir;
@@ -120,18 +114,6 @@ struct ServerOptions {
     ClientCertificateMode cert_mode = ClientCertificateMode::none;
 };
 
-// 0 when it is not known
-std::uint64_t installed_memory() {
-#ifdef _WIN32
-    MEMORYSTATUSEX memory{};
-    memory.dwLength = sizeof(memory);
-    return GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys : 0U;
-#else
-    const auto pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
-    return pages > 0 && page > 0 ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page) : 0U;
-#endif
-}
-
 constexpr std::uint32_t least_memory_mb = 64;
 
 // One amount for the whole server: half for the rows of statements, three eighths for pages
@@ -144,18 +126,6 @@ void share_memory(const ServerOptions &opts, DatabaseConfig &cfg) {
     cfg.statements_memory_bytes = static_cast<std::size_t>(bytes / 2U);
     cfg.page_cache_bytes = static_cast<std::size_t>(bytes / 8U * 3U);
     cfg.checkpoint_memory_bytes = static_cast<std::size_t>(bytes / 8U);
-}
-
-bool parse_u32(std::string_view s, std::uint32_t &out) {
-    if (s.empty()) return false;
-    std::uint64_t v = 0;
-    for (char ch : s) {
-        if (ch < '0' || ch > '9') return false;
-        v = v * 10ULL + static_cast<std::uint64_t>(ch - '0');
-        if (v > UINT32_MAX) return false;
-    }
-    out = static_cast<std::uint32_t>(v);
-    return true;
 }
 
 bool parse_protection(std::string_view s, fw::KeyStoreProtection &out) {
@@ -172,60 +142,13 @@ bool parse_client_cert_mode(std::string_view s, ClientCertificateMode &out) {
     return false;
 }
 
-std::string_view trim_sv(std::string_view sv) noexcept {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
-        sv.remove_prefix(1);
-    }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
-        sv.remove_suffix(1);
-    }
-    return sv;
-}
-
 bool load_config_file(const std::string &path, ServerOptions &opts) {
-    std::ifstream in(ugarit::framework::path_of(path), std::ios::binary | std::ios::ate);
-    if (!in) {
-        std::cerr << "ERROR: cannot open config file: " << path << '\n';
+    std::vector<fw::Setting> settings;
+    if (const auto read = fw::read_config_file(path, settings); !read.ok()) {
+        std::cerr << "ERROR: " << read.message << '\n';
         return false;
     }
-    const auto sz = in.tellg();
-    if (sz < 0 || sz > 65536) {
-        std::cerr << "ERROR: config file size out of range: " << path << '\n';
-        return false;
-    }
-    std::string content(static_cast<std::size_t>(sz), '\0');
-    in.seekg(0);
-    if (sz > 0 && !in.read(content.data(), sz)) {
-        std::cerr << "ERROR: failed reading config file: " << path << '\n';
-        return false;
-    }
-    if (content.size() >= 3U &&
-        static_cast<unsigned char>(content[0]) == 0xEFU &&
-        static_cast<unsigned char>(content[1]) == 0xBBU &&
-        static_cast<unsigned char>(content[2]) == 0xBFU) {
-        content.erase(0, 3U);
-    }
-
-    std::size_t pos = 0;
-    std::size_t line_no = 0;
-    while (pos < content.size()) {
-        std::size_t nl = content.find('\n', pos);
-        if (nl == std::string::npos) nl = content.size();
-        ++line_no;
-        const std::string_view line = trim_sv(std::string_view(content).substr(pos, nl - pos));
-        pos = nl + 1U;
-        if (line.empty() || line.front() == '#') continue;
-        const std::size_t eq = line.find('=');
-        if (eq == std::string_view::npos) {
-            std::cerr << "ERROR: invalid config line " << line_no << " in " << path << '\n';
-            return false;
-        }
-        const std::string_view key = trim_sv(line.substr(0, eq));
-        std::string_view val = trim_sv(line.substr(eq + 1U));
-        if (val.size() >= 2U && ((val.front() == '"' && val.back() == '"') ||
-                                 (val.front() == '\'' && val.back() == '\''))) {
-            val = val.substr(1, val.size() - 2U);
-        }
+    for (const auto &[key, val, line_no] : settings) {
         if (key == "data_dir") opts.data_dir = std::string(val);
         else if (key == "listen") opts.listen_addr = std::string(val);
         else if (key == "cert") opts.cert_file = std::string(val);
@@ -251,9 +174,9 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "model_dir") opts.model_dir = std::string(val);
         else if (key == "foreign_dir") opts.foreign_dir = std::string(val);
         else if (key == "foreign_sources") {
-            for (std::string_view rest = val; !rest.empty();) {
+            for (std::string_view rest(val); !rest.empty();) {
                 const auto comma = std::min(rest.find(','), rest.size());
-                if (const auto one = trim_sv(rest.substr(0, comma)); !one.empty()) opts.foreign_sources.emplace_back(one);
+                if (const auto one = fw::trimmed(rest.substr(0, comma)); !one.empty()) opts.foreign_sources.emplace_back(one);
                 rest.remove_prefix(std::min(comma + 1U, rest.size()));
             }
         }
@@ -390,123 +313,6 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
     return true;
 }
 
-#ifdef _WIN32
-bool verify_owner_only_acl(HANDLE file) {
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
-        return false;
-    }
-    PACL acl = nullptr;
-    PSID owner = nullptr;
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                        &owner, nullptr, &acl, nullptr, &descriptor) != ERROR_SUCCESS) {
-        return false;
-    }
-    std::unique_ptr<void, decltype(&LocalFree)> descriptor_guard(descriptor, LocalFree);
-    HANDLE token = nullptr;
-    if (!acl || !IsValidAcl(acl) || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    std::unique_ptr<void, decltype(&CloseHandle)> token_guard(token, CloseHandle);
-    alignas(TOKEN_USER) std::array<BYTE, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> storage{};
-    DWORD returned = 0;
-    if (!GetTokenInformation(token, TokenUser, storage.data(), static_cast<DWORD>(storage.size()), &returned)) {
-        return false;
-    }
-    PSID user = reinterpret_cast<TOKEN_USER *>(storage.data())->User.Sid;
-    const auto trusted = [user](PSID sid) {
-        return sid && IsValidSid(sid) && (EqualSid(sid, user) ||
-               IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid));
-    };
-    if (!trusted(owner)) return false;
-    for (DWORD i = 0; i < acl->AceCount; ++i) {
-        void *ace = nullptr;
-        if (!GetAce(acl, i, &ace)) return false;
-        const auto *header = static_cast<ACE_HEADER *>(ace);
-        if ((header->AceFlags & INHERIT_ONLY_ACE) || header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
-        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE ||
-            !trusted(&static_cast<ACCESS_ALLOWED_ACE *>(ace)->SidStart)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool read_dpapi_password_file(const std::string &path, SecretString &out_secret) {
-    const std::wstring wpath = ugarit::framework::path_of(path).wstring();
-    HANDLE handle = CreateFileW(wpath.c_str(), GENERIC_READ | READ_CONTROL,
-                                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return false;
-    std::unique_ptr<void, decltype(&CloseHandle)> guard(handle, CloseHandle);
-    if (!verify_owner_only_acl(handle)) return false;
-
-    LARGE_INTEGER fsz{};
-    if (!GetFileSizeEx(handle, &fsz) || fsz.QuadPart <= 0 || fsz.QuadPart > 65536) return false;
-    std::vector<BYTE> cipher(static_cast<std::size_t>(fsz.QuadPart));
-    DWORD got = 0;
-    if (!ReadFile(handle, cipher.data(), static_cast<DWORD>(cipher.size()), &got, nullptr) ||
-        got != cipher.size()) {
-        return false;
-    }
-
-    DATA_BLOB in_blob{};
-    in_blob.pbData = cipher.data();
-    in_blob.cbData = static_cast<DWORD>(cipher.size());
-    DATA_BLOB out_blob{};
-    if (!CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
-        return false;
-    }
-    struct BlobGuard {
-        DATA_BLOB &b;
-        ~BlobGuard() {
-            if (b.pbData) {
-                ugarit_crypto_cleanse(b.pbData, b.cbData);
-                LocalFree(b.pbData);
-            }
-        }
-    } bg{out_blob};
-    if (out_blob.cbData == 0) return false;
-    out_secret.value.assign(reinterpret_cast<const char *>(out_blob.pbData), out_blob.cbData);
-    return !out_secret.value.empty();
-}
-#else
-bool read_posix_password_file(const std::string &path, SecretString &out_secret) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
-    struct FdGuard {
-        int f;
-        ~FdGuard() { if (f >= 0) ::close(f); }
-    } fg{fd};
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_uid != ::geteuid() || (st.st_mode & 0077) != 0 ||
-        st.st_size <= 0 || st.st_size > 4096) {
-        return false;
-    }
-    std::string buf(static_cast<std::size_t>(st.st_size), '\0');
-    std::size_t total = 0;
-    while (total < buf.size()) {
-        const ssize_t n = ::read(fd, buf.data() + total, buf.size() - total);
-        if (n <= 0) break;
-        total += static_cast<std::size_t>(n);
-    }
-    if (total != buf.size()) {
-        ugarit_crypto_cleanse(buf.data(), buf.size());
-        return false;
-    }
-    const auto nl = buf.find('\n');
-    if (nl != std::string::npos) buf.resize(nl);
-    if (!buf.empty() && buf.back() == '\r') buf.pop_back();
-    if (buf.empty()) {
-        ugarit_crypto_cleanse(buf.data(), buf.size());
-        return false;
-    }
-    out_secret.value = buf;
-    ugarit_crypto_cleanse(buf.data(), buf.size());
-    return true;
-}
-#endif
-
 int usage() {
     std::cerr
         << "Usage: ugarit-server [--config <path>] --data-dir <dir> --cert <pem> --key <pem> --admin-user <u> (--admin-password-stdin | --admin-password-file <path> | --admin-password-dpapi-file <path>) [options]\n"
@@ -540,14 +346,6 @@ int usage() {
         << "  --test-alerts                   Send one message to each receiver of alerts in the config file, and stop\n"
         << "  --exit-on-stdin-eof             Shut down cleanly when stdin closes\n";
     return 2;
-}
-
-bool read_password_file(const std::string &path, SecretString &out) {
-#ifdef _WIN32
-    return read_dpapi_password_file(path, out);
-#else
-    return read_posix_password_file(path, out);
-#endif
 }
 
 fw::Status alert_channels(const ServerOptions &opts, std::vector<ugarit::dbms::AlertChannel> &out) {
@@ -587,7 +385,7 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
         }
     } else if (!opts.pw_file.empty()) {
 #ifndef _WIN32
-        if (!read_posix_password_file(opts.pw_file, admin_pw)) {
+        if (!read_password_file(opts.pw_file, admin_pw)) {
             std::cerr << "ERROR: failed to read or verify mode-0600 admin password file\n";
             return 1;
         }
@@ -597,7 +395,7 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
 #endif
     } else {
 #ifdef _WIN32
-        if (!read_dpapi_password_file(opts.dpapi_pw_file, admin_pw)) {
+        if (!read_password_file(opts.dpapi_pw_file, admin_pw)) {
             std::cerr << "ERROR: failed to read or verify DPAPI admin password file\n";
             return 1;
         }
