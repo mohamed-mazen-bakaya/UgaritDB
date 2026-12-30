@@ -5,6 +5,7 @@
 
 #include "ugarit/dbms/sql.hpp"
 #include "ugarit/framework/mvcc.hpp"
+#include "ugaritscript/debugger.hpp"
 #include "ugaritscript/script.hpp"
 
 #include <functional>
@@ -32,6 +33,14 @@ struct Run {
     std::map<std::string, script::PackageState, std::less<>> packages{};
     std::vector<std::string> *printed = nullptr;
     script::Watcher *watcher = nullptr;
+    bool shows_values = false; // The watcher shows variables. A user does not see those of code with other rights,
+    bool sees_all = false;     // unless this one is an administrator.
+    // DEBUG START: runs its argument, which waits, while others use the database
+    script::Debugger *debugger = nullptr;
+    std::function<Status(const std::function<void()> &wait)> pause{};
+    std::size_t stops = 0;                            // How often it stood still
+    std::vector<std::string> *last_printed = nullptr; // What PRINT wrote behind the last stop
+    std::vector<script::Missing> missing{};           // What the routines that the statement creates do not find
     std::vector<sql::VacuumStmt> vacuums{}; // For the time behind the commit
     bool may_vacuum = false;
     // COMMIT and ROLLBACK of a script. Empty where they are not possible, such as in a function or in a transaction of the session
@@ -56,6 +65,21 @@ private:
     Run &run_;
     bool wanted_;
     std::function<Status(MvccTransaction &, bool)> kept_{};
+};
+
+// While code with other rights runs, its variables stay hidden.
+class HidesValues {
+public:
+    HidesValues(Run &run, bool wanted) : run_(run), kept_(run.watcher) {
+        if (wanted && run.shows_values && !run.sees_all) run.watcher = nullptr;
+    }
+    ~HidesValues() { run_.watcher = kept_; }
+    HidesValues(const HidesValues &) = delete;
+    HidesValues &operator=(const HidesValues &) = delete;
+
+private:
+    Run &run_;
+    script::Watcher *kept_;
 };
 
 [[nodiscard]] script::Type type_of(const sql::RoutineType &type);
@@ -97,6 +121,7 @@ public:
 
     Status execute(std::string_view sql, const std::vector<script::TableVariable> &tables, script::QueryResult &out) override;
     Status check_syntax(std::string_view sql, const std::vector<script::TableVariable> &tables) override;
+    Status find_missing(std::string_view sql, const std::vector<script::TableVariable> &tables, std::string &missing, std::vector<script::Column> &columns, bool &known) override;
     Status find_routine(script::RoutineKind kind, std::string_view name, bool &found, script::Routine &out) override;
     Status call(script::RoutineKind kind, std::string_view name, std::vector<script::Variable> &args, std::size_t depth, script::Variable &returned) override;
     Status columns_of(std::string_view table, std::vector<script::Column> &out) override;

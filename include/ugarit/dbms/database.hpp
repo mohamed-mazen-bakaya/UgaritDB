@@ -52,6 +52,7 @@ class Host;
 struct AuditEvent;
 struct ChangedRows;
 struct SessionTxState;
+struct Debugging;
 struct SqlAccess;
 namespace cluster = framework::cluster;
 namespace models {
@@ -198,7 +199,7 @@ public:
     [[nodiscard]] bool takes_changes() const;
 
     using StorageEngine::checkpoint;
-    using StorageEngine::close;
+    [[nodiscard]] framework::Status close();
     using StorageEngine::convert_storage;
     using StorageEngine::protect_keystore;
     using StorageEngine::rotate_wal_key;
@@ -381,6 +382,15 @@ private:
                                                      sql::QueryResult &out, std::size_t budget);
     framework::Status read_definer_locked(const framework::MvccTransaction &tx, const std::string &definer, bool &admin) const;
     framework::Status check_routine_locked(framework::MvccTransaction &tx, const sql::RoutineSignature &routine);
+    framework::Status check_ddl_trigger_locked(framework::MvccTransaction &tx, const std::string &name, const std::string &body, std::size_t first_line, const std::string &definer);
+    framework::Status check_routines_locked(framework::MvccTransaction &tx, const sql::CheckRoutines &check, sql::QueryResult &out);
+    // DEBUG START and all that is said to a script that stands still, in debugging.cpp
+    framework::Status debug_statement(const SqlSession &session, const sql::DebugCommand &command, sql::QueryResult &out, std::size_t result_budget);
+    framework::Status start_debugging(const SqlSession &session, SessionTxState &state, const sql::DebugCommand &command, std::size_t result_budget);
+    framework::Status add_breakpoint(const SqlSession &session, SessionTxState &state, const sql::DebugCommand &command, sql::QueryResult &out);
+    void end_debugging();
+    std::mutex debugging_mu_;
+    std::vector<std::weak_ptr<Debugging>> debugging_;
     framework::Status check_trigger_locked(framework::MvccTransaction &tx, const sql::CreateTrigger &trigger, const framework::TableSchema &table);
     framework::Status stage_create_package(framework::MvccTransaction &tx, const sql::CreatePackage &create);
     framework::Status load_triggers_locked(const framework::MvccTransaction &tx, std::string_view table, sql::TriggerTiming timing, sql::TriggerEvent event, bool for_statement,

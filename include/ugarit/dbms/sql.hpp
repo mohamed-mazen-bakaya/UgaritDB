@@ -943,6 +943,23 @@ struct DoBlock {
     CallRoutine::Watch watch = CallRoutine::Watch::None;
 };
 
+// DEBUG START CALL or DO, and what is said to a script that stands still
+struct DebugCommand {
+    enum class Kind : std::uint8_t { Start, Into, Over, Out, Continue, Show, Print, Set, BreakAt, BreakList, BreakDrop, End };
+    Kind kind = Kind::Show;
+    std::string text{};    // Start: CALL or DO, at its place in the statement. Else an expression
+    std::string target{};  // Set
+    std::string routine{}; // BreakAt: empty for the one that stands still
+    std::size_t number = 0; // BreakAt: the line. BreakDrop: the breakpoint, or 0 for all
+};
+
+// CHECK ROUTINES, or a single one: the tables, columns and routines that scripts name and that do not exist
+struct CheckRoutines {
+    enum class Kind : std::uint8_t { All, Procedure, Function, Package };
+    Kind kind = Kind::All;
+    std::string name{};
+};
+
 // RUN TESTS: calls the procedures test_... and takes their changes back
 struct RunTests {
     std::string pattern{}; // For LIKE
@@ -1026,7 +1043,7 @@ using Statement = std::variant<CreateTable, DropTable, AlterTableStorage, Select
                                CreateStream, DropStream, CreatePipe, AlterPipe, DropPipe, ChangeStreamPrivilege, CreateModel, DropModel, ChangeModelPrivilege,
                                CreateQualityRule, DropQualityRule, CheckQuality, DefineDomain, DropDomain, SetTableDomain,
                                CreatePackage, DropPackage, DoBlock, RunTests, SetScriptLimit, ShowScriptLimit, CreateJob, AlterJob, DropJob,
-                               CreateDdlTrigger>;
+                               CreateDdlTrigger, DebugCommand, CheckRoutines>;
 
 // A table or view that a statement names without a schema.
 struct BareTableName {

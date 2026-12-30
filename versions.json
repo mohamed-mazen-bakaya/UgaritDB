@@ -15,8 +15,8 @@
     "repo": "https://git.intelligent-business-solutions.com/ibs/ugaritscript.git",
     "submodule_path": "../UgaritScript",
     "tag": "v1",
-    "commit": "c4b44271fedaae4e3394cf15607322c19b636fd2",
-    "tree_sha256": "21e935347efcd39230b3210bb848514833a8775ff22232a9f3145f69e52dc492",
+    "commit": "4b5417901bf731425cd930c789b330c84619882b",
+    "tree_sha256": "e386dd2eb3b6d159f913e3b4c3a33ad105a33a302a4f748f2d2d8ee75a62e22a",
     "tree_hash_format": "lf-v2"
   },
   "phase_revision": 1

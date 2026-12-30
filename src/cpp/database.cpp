@@ -41,8 +41,14 @@ framework::Status without_folder() {
 Database::Database() = default;
 
 Database::~Database() {
+    end_debugging();
     std::lock_guard lk(lifecycle_mu_);
     reset_locked(); // While all members are still there
+}
+
+framework::Status Database::close() {
+    end_debugging();
+    return StorageEngine::close();
 }
 
 void Database::lock_alone(std::unique_lock<std::shared_mutex> &lock) {

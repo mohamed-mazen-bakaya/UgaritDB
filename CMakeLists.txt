@@ -153,6 +153,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/client_sdk.cpp
     src/cpp/scripts.cpp
     src/cpp/ddl_triggers.cpp
+    src/cpp/debugging.cpp
     src/cpp/jobs.cpp
     src/cpp/sql_analytics.cpp
 )
@@ -557,7 +558,7 @@ if(UGARIT_BUILD_TESTS)
     set(audit_import_cases options rejects rules batches sessions rights dbtest large)
     set(audit_quality_cases scores refuse changes rules health every rights restart)
     set(audit_governance_cases domains rights guards changes maturity restart)
-    set(audit_scripts_cases language errors routines triggers packages tools jobs rights guide commits ddl python)
+    set(audit_scripts_cases language errors routines triggers packages tools jobs rights guide commits ddl python names debugger)
     set(UGARIT_AUDIT_TESTS scripts governance quality import merge prepared pipes alter aggregates json cluster divided models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)
         add_executable(audit_${_test}_test tests/test_audit_${_test}.cpp)

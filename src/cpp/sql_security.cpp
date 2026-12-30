@@ -5,6 +5,7 @@
 #include "ugarit/dbms/database.hpp"
 #include "jobs.hpp"
 #include "scripts.hpp"
+#include "session_state.hpp"
 #include "ugarit/framework/auth.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "graphs.hpp"
@@ -1192,6 +1193,7 @@ AuditEvent describe(const sql::Statement &statement) {
         else if constexpr (std::is_same_v<S, sql::CallRoutine>) return on("CALL", s.routine.text);
         else if constexpr (std::is_same_v<S, sql::DoBlock>) return on("DO", "");
         else if constexpr (std::is_same_v<S, sql::RunTests>) return on("RUN_TESTS", s.pattern);
+        else if constexpr (std::is_same_v<S, sql::CheckRoutines>) return on("CHECK_ROUTINES", s.name);
         else if constexpr (std::is_same_v<S, sql::RoutineSignature>) return on(s.kind == sql::RoutineKind::Function ? "CREATE_FUNCTION" : "CREATE_PROCEDURE", s.name.text);
         else if constexpr (std::is_same_v<S, sql::DropRoutine>) return on(s.kind == sql::RoutineKind::Function ? "DROP_FUNCTION" : "DROP_PROCEDURE", s.name.text);
         else if constexpr (std::is_same_v<S, sql::CreatePackage>) return on("CREATE_PACKAGE", s.name.text);
@@ -1204,23 +1206,6 @@ AuditEvent describe(const sql::Statement &statement) {
 }
 
 } // namespace
-
-struct SessionTxState {
-    std::mutex mu;
-    bool active = false;
-    bool failed = false;
-    framework::MvccTransaction tx;
-    bool fresh = false; // Nothing has used its snapshot yet
-    std::vector<std::string> savepoints; // The names of the savepoints of tx, by their number
-    std::vector<framework::prepared::Appended> appended;     // For PREPARE TRANSACTION
-    std::vector<std::size_t> appended_before;     // How many of them there were at each savepoint
-    std::chrono::milliseconds lock_timeout{0};
-    std::optional<std::size_t> parallel_workers; // Else as many as the server allows
-    script::Limits script_limits{};
-    std::unordered_map<std::string, std::string> prepared_statements;
-    std::unordered_map<std::string, std::int64_t> sequence_values;
-    std::vector<std::string> search_path{"public"};
-};
 
 bool SqlSession::in_transaction() const {
     if (!tx_state_) return false;
@@ -2056,6 +2041,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         out.rows.push_back({static_cast<std::int64_t>(steps ? limits.max_steps : limits.max_loop_iterations)});
         return record_and_return(Status::Ok());
     }
+    if (const auto *debug = std::get_if<sql::DebugCommand>(&statement)) return record_and_return(debug_statement(session, *debug, out, result_budget));
     if (std::holds_alternative<sql::ShowServerRole>(statement)) {
         out = {};
         out.columns.push_back({"server_role", framework::ColumnType::TEXT, false, false});
@@ -2167,6 +2153,22 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                 lock_alone(write_lock);
                 return open_ && session.database_scope_.lock() == session_scope_;
             });
+        };
+    }
+    if (tx_state && tx_state->debugger != nullptr) {
+        scripts_run.debugger = tx_state->debugger;
+        scripts_run.last_printed = &tx_state->debug_printed;
+        // The transaction stays open meanwhile, like that of a session between two statements.
+        scripts_run.pause = [&](const std::function<void()> &wait) -> Status {
+            const auto start = std::chrono::steady_clock::now();
+            ++scripts_run.stops;
+            write_lock.unlock();
+            wait();
+            lock_alone(write_lock);
+            if (statement_limits.deadline != StatementLimits::Clock::time_point::max()) statement_limits.deadline += std::chrono::steady_clock::now() - start;
+            if (open_ && session.database_scope_.lock() == session_scope_) return Status::Ok();
+            scripts_run.closed = true;
+            return error(UGARIT_ERR_PERMISSION_DENIED, "Database session expired");
         };
     }
     auto run_statement_in_tx = [&](MvccTransaction &tx, const sql::Statement &stmt,
@@ -2474,6 +2476,11 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
             // What a script has committed cannot be done again, and the savepoint is gone.
             if (scripts_run.transactions != 0U) return st;
             if (!tx.is_active()) return st;
+            // Nor what somebody has already gone through step by step.
+            if (scripts_run.stops != 0U) {
+                const auto released = closed ? Status::Ok() : store_->release_savepoint(tx, savepoint);
+                return st.ok() ? released : st;
+            }
             const bool wait = st.code == UGARIT_ERR_WRITE_BUSY && tx.conflict() && lock_wait.count() > 0;
             // With lock_timeout 0 too, a conflict that can be one with the balancer is tried again.
             const bool pass = balanced && !wait && st.code == UGARIT_ERR_WRITE_BUSY && (places % 2U != 0U || cluster_->place_changes() != places) && ++moved < 100U;
@@ -2666,8 +2673,17 @@ Status Database::run_admin_statement_locked(MvccTransaction &tx, const sql::Stat
         if (!st.ok()) discard_locked(tx);
     } else if (const auto *dpackage = std::get_if<sql::DropPackage>(&statement)) {
         st = scripts::drop_package(*store_, tx, dpackage->name.text);
+    } else if (const auto *names = std::get_if<sql::CheckRoutines>(&statement)) {
+        st = check_routines_locked(tx, *names, result);
     } else {
         st = execute_guarded_ddl_locked(tx, statement);
+    }
+    if (statement_context.script != nullptr) {
+        const auto missing = std::exchange(statement_context.script->missing, {});
+        if (st.ok() && !missing.empty() && result.columns.empty()) result.columns = {{"message", framework::ColumnType::TEXT, false, false}};
+        for (const auto &one : missing) {
+            if (st.ok()) result.rows.push_back({"WARNING: " + one.routine + ", line " + std::to_string(one.line) + ": " + one.message});
+        }
     }
     return st;
 }

@@ -6,6 +6,7 @@
 #include "statement_context.hpp"
 #include "text_functions.hpp"
 #include "ugarit/dbms/database.hpp"
+#include "ugarit/dbms/sql_binder.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -201,7 +202,7 @@ bool allowed(const sql::Statement &statement) {
                     std::type_identity<sql::SetScriptLimit>{}, std::type_identity<sql::ShowScriptLimit>{}, std::type_identity<sql::ShowServerRole>{},
                     std::type_identity<sql::BackupDatabase>{}, std::type_identity<sql::ChangeKey>{}, std::type_identity<sql::Reindex>{}, std::type_identity<sql::ShowHealth>{},
                     std::type_identity<sql::CreateUser>{}, std::type_identity<sql::AlterUserPassword>{}, std::type_identity<sql::DropUser>{}, std::type_identity<sql::CopyTable>{},
-                    std::type_identity<sql::CallRoutine>{}, std::type_identity<sql::DoBlock>{}, std::type_identity<sql::RunTests>{});
+                    std::type_identity<sql::CallRoutine>{}, std::type_identity<sql::DoBlock>{}, std::type_identity<sql::RunTests>{}, std::type_identity<sql::DebugCommand>{});
     }, statement);
 }
 
@@ -282,6 +283,103 @@ Status Host::check_syntax(std::string_view sql, const std::vector<script::TableV
     const auto status = parse(sql, tables, statement);
     if (status.ok() && !allowed(statement)) return error(UGARIT_ERR_PERMISSION_DENIED, "This statement cannot run inside UgaritScript");
     return status;
+}
+
+Status Host::find_missing(std::string_view sql, const std::vector<script::TableVariable> &tables, std::string &missing, std::vector<script::Column> &columns, bool &known) {
+    missing.clear();
+    known = false;
+    sql::Statement statement;
+    if (!parse(sql, tables, statement).ok()) return Status::Ok();
+    sql::BoundQuery bound;
+    const auto bind = [&](const sql::Select &query) { return sql::bind_query(query, *db_.store_, *db_.catalog_, tx_, bound); };
+    framework::TableSchema table;
+    const auto has = [&](const sql::Name &column) {
+        const bool found = std::any_of(table.columns.begin(), table.columns.end(), [&](const auto &one) { return one.name == column.text; });
+        return found ? Status::Ok() : error(UGARIT_ERR_NOT_FOUND, "Unknown column " + column.text + " of " + table.name);
+    };
+    // A query with the same names as the statement
+    sql::Select names;
+    names.all_columns = true;
+    const auto use = [&](const std::shared_ptr<sql::Expr> &expr) {
+        if (expr) names.items.emplace_back().expr = expr;
+    };
+    const auto change = [&](const std::vector<sql::Assignment> &assignments) {
+        auto status = Status::Ok();
+        for (const auto &one : assignments) {
+            if (status.ok()) status = has(one.column);
+            use(one.expr);
+        }
+        return status;
+    };
+    const auto work = [&]() -> Status {
+        auto status = Status::Ok();
+        if (const auto *query = std::get_if<sql::Select>(&statement)) {
+            status = bind(*query);
+            known = status.ok();
+            for (const auto &column : bound.output_columns) columns.push_back({column.name, {column.type}});
+            return status;
+        }
+        if (const auto *explain = std::get_if<sql::Explain>(&statement)) return bind(*explain->select);
+        const auto *insert = std::get_if<sql::Insert>(&statement);
+        const auto *update = std::get_if<sql::Update>(&statement);
+        const auto *remove = std::get_if<sql::Delete>(&statement);
+        const auto *merge = std::get_if<sql::Merge>(&statement);
+        const auto *target = insert ? &insert->table : update ? &update->table : remove ? &remove->table : merge ? &merge->table : nullptr;
+        if (target == nullptr) return status;
+        status = db_.catalog_->get_table(tx_, target->text, &table);
+        if (status.code == UGARIT_ERR_NOT_FOUND) return error(status.code, "Table not found: " + target->text);
+        names.table = *target;
+        names.table_alias = sql::Name{target->text.substr(target->text.find('.') + 1U), target->offset}; // As in UPDATE sales.t SET a = t.b
+        if (update) {
+            names.ctes = update->tables;
+            names.where = update->where;
+            names.where_expr = update->where_expr;
+            if (status.ok()) status = change(update->assignments);
+        } else if (remove) {
+            names.ctes = remove->tables;
+            names.where = remove->where;
+            names.where_expr = remove->where_expr;
+        } else {
+            const auto &source = insert ? insert->select_source : merge->source;
+            if (status.ok() && source) status = bind(*source);
+            const auto columns_exist = [&](const std::vector<sql::Name> &all) {
+                for (const auto &column : all) {
+                    if (status.ok()) status = has(column);
+                }
+            };
+            auto &rows = names.joins.emplace_back();
+            if (insert) {
+                columns_exist(insert->columns);
+                if (!status.ok() || !insert->on_conflict) return status;
+                columns_exist(insert->on_conflict->columns);
+                rows.kind = sql::JoinKind::Cross;
+                rows.table = *target;
+                rows.alias = sql::Name{"excluded", 0U};
+                if (status.ok()) status = change(insert->on_conflict->assignments);
+                names.where_expr = insert->on_conflict->where;
+            } else {
+                if (merge->alias) names.table_alias = merge->alias;
+                rows.derived_subquery = merge->source;
+                rows.alias = sql::Name{merge->source_name, 0U};
+                rows.on_expr = merge->on;
+                for (const auto &when : merge->whens) {
+                    use(when.condition);
+                    columns_exist(when.columns);
+                    if (status.ok()) status = change(when.assignments);
+                    for (const auto &value : when.values) use(value);
+                }
+            }
+        }
+        return status.ok() ? bind(names) : status;
+    };
+    const auto status = work();
+    if (status.code != UGARIT_ERR_NOT_FOUND) return Status::Ok(); // Other mistakes show when it runs.
+    missing = status.message;
+    // The place in the statement means nothing to the one who wrote the script.
+    if (constexpr std::string_view place = "SQL at byte "; missing.starts_with(place)) {
+        if (const auto text = missing.find(": "); text != std::string::npos) missing.erase(0, text + 2U);
+    }
+    return Status::Ok();
 }
 
 Status Host::find_routine(script::RoutineKind kind, std::string_view name, bool &found, script::Routine &out) {
@@ -452,7 +550,7 @@ double milliseconds(std::chrono::nanoseconds time) { return std::round(std::chro
 // PROFILE: how often each statement ran, and how long
 class Profiler final : public script::Watcher {
 public:
-    Status before(const script::Place &, const Variables &) override { return Status::Ok(); }
+    Status before(const script::Place &, script::Inspector &) override { return Status::Ok(); }
     void after(const script::Place &place, std::chrono::nanoseconds time) override {
         auto &line = lines_[{std::string(place.routine), place.line, std::string(place.statement)}];
         ++line.first;
@@ -479,11 +577,11 @@ public:
         out.columns = {{"step", ColumnType::INT64, false, false}, {"routine", ColumnType::TEXT, false, false},   {"line", ColumnType::INT64, true, false},
                        {"depth", ColumnType::INT64, true, false}, {"statement", ColumnType::TEXT, false, false}, {"variables", ColumnType::TEXT, true, false}};
     }
-    Status before(const script::Place &place, const Variables &variables) override {
+    Status before(const script::Place &place, script::Inspector &inspector) override {
         ++steps_;
         if (budget_ == 0U) return Status::Ok();
         std::string text;
-        for (const auto &[name, value] : variables()) {
+        for (const auto &[name, value] : inspector.variables()) {
             text += (text.empty() ? "" : ", ") + name + " = " + (value.size() > 200U ? value.substr(0, 200U) + "..." : value);
         }
         const auto bytes = text.size() + place.routine.size() + place.statement.size() + 64U;
@@ -501,6 +599,30 @@ private:
     std::int64_t steps_ = 0;
 };
 
+// DEBUG START: what a script needs to stand still
+class Stops final : public script::Debugger::Surroundings {
+public:
+    Stops(scripts::Run &run, const std::vector<std::string> &all) : run_(run), all_(all) { run.debugger->attach(this); }
+    ~Stops() override {
+        if (run_.last_printed != nullptr) *run_.last_printed = printed();
+        run_.debugger->attach(nullptr);
+    }
+    Stops(const Stops &) = delete;
+    Stops &operator=(const Stops &) = delete;
+    bool may_stop() override { return run_.pause && statement_context.alone; }
+    Status pause(const std::function<void()> &wait) override { return run_.pause(wait); }
+    std::vector<std::string> printed() override {
+        std::vector<std::string> out(all_.begin() + static_cast<std::ptrdiff_t>(given_), all_.end());
+        given_ = all_.size();
+        return out;
+    }
+
+private:
+    scripts::Run &run_;
+    const std::vector<std::string> &all_;
+    std::size_t given_ = 0;
+};
+
 } // namespace
 
 Status Database::run_routine_locked(MvccTransaction &tx, sql::RoutineKind kind, std::string_view name, std::vector<script::Variable> &args, std::string_view user, bool admin,
@@ -513,6 +635,7 @@ Status Database::run_routine_locked(MvccTransaction &tx, sql::RoutineKind kind, 
         return error(UGARIT_ERR_PERMISSION_DENIED, std::string(name) + " is PRIVATE to its package");
     }
     std::string as(user);
+    const bool was_admin = admin;
     if (signature.security == sql::RoutineSecurity::Definer && !signature.definer.empty()) {
         status = read_definer_locked(tx, signature.definer, admin);
         if (!status.ok()) return status;
@@ -520,6 +643,7 @@ Status Database::run_routine_locked(MvccTransaction &tx, sql::RoutineKind kind, 
     }
     const SharedRun shared;
     auto &run = *statement_context.script;
+    const scripts::HidesValues hides(run, !was_admin && as != user);
     scripts::Host host(*this, tx, std::move(as), admin, budget);
     host.package = signature.package;
     script::RunOptions options;
@@ -570,11 +694,17 @@ Status Database::execute_call_locked(MvccTransaction &tx, const sql::Statement &
     run.printed = &printed;
     if (watch == sql::CallRoutine::Watch::Profile) run.watcher = &profiler;
     if (watch == sql::CallRoutine::Watch::Debug) run.watcher = &tracer;
+    if (run.debugger != nullptr) run.watcher = run.debugger;
+    run.shows_values = watch == sql::CallRoutine::Watch::Debug || run.debugger != nullptr;
+    run.sees_all = admin;
+    std::optional<Stops> stops;
+    if (run.debugger != nullptr) stops.emplace(run, printed);
     struct Back {
         scripts::Run &run;
         ~Back() {
             run.printed = nullptr;
             run.watcher = nullptr;
+            run.shows_values = false;
         }
     } const back{run};
 
@@ -620,7 +750,7 @@ Status Database::execute_call_locked(MvccTransaction &tx, const sql::Statement &
     }
     const auto status = work();
     if (status.ok() && watch == sql::CallRoutine::Watch::Profile) out = profiler.result();
-    if (status.ok() && out.columns.empty() && !printed.empty()) {
+    if (status.ok() && out.columns.empty() && !printed.empty() && run.debugger == nullptr) {
         out.columns = {{"message", ColumnType::TEXT, false, false}};
         for (auto &line : printed) out.rows.push_back({std::move(line)});
     }
@@ -679,10 +809,15 @@ Status Database::run_tests_locked(MvccTransaction &tx, const sql::RunTests &test
 
 // ---- What is found when it is created ----
 
+namespace {
+// Where a check puts what it does not find
+std::vector<script::Missing> *missing_names() { return statement_context.script != nullptr ? &statement_context.script->missing : nullptr; }
+} // namespace
+
 Status Database::check_routine_locked(MvccTransaction &tx, const sql::RoutineSignature &routine) {
     if (routine.body.empty()) return Status::Ok();
     scripts::Host host(*this, tx, routine.definer, true, std::numeric_limits<std::size_t>::max());
-    return script::check(host, scripts::routine_of(routine));
+    return script::check(host, scripts::routine_of(routine), {}, nullptr, missing_names());
 }
 
 Status Database::stage_create_package(MvccTransaction &tx, const sql::CreatePackage &create) {
@@ -691,7 +826,7 @@ Status Database::stage_create_package(MvccTransaction &tx, const sql::CreatePack
     package.first_line += create.first_line - 1U;
     for (auto &routine : package.routines) routine.first_line += create.first_line - 1U;
     scripts::Host host(*this, tx, create.definer, true, std::numeric_limits<std::size_t>::max());
-    if (status.ok()) status = script::check(host, package);
+    if (status.ok()) status = script::check(host, package, missing_names());
     return status.ok() ? scripts::store_package(*store_, tx, create) : status;
 }
 
@@ -715,7 +850,100 @@ Status Database::check_trigger_locked(MvccTransaction &tx, const sql::CreateTrig
     routine.body = trigger.body;
     routine.first_line = trigger.first_line;
     routine.may_commit = false;
-    return script::check(host, routine, records);
+    return script::check(host, routine, records, nullptr, missing_names());
+}
+
+Status Database::check_routines_locked(MvccTransaction &tx, const sql::CheckRoutines &check, sql::QueryResult &out) {
+    using Kind = sql::CheckRoutines::Kind;
+    out = {};
+    out.columns = {{"routine", ColumnType::TEXT, false, false}, {"line", ColumnType::INT64, true, false}, {"problem", ColumnType::TEXT, false, false}};
+    scripts::Run alone;
+    auto context = statement_context;
+    context.script = &alone;
+    const StatementContextScope scope(context);
+    const auto add = [&](const std::string &name, const Status &status) {
+        for (auto &one : alone.missing) out.rows.push_back({std::move(one.routine), static_cast<std::int64_t>(one.line), std::move(one.message)});
+        alone.missing.clear();
+        if (!status.ok()) out.rows.push_back({name, {}, status.message}); // Such as a table for %ROWTYPE that is gone
+    };
+    const auto routine = [&](sql::RoutineKind kind, const std::string &name) {
+        sql::RoutineSignature signature;
+        auto status = get_routine_locked(tx, kind, name, signature);
+        if (!status.ok()) return status;
+        if (signature.package) {
+            scripts::Host host(*this, tx, signature.definer, true, std::numeric_limits<std::size_t>::max());
+            add(name, script::check(host, scripts::routine_of(signature), {}, signature.package.get(), &alone.missing));
+        } else {
+            add(name, check_routine_locked(tx, signature));
+        }
+        return statement_limits.check_now();
+    };
+    const auto package = [&](const std::string &name) {
+        std::shared_ptr<const script::Package> body;
+        sql::CreatePackage stored;
+        int revision = 0;
+        auto status = scripts::load_package(*store_, tx, name, stored, revision);
+        if (!status.ok()) return status;
+        script::Package read;
+        status = script::read_package(name, stored.body, read);
+        read.first_line += stored.first_line - 1U;
+        for (auto &one : read.routines) one.first_line += stored.first_line - 1U;
+        scripts::Host host(*this, tx, stored.definer, true, std::numeric_limits<std::size_t>::max());
+        add(name, status.ok() ? script::check(host, read, &alone.missing) : status);
+        return statement_limits.check_now();
+    };
+    if (check.kind == Kind::Package) return package(check.name);
+    if (check.kind != Kind::All) return routine(check.kind == Kind::Function ? sql::RoutineKind::Function : sql::RoutineKind::Procedure, check.name);
+
+    std::vector<framework::MvccRow> rows;
+    const auto each = [&](std::string_view prefix, const auto &work) {
+        rows.clear();
+        auto status = store_->scan_prefix(tx, std::string(prefix), &rows);
+        for (const auto &row : rows) {
+            if (status.ok()) status = work(row);
+        }
+        return status;
+    };
+    const auto name_of = [](const framework::MvccRow &row, std::string_view prefix) { return row.key.substr(prefix.size()); };
+    constexpr std::string_view procedures = "__sys/routines/procedures/", functions = "__sys/routines/functions/";
+    auto status = each(procedures, [&](const auto &row) { return routine(sql::RoutineKind::Procedure, name_of(row, procedures)); });
+    if (status.ok()) status = each(functions, [&](const auto &row) { return routine(sql::RoutineKind::Function, name_of(row, functions)); });
+    if (status.ok()) status = each(scripts::packages_root, [&](const auto &row) { return package(name_of(row, scripts::packages_root)); });
+    std::vector<framework::TableSchema> tables;
+    if (status.ok()) status = catalog_->list_tables(tx, &tables);
+    for (const auto &table : tables) {
+        const auto prefix = sql_meta::trigger_prefix(table.name);
+        if (status.ok()) status = each(prefix, [&](const auto &row) {
+            sql_meta::StoredTrigger stored;
+            const auto read = sql_meta::decode_trigger(row.value, table.name, name_of(row, prefix), stored);
+            if (!read.ok()) return read;
+            sql::CreateTrigger trigger;
+            trigger.name.text = stored.name;
+            trigger.table.text = table.name;
+            trigger.timing = stored.timing;
+            trigger.event = stored.event;
+            trigger.definer = stored.definer;
+            trigger.body = stored.body;
+            trigger.first_line = stored.first_line;
+            trigger.for_statement = stored.for_statement;
+            add(stored.name, check_trigger_locked(tx, trigger, table));
+            return statement_limits.check_now();
+        });
+    }
+    std::vector<ddl_triggers::Trigger> of_database;
+    if (status.ok()) status = ddl_triggers::load(*store_, tx, of_database);
+    for (const auto &trigger : of_database) add(trigger.script.name, check_ddl_trigger_locked(tx, trigger.script.name, trigger.script.body, trigger.script.first_line, trigger.script.definer));
+    return status;
+}
+
+Status Database::check_ddl_trigger_locked(MvccTransaction &tx, const std::string &name, const std::string &body, std::size_t first_line, const std::string &definer) {
+    scripts::Host host(*this, tx, definer, true, std::numeric_limits<std::size_t>::max());
+    script::Routine routine;
+    routine.name = name;
+    routine.body = body;
+    routine.first_line = first_line;
+    routine.may_commit = false;
+    return script::check(host, routine, {record_of("event", ddl_triggers::event_columns(), false, false)}, nullptr, missing_names());
 }
 
 Status Database::renew_transaction_locked(MvccTransaction &tx, bool commit, const std::string &user, bool admin, std::vector<AuditEvent> &events, scripts::Run &run,
@@ -769,13 +997,7 @@ script::Variable rows_variable(const std::vector<script::Column> &columns, scrip
 } // namespace
 
 Status Database::stage_create_ddl_trigger(MvccTransaction &tx, const sql::CreateDdlTrigger &trigger) {
-    scripts::Host host(*this, tx, trigger.definer, true, std::numeric_limits<std::size_t>::max());
-    script::Routine routine;
-    routine.name = trigger.name.text;
-    routine.body = trigger.body;
-    routine.first_line = trigger.first_line;
-    routine.may_commit = false;
-    const auto status = script::check(host, routine, {record_of("event", ddl_triggers::event_columns(), false, false)});
+    const auto status = check_ddl_trigger_locked(tx, trigger.name.text, trigger.body, trigger.first_line, trigger.definer);
     return status.ok() ? ddl_triggers::store_trigger(*store_, tx, trigger) : status;
 }
 
@@ -828,6 +1050,7 @@ Status Database::run_triggers_locked(MvccTransaction &tx, const std::vector<sql_
     context.changed = nullptr;
     const StatementContextScope scope(context);
     const scripts::KeepsTransaction keeps(*context.script);
+    const scripts::HidesValues hides(*context.script, true); // Triggers belong to an administrator.
     for (const auto &trigger : triggers) {
         scripts::Host host(*this, tx, std::string(user), admin, std::numeric_limits<std::size_t>::max());
         host.checks_rights = false;

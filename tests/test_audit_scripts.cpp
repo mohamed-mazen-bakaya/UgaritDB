@@ -519,8 +519,163 @@ void guide(Fixture &) {
     for (const auto &row : s.ok("RUN TESTS")) CHECK(row[1] == sql::Value{std::string("PASSED")});
 }
 
+// What a script names and does not find, when it is created and later
+void names(Fixture &) {
+    Server s;
+    s.load(kDbtestSql);
+    CHECK(s.ok("CHECK ROUTINES").empty()); // Those of the sample database are right.
+    same(s, "CREATE PROCEDURE p(a BIGINT) LANGUAGE UGARITSCRIPT AS BEGIN\n"
+            "UPDATE sales.product SET stock = 1;\n"
+            "UPDATE sales.products SET stocks = 1 WHERE id = :a;\n"
+            "SELECT p.nam FROM sales.products p JOIN sales.customers c ON c.id = p.id;\n"
+            "INSERT INTO sales.products (id, nam) VALUES (1, 'x');\n"
+            "CALL nobody(1);\n"
+            "PRINT nothing(1);\n"
+            "PRINT (SELECT nothing(id) FROM sales.products LIMIT 1);\n"
+            "FOR r AS SELECT id FROM sales.products LIMIT 1 DO PRINT r.name; END FOR;\n"
+            "END",
+         "WARNING: p, line 2: Table not found: sales.product|WARNING: p, line 3: Unknown column stocks of sales.products|WARNING: p, line 4: Unknown column p.nam|"
+         "WARNING: p, line 5: Unknown column nam of sales.products|WARNING: p, line 6: Procedure does not exist: nobody|WARNING: p, line 7: Unknown function nothing|"
+         "WARNING: p, line 8: Unknown function nothing|WARNING: p, line 9: r has no column name");
+    CHECK(s.ok("CHECK PROCEDURE p").size() == 8U);
+    // Right ones, also with what they make themselves
+    same(s, "CREATE PROCEDURE fine(a BIGINT, OUT b BIGINT) LANGUAGE UGARITSCRIPT AS BEGIN "
+            "CREATE TABLE work (id BIGINT PRIMARY KEY, n BIGINT); INSERT INTO work SELECT id, stock FROM sales.products; "
+            "t = SELECT p.id, p.name AS product, COUNT(*) AS n FROM sales.products p LEFT JOIN sales.customers c ON c.id = p.id GROUP BY p.id, p.name; "
+            "u = SELECT product, SUM(n) AS total FROM :t GROUP BY product ORDER BY total DESC LIMIT :a; SELECT COUNT(*) INTO b FROM :u; "
+            "UPDATE sales.products SET stock = stock + (SELECT COUNT(*) FROM :t x WHERE x.id = products.id) WHERE id IN (SELECT id FROM :t); "
+            "DELETE FROM work WHERE n > (SELECT AVG(n) FROM work); "
+            "MERGE INTO sales.products p USING (SELECT id, stock FROM sales.products) q ON p.id = q.id WHEN MATCHED AND q.stock > 5 THEN UPDATE SET stock = q.stock; "
+            "INSERT INTO sales.products (id, name, category, price, stock) SELECT id, name, category, price, stock FROM sales.products WHERE id = 1 ON CONFLICT (id) DO UPDATE SET stock = excluded.stock; "
+            "WITH w AS (SELECT id FROM sales.customers) SELECT COUNT(*) INTO b FROM w; FOR r AS SELECT table_name FROM information_schema.tables DO PRINT r.table_name; END FOR; "
+            "IF a > 1 THEN CALL fine(a - 1, b); END IF; DROP TABLE work; END", "");
+    (void)s.ok("CALL fine(1)"); // It really runs.
+    same(s, "CREATE PROCEDURE joins() LANGUAGE UGARITSCRIPT AS BEGIN "
+            "MERGE INTO sales.products p USING sales.customers q ON p.id = q.id WHEN MATCHED THEN UPDATE SET stock = q.stocks WHEN NOT MATCHED THEN INSERT (id, x) VALUES (q.id, 1); "
+            "INSERT INTO sales.products (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET stock = excluded.what; DELETE FROM sales.products WHERE wrong = 1; END",
+         "WARNING: joins, line 1: Unknown column x of sales.products|WARNING: joins, line 1: Unknown column excluded.what|WARNING: joins, line 1: Unknown column wrong");
+    // A package, a function that calls itself, and triggers
+    same(s, "CREATE PACKAGE k AS BEGIN\nPROCEDURE a() BEGIN CALL b(1); CALL k.b(); PRINT f(2); PRINT (SELECT k.f(1)); END;\nPROCEDURE b(n BIGINT) BEGIN DELETE FROM nowhere; END;\n"
+            "FUNCTION f(n BIGINT) RETURNS BIGINT BEGIN RETURN n; END;\nEND",
+         "WARNING: k.a, line 2: Procedure k.b needs a value for its parameter n|WARNING: k.b, line 3: Table not found: nowhere");
+    same(s, "CREATE FUNCTION fac(n BIGINT) RETURNS BIGINT LANGUAGE UGARITSCRIPT AS BEGIN IF n < 2 THEN RETURN 1; END IF; RETURN n * (SELECT fac(:n - 1)); END", "");
+    same(s, "CREATE TRIGGER tr AFTER INSERT ON sales.products FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); END", "WARNING: tr, line 1: Table not found: log");
+    same(s, "CREATE TRIGGER made AFTER CREATE ON DATABASE BEGIN INSERT INTO logs VALUES (EVENT.object_name); END", "WARNING: made, line 1: Table not found: logs");
+    s.ok("DROP TRIGGER made ON DATABASE");
+    s.ok("DROP PROCEDURE p");
+    s.ok("DROP PROCEDURE joins");
+    same(s, "CHECK ROUTINES", "k.a 2 Procedure k.b needs a value for its parameter n|k.b 3 Table not found: nowhere|tr 1 Table not found: log");
+    s.ok("CREATE TABLE log (id BIGINT)");
+    s.ok("CREATE TABLE nowhere (id BIGINT)");
+    same(s, "CHECK ROUTINES", "k.a 2 Procedure k.b needs a value for its parameter n");
+    same(s, "CHECK PACKAGE k", "k.a 2 Procedure k.b needs a value for its parameter n");
+    // What was right can become wrong.
+    s.ok("ALTER TABLE log RENAME COLUMN id TO number");
+    s.ok("CREATE PROCEDURE reads() LANGUAGE UGARITSCRIPT AS BEGIN SELECT number FROM log; END");
+    s.ok("DROP TRIGGER tr ON sales.products");
+    s.ok("DROP TABLE log");
+    same(s, "CHECK PROCEDURE reads", "reads 1 Table not found: log");
+    fails(s, "CHECK PROCEDURE nobody", UGARIT_ERR_NOT_FOUND);
+    auto ann = user(s, "ann");
+    fails(s, ann, "CHECK ROUTINES", denied);
+}
+
+// DEBUG START and the commands behind it
+void debugger(Fixture &) {
+    Server s;
+    s.load(kDbtestSql);
+    s.ok("CREATE FUNCTION twice(n BIGINT) RETURNS BIGINT LANGUAGE UGARITSCRIPT AS BEGIN\nRETURN n * 2;\nEND");
+    s.ok("CREATE PROCEDURE work(a BIGINT, OUT total BIGINT) LANGUAGE UGARITSCRIPT AS BEGIN\n"
+         "total := 0;\n"                                        // 2
+         "FOR i IN 1..a DO\n"                                   // 3
+         "  total := total + twice(i);\n"                       // 4
+         "END FOR;\n"
+         "UPDATE sales.products SET stock = :total WHERE id = 1;\n" // 6
+         "PRINT 'done';\n"                                      // 7
+         "END");
+    const auto stock = show(s.ok("SELECT stock FROM sales.products WHERE id = 1")[0][0]);
+    fails(s, "DEBUG STEP", invalid, "debugs no script");
+    same(s, "DEBUG BREAK AT 5 IN work", "1 work 6");
+    same(s, "DEBUG BREAK AT 4 IN work WHEN i = 3", "2 work 4");
+    same(s, "DEBUG BREAK LIST", "1 work 6 NULL|2 work 4 i = 3");
+    fails(s, "DEBUG BREAK AT 20 IN work", UGARIT_ERR_NOT_FOUND, "no statement");
+    fails(s, "DEBUG BREAK AT 1 IN nobody", UGARIT_ERR_NOT_FOUND);
+    fails(s, "DEBUG BREAK AT 1", invalid, "Say in which routine");
+
+    same(s, "DEBUG START CALL work(4)", "STOPPED work 2 := total := 0;|VARIABLE NULL NULL a 4|VARIABLE NULL NULL total NULL");
+    fails(s, "DEBUG START CALL work(1)", invalid, "already debugs");
+    same(s, "DEBUG CONTINUE", "STOPPED work 4 := total := total + twice(i);|VARIABLE NULL NULL a 4|VARIABLE NULL NULL i 3|VARIABLE NULL NULL total 6");
+    same(s, "DEBUG STEP", "STOPPED twice 2 RETURN RETURN n * 2;|CALLED BY work 4 NULL NULL|VARIABLE NULL NULL n 3");
+    same(s, "DEBUG STEP OUT", "STOPPED work 4 := total := total + twice(i);|VARIABLE NULL NULL a 4|VARIABLE NULL NULL i 4|VARIABLE NULL NULL total 12");
+    same(s, "DEBUG PRINT total + 1", "13");
+    same(s, "DEBUG PRINT (SELECT COUNT(*) FROM sales.products WHERE id <= :i)", "4");
+    fails(s, "DEBUG PRINT nobody", UGARIT_ERR_NOT_FOUND, "nobody");
+    s.ok("DEBUG SET total := 500");
+    same(s, "DEBUG PRINT total", "500");
+    s.ok("DEBUG STEP OVER");
+    same(s, "DEBUG STEP", "STOPPED work 7 PRINT PRINT 'done';|VARIABLE NULL NULL a 4|VARIABLE NULL NULL total 508");
+    // The script stands still behind its UPDATE. It sees the change, and nobody else does or has to wait.
+    same(s, "DEBUG PRINT (SELECT stock FROM sales.products WHERE id = 1)", "508");
+    same(s, "SELECT stock FROM sales.products WHERE id = 1", stock);
+    s.ok("CREATE TABLE meanwhile (id BIGINT)");
+    auto ann = user(s, "ann");
+    fails(s, "UPDATE sales.products SET stock = 1 WHERE id = 1", UGARIT_ERR_WRITE_BUSY);
+    CHECK(lines(s.ok("DEBUG SHOW")).starts_with("STOPPED work 7"));
+    same(s, "DEBUG CONTINUE", "FINISHED NULL NULL NULL NULL|PRINT NULL NULL NULL done|RESULT NULL 1 total 508");
+    same(s, "SELECT stock FROM sales.products WHERE id = 1", "508");
+    fails(s, "DEBUG SHOW", invalid, "debugs no script");
+
+    // DEBUG END takes the changes back, and no handler can keep them.
+    s.ok("DEBUG BREAK DROP ALL");
+    CHECK(s.ok("DEBUG BREAK LIST").empty());
+    s.ok("DEBUG START DO BEGIN\nDECLARE EXIT HANDLER FOR SQLEXCEPTION PRINT 'kept';\nUPDATE sales.products SET stock = 9 WHERE id = 1;\nPRINT 'b';\nEND");
+    CHECK(lines(s.ok("DEBUG STEP")).starts_with("STOPPED DO 4 PRINT"));
+    same(s, "DEBUG BREAK AT 4", "3 DO 4");
+    CHECK(lines(s.ok("DEBUG END")).starts_with("ENDED"));
+    same(s, "SELECT stock FROM sales.products WHERE id = 1", "508");
+    // An error of the script is the error of the command that led to it.
+    s.ok("DEBUG START DO BEGIN DECLARE x BIGINT := 1; x := x / 0; END");
+    s.ok("DEBUG STEP");
+    fails(s, "DEBUG STEP", invalid, "ivision by zero");
+    fails(s, "DEBUG STEP", invalid, "debugs no script");
+    fails(s, "DEBUG START CALL nobody()", UGARIT_ERR_NOT_FOUND);
+    fails(s, "DEBUG START DO BEGIN x := 1; END", UGARIT_ERR_NOT_FOUND, "Unknown variable");
+    // COMMIT between two stops, and numbers of sequences
+    s.ok("CREATE SEQUENCE numbers");
+    s.ok("DEBUG START DO BEGIN UPDATE sales.products SET stock = 11 WHERE id = 1; COMMIT; DECLARE n BIGINT := (SELECT nextval('numbers')); UPDATE sales.products SET stock = 12 WHERE id = 1; PRINT 1; END");
+    for (int i = 0; i < 4; ++i) s.ok("DEBUG STEP");
+    s.ok("DEBUG END");
+    same(s, "SELECT stock FROM sales.products WHERE id = 1", "11");
+    same(s, "SELECT currval('numbers')", "1");
+    // Where a query or a trigger runs the script, it does not stop.
+    s.ok("DEBUG BREAK AT 2 IN twice");
+    s.ok("DEBUG START DO BEGIN DECLARE n BIGINT := (SELECT twice(4)); PRINT n; END");
+    CHECK(lines(s.ok("DEBUG CONTINUE")).starts_with("FINISHED"));
+    s.ok("DEBUG BREAK DROP ALL");
+    s.ok("BEGIN");
+    fails(s, "DEBUG START CALL work(1)", invalid, "inside a transaction");
+    s.ok("ROLLBACK");
+
+    // Rights: no look into code that runs with the rights of others
+    s.ok("CREATE PROCEDURE secret() LANGUAGE UGARITSCRIPT SQL SECURITY DEFINER AS BEGIN\nDECLARE hidden BIGINT := 42;\nPRINT 'ran';\nEND");
+    fails(s, ann, "DEBUG START CALL secret()", denied);
+    fails(s, ann, "DEBUG BREAK AT 2 IN secret", UGARIT_ERR_NOT_FOUND);
+    s.ok("CREATE ROLE callers");
+    s.ok("GRANT EXECUTE ON PROCEDURE secret TO callers");
+    s.ok("GRANT callers TO ann");
+    CHECK(lines(by(s, ann, "DEBUG START CALL secret()")) == "FINISHED NULL NULL NULL NULL|PRINT NULL NULL NULL ran");
+    CHECK(lines(by(s, ann, "DEBUG CALL secret()")).find("hidden") == std::string::npos);
+    CHECK(lines(by(s, ann, "DEBUG START DO BEGIN CALL secret(); PRINT 1; END")).starts_with("STOPPED DO 1 CALL"));
+    CHECK(lines(by(s, ann, "DEBUG STEP")).starts_with("STOPPED DO 1 PRINT"));
+    fails(s, ann, "DEBUG PRINT (SELECT COUNT(*) FROM hr.employees)", denied);
+    CHECK(lines(s.ok("DEBUG START CALL secret()")).starts_with("STOPPED secret 2"));
+    // Sessions and the database end while scripts stand still.
+    ann = SqlSession{};
+    CHECK(s.db->close().ok());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-    return run_case(argc, argv, {{"language", language}, {"errors", errors}, {"routines", routines}, {"triggers", triggers}, {"packages", packages}, {"tools", tools}, {"jobs", jobs}, {"rights", rights}, {"guide", guide}, {"commits", commits}, {"ddl", ddl}, {"python", python}});
+    return run_case(argc, argv, {{"language", language}, {"errors", errors}, {"routines", routines}, {"triggers", triggers}, {"packages", packages}, {"tools", tools}, {"jobs", jobs}, {"rights", rights}, {"guide", guide}, {"commits", commits}, {"ddl", ddl}, {"python", python}, {"names", names}, {"debugger", debugger}});
 }

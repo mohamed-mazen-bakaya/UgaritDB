@@ -587,7 +587,10 @@ private:
         if (accept("call")) return call_routine();
         if (accept("do")) return do_block();
         if (accept("profile")) return watched(CallRoutine::Watch::Profile);
-        if (accept("debug")) return watched(CallRoutine::Watch::Debug);
+        if (accept("debug")) {
+            const bool traces = current_.kind == Kind::Word && (current_.text == "call" || current_.text == "do");
+            return traces ? watched(CallRoutine::Watch::Debug) : debug_command();
+        }
         if (accept("run")) {
             expect("tests");
             if (!accept("like")) return RunTests{};
@@ -666,6 +669,10 @@ private:
         if (check || (current_.kind == Kind::Word && current_.text == "reindex")) {
             (void)take();
             if (check && accept("quality")) return CheckQuality{current_.kind == Kind::End || current_.kind == Kind::Semicolon ? std::nullopt : std::optional(object_name())};
+            if (check && accept("routines")) return CheckRoutines{};
+            if (check && accept("procedure")) return CheckRoutines{CheckRoutines::Kind::Procedure, routine_name().text};
+            if (check && accept("function")) return CheckRoutines{CheckRoutines::Kind::Function, routine_name().text};
+            if (check && accept("package")) return CheckRoutines{CheckRoutines::Kind::Package, name().text};
             Reindex work;
             work.only_check = check;
             if (accept("index")) {
@@ -3915,6 +3922,75 @@ private:
         if (accept("language")) expect("ugaritscript");
         block.body = script_body(block.first_line);
         return block;
+    }
+
+    // An expression of UgaritScript, as it is written
+    std::string script_expression() {
+        const auto start = current_.offset;
+        auto end = start;
+        const auto status = script::skip_expression(lexer_.input(), end);
+        if (!status.ok()) throw ParseError{start, status.message};
+        move_to(end);
+        return std::string(lexer_.input().substr(start, end - start));
+    }
+
+    std::size_t counted(std::string_view what) {
+        const auto start = current_.offset;
+        const auto value = current_.kind == Kind::Number ? literal().value : Value{};
+        const auto *number = std::get_if<std::int64_t>(&value);
+        if (number == nullptr || *number < 1) throw ParseError{start, "Expected " + std::string(what)};
+        return static_cast<std::size_t>(*number);
+    }
+
+    Statement debug_command() {
+        using Do = DebugCommand::Kind;
+        DebugCommand out;
+        if (accept("start")) {
+            out.kind = Do::Start;
+            const auto input = lexer_.input();
+            const auto start = current_.offset;
+            (void)watched(CallRoutine::Watch::None);
+            // The lines keep their numbers.
+            for (const char c : input.substr(0, start)) out.text += c == '\n' ? '\n' : ' ';
+            out.text += input.substr(start, current_.offset - start);
+        } else if (accept("step")) {
+            out.kind = accept("over") ? Do::Over : accept("out") ? Do::Out : Do::Into;
+            if (out.kind == Do::Into) (void)accept("into");
+        } else if (accept("continue")) {
+            out.kind = Do::Continue;
+        } else if (accept("show")) {
+            out.kind = Do::Show;
+        } else if (accept("end")) {
+            out.kind = Do::End;
+        } else if (accept("print")) {
+            out.kind = Do::Print;
+            out.text = script_expression();
+        } else if (accept("set")) {
+            out.kind = Do::Set;
+            const auto input = lexer_.input();
+            const auto start = current_.offset;
+            const auto sign = input.find(":=", start);
+            if (sign == std::string_view::npos) throw ParseError{start, "Expected DEBUG SET variable := value"};
+            out.target = std::string(input.substr(start, sign - start));
+            move_to(sign + 2U);
+            out.text = script_expression();
+        } else if (accept("break")) {
+            if (accept("list")) {
+                out.kind = Do::BreakList;
+            } else if (accept("drop")) {
+                out.kind = Do::BreakDrop;
+                if (!accept("all")) out.number = counted("the number of a breakpoint or ALL");
+            } else {
+                expect("at");
+                out.kind = Do::BreakAt;
+                out.number = counted("the number of a line");
+                if (accept("in")) out.routine = accept("do") ? "DO" : routine_name().text;
+                if (accept("when")) out.text = script_expression();
+            }
+        } else {
+            expected("CALL, DO, START, STEP, CONTINUE, SHOW, PRINT, SET, BREAK or END");
+        }
+        return out;
     }
 
     // Behind PROFILE and DEBUG
