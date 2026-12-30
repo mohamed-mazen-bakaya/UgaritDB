@@ -972,6 +972,32 @@ alert_rule = errors_total_per_minute > 100 for 300
 those in `SHOW HEALTH` have names such as `pages.cache_hit_percent`. A receiver that does not answer gets the message later, for up to
 the last 64 alerts. The alerts come from the server itself, so a server that does not run sends none.
 
+### Versions and known security problems
+
+`information_schema.components` shows the versions of UgaritDB, the framework, OpenSSL and Zstandard as they run now. With a list of
+known problems it also shows which of them need an update. The list is a file, so it works without the internet:
+
+```json
+{"updated": "2026-12-30", "problems": [
+  {"id": "CVE-2026-0001", "component": "OpenSSL", "from": "3.0.0", "fixed": "3.0.19", "severity": "high", "summary": "..."}]}
+```
+
+`from` is the first version with the problem and `fixed` the first one without it. Both can be missing. UgaritDB does not come with
+such a list: whoever looks after the servers takes it from the security notices, for example those of
+[OpenSSL](https://openssl-library.org/news/vulnerabilities/).
+
+```ini
+security_list = /etc/ugarit-dbms/security-problems.json
+security_accept = CVE-2026-0001     # Looked at, and does not matter here
+```
+
+The status is `OPEN`, `ACCEPTED`, `OK`, or `UNCHECKED` without a list. `SHOW HEALTH` has the line `components`, which is `FAILED` with an
+open problem, with a list that cannot be read, and with one older than 90 days, so an [alert](#alerts) goes out. The server
+reads a changed file by itself. Linux distributions often correct OpenSSL without a new version number; such a problem belongs in `security_accept`.
+
+`ugarit-admin components [--security-list <file>] [--accept <id>]... [--json]` checks the installed programs without a database, and ends
+with exit code 1 when the line would be `FAILED`.
+
 ### Limits of the server
 
 Default deadlines are 10 seconds for the TLS

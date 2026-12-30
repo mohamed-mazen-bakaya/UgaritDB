@@ -2438,7 +2438,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
                                TableSource &src) {
     if (!qctx.caller_is_admin &&
         (tname.text == "information_schema.audit_log" || tname.text == "information_schema.slow_queries" ||
-         tname.text == "information_schema.metrics" || tname.text == "information_schema.locks" || tname.text == "information_schema.health" ||
+         tname.text == "information_schema.metrics" || tname.text == "information_schema.locks" || tname.text == "information_schema.health" || tname.text == "information_schema.components" ||
          tname.text == "information_schema.cluster_servers" || tname.text == "information_schema.cluster_partitions" ||
          tname.text == "information_schema.roles" || tname.text == "information_schema.governance_changes")) {
         return error(UGARIT_ERR_PERMISSION_DENIED, tname.text + " requires administrator permission");
@@ -3131,6 +3131,24 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         for (const auto &s : SqlAccess::cluster_servers(qctx.db)) {
             src.rows.push_back({s.name, s.role, s.state, s.client_address, s.address, s.votes, static_cast<std::int64_t>(s.applied_index),
                                 s.delay_ms < 0 ? Value{} : Value{s.delay_ms}, s.running < 0 ? Value{} : Value{s.running}});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.components") {
+        src.schema.columns = {
+            {"name", ColumnType::TEXT, false, false},
+            {"version", ColumnType::TEXT, false, false},
+            {"status", ColumnType::TEXT, false, false},
+            {"problem_id", ColumnType::TEXT, true, false},
+            {"severity", ColumnType::TEXT, true, false},
+            {"fixed_in", ColumnType::TEXT, true, false},
+            {"summary", ColumnType::TEXT, true, false},
+        };
+        const auto text = [](const std::string &value) { return value.empty() ? Value{} : Value{value}; };
+        for (const auto &line : SqlAccess::components(qctx.db).lines) {
+            const auto problem = line.problem.value_or(framework::SecurityProblem{});
+            src.rows.push_back({line.component.name, line.component.version, std::string(framework::to_text(line.state)), text(problem.id), text(problem.severity),
+                                text(problem.fixed), text(problem.summary)});
         }
         return Status::Ok();
     }

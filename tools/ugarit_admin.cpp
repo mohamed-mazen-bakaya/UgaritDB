@@ -3,6 +3,7 @@
 #include "ugarit/framework/backup_store.hpp"
 #include "ugarit/framework/crypto_openssl.h"
 #include "ugarit/framework/filesystem.hpp"
+#include "ugarit/framework/json.hpp"
 #include "ugarit/framework/keystore.hpp"
 
 #include "dbtest_sql.hpp"
@@ -206,6 +207,8 @@ int usage() {
         << "  governance apply <file> [--dry-run]   (all of the file or nothing; --dry-run only shows the changes)\n"
         << "    each with --data-dir <dir> --admin-user <u> --admin-password-stdin [--keystore-mode ...]   while the server is stopped, or\n"
         << "    --port <port> --ca <pem> --user <u> (--password-stdin | env UGARIT_PASSWORD) [--host <addr>] [--cert <pem> --key <pem>] [--timeout-ms <n>]\n"
+        << "  components [--security-list <file>] [--accept <id>]... [--json]\n"
+        << "    (the versions of UgaritDB and what is built into it. The exit code is 1 with an open security problem or a list that is no use)\n"
         << "  quarantine list --data-dir <dir>\n"
         << "  quarantine segment --data-dir <dir> --segment <name> [--grace-seconds N]\n"
         << "  quarantine purge --data-dir <dir> [--now-epoch N]\n"
@@ -337,6 +340,30 @@ bool write_key_file(const std::string &path) {
     return good;
 }
 
+// 0: no problem is known. 1: there is one, or the list cannot be used.
+int show_components(const std::string &list, const std::vector<std::string> &accepted, bool as_json) {
+    const auto report = fw::ComponentCheck(list, accepted).run(ugarit::dbms::database_components());
+    const auto text = [](const std::string &value) { return value.empty() ? std::string("null") : fw::json::quote(value); };
+    if (as_json) std::cout << "{\"list_updated\": " << text(report.updated) << ", \"trouble\": " << text(report.trouble) << ", \"components\": [";
+    const char *next = "\n  ";
+    for (const auto &line : report.lines) {
+        const auto problem = line.problem.value_or(fw::SecurityProblem{});
+        if (as_json) {
+            std::cout << next << "{\"name\": " << text(line.component.name) << ", \"version\": " << text(line.component.version) << ", \"status\": " << text(std::string(fw::to_text(line.state)))
+                      << ", \"problem_id\": " << text(problem.id) << ", \"severity\": " << text(problem.severity) << ", \"fixed_in\": " << text(problem.fixed)
+                      << ", \"summary\": " << text(problem.summary) << "}";
+            next = ",\n  ";
+            continue;
+        }
+        std::cout << line.component.name << '\t' << line.component.version << '\t' << fw::to_text(line.state);
+        if (line.problem) std::cout << '\t' << problem.id << '\t' << problem.severity << "\tfixed in " << (problem.fixed.empty() ? "no version" : problem.fixed) << '\t' << problem.summary;
+        std::cout << '\n';
+    }
+    if (as_json) std::cout << "\n]}\n";
+    if (!report.trouble.empty()) std::cerr << "ERROR: " << report.trouble << '\n';
+    return report.good() ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -369,6 +396,8 @@ int main(int argc, char **argv) {
     std::string server_address, cluster_key_file, server_name, address, client_address;
     bool no_vote = false, lose_rows = false;
     GovernanceOptions governance;
+    std::string security_list;
+    std::vector<std::string> accepted_problems;
     bool admin_pw_stdin = false;
     bool no_sweep = false;
     bool no_compression = false;
@@ -411,6 +440,9 @@ int main(int argc, char **argv) {
         else if (arg == "--client-address") { if (!need_val(client_address)) return usage(); }
         else if (arg == "--no-vote") { no_vote = true; }
         else if (arg == "--lose-rows") { lose_rows = true; }
+        else if (arg == "--security-list") { if (!need_val(security_list)) return usage(); }
+        else if (arg == "--accept") { if (!need_val(accepted_problems.emplace_back())) return usage(); }
+        else if (arg == "--json" && cmd == "components") { governance.json = true; }
         else if (arg == "--segment") { if (!need_val(segment)) return usage(); }
         else if (arg == "--out") { if (!need_val(out_file)) return usage(); }
         else if (arg == "--admin-password-stdin" || (arg == "--password-stdin" && cmd.starts_with("governance "))) { admin_pw_stdin = true; }
@@ -437,6 +469,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (cmd == "components") return show_components(security_list, accepted_problems, governance.json);
     if (!keystore.provider(data_dir, protector)) return 2;
     const std::uint64_t epoch = has_now_epoch ? now_epoch : now_epoch_s();
 

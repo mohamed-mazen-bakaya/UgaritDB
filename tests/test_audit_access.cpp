@@ -571,7 +571,7 @@ void catalog_visibility(Fixture &f) {
     CHECK(shown("object_dependencies", "object_name") == std::vector<std::string>{"v_shown"});
     CHECK(shown("routines", "routine_name") == none);
     CHECK(shown("sequences", "sequence_name") == none);
-    for (const std::string name : {"slow_queries", "metrics", "health", "audit_log"}) {
+    for (const std::string name : {"slow_queries", "metrics", "health", "components", "audit_log"}) {
         u.denied("SELECT * FROM information_schema." + name);
         f.ok("SELECT * FROM information_schema." + name);
     }

@@ -5,6 +5,7 @@
 #include "ugarit/dbms/sql_optimizer.hpp"
 #include "ugarit/framework/catalog.hpp"
 #include "ugarit/framework/cluster_config.hpp"
+#include "ugarit/framework/components.hpp"
 #include "ugarit/framework/prepared.hpp"
 #include "ugarit/framework/status.hpp"
 #include "ugarit/framework/storage_engine.hpp"
@@ -135,6 +136,9 @@ struct DatabaseConfig : framework::StorageConfig {
     std::string python;       // Routines in Python run with this one, given by its full path. Empty: there are none.
     std::size_t python_memory_bytes = 512ULL * 1024ULL * 1024ULL; // Of one process. 0 = unlimited
     std::size_t python_processes = 4U;                            // At the same time
+    // A file with known security problems, as in framework/components.hpp, and those of them that do not matter here
+    std::string security_list;
+    std::vector<std::string> accepted_problems;
     std::optional<ClusterConfig> cluster;
     bool leave_cluster = false; // The database goes on alone, with all data that it has.
 };
@@ -161,6 +165,9 @@ struct NativeFilterDiagnostics {
     std::string selected_routine;
     std::string fallback_reason;
 };
+
+// UgaritDB and all that is built into it, with the versions that run now
+[[nodiscard]] std::vector<framework::Component> database_components();
 
 struct StatisticsCache;
 std::shared_ptr<StatisticsCache> make_statistics_cache();
@@ -723,6 +730,7 @@ private:
     std::string foreign_dir_;
     bool onnx_models_ = false;
     std::string model_dir_;
+    std::unique_ptr<framework::ComponentCheck> component_check_ = std::make_unique<framework::ComponentCheck>();
     std::shared_ptr<models::Cache> model_cache_;
     std::shared_ptr<script::PythonEngine> python_; // None: switched off
     std::size_t max_query_rows_ = 0U;

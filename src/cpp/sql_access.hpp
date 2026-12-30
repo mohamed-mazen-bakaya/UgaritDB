@@ -74,6 +74,7 @@ struct SqlAccess {
         return known == db.pipe_errors_.end() ? std::string{} : known->second;
     }
 
+    static framework::ComponentReport components(const Database &db) { return db.component_check_->run(database_components()); }
     static sql::QueryResult health(const Database &db) { return db.health_locked(); }
     static std::vector<ClusterServer> cluster_servers(const Database &db);
     // Null without other servers

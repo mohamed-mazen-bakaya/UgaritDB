@@ -97,6 +97,8 @@ struct ServerOptions {
     std::string python;
     std::uint32_t python_memory_mb = 512U;
     std::uint32_t python_processes = 4U;
+    std::string security_list;
+    std::vector<std::string> accepted_problems;
     std::string cluster_name, cluster_listen, cluster_address, cluster_client_address, cluster_key_file;
     std::uint32_t cluster_keep_log_mb = 256;
     std::uint32_t cluster_check_hours = 24; // 0 = only on command
@@ -145,6 +147,14 @@ bool parse_client_cert_mode(std::string_view s, ClientCertificateMode &out) {
     return false;
 }
 
+void add_names(std::string_view rest, std::vector<std::string> &out) {
+    while (!rest.empty()) {
+        const auto comma = std::min(rest.find(','), rest.size());
+        if (const auto one = fw::trimmed(rest.substr(0, comma)); !one.empty()) out.emplace_back(one);
+        rest.remove_prefix(std::min(comma + 1U, rest.size()));
+    }
+}
+
 bool load_config_file(const std::string &path, ServerOptions &opts) {
     std::vector<fw::Setting> settings;
     if (const auto read = fw::read_config_file(path, settings); !read.ok()) {
@@ -177,13 +187,9 @@ bool load_config_file(const std::string &path, ServerOptions &opts) {
         else if (key == "model_dir") opts.model_dir = std::string(val);
         else if (key == "python") opts.python = std::string(val);
         else if (key == "foreign_dir") opts.foreign_dir = std::string(val);
-        else if (key == "foreign_sources") {
-            for (std::string_view rest(val); !rest.empty();) {
-                const auto comma = std::min(rest.find(','), rest.size());
-                if (const auto one = fw::trimmed(rest.substr(0, comma)); !one.empty()) opts.foreign_sources.emplace_back(one);
-                rest.remove_prefix(std::min(comma + 1U, rest.size()));
-            }
-        }
+        else if (key == "foreign_sources") add_names(val, opts.foreign_sources);
+        else if (key == "security_list") opts.security_list = std::string(val);
+        else if (key == "security_accept") add_names(val, opts.accepted_problems);
         else if (key == "alert_url") opts.alert_url = std::string(val);
         else if (key == "alert_smtp") opts.alert_smtp = std::string(val);
         else if (key == "alert_from") opts.alert_from = std::string(val);
@@ -442,6 +448,8 @@ int run_server(const ServerOptions &opts, const std::function<void(std::uint16_t
     db_cfg.python = opts.python;
     db_cfg.python_memory_bytes = static_cast<std::size_t>(opts.python_memory_mb) * 1024U * 1024U;
     db_cfg.python_processes = opts.python_processes;
+    db_cfg.security_list = opts.security_list;
+    db_cfg.accepted_problems = opts.accepted_problems;
     db_cfg.max_temp_bytes = static_cast<std::uint64_t>(opts.temp_mb) * 1024U * 1024U;
     if (!opts.backup_key_file.empty()) {
         auto keys = std::make_shared<fw::KekFileKeyProvider>(opts.backup_key_file, opts.data_dir);

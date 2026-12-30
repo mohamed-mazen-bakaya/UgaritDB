@@ -122,6 +122,7 @@ framework::Status Database::open(
     foreign_dir_ = cfg.foreign_dir;
     onnx_models_ = cfg.onnx_models;
     model_dir_ = cfg.model_dir;
+    component_check_ = std::make_unique<framework::ComponentCheck>(cfg.security_list, cfg.accepted_problems);
     model_cache_ = std::make_shared<models::Cache>();
     python_ = cfg.python.empty() ? nullptr : std::make_shared<script::PythonEngine>(script::PythonOptions{cfg.python, cfg.python_memory_bytes, cfg.python_processes});
     max_query_rows_ = cfg.max_query_rows;
@@ -579,6 +580,12 @@ DatabaseStats Database::stats() const {
     return stats_locked();
 }
 
+std::vector<framework::Component> database_components() {
+    auto out = framework::framework_components();
+    out.insert(out.begin(), {"UgaritDB", UGARIT_VERSION});
+    return out;
+}
+
 sql::QueryResult Database::health() const {
     std::shared_lock lk(lifecycle_mu_);
     return health_locked();
@@ -649,6 +656,17 @@ sql::QueryResult Database::health_locked() const {
     }
     if (const auto time = backup_time_.load(); time != 0) {
         add("backup", backup_status_ == UGARIT_OK ? "OK" : "FAILED", "last_backup=" + std::to_string(time));
+    }
+    {
+        const auto parts = database_components();
+        const auto report = component_check_->run(parts);
+        std::string detail = "open_problems=" + std::to_string(report.open());
+        for (const auto &line : report.lines) {
+            if (line.state == framework::ComponentLine::State::Open) detail += " " + line.component.name + ":" + line.problem->id;
+        }
+        if (!report.trouble.empty()) detail += " " + report.trouble;
+        else detail += report.updated.empty() ? " No list of security problems is set" : " list of " + report.updated;
+        add("components", report.good() ? "OK" : "FAILED", detail);
     }
     add("query_engine", "OK", "queries_total=" + std::to_string(queries.queries_total) +
                                   " cache_hits=" + std::to_string(queries.plan_cache_hits));

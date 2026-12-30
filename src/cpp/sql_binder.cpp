@@ -436,6 +436,16 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"state", ColumnType::TEXT, false, false}};
         return true;
     }
+    if (t == "information_schema.components") {
+        cols = {{"name", ColumnType::TEXT, false, false},
+                {"version", ColumnType::TEXT, false, false},
+                {"status", ColumnType::TEXT, false, false},
+                {"problem_id", ColumnType::TEXT, true, false},
+                {"severity", ColumnType::TEXT, true, false},
+                {"fixed_in", ColumnType::TEXT, true, false},
+                {"summary", ColumnType::TEXT, true, false}};
+        return true;
+    }
     if (t == "information_schema.health") {
         cols = {{"component", ColumnType::TEXT, false, false},
                 {"status", ColumnType::TEXT, false, false},

@@ -86,6 +86,11 @@ temp_mb = 0
 # python_memory_mb = 512
 # python_processes = 4
 
+# Known security problems of the parts of UgaritDB, such as OpenSSL. An open one is an alert. security_accept has those that
+# do not matter here, for example because the system has a corrected OpenSSL with the old version number.
+# security_list = /usr/local/etc/ugarit-dbms/security-problems.json
+# security_accept = CVE-2026-0001, CVE-2026-0002
+
 # Several servers with the same data. The key file is the same on all of them: ugarit-admin cluster create-key --out <file>
 # Before the first start: ugarit-admin cluster create on the server with the data, and
 # ugarit-admin init --data-dir <dir>, without a user, on the others.
