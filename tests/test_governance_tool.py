@@ -21,6 +21,10 @@ ALTER DATA DOMAIN customer_data GUARD (REQUIREMENTS, DROP, WHERE)
 """
 
 
+# A server checks a rule with EVERY by itself, at a time that the test does not know.
+EVERY = " EVERY '1 day'"
+
+
 def scenario(govern, root):
     def fails(code, *words, options):
         result = govern(*options, check=False)
@@ -29,7 +33,7 @@ def scenario(govern, root):
             assert word in result.stdout + result.stderr, (word, result.stdout, result.stderr)
 
     setup, copy = root / "setup.sql", root / "copy.sql"
-    setup.write_text(SETUP, encoding="utf-8")
+    setup.write_text(SETUP.replace(EVERY, ""), encoding="utf-8")
     assert "No data domain" in govern("report").stdout
     assert json.loads(govern("report", "--json").stdout) == {"domains": []}
     fails(1, "No data domain", options=("check",))
@@ -48,6 +52,9 @@ def scenario(govern, root):
     assert {line["principle"]: line["status"] for line in report["requirements"]} == {"Ownership": "MISSING", "Integrity": "OK", "Quality": "MISSING"}, report
     govern.sql("GRANT dbtest_reader TO operator")
     fails(1, "level 2", options=("check", "--domain", "customer_data"))
+    rules = [rule.strip() + ";" for rule in SETUP.split(";\n") if EVERY in rule]
+    copy.write_text("\n".join(rule[rule.index("CREATE QUALITY"):].replace("CREATE", "CREATE OR REPLACE", 1) for rule in rules), encoding="utf-8")
+    assert len(rules) == 2 and "APPLY OK" in govern("apply", str(copy)).stdout
     assert "level 5 (Guarded)" in govern("check", "--min-level", "5", "--run-quality").stdout
     assert "OK" in govern("check").stdout
     fails(1, "Unknown data domain other", options=("check", "--domain", "other"))
