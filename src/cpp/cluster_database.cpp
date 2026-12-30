@@ -44,7 +44,7 @@ bool changes_schema(const framework::LogEntry &entry) {
     auto it = std::lower_bound(entry.writes.begin(), entry.writes.end(), root, [](const auto &w, std::string_view k) { return w.key < k; });
     for (; it != entry.writes.end() && it->key.starts_with(root); ++it) {
         const auto rest = std::string_view(it->key).substr(root.size());
-        if (!rest.starts_with("gov/audit_log/") && !rest.starts_with("sequences/") && !rest.starts_with("cluster/") && !rest.starts_with("continuous/") && !rest.starts_with("prepared/") && !rest.starts_with("pipe_places/") && !rest.starts_with("job_runs/")) return true;
+        if (!rest.starts_with("gov/audit_log/") && !rest.starts_with("sequences/") && !rest.starts_with("cluster/") && !rest.starts_with("continuous/") && !rest.starts_with("used/") && !rest.starts_with("prepared/") && !rest.starts_with("pipe_places/") && !rest.starts_with("job_runs/")) return true;
     }
     return false;
 }
@@ -104,7 +104,7 @@ Status Database::create_cluster(const DatabaseConfig &cfg) {
 
     auto alone = cfg;
     alone.cluster.reset();
-    alone.automatic_reclamation = alone.automatic_checkpoints = alone.automatic_vacuum = alone.automatic_retention = alone.automatic_views = alone.automatic_quality = alone.automatic_pipes = alone.automatic_jobs = false;
+    alone.automatic_reclamation = alone.automatic_checkpoints = alone.automatic_vacuum = alone.automatic_retention = alone.automatic_views = alone.automatic_quality = alone.automatic_use_log = alone.automatic_pipes = alone.automatic_jobs = false;
     Database db;
     status = db.open(alone); // Refuses the server of another cluster.
     if (!status.ok()) return status;
@@ -181,6 +181,7 @@ Status Database::join_cluster_locked(const DatabaseConfig &cfg, bool has_data, b
     host.places = places_.get();
     host.divided_tables = [this](const MvccTransaction &tx, std::vector<cluster::DividedTable> &out) { return divided_tables(tx, out); };
     host.run_fragment = [this](std::string_view body, const std::function<Status(std::string &&)> &send, const std::function<bool()> &stopped) { return run_fragment(body, send, stopped); };
+    host.take_note = [this](const std::vector<std::string> &words) { return take_uses(words); };
     host.running = [this] { return running_.load(); };
     shares_queries_ = cfg.cluster->share_queries;
     share_from_ = cfg.cluster->share_from;

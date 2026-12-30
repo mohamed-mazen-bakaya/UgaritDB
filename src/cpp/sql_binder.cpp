@@ -436,6 +436,18 @@ bool info_schema_columns(std::string_view table_name, std::vector<framework::Col
                 {"state", ColumnType::TEXT, false, false}};
         return true;
     }
+    if (t == "information_schema.object_usage") {
+        cols = {{"object_type", ColumnType::TEXT, false, false},
+                {"object_name", ColumnType::TEXT, false, false},
+                {"table_name", ColumnType::TEXT, true, false},
+                {"size_bytes", ColumnType::INT64, true, false},
+                {"known_since", ColumnType::TEXT, true, false},
+                {"last_read", ColumnType::TEXT, true, false},
+                {"last_write", ColumnType::TEXT, true, false},
+                {"unused_days", ColumnType::INT64, true, false},
+                {"needed_for", ColumnType::TEXT, true, false}};
+        return true;
+    }
     if (t == "information_schema.components") {
         cols = {{"name", ColumnType::TEXT, false, false},
                 {"version", ColumnType::TEXT, false, false},

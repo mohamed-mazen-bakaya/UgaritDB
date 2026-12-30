@@ -2270,6 +2270,7 @@ Status open_table_source(QueryContext &qctx,
             sql::Statement vstmt;
             vst = sql::parse(sv.select_sql, vstmt);
             if (!vst.ok()) return vst;
+            SqlAccess::note_use(qctx.db, object_usage::view_key(tname.text));
             ResultRows vres;
             auto view_ctx = without_ctes(qctx);
             vst = select_rows(view_ctx, std::get<sql::Select>(vstmt), nullptr, depth + 1U, std::nullopt, vres);
@@ -2285,6 +2286,7 @@ Status open_table_source(QueryContext &qctx,
     }
     if (!st.ok()) return st;
     stored.used = true;
+    SqlAccess::note_use(qctx.db, object_usage::table_key(src.schema.name));
     st = sql_meta::load_table_meta(qctx.store, qctx.tx, src.schema.name, stored.meta);
     if (!st.ok()) return st;
     src.col_exts = columns_of(src.schema, stored.meta);
@@ -2306,6 +2308,14 @@ bool holds(const Value &condition) {
     return !is_null_val(condition) && to_bool(condition, truth).ok() && truth;
 }
 
+void note_index(const QueryContext &qctx, const std::string &table, const sql_planner::Index &index) {
+    if (index.kind != sql_planner::Index::Kind::PrimaryKey) SqlAccess::note_use(qctx.db, object_usage::index_key(table, index.name));
+}
+void note_indexes(const QueryContext &qctx, const std::string &table, const sql_planner::Bitmaps &bitmaps) {
+    if (bitmaps.parts.empty()) note_index(qctx, table, bitmaps.index);
+    for (const auto &part : bitmaps.parts) note_indexes(qctx, table, part);
+}
+
 // Visits the rows of a stored table along the way that the plan chose. With
 // keys, only the rows that have one of them in the first column of the index.
 Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &stored, const sql_planner::Scan &scan,
@@ -2313,6 +2323,9 @@ Status read_table(QueryContext &qctx, TableSource &src, const StoredTable &store
                   const std::vector<Value> *keys) {
     if (scan.stop_after == 0U) return Status::Ok();
     const sql_planner::TableAccess table{&src.schema, &stored.meta, src.kind};
+    if (keys != nullptr) note_index(qctx, src.schema.name, *index);
+    else if (scan.index && scan.index->bitmaps) note_indexes(qctx, src.schema.name, *scan.index->bitmaps);
+    else if (scan.index) note_index(qctx, src.schema.name, scan.index->index);
     std::size_t passed = 0;
     const auto add_row = [&](const std::string &id, std::vector<Value> &&cells, bool &done) -> Status {
         ++rows_read;
@@ -2439,6 +2452,7 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
     if (!qctx.caller_is_admin &&
         (tname.text == "information_schema.audit_log" || tname.text == "information_schema.slow_queries" ||
          tname.text == "information_schema.metrics" || tname.text == "information_schema.locks" || tname.text == "information_schema.health" || tname.text == "information_schema.components" ||
+         tname.text == "information_schema.object_usage" ||
          tname.text == "information_schema.cluster_servers" || tname.text == "information_schema.cluster_partitions" ||
          tname.text == "information_schema.roles" || tname.text == "information_schema.governance_changes")) {
         return error(UGARIT_ERR_PERMISSION_DENIED, tname.text + " requires administrator permission");
@@ -3131,6 +3145,31 @@ Status load_information_schema(QueryContext &qctx, const sql::Name &tname, const
         for (const auto &s : SqlAccess::cluster_servers(qctx.db)) {
             src.rows.push_back({s.name, s.role, s.state, s.client_address, s.address, s.votes, static_cast<std::int64_t>(s.applied_index),
                                 s.delay_ms < 0 ? Value{} : Value{s.delay_ms}, s.running < 0 ? Value{} : Value{s.running}});
+        }
+        return Status::Ok();
+    }
+    if (tname.text == "information_schema.object_usage") {
+        src.schema.columns = {
+            {"object_type", ColumnType::TEXT, false, false},
+            {"object_name", ColumnType::TEXT, false, false},
+            {"table_name", ColumnType::TEXT, true, false},
+            {"size_bytes", ColumnType::INT64, true, false},
+            {"known_since", ColumnType::TEXT, true, false},
+            {"last_read", ColumnType::TEXT, true, false},
+            {"last_write", ColumnType::TEXT, true, false},
+            {"unused_days", ColumnType::INT64, true, false},
+            {"needed_for", ColumnType::TEXT, true, false},
+        };
+        std::vector<ObjectUsage> objects;
+        const auto st = SqlAccess::object_usage(qctx.db, qctx.tx, objects);
+        if (!st.ok()) return st;
+        const auto now = times::now().micros;
+        const auto text = [](const std::string &value) { return value.empty() ? Value{} : Value{value}; };
+        const auto moment = [](std::int64_t micros) { return micros == 0 ? Value{} : Value{times::to_text(times::Moment{micros, false})}; };
+        for (const auto &object : objects) {
+            const auto days = object_usage::unused_days(object.use, now);
+            src.rows.push_back({object.type, object.name, text(object.table), object.bytes ? Value{static_cast<std::int64_t>(*object.bytes)} : Value{}, moment(object.use.since),
+                                moment(object.use.read), moment(object.use.written), days ? Value{*days} : Value{}, text(object.needed_for)});
         }
         return Status::Ok();
     }
@@ -7368,7 +7407,8 @@ Status coerce_cell(const ColumnDef &col, const sql::ColumnExtDef &ext, const Val
 
 // The rows of a table that can pass these comparisons, with their IDs
 Status read_stored_rows(MvccStore &store, framework::Catalog &catalog, const MvccTransaction &tx, const TableSchema &table, const sql_meta::TableExtendedMeta &meta, bool columnar,
-                        const std::vector<sql_access_path::Comparison> &wanted, const std::function<Status(std::string &&rid, Row &&cells, bool &done)> &visit) {
+                        const std::vector<sql_access_path::Comparison> &wanted, const std::function<Status(std::string &&rid, Row &&cells, bool &done)> &visit,
+                        std::string *used_index = nullptr) {
     if (columnar) {
         ColumnScan scan;
         std::vector<sql_planner::Filter> filters;
@@ -7384,7 +7424,7 @@ Status read_stored_rows(MvccStore &store, framework::Catalog &catalog, const Mvc
         Row cells;
         if (!decode_row_record(entry.value, table, {}, cells)) return error(UGARIT_ERR_CORRUPTION, "Invalid persisted SQL row in " + table.name);
         return visit(entry.key.substr(prefix), std::move(cells), done);
-    });
+    }, used_index);
 }
 
 // The query of a continuous materialized view: groups of one table with aggregates that can also take a row back.
@@ -7832,6 +7872,7 @@ Status Database::keep_view_locked(MvccTransaction &tx, const std::string &name, 
         if (!by_index || (columnar && each.size() != 1U)) each = {wanted};
         for (std::size_t g = 0; g < each.size() && status.ok(); ++g) {
             // A group that was already read must not get its rows again.
+            std::string used;
             status = read_stored_rows(*store_, *catalog_, tx, query.table, query.meta, columnar, each[g], [&](std::string &&, Row &&cells, bool &) {
                 if (each.size() > 1U) {
                     const auto passes = [&](const auto &filter) { return filter(cells[filter.column]); };
@@ -7839,7 +7880,8 @@ Status Database::keep_view_locked(MvccTransaction &tx, const std::string &name, 
                     if (std::any_of(each.begin(), each.begin() + static_cast<std::ptrdiff_t>(g), [&](const auto &filters) { return std::all_of(filters.begin(), filters.end(), passes); })) return Status::Ok();
                 }
                 return groups.add(cells, true, true, from_table);
-            });
+            }, &used);
+            if (!used.empty()) SqlAccess::note_use(*this, object_usage::index_key(query.table.name, used));
         }
         if (!status.ok()) return status;
         groups.all_known();
@@ -8059,11 +8101,13 @@ Status Database::execute_expr_mutation_locked(MvccTransaction &tx,
         conditions.where_expr = where_expr;
         wanted = sql_access_path::comparisons(conditions, tname.text, table, exts);
     }
+    std::string used;
     status = read_stored_rows(*store_, *catalog_, tx, table, tmeta, columnar, wanted, [&](std::string &&rid, std::vector<Value> &&cells, bool &done) {
         const auto st = visit(std::move(rid), std::move(cells));
         done = limit && changes.size() == *limit;
         return st;
-    });
+    }, &used);
+    if (!used.empty()) SqlAccess::note_use(*this, object_usage::index_key(table.name, used));
     if (!status.ok()) return status;
     out = QueryResult{{}, {}, 0U};
     return change_rows_locked(tx, table, kind, changes, is_update, targets, false, caller_user, caller_is_admin, out.affected_rows);

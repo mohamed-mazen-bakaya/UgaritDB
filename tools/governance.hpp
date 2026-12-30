@@ -5,6 +5,7 @@
 #include "ugarit/dbms/database.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -16,6 +17,7 @@ struct GovernanceOptions {
 
     bool json = false, dry_run = false, run_quality = false;
     int min_level = 0; // 0: not given
+    std::optional<int> days; // Of unused
     std::string domain, file, out_file;
 
     // Takes the argument at this place, and its value.

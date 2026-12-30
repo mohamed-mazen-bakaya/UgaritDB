@@ -48,6 +48,7 @@ struct Path {
     std::optional<sql::BoundPredicate> lookup; // The primary key or an index on one column
     std::string prefix;                        // Else the entries of a multi-column index
     bool exact = false;                        // prefix is the key of one entry
+    std::string index{};                       // Of prefix. Empty for the primary key
 };
 
 // The comparisons in WHERE that every row of the table named alias must pass.
@@ -122,7 +123,7 @@ inline Status choose(const MvccStore &store, const MvccTransaction &tx, const fr
     };
     const auto one_column = [&](const Comparison &filter, std::string name) {
         out = {std::move(name) + " (" + table.columns[filter.column].name + ")",
-               sql::BoundPredicate{filter.column, sql::PredicateOp::Equal, {filter.value, 0U}}, {}, true};
+               sql::BoundPredicate{filter.column, sql::PredicateOp::Equal, {filter.value, 0U}}, {}, true, {}};
     };
     if (std::count_if(table.columns.begin(), table.columns.end(), [](const auto &c) { return c.primary_key; }) == 1) {
         for (const auto &column : table.columns) {
@@ -159,7 +160,7 @@ inline Status choose(const MvccStore &store, const MvccTransaction &tx, const fr
         if (!status.ok() || !found || state != sql_storage::Bytes{complete}) return status;
         covered = values.size();
         out = {shown + " (" + list + ")", std::nullopt, root + name + "/" + sql_meta::encode_composite_tuple(values),
-               unique && covered == columns.size()};
+               unique && covered == columns.size(), name == "__pk" ? std::string() : shown};
         return Status::Ok();
     };
     if (!meta.composite_pk.empty()) {
@@ -177,7 +178,7 @@ inline Status choose(const MvccStore &store, const MvccTransaction &tx, const fr
             if (values.size() < index.columns.size() || values.size() <= covered) continue;
             covered = values.size();
             out = {index.name + " (" + std::to_string(covered) + " columns)", std::nullopt,
-                   root + storage + "/" + sql_indexes::hash_of(values), false};
+                   root + storage + "/" + sql_indexes::hash_of(values), false, index.name};
             continue;
         }
         if (index.kind != sql::IndexKind::BTree) continue;
@@ -200,11 +201,11 @@ inline Status choose(const MvccStore &store, const MvccTransaction &tx, const fr
     return Status::Ok();
 }
 
-// Visits the stored rows that can pass one comparison.
+// Visits the stored rows that can pass one comparison. used: gets the name of an index that found them
 template <typename Visitor>
 inline Status visit_candidates(const MvccStore &store, const MvccTransaction &tx,
                                const framework::TableSchema &table,
-                               const std::optional<sql::BoundPredicate> &where, Visitor visit) {
+                               const std::optional<sql::BoundPredicate> &where, Visitor visit, std::string *used = nullptr) {
     const auto prefix = "__row/" + std::to_string(table.table_id) + "/r/";
     bool done = false;
     if (!where || where->op != sql::PredicateOp::Equal) {
@@ -241,6 +242,7 @@ inline Status visit_candidates(const MvccStore &store, const MvccTransaction &tx
         auto status = sql_storage::read_index_storage(store, tx, table, index.name, ready, physical_name);
         if (!status.ok()) return status;
         if (!ready) continue;
+        if (used != nullptr) *used = index.name;
         auto key = framework::Catalog::encode_index_key(table.table_id, physical_name, sql_storage::key_suffix(value),
                                                         index.unique ? std::string_view{} : "");
         const auto follow_index = [&](framework::MvccRow &&entry, bool &stop) {
@@ -265,8 +267,9 @@ inline Status visit_candidates(const MvccStore &store, const MvccTransaction &tx
 // Visits the stored rows on this path, in the order of the table.
 template <typename Visitor>
 Status visit(const MvccStore &store, const MvccTransaction &tx, const framework::TableSchema &table, const Path &path,
-             Visitor visitor) {
-    if (path.prefix.empty()) return visit_candidates(store, tx, table, path.lookup, visitor);
+             Visitor visitor, std::string *used = nullptr) {
+    if (path.prefix.empty()) return visit_candidates(store, tx, table, path.lookup, visitor, used);
+    if (used != nullptr) *used = path.index;
     std::vector<std::string> row_ids;
     sql_storage::Bytes data;
     bool found = false;

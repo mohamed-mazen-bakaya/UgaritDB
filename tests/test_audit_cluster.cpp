@@ -594,6 +594,27 @@ void share(Fixture &) {
     stop = true;
 }
 
+// What a standby server reads counts too, and every server shows the same.
+void uses(Fixture &) {
+    Servers s(3, [](DatabaseConfig &cfg) {
+        cfg.automatic_use_log = true;
+        cfg.use_interval = 20ms;
+    });
+    const auto main = s.main(), standby = (main + 1U) % 3U;
+    s.ok(main, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    s.ok(main, "CREATE TABLE unused (id BIGINT PRIMARY KEY)");
+    s.ok(main, "INSERT INTO t VALUES (1)");
+    s.until("the standby server has the row", [&] {
+        sql::QueryResult result;
+        return s.run(standby, "SELECT id FROM t", result).ok() && result.rows.size() == 1U;
+    });
+    const std::string query = "SELECT object_name FROM information_schema.object_usage WHERE last_read IS NOT NULL AND known_since IS NOT NULL ORDER BY object_name";
+    for (std::size_t i = 0; i < 3U; ++i) {
+        s.until("server " + std::to_string(i) + " knows the use", [&] { return s.ok(i, query) == std::vector<std::vector<sql::Value>>{{std::string("t")}}; });
+    }
+    s.all_same();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -601,7 +622,7 @@ int main(int argc, char **argv) {
         stress(static_cast<std::uint32_t>(std::stoul(argv[2])));
         return 0;
     }
-    return run_case(argc, argv, {{"join", join}, {"rules", rules}, {"lost_main", lost_main}, {"promote", promote}, {"majority", majority}, {"check", check}, {"dbtest", dbtest},
+    return run_case(argc, argv, {{"join", join}, {"rules", rules}, {"lost_main", lost_main}, {"promote", promote}, {"majority", majority}, {"check", check}, {"dbtest", dbtest}, {"uses", uses},
                                  {"share", share}, {"new_vote", new_vote}, {"away", [](Fixture &) { away(false); }}, {"away_copy", [](Fixture &) { away(true); }},
                                  {"stress_1", [](Fixture &) { stress(1); }}, {"stress_2", [](Fixture &) { stress(2); }}});
 }

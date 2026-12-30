@@ -4,6 +4,8 @@
 import json
 import sys
 import tempfile
+import time
+from datetime import date
 from pathlib import Path
 
 from test_audit_server import ADMIN, Server
@@ -90,6 +92,41 @@ class Tool:
         return run_cmd([*self.command[:2], action, *self.command[2:], *options], stdin_text=ADMIN + "\n", check=check)
 
 
+def components(programs, root):
+    """Versions and unused objects are answers for scripts too."""
+    def call(*options):
+        result = run_cmd([programs[0], "components", *options], check=False)
+        return result.returncode, result.stdout + result.stderr
+
+    code, text = call()
+    assert code == 0 and "OpenSSL\t" in text and "UNCHECKED" in text, text
+    known = root / "problems.json"
+    problem = {"id": "T-1", "component": "OpenSSL", "fixed": "99.0", "severity": "high", "summary": "for the \"test\""}
+    known.write_text(json.dumps({"updated": date.today().isoformat(), "problems": [problem]}), encoding="utf-8")
+    code, text = call("--security-list", str(known))
+    assert code == 1 and "OPEN\tT-1\thigh\tfixed in 99.0" in text, text
+    code, text = call("--security-list", str(known), "--json")
+    line = [one for one in json.loads(text)["components"] if one["name"] == "OpenSSL"]
+    assert code == 1 and len(line) == 1 and line[0]["status"] == "OPEN" and line[0]["summary"] == problem["summary"], text
+    code, text = call("--security-list", str(known), "--accept", "T-1")
+    assert code == 0 and "ACCEPTED" in text, text
+    code, text = call("--security-list", str(root / "none.json"))
+    assert code == 1 and "cannot be read" in text, text
+    assert call("--wrong")[0] == 2
+
+
+def unused(command):
+    def call(*options, check=True):
+        return run_cmd([command[0], "unused", *command[2:], *options], stdin_text=ADMIN + "\n", check=check)
+
+    assert "Nothing was unused for 90 days" in call().stdout
+    names = [(one["type"], one["name"], one["table"]) for one in json.loads(call("--days", "0", "--json").stdout)["objects"]]
+    assert ("INDEX", "customers_country", "sales.customers") in names and not any(name == "sales.customers" for _, name, _ in names), names
+    assert "INDEX\tcustomers_country on sales.customers\t" in call("--days", "0").stdout
+    for wrong in (("--days", "-1"), ("--min-level", "2"), ("file",)):
+        assert call(*wrong, check=False).returncode == 2, wrong
+
+
 def create(programs, root, name="dbtest"):
     run_cmd([programs[0], "create-dbtest", "--data-dir", str(root / name), "--admin-user", "operator", "--admin-password-stdin", "--keystore-mode", "file0600"], stdin_text=ADMIN + "\n")
 
@@ -105,6 +142,9 @@ def stopped(programs, root):
         return Tool([programs[0], "governance", "--data-dir", str(root / name), "--admin-user", "operator", "--admin-password-stdin", "--keystore-mode", "file0600"], sql)
 
     govern = tool("dbtest")
+    with Server(programs, root, "dbtest", fresh=False):
+        time.sleep(2)  # It begins to watch the objects.
+    unused(govern.command)
     scenario(govern, root)
 
     # Another DBTEST gets the same definitions, and reaches the same level by its own results.
@@ -127,6 +167,7 @@ def stopped(programs, root):
 
 
 def server(programs, root):
+    components(programs, root)
     create(programs, root)
     with Server(programs, root, "dbtest", fresh=False) as running:
         scenario(Tool([programs[0], "governance", "--port", str(running.port), "--ca", str(running.ca), "--user", "operator", "--password-stdin"], running.run), root)

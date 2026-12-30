@@ -148,6 +148,7 @@ add_library(ugarit_dbms STATIC
     src/cpp/batch.cpp
     src/cpp/rest.cpp
     src/cpp/alerts.cpp
+    src/cpp/object_usage.cpp
     src/cpp/sql_security.cpp
     src/cpp/table_reclamation.cpp
     src/cpp/client_sdk.cpp
@@ -177,7 +178,9 @@ target_link_libraries(ugarit_dbms PRIVATE OpenSSL::SSL Threads::Threads ${CMAKE_
 if(WIN32)
     target_link_libraries(ugarit_dbms PRIVATE ws2_32 advapi32 crypt32)
 endif()
-target_compile_definitions(ugarit_dbms PRIVATE UGARIT_VERSION="${UGARIT_VERSION}")
+file(READ "${UGARITSCRIPT_DIR}/versions.json" _script_versions)
+string(JSON UGARITSCRIPT_VERSION GET "${_script_versions}" version)
+target_compile_definitions(ugarit_dbms PRIVATE UGARIT_VERSION="${UGARIT_VERSION}" UGARITSCRIPT_VERSION="${UGARITSCRIPT_VERSION}")
 target_compile_options(ugarit_dbms PRIVATE ${UGARIT_COMMON_WARNING_FLAGS} ${UGARIT_SANITIZER_FLAGS})
 if(UGARIT_SANITIZER_FLAGS)
     target_link_options(ugarit_dbms PUBLIC ${UGARIT_SANITIZER_FLAGS})
@@ -551,14 +554,14 @@ if(UGARIT_BUILD_TESTS)
     set(audit_streams_cases reconnect_rows reconnect_columns others rules keep dbtest)
     set(audit_continuous_cases same_rows same_columns worker numbers rules dbtest)
     set(audit_models_cases same_as_onnxruntime networks training dbtest rules limits)
-    set(audit_cluster_cases join rules lost_main promote majority check share new_vote dbtest away away_copy stress_1 stress_2)
+    set(audit_cluster_cases join rules lost_main promote majority check share new_vote dbtest uses away away_copy stress_1 stress_2)
     set(audit_divided_cases dbtest new_server joins queries stopped rules meanwhile space backup turns stress_1 stress_2)
     set(audit_prepared_cases rules after_crash locks streams cluster stress)
     set(audit_merge_cases conflict merge rules rights sessions same_as_single dbtest)
     set(audit_import_cases options rejects rules batches sessions rights dbtest large)
     set(audit_quality_cases scores refuse changes rules health every rights restart)
     set(audit_governance_cases domains rights guards changes maturity restart)
-    set(audit_operations_cases components)
+    set(audit_operations_cases components unused uses restart)
     set(audit_scripts_cases language errors routines triggers packages tools jobs rights guide commits ddl python names debugger)
     set(UGARIT_AUDIT_TESTS operations scripts governance quality import merge prepared pipes alter aggregates json cluster divided models continuous streams foreign graphs xml series geometry alerts critical data access limits log sql backup planner locks storage columns partitions memory indexes parallel)
     foreach(_test IN LISTS UGARIT_AUDIT_TESTS)

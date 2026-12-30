@@ -87,6 +87,8 @@ std::optional<framework::StorageEngine::LogToKeep> Database::log_to_keep() const
 }
 
 framework::Status Database::finish_locked() {
+    // In a cluster this would wait for the other servers.
+    if (logs_uses_ && !cluster_ && uses_.waiting() && !wal_->is_poisoned()) (void)keep_uses_locked(false);
     const auto own = cluster_ ? cluster_->own_snapshots() : 0U;
     if (!prepared_.release(*store_, own)) return StorageEngine::finish_locked();
     if (cluster_) {
@@ -183,6 +185,9 @@ framework::Status Database::open(
     retention_interval_ = cfg.retention_interval;
     retention_status_ = UGARIT_OK;
     removed_partitions_ = 0;
+    logs_uses_ = cfg.automatic_use_log.value_or(cfg.filesystem == nullptr);
+    use_interval_ = cfg.use_interval;
+    unused_objects_ = 0;
     automatic_merges_ = automatic_shrinks_ = 0;
     reclamation_status_ = UGARIT_OK;
     compress_backups_ = cfg.compress_backups;
@@ -195,7 +200,7 @@ framework::Status Database::open(
             return loaded;
         }
     }
-    if (reclaims_ || checkpoints_ || vacuums_ || retains_ || !archive_dir_.empty()) {
+    if (reclaims_ || checkpoints_ || vacuums_ || retains_ || logs_uses_ || !archive_dir_.empty()) {
         try {
             maintenance_worker_ = std::jthread([this](std::stop_token stop) { run_maintenance(stop); });
         } catch (const std::system_error &) {
@@ -253,6 +258,8 @@ struct Database::Maintenance {
     Clock::time_point next_check = Clock::now();
     Clock::time_point next_vacuum = Clock::now();
     Clock::time_point next_retention = Clock::now();
+    Clock::time_point next_uses = Clock::now();
+    std::int64_t uses_counted = 0;
     std::uint64_t vacuumed_lsn = 0, vacuumed_ts = 0;
 };
 
@@ -287,7 +294,22 @@ void Database::run_maintenance(std::stop_token stop) {
             remove_old_changes(stop);
             state.next_retention = Maintenance::Clock::now() + retention_interval_;
         }
+        if (logs_uses_ && Maintenance::Clock::now() >= state.next_uses) {
+            keep_uses(state);
+            state.next_uses = Maintenance::Clock::now() + use_interval_;
+        }
     }
+}
+
+void Database::keep_uses(Maintenance &state) {
+    const auto now = times::now().micros;
+    const bool count = now - state.uses_counted >= framework::UseLog::step; // New objects are watched from then on.
+    if (cluster_ && !main_locked() && uses_.waiting()) send_uses();
+    if (!count && (!uses_.waiting() || !main_locked())) return;
+    // Close can hold lifecycle_mu_ while it waits for this worker, so that lock is only tried.
+    const std::shared_lock lock(lifecycle_mu_, std::try_to_lock);
+    if (!lock.owns_lock() || wal_->is_poisoned() || (max_log_bytes_ != 0U && log_bytes_ > max_log_bytes_)) return;
+    if (keep_uses_locked(count).ok() && count) state.uses_counted = now;
 }
 
 void Database::remove_old_partitions(std::stop_token stop) {
@@ -582,7 +604,7 @@ DatabaseStats Database::stats() const {
 
 std::vector<framework::Component> database_components() {
     auto out = framework::framework_components();
-    out.insert(out.begin(), {"UgaritDB", UGARIT_VERSION});
+    out.insert(out.begin(), {{"UgaritDB", UGARIT_VERSION}, {"UgaritScript", UGARITSCRIPT_VERSION}});
     return out;
 }
 
@@ -646,6 +668,7 @@ sql::QueryResult Database::health_locked() const {
                             std::to_string(memory_budget_ ? memory_budget_->total() : 0U) + " temp_bytes=" + std::to_string(state.temp_bytes) +
                             " temp_limit=" + std::to_string(spill_ ? spill_->max_bytes() : 0U) +
                             " temp_bytes_written=" + std::to_string(state.temp_bytes_written));
+    if (logs_uses_) add("unused_objects", "OK", "unused_90_days=" + std::to_string(unused_objects_));
     if (state.archives_log) {
         add("log_archive", state.archive_status == UGARIT_OK ? "OK" : "FAILED",
             "archived_lsn=" + std::to_string(state.archived_lsn));

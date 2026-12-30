@@ -70,6 +70,8 @@ struct StatementContext {
     bool alone = false;
     // Gets the rows that the statement changes, when a trigger wants them
     ChangedRows *changed = nullptr;
+    // For checks that the database makes by itself, or an operator: they do not count as use of a table.
+    bool unnoticed = false;
 
     void at_row(std::size_t number, std::size_t count) {
         if (count > 1U) row = number;
@@ -109,6 +111,20 @@ public:
 
 private:
     StatementContext previous_;
+};
+
+// While it lives, what this thread reads is no use of a table.
+class Unnoticed {
+public:
+    Unnoticed() : scope_(quiet()) {}
+
+private:
+    static StatementContext quiet() {
+        auto next = statement_context;
+        next.unnoticed = true;
+        return next;
+    }
+    StatementContextScope scope_;
 };
 
 // The time and the memory that it may use

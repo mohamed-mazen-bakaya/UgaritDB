@@ -205,6 +205,7 @@ int usage() {
         << "    (the exit code is 1 when a domain is below level N, 3 without the option. --run-quality checks the quality rules first)\n"
         << "  governance export [--out <file>]      (domains, quality rules and guardrails as SQL)\n"
         << "  governance apply <file> [--dry-run]   (all of the file or nothing; --dry-run only shows the changes)\n"
+        << "  unused [--days N] [--json]            (tables, views, indexes, routines and packages that nobody used for N days, 90 without the option)\n"
         << "    each with --data-dir <dir> --admin-user <u> --admin-password-stdin [--keystore-mode ...]   while the server is stopped, or\n"
         << "    --port <port> --ca <pem> --user <u> (--password-stdin | env UGARIT_PASSWORD) [--host <addr>] [--cert <pem> --key <pem>] [--timeout-ms <n>]\n"
         << "  components [--security-list <file>] [--accept <id>]... [--json]\n"
@@ -340,6 +341,9 @@ bool write_key_file(const std::string &path) {
     return good;
 }
 
+// Commands that ask a database over the network, or in its folder
+bool governs(std::string_view command) { return command.starts_with("governance ") || command == "unused"; }
+
 // 0: no problem is known. 1: there is one, or the list cannot be used.
 int show_components(const std::string &list, const std::vector<std::string> &accepted, bool as_json) {
     const auto report = fw::ComponentCheck(list, accepted).run(ugarit::dbms::database_components());
@@ -445,7 +449,7 @@ int main(int argc, char **argv) {
         else if (arg == "--json" && cmd == "components") { governance.json = true; }
         else if (arg == "--segment") { if (!need_val(segment)) return usage(); }
         else if (arg == "--out") { if (!need_val(out_file)) return usage(); }
-        else if (arg == "--admin-password-stdin" || (arg == "--password-stdin" && cmd.starts_with("governance "))) { admin_pw_stdin = true; }
+        else if (arg == "--admin-password-stdin" || (arg == "--password-stdin" && governs(cmd))) { admin_pw_stdin = true; }
         else if (arg == "--no-sweep") { no_sweep = true; }
         else if (arg == "--no-compression") { no_compression = true; }
         else if (arg == "--discard-previous") { discard_previous = true; }
@@ -464,7 +468,7 @@ int main(int argc, char **argv) {
         } else if (arg == "--keystore-mode") {
             std::string tmp;
             if (!need_val(tmp) || !parse_protection(tmp, ks_mode)) return usage();
-        } else if (!cmd.starts_with("governance ") || !governance.take(i, argc, argv)) {
+        } else if (!governs(cmd) || !governance.take(i, argc, argv)) {
             return usage();
         }
     }
@@ -517,8 +521,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (cmd.starts_with("governance ")) {
-        const auto action = cmd.substr(std::string_view("governance ").size());
+    if (governs(cmd)) {
+        const auto action = cmd == "unused" ? cmd : cmd.substr(std::string_view("governance ").size());
         const bool over_network = governance.port != 0U;
         governance.out_file = out_file;
         if (!governance.fits(action) || over_network != data_dir.empty() || (over_network ? user : admin_user).empty()) return usage();
@@ -535,6 +539,7 @@ int main(int argc, char **argv) {
         cfg.keystore_protection = ks_mode;
         cfg.keystore_protector = protector;
         cfg.automatic_quality = false; // Only --run-quality
+        cfg.automatic_use_log = false;
         return run_governance(action, governance, cfg, epoch, admin_user, password.value);
     }
 

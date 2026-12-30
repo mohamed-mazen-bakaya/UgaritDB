@@ -9,6 +9,7 @@
 #include "ugarit/framework/prepared.hpp"
 #include "ugarit/framework/status.hpp"
 #include "ugarit/framework/storage_engine.hpp"
+#include "ugarit/framework/use_log.hpp"
 #include "ugarit/framework/ugarit_abi.h"
 
 #include <array>
@@ -55,6 +56,7 @@ struct ChangedRows;
 struct SessionTxState;
 struct Debugging;
 struct SqlAccess;
+struct ObjectUsage;
 namespace cluster = framework::cluster;
 namespace models {
 using framework::models::Cache;
@@ -112,6 +114,9 @@ struct DatabaseConfig : framework::StorageConfig {
     std::chrono::milliseconds job_interval{std::chrono::seconds{1}}; // How often it looks for jobs that are due
     std::optional<bool> automatic_pipes;
     std::chrono::milliseconds pipe_interval{200}; // How soon a new pipe begins
+    // Keeps when each table, view, index and routine was last used. On or off like automatic_reclamation.
+    std::optional<bool> automatic_use_log;
+    std::chrono::milliseconds use_interval{std::chrono::minutes{1}}; // At most once an hour for each object
     bool compress_backups = true; // BACKUP DATABASE, with Zstandard
     std::size_t provisioning_queue_capacity = 16;
     std::uint64_t slow_query_threshold_ms = 100U;
@@ -664,7 +669,14 @@ private:
     [[nodiscard]] DatabaseStats stats_locked() const;
     [[nodiscard]] sql::QueryResult health_locked() const; // SHOW HEALTH and information_schema.health
 
+    // Everything that information_schema.object_usage shows. Without details only the names and what an index is for
+    [[nodiscard]] framework::Status list_objects_locked(const framework::MvccTransaction &tx, bool details, std::vector<ObjectUsage> &out) const;
+    [[nodiscard]] framework::Status keep_uses_locked(bool count);
+    void send_uses();
+    [[nodiscard]] framework::Status take_uses(const std::vector<std::string> &words);
+
     struct Maintenance;
+    void keep_uses(Maintenance &state);
     void run_maintenance(std::stop_token stop);
     void remove_old_partitions(std::stop_token stop);
     void remove_old_changes(std::stop_token stop);
@@ -723,6 +735,10 @@ private:
     mutable std::mutex pipe_errors_mu_;
     std::map<std::string, std::string> pipe_errors_; // The last error of each pipe
     SqlMonitor monitor_;
+    mutable framework::UseLog uses_;
+    bool logs_uses_ = false;
+    std::chrono::milliseconds use_interval_{};
+    std::atomic<std::int64_t> unused_objects_{0}; // For 90 days, as counted last
     mutable sql::SqlPlanCache plan_cache_{256U};
     std::shared_ptr<StatisticsCache> statistics_ = make_statistics_cache();
     std::atomic<std::uint64_t> schema_epoch_{1U};

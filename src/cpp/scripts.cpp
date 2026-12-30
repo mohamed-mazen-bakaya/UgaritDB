@@ -1,7 +1,8 @@
 #include "scripts.hpp"
 
 #include "ddl_triggers.hpp"
-
+#include "object_usage.hpp"
+#include "sql_access.hpp"
 #include "sql_table_meta.hpp"
 #include "statement_context.hpp"
 #include "text_functions.hpp"
@@ -415,6 +416,7 @@ Status Host::columns_of(std::string_view table, std::vector<script::Column> &out
     }
     if (status.code != UGARIT_ERR_NOT_FOUND) return status;
     script::QueryResult none; // A view
+    const Unnoticed unnoticed;
     std::string name;
     for (std::size_t start = 0; start <= table.size();) {
         const auto dot = std::min(table.find('.', start), table.size());
@@ -630,7 +632,9 @@ Status Database::run_routine_locked(MvccTransaction &tx, sql::RoutineKind kind, 
     sql::RoutineSignature signature;
     auto status = get_routine_locked(tx, kind, name, signature);
     if (!status.ok()) return status;
-    const auto routine_kind = kind == sql::RoutineKind::Function ? script::RoutineKind::Function : script::RoutineKind::Procedure;
+    const bool function = kind == sql::RoutineKind::Function;
+    SqlAccess::note_use(*this, signature.package ? object_usage::package_key(signature.package->name) : object_usage::routine_key(function, name));
+    const auto routine_kind = function ? script::RoutineKind::Function : script::RoutineKind::Procedure;
     if (signature.package && !from_package && signature.package->is_private(routine_kind, name.substr(name.rfind('.') + 1U))) {
         return error(UGARIT_ERR_PERMISSION_DENIED, std::string(name) + " is PRIVATE to its package");
     }
@@ -655,7 +659,7 @@ Status Database::run_routine_locked(MvccTransaction &tx, sql::RoutineKind kind, 
         options.state = &run.packages[signature.package->name];
     }
     const auto routine = scripts::routine_of(signature);
-    const scripts::KeepsTransaction keeps(run, kind == sql::RoutineKind::Function);
+    const scripts::KeepsTransaction keeps(run, function);
     status = script::run(host, routine, args, returned, options);
     if (called != nullptr) *called = routine;
     return status;
@@ -789,6 +793,7 @@ Status Database::run_tests_locked(MvccTransaction &tx, const sql::RunTests &test
         scripts::Run alone; // Every test has its own package variables.
         alone.limits = limits;
         auto context = statement_context;
+        context.unnoticed = true;
         context.script = &alone;
         const StatementContextScope scope(context);
         scripts::Host host(*this, tx, std::string(user), admin, budget);

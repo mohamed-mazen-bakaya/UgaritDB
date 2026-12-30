@@ -2407,6 +2407,7 @@ Status Database::stage_analyze_table(framework::MvccTransaction &tx, const sql::
     sel.table = analyze.table;
     sel.all_columns = true;
     sql::QueryResult res;
+    const Unnoticed unnoticed;
     st = execute_analytics_select_locked(tx, sel, res, std::numeric_limits<std::size_t>::max(), {}, true);
     if (!st.ok()) return st;
 

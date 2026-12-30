@@ -116,6 +116,7 @@ public:
     int run(std::string_view action) {
         if (action == "report") return report();
         if (action == "check") return check();
+        if (action == "unused") return unused();
         if (action == "export") return write_export();
         return apply();
     }
@@ -130,6 +131,28 @@ private:
     }
 
     bool levels(std::vector<Row> &rows) { return ok("SELECT domain_name, level, level_name, next_level, missing FROM information_schema.data_maturity ORDER BY domain_name", rows); }
+
+    // Objects that nobody used for so many days, and that nothing else needs
+    int unused() {
+        std::vector<Row> rows;
+        const auto days = std::to_string(options_.days.value_or(90));
+        if (!ok("SELECT object_type, object_name, table_name, size_bytes, unused_days, last_read, last_write FROM information_schema.object_usage "
+                "WHERE needed_for IS NULL AND unused_days >= " + days + " ORDER BY size_bytes DESC, object_type, object_name, table_name", rows)) return 1;
+        if (options_.json) std::cout << "{\"days\": " << days << ", \"objects\": [";
+        const char *next = "\n  ";
+        for (const auto &row : rows) {
+            if (options_.json) {
+                std::cout << next << "{\"type\": " << json(row[0]) << ", \"name\": " << json(row[1]) << ", \"table\": " << json(row[2]) << ", \"size_bytes\": " << row[3].value_or("null")
+                          << ", \"unused_days\": " << row[4].value_or("null") << ", \"last_read\": " << json(row[5]) << ", \"last_write\": " << json(row[6]) << "}";
+                next = ",\n  ";
+                continue;
+            }
+            std::cout << *row[0] << '\t' << *row[1] << (row[2] ? " on " + *row[2] : std::string()) << '\t' << row[3].value_or("-") << " bytes\tunused for " << row[4].value_or("-") << " days\n";
+        }
+        if (options_.json) std::cout << "\n]}\n";
+        else if (rows.empty()) std::cout << "Nothing was unused for " << days << " days\n";
+        return 0;
+    }
 
     int report() {
         std::vector<Row> domains, lines;
@@ -280,6 +303,7 @@ bool GovernanceOptions::take(int &place, int argc, char **argv) {
     if (arg == "--dry-run") return dry_run = true;
     if (arg == "--run-quality") return run_quality = true;
     if (arg == "--min-level") return number(min_level, 1, 5);
+    if (arg == "--days") return number(days.emplace(), 0, 100'000);
     if (arg == "--domain") return text(domain);
     if (arg == "--host") return text(host);
     if (arg == "--port") return number(port, std::uint16_t{1}, std::uint16_t{65535});
@@ -293,8 +317,9 @@ bool GovernanceOptions::take(int &place, int argc, char **argv) {
 }
 
 bool GovernanceOptions::fits(std::string_view action) const {
-    if (action != "report" && action != "check" && action != "export" && action != "apply") return false;
-    if ((json && action != "report") || (dry_run && action != "apply") || ((run_quality || min_level != 0 || !domain.empty()) && action != "check")) return false;
+    if (days && action != "unused") return false;
+    if (action != "unused" && action != "report" && action != "check" && action != "export" && action != "apply") return false;
+    if ((json && action != "report" && action != "unused") || (dry_run && action != "apply") || ((run_quality || min_level != 0 || !domain.empty()) && action != "check")) return false;
     if (file.empty() == (action == "apply") || (port != 0U && ca_file.empty())) return false;
     return cert_file.empty() == key_file.empty();
 }

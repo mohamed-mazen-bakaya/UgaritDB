@@ -219,7 +219,7 @@ Status put_new_row(MvccStore &store, MvccTransaction &tx, const framework::Table
 }
 
 Status mutate_rows(MvccStore &store, MvccTransaction &tx,
-                   const sql::BoundMutation &query, sql::QueryResult &out) {
+                   const sql::BoundMutation &query, sql::QueryResult &out, std::string &used_index) {
     if (query.limit == 0U) {
         out = {};
         return Status::Ok();
@@ -281,7 +281,7 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
         return Status::Ok();
     };
     if (query.kind == sql::MutationKind::Delete) {
-        status = sql_access_path::visit_candidates(store, tx, query.table, query.where, apply);
+        status = sql_access_path::visit_candidates(store, tx, query.table, query.where, apply, &used_index);
         if (!status.ok()) return status;
     } else {
         std::vector<framework::MvccRow> candidates;
@@ -289,7 +289,7 @@ Status mutate_rows(MvccStore &store, MvccTransaction &tx,
             [&](framework::MvccRow &&row, bool &) {
                 candidates.push_back(std::move(row));
                 return statement_limits.charge(sizeof(framework::MvccRow) + candidates.back().value.size());
-            });
+            }, &used_index);
         if (!status.ok()) return status;
         bool done = false;
         for (auto &row : candidates) {
@@ -839,11 +839,14 @@ Status Database::find_rows_locked(const MvccTransaction &tx, const framework::Ta
         if (!st.ok()) return st;
     }
     const auto prefix = table_prefix(table).size() + 2U; // "r/"
-    return sql_access_path::visit(*store_, tx, table, path, [&](framework::MvccRow &&row, bool &) -> Status {
+    std::string used;
+    const auto status = sql_access_path::visit(*store_, tx, table, path, [&](framework::MvccRow &&row, bool &) -> Status {
         std::vector<Value> cells;
         if (decode_row(row.value, table, cells) && matches(cells)) out.emplace_back(row.key.substr(prefix), std::move(cells));
         return Status::Ok();
-    });
+    }, &used);
+    if (!used.empty()) SqlAccess::note_use(*this, object_usage::index_key(table.name, used));
+    return status;
 }
 
 Status Database::enforce_parent_fk_locked(MvccTransaction &tx,
@@ -1478,6 +1481,7 @@ Status Database::execute_unguarded_dml_locked(MvccTransaction &tx, const sql::St
         status = streams::find_view(*store_, tx, target->text, view);
         if (!status.ok()) return status;
         if (view) return error(UGARIT_ERR_INVALID_ARG, target->text + " is a continuous materialized view, which only follows the table " + view->table);
+        SqlAccess::note_use(*this, object_usage::table_key(target->text), true);
         // The INSERT that MERGE does at its end is a part of it.
         if (statement_context.changed == nullptr) {
             bool wanted = false;
@@ -1759,7 +1763,9 @@ Status Database::execute_unguarded_dml_locked(MvccTransaction &tx, const sql::St
             status = col_store.delete_rows(tx, bound.table, bound, out);
         }
     } else {
-        status = mutate_rows(*store_, tx, bound, out);
+        std::string used;
+        status = mutate_rows(*store_, tx, bound, out, used);
+        if (!used.empty()) SqlAccess::note_use(*this, object_usage::index_key(bound.table.name, used));
     }
     if (!status.ok()) discard_locked(tx);
     return status;

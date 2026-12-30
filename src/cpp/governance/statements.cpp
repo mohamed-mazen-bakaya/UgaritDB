@@ -267,6 +267,7 @@ Status Database::check_quality_locked(MvccTransaction &tx, const sql::CheckQuali
 // Fails only when the statement cannot go on. A condition that has an error is a result too.
 Status Database::measure_quality_locked(MvccTransaction &tx, const governance::QualityRule &rule, governance::QualityResult &result) {
     result.micros = times::now().micros;
+    const Unnoticed unnoticed;
     sql::Statement query;
     sql::QueryResult counted;
     auto status = sql::parse(governance::measuring_query(rule), query);

@@ -5,7 +5,10 @@
 
 #include "foreign.hpp"
 #include "models.hpp"
+#include "object_usage.hpp"
+#include "sql_planner.hpp"
 #include "sql_table_meta.hpp"
+#include "statement_context.hpp"
 #include "ugarit/dbms/database.hpp"
 
 #include <cstdint>
@@ -72,6 +75,13 @@ struct SqlAccess {
         const std::lock_guard lock(db.pipe_errors_mu_);
         const auto known = db.pipe_errors_.find(name);
         return known == db.pipe_errors_.end() ? std::string{} : known->second;
+    }
+
+    static framework::Status object_usage(const Database &db, const framework::MvccTransaction &tx, std::vector<ObjectUsage> &out);
+    // An object is used by the statement that this thread runs. key: as in object_usage.hpp
+    static void note_use(const Database &db, const std::string &key, bool changed = false) {
+        if (statement_context.unnoticed || (statement_context.trace != nullptr && statement_context.trace->plan_only)) return;
+        db.uses_.note(key, changed ? framework::UseLog::Kind::Write : framework::UseLog::Kind::Read);
     }
 
     static framework::ComponentReport components(const Database &db) { return db.component_check_->run(database_components()); }

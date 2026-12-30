@@ -1031,7 +1031,7 @@ Status authorize_labels(const MvccStore &store, const MvccTransaction &tx, const
 
 Status authorize_rows(const MvccStore &store, const MvccTransaction &tx, const framework::Catalog &catalog,
                       const std::vector<std::string> &roles, const std::vector<RowAccess> &accesses) {
-    static constexpr std::array<std::string_view, 8> monitoring{"components", "governance_changes", "audit_log", "slow_queries", "metrics", "health", "locks", "roles"};
+    static constexpr std::array<std::string_view, 9> monitoring{"object_usage", "components", "governance_changes", "audit_log", "slow_queries", "metrics", "health", "locks", "roles"};
     constexpr std::string_view catalog_schema = "information_schema.";
     for (const auto &access : accesses) {
         if (access.mask == 0) continue;

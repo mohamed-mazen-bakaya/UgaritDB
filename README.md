@@ -974,7 +974,7 @@ the last 64 alerts. The alerts come from the server itself, so a server that doe
 
 ### Versions and known security problems
 
-`information_schema.components` shows the versions of UgaritDB, the framework, OpenSSL and Zstandard as they run now. With a list of
+`information_schema.components` shows the versions of UgaritDB, UgaritScript, the framework, OpenSSL and Zstandard as they run now. With a list of
 known problems it also shows which of them need an update. The list is a file, so it works without the internet:
 
 ```json
@@ -997,6 +997,31 @@ reads a changed file by itself. Linux distributions often correct OpenSSL withou
 
 `ugarit-admin components [--security-list <file>] [--accept <id>]... [--json]` checks the installed programs without a database, and ends
 with exit code 1 when the line would be `FAILED`.
+
+### Objects that nobody uses
+
+`information_schema.object_usage` shows to administrators for each table, view, index, routine and package its size, its last use, and
+what still needs it, such as a view, a foreign key, a trigger or a job:
+
+```sql
+SELECT object_type, object_name, table_name, size_bytes, unused_days
+FROM information_schema.object_usage
+WHERE needed_for IS NULL AND unused_days >= 90 ORDER BY size_bytes DESC;
+```
+
+- `last_read` and `last_write` are the last times that a statement used the object, also inside a view, a routine or a trigger. A table with a
+  `last_write` but no `last_read` gets data that nobody reads. `EXPLAIN`, `ANALYZE`, backups, `RUN TESTS`
+  and the checks of quality rules are no use. The routines of a package count together.
+- `known_since` is when the database began to watch the object. `unused_days` counts from the last use, or from then. So the first
+  answer after an update comes when the days have passed. A new name begins again.
+- The times are kept at most once an hour for each object, a minute after the use, and a normal stop loses nothing. In a cluster a read on any server counts.
+- `size_bytes` is about the space in the file on this server at the last checkpoint.
+- `needed_for` rather names too much: a routine that has the same word as a table counts as needing it. What only programs outside the
+  database use, once a year for example, is not known here. UgaritDB removes nothing by itself.
+
+`SHOW HEALTH` has the line `unused_objects` with the number for 90 days, counted once an hour. It is never an alert.
+`ugarit-admin unused [--days N] [--json]` prints the list, with the connection options of
+[`ugarit-admin governance`](#tools-for-scripts-and-pipelines).
 
 ### Limits of the server
 
