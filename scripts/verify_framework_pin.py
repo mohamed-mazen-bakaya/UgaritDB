@@ -98,6 +98,12 @@ def resolve_tag_commit(repo_dir: str, tag: str) -> str:
     return run_git(repo_dir, "rev-list", "-1", f"refs/tags/{tag}", "--")
 
 
+def tag_leads_to(repo_dir: str, tag_commit: str, commit: str) -> bool:
+    """Whether the commit is the one of the tag, or a newer one that is not released yet."""
+    # A packaged release still needs the tag on the exact commit, see package_release_zip.py.
+    return subprocess.run(["git", "-C", repo_dir, "merge-base", "--is-ancestor", tag_commit, commit], capture_output=True).returncode == 0
+
+
 def changed_since(repo_dir: str, commit: str) -> list[str]:
     """Files of the folder that differ from the commit, and files that Git does not know."""
     listed = run_git(repo_dir, "diff", "--name-only", commit, "--")
@@ -148,10 +154,12 @@ def main() -> int:
     has_git = os.path.exists(os.path.join(sub_dir, ".git"))
     if has_git:
         try:
-            if resolve_tag_commit(sub_dir, expected_tag) == expected_commit:
+            tag_commit = resolve_tag_commit(sub_dir, expected_tag)
+            if tag_leads_to(sub_dir, tag_commit, expected_commit):
                 changed = changed_since(sub_dir, expected_commit)
                 if changed and all(is_documentation(rel) for rel in changed):
-                    print(f"[FRAMEWORK PIN OK] {sub_rel} has the code of {expected_tag} ({expected_commit[:12]}) "
+                    newer = "" if tag_commit == expected_commit else "a commit newer than "
+                    print(f"[FRAMEWORK PIN OK] {sub_rel} has the code of {newer}{expected_tag} ({expected_commit[:12]}) "
                           f"and {len(changed)} newer logo or README files")
                     return 0
         except RuntimeError as exc:
@@ -220,9 +228,9 @@ def main() -> int:
         )
         return 1
 
-    if tag_commit != expected_commit:
+    if not tag_leads_to(sub_dir, tag_commit, expected_commit):
         print(
-            f"ERROR: Tag {expected_tag} resolves to ({tag_commit}) != expected ({expected_commit})",
+            f"ERROR: Tag {expected_tag} ({tag_commit}) does not lead to the expected commit ({expected_commit})",
             file=sys.stderr,
         )
         return 1
@@ -231,7 +239,8 @@ def main() -> int:
         print(f"ERROR: Submodule working tree is dirty:\n{dirty}", file=sys.stderr)
         return 1
 
-    print(f"[FRAMEWORK PIN OK] {sub_rel} @ {expected_tag} ({head[:12]}, tree {actual_tree_sha[:12]})")
+    newer = "" if tag_commit == expected_commit else "newer than "
+    print(f"[FRAMEWORK PIN OK] {sub_rel} @ {newer}{expected_tag} ({head[:12]}, tree {actual_tree_sha[:12]})")
     return 0
 
 
