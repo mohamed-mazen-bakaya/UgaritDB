@@ -2114,7 +2114,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
         const bool is_data = is_data_statement(stmt) || quality != nullptr || copy_from != nullptr || show_health || std::holds_alternative<sql::ShowTables>(stmt);
         if (!is_data && read_lock.owns_lock()) {
             read_lock.unlock();
-            write_lock.lock();
+            lock_alone(write_lock);
             if (!open_ || session.database_scope_.lock() != session_scope_) {
                 return error(UGARIT_ERR_PERMISSION_DENIED, "Database session required");
             }
@@ -2193,7 +2193,7 @@ Status Database::execute_sql_bounded(const SqlSession &session, std::string_view
                                                    "SCRAM-SHA-256$<iterations>:<salt>$<stored key>:<server key>");
             }
             if (!st.ok()) return st;
-            write_lock.lock();
+            lock_alone(write_lock);
             if (scope != session_scope_) return error(UGARIT_ERR_PERMISSION_DENIED, "Database session expired");
             st = store_->begin(&tx);
             if (!st.ok()) return st;

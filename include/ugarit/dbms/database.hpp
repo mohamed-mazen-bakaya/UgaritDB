@@ -568,6 +568,10 @@ private:
     [[nodiscard]] framework::Status start_cluster_locked();
     [[nodiscard]] framework::Status take_copy(const framework::PageStore::ChangeSource &rows, std::uint64_t index, std::uint64_t term,
                                               const std::function<bool()> &stopped);
+    // Locks lifecycle_mu_ alone. It holds the gate and tries: a thread that waits in the
+    // lock itself can keep out the parts of queries from other servers, and a query here
+    // can wait for the answer to one of these.
+    void lock_alone(std::unique_lock<std::shared_mutex> &lock);
     void become_main(const std::function<bool()> &stopped);
     [[nodiscard]] framework::Status run_fragment(std::string_view body, const std::function<framework::Status(std::string &&part)> &send, const std::function<bool()> &stopped);
     [[nodiscard]] framework::Status execute_fragment_locked(framework::MvccTransaction &tx, const sql_codec::Fragment &fragment,

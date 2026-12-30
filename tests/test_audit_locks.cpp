@@ -376,6 +376,37 @@ void closing(Fixture &f) {
     readers.clear(); // Each of them gets an error from the closed database.
 }
 
+// ALTER TABLE as a statement gets its turn too, while eight threads never stop reading DBTEST.
+void busy(Fixture &f) {
+    std::istringstream script(kDbtestSql);
+    for (std::string line; std::getline(script, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ';')) line.pop_back();
+        if (!line.empty() && !line.starts_with("--")) f.ok(line);
+    }
+    std::atomic<int> answers{0};
+    std::vector<SqlSession> sessions(8);
+    for (auto &session : sessions) CHECK(f.db.authenticate("operator", "OperatorPass-2026!", session).ok());
+    std::vector<std::jthread> readers;
+    for (auto &session : sessions) {
+        readers.emplace_back([&f, &answers, &session](std::stop_token stop) {
+            sql::QueryResult result;
+            while (!stop.stop_requested()) {
+                CHECK(f.db.execute_sql(session, "SELECT COUNT(*) FROM sales.products a, sales.products b", result).ok());
+                ++answers;
+            }
+        });
+    }
+    while (answers < 100) std::this_thread::yield();
+    const auto begin = std::chrono::steady_clock::now();
+    for (int i = 0; i < 5; ++i) {
+        f.ok("ALTER TABLE sales.products ADD COLUMN extra BIGINT");
+        f.ok("ALTER TABLE sales.products DROP COLUMN extra");
+    }
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
+    std::cout << "10 changes took " << took.count() << " ms\n";
+    CHECK(took < std::chrono::seconds(30));
+}
+
 void stress(Fixture &f) {
     std::istringstream script(kDbtestSql);
     for (std::string line; std::getline(script, line);) {
@@ -428,5 +459,5 @@ void stress(Fixture &f) {
 
 int main(int argc, char **argv) {
     return run_case(argc, argv, {{"waiting", waiting}, {"deadlock", deadlock}, {"for_update", for_update}, {"lock_table", lock_table},
-                                 {"rights", rights}, {"stops", stops}, {"stress", stress}, {"closing", closing}});
+                                 {"rights", rights}, {"stops", stops}, {"stress", stress}, {"closing", closing}, {"busy", busy}});
 }

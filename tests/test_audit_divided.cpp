@@ -702,6 +702,63 @@ void space(Fixture &) {
     }, 60s);
 }
 
+// Every query of the main server runs on another one, which asks the main server for rows. ALTER TABLE
+// waits for the query, and must let these rows out. Where a waiting writer keeps readers out, as on
+// Windows, the servers would wait for each other for ever.
+void turns(Fixture &) {
+    Servers s(3, [](DatabaseConfig &cfg) {
+        cfg.cluster->share_from = 1U;
+        cfg.cluster->election_time = 5s; // A busy computer must not lead to a new main server here.
+    });
+    const auto main = s.main();
+    s.ok(main, "CREATE ROW TABLE accounts (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL) PARTITION BY HASH (id) PARTITIONS 6 COPIES 1");
+    std::string values;
+    for (int i = 0; i < 300; ++i) values += (i == 0 ? "(" : ", (") + std::to_string(i) + ", 1000)";
+    s.ok(main, "INSERT INTO accounts VALUES " + values);
+    s.all_there();
+    auto &db = *s.nodes[main]->db;
+    const auto before = db.monitor().snapshot().shared_queries;
+    std::atomic<int> answers{0};
+    std::vector<std::jthread> readers;
+    for (int t = 0; t < 2; ++t) {
+        readers.emplace_back([&](std::stop_token stop) {
+            SqlSession session;
+            CHECK(db.authenticate("operator", kPassword, session).ok());
+            sql::QueryResult result;
+            while (!stop.stop_requested()) {
+                CHECK(db.execute_sql(session, "SELECT SUM(amount), COUNT(*) FROM accounts", result).ok());
+                CHECK(text(result.rows) == "300000|300|\n");
+                ++answers;
+            }
+        });
+    }
+    std::atomic<int> changes{0};
+    std::jthread changer([&](std::stop_token stop) {
+        SqlSession session;
+        CHECK(db.authenticate("operator", kPassword, session).ok());
+        sql::QueryResult result;
+        for (int i = 0; i < 40 && !stop.stop_requested(); ++i) {
+            CHECK(db.execute_sql(session, i % 2 == 0 ? "ALTER TABLE accounts ADD COLUMN extra BIGINT" : "ALTER TABLE accounts DROP COLUMN extra", result).ok());
+            ++changes;
+        }
+    });
+    for (int seen = 0; seen < 40;) { // Each change may take its time, but none waits for ever.
+        const auto end = std::chrono::steady_clock::now() + 60s;
+        while (changes == seen) {
+            if (std::chrono::steady_clock::now() > end) {
+                std::cerr << "ALTER TABLE does not get its turn after " << seen << " changes\n";
+                std::_Exit(EXIT_FAILURE); // Looking at the servers would wait too.
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        seen = changes;
+    }
+    changer = {};
+    readers.clear();
+    CHECK(answers > 0);
+    CHECK(db.monitor().snapshot().shared_queries > before);
+}
+
 // Anything can stop at any time, while partitions move.
 void stress(std::uint32_t seed) {
     std::mt19937 random(seed);
@@ -780,6 +837,6 @@ int main(int argc, char **argv) {
         stress(static_cast<std::uint32_t>(std::stoul(argv[2])));
         return 0;
     }
-    return run_case(argc, argv, {{"dbtest", dbtest}, {"new_server", new_server}, {"joins", joins}, {"queries", queries}, {"stopped", stopped}, {"rules", rules}, {"meanwhile", meanwhile}, {"space", space}, {"backup", backup},
+    return run_case(argc, argv, {{"dbtest", dbtest}, {"new_server", new_server}, {"joins", joins}, {"queries", queries}, {"stopped", stopped}, {"rules", rules}, {"meanwhile", meanwhile}, {"space", space}, {"backup", backup}, {"turns", turns},
                                  {"stress_1", [](Fixture &) { stress(1); }}, {"stress_2", [](Fixture &) { stress(2); }}});
 }

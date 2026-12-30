@@ -43,6 +43,11 @@ Database::~Database() {
     reset_locked(); // While all members are still there
 }
 
+void Database::lock_alone(std::unique_lock<std::shared_mutex> &lock) {
+    const std::lock_guard gate(gate_);
+    while (!lock.try_lock()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 void Database::release_locked() noexcept {
     for (auto *worker : {&pipe_worker_, &quality_worker_, &view_worker_, &maintenance_worker_}) {
         if (!worker->joinable()) continue;

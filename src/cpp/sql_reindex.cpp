@@ -101,8 +101,8 @@ Status Database::change_table_alone(const std::string &table_name, const std::fu
     for (;;) {
         Status status;
         {
-            const std::lock_guard gate(gate_); // Or new readers could keep it waiting
-            const std::unique_lock lock(lifecycle_mu_);
+            std::unique_lock lock(lifecycle_mu_, std::defer_lock);
+            lock_alone(lock);
             if (!open_) return error(UGARIT_ERR_INVALID_ARG, "Database is not open");
             MvccTransaction tx;
             status = store_->begin(&tx);

@@ -583,8 +583,8 @@ Status Database::execute_ddl(framework::MvccTransaction &tx, std::string_view in
     sql::Statement statement;
     auto status = sql::parse(input, statement);
     if (!status.ok()) return status;
-    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
-    std::lock_guard lock(lifecycle_mu_);
+    std::unique_lock lock(lifecycle_mu_, std::defer_lock);
+    lock_alone(lock);
     if (!open_) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Database is not open");
     return execute_ddl_locked(tx, statement);
 }
@@ -804,8 +804,8 @@ Status Database::write_table_storage_kind_locked(framework::MvccTransaction &tx,
 }
 
 Status Database::convert_table_storage(std::string_view table_name, TableStorageKind target_kind) {
-    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
-    std::unique_lock lock(lifecycle_mu_);
+    std::unique_lock lock(lifecycle_mu_, std::defer_lock);
+    lock_alone(lock);
     if (!open_ || !store_ || !catalog_)
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Database is not open");
     framework::MvccTransaction tx;
@@ -818,8 +818,8 @@ Status Database::convert_table_storage(std::string_view table_name, TableStorage
 }
 
 Status Database::merge_column_table(std::string_view table_name) {
-    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
-    std::unique_lock lock(lifecycle_mu_);
+    std::unique_lock lock(lifecycle_mu_, std::defer_lock);
+    lock_alone(lock);
     if (!open_ || !store_ || !catalog_)
         return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Database is not open");
     return merge_column_table_locked(table_name);
@@ -2298,8 +2298,8 @@ Status Database::stage_alter_partition(framework::MvccTransaction &tx, const sql
 }
 
 Status Database::split_partitions(std::string_view table_name) {
-    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
-    std::unique_lock lock(lifecycle_mu_);
+    std::unique_lock lock(lifecycle_mu_, std::defer_lock);
+    lock_alone(lock);
     if (!open_ || !store_ || !catalog_) return Status::Error(UGARIT_ERR_INVALID_ARG, StatusDetail::NONE, "Database is not open");
     framework::MvccTransaction tx;
     auto status = store_->begin(&tx);

@@ -194,8 +194,8 @@ Status Database::stage_drop_table(MvccTransaction &tx, const sql::DropTable &dro
 }
 
 Status Database::reclaim_dropped_tables(std::size_t max_batches, std::size_t *out_batches) {
-    const std::lock_guard gate(gate_); // Or new readers could keep it waiting
-    std::lock_guard lock(lifecycle_mu_);
+    std::unique_lock lock(lifecycle_mu_, std::defer_lock);
+    lock_alone(lock);
     return reclaim_dropped_tables_locked(max_batches, out_batches);
 }
 
