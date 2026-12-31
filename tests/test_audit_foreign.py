@@ -72,10 +72,13 @@ def refused(server, statement, *parts, **options):
 class Postgres:
     """A server of its own in a new folder."""
 
+    suffix = ".exe" if os.name == "nt" else ""
+
     @staticmethod
     def installed():
         places = [*sorted(glob.glob("/usr/lib/postgresql/*/bin")), *glob.glob("C:/Program Files/PostgreSQL/*/bin")]
-        return shutil.which("initdb", path=os.pathsep.join([*places[::-1], os.environ.get("PATH", "")]))
+        # MSYS2 has a shell script with the name initdb beside the program.
+        return shutil.which("initdb" + Postgres.suffix, path=os.pathsep.join([*places[::-1], os.environ.get("PATH", "")]))
 
     def __init__(self, folder, certificates):
         initdb = self.installed()
@@ -100,7 +103,7 @@ class Postgres:
         self.folder = folder
 
     def call(self, program, *arguments, text=None):
-        result = subprocess.run([*self.prefix, str(self.programs / program), *map(str, arguments)], input=text, capture_output=True, text=True, encoding="utf-8",
+        result = subprocess.run([*self.prefix, str(self.programs / (program + self.suffix)), *map(str, arguments)], input=text, capture_output=True, text=True, encoding="utf-8",
                                 cwd="/" if os.name != "nt" else None, env={**os.environ, "PGPASSWORD": SECRET}, timeout=120)
         assert result.returncode == 0, result.stderr
         return result.stdout
@@ -109,7 +112,7 @@ class Postgres:
         return self.call("psql", "-h", "127.0.0.1", "-p", self.port, "-U", "outside", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-qAt", text=text)
 
     def __enter__(self):
-        subprocess.run([*self.prefix, str(self.programs / "pg_ctl"), "-D", str(self.data), "-w", "-l", str(self.folder / "log"), "-o", self.options, "start"],
+        subprocess.run([*self.prefix, str(self.programs / ("pg_ctl" + self.suffix)), "-D", str(self.data), "-w", "-l", str(self.folder / "log"), "-o", self.options, "start"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, cwd="/" if os.name != "nt" else None)
         return self
 
