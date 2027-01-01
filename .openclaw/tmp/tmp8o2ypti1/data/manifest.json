@@ -1,0 +1,14 @@
+{
+  "format_version": 1,
+  "db_uuid": "46e1aa3cd46c3c8cd7a54dbc54861a96",
+  "generation_id": 1,
+  "checkpoint_lsn": 0,
+  "clean_shutdown": true,
+  "active_key_id": 1,
+  "wal_key_ring": [
+    {"key_id": 1, "wal_key_kcv": "c766ebbad993ae4e3163119f6d30431816ab45b603ae5c6b60386a96fc60d6b7"}
+  ],
+  "sealed_segments": [
+  ],
+  "manifest_crc32c": "b073e8cb"
+}
